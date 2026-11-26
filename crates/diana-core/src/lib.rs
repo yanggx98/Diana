@@ -5,6 +5,7 @@ pub mod display;
 mod document;
 pub mod emoji;
 mod format;
+pub mod highlight;
 mod history;
 mod list_edit;
 pub mod markdown;

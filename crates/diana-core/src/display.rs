@@ -7,6 +7,7 @@ use std::{
     ops::Range,
 };
 
+use crate::highlight::Token;
 use crate::markdown::{Marker, Span, SpanKind, image_destination};
 
 /// How a run of display text is styled. `heading` is 0 for none.
@@ -25,6 +26,8 @@ pub struct RunStyle {
     /// The run is a task checkbox standing in for `[ ]` / `[x]`; `Some(true)` when checked. The
     /// text of the run is only a placeholder of the right width, the UI draws the box itself.
     pub checkbox: Option<bool>,
+    /// The syntax highlighting of a code block's code.
+    pub token: Option<Token>,
 }
 
 /// A run of display text (display byte offsets) with one style.
@@ -300,6 +303,8 @@ pub fn display_line_for(
         range: Range<usize>,
         revealed: bool,
         markers: Vec<(Range<usize>, &'a Marker)>,
+        /// Highlighted ranges on this line (code blocks only).
+        tokens: Vec<(Range<usize>, Token)>,
     }
     let locals: Vec<Local> = relevant
         .iter()
@@ -315,12 +320,25 @@ pub fn display_line_for(
                     !r.is_empty() && m.range.start < line_end && m.range.end > line_start
                 })
                 .collect(),
+            tokens: {
+                // tokens are sorted: skip to the first one that reaches this line
+                let all = &s.tokens;
+                let from = all.partition_point(|(r, _)| r.end <= line_start);
+                all[from..]
+                    .iter()
+                    .take_while(|(r, _)| r.start < line_end)
+                    .map(|(r, t)| (clip(r, line_start, len), *t))
+                    .collect()
+            },
         })
         .collect();
 
     let mut cuts: BTreeSet<usize> = BTreeSet::from([0, len]);
     for l in &locals {
         cuts.extend([l.range.start, l.range.end]);
+        for (r, _) in &l.tokens {
+            cuts.extend([r.start, r.end]);
+        }
         for (r, _) in &l.markers {
             cuts.extend([r.start, r.end]);
         }
@@ -448,6 +466,9 @@ pub fn display_line_for(
         for l in &locals {
             if l.range.start <= a && b <= l.range.end {
                 apply(&mut style, l.span.kind);
+                if let Some((_, t)) = l.tokens.iter().find(|(r, _)| r.start <= a && b <= r.end) {
+                    style.token = Some(*t);
+                }
             }
         }
         heading = heading.max(style.heading);
@@ -548,6 +569,54 @@ mod tests {
             bold: true,
             ..RunStyle::default()
         }
+    }
+
+    fn token_texts(d: &LineDisplay) -> Vec<(String, Token)> {
+        d.runs
+            .iter()
+            .filter_map(|r| {
+                r.style
+                    .token
+                    .map(|t| (d.text[r.range.clone()].to_owned(), t))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn code_lines_carry_their_syntax_tokens() {
+        let text = "```rust\nlet a = 1; // n\n```";
+        let spans = parse(text);
+        let away = 100..100;
+        let d = display_line("let a = 1; // n", 8, &spans, &away);
+        let tokens = token_texts(&d);
+        assert!(
+            tokens.contains(&("let".to_owned(), Token::Keyword)),
+            "{tokens:?}"
+        );
+        assert!(tokens.contains(&("1".to_owned(), Token::Number)));
+        assert!(tokens.contains(&("// n".to_owned(), Token::Comment)));
+        assert!(d.runs.iter().all(|r| r.style.block_code));
+        // the same with the caret inside the line
+        assert_eq!(
+            token_texts(&display_line("let a = 1; // n", 8, &spans, &(12..12))),
+            tokens
+        );
+        // fence lines have none
+        assert!(token_texts(&display_line("```rust", 0, &spans, &away)).is_empty());
+        assert!(token_texts(&display_line("```", 23, &spans, &away)).is_empty());
+    }
+
+    #[test]
+    fn unknown_languages_and_quoted_code_are_not_highlighted() {
+        for text in ["```nope\nlet a = 1;\n```", "```\nlet a = 1;\n```"] {
+            let spans = parse(text);
+            let start = text.find('\n').unwrap() + 1;
+            let d = display_line("let a = 1;", start, &spans, &(100..100));
+            assert!(token_texts(&d).is_empty(), "{text:?}");
+        }
+        let quoted = "> ```rust\n> let a = 1;\n> ```";
+        let spans = parse(quoted);
+        assert!(spans.iter().all(|s| s.tokens.is_empty()));
     }
 
     #[test]

@@ -4,6 +4,8 @@ use std::{cmp::Reverse, ops::Range};
 
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
+use crate::highlight::Token;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SpanKind {
     /// An ATX heading of level 1 to 6.
@@ -63,6 +65,9 @@ pub struct Span {
     /// The cells of a table row (empty for everything else): the text of each cell without the
     /// pipes and the spaces around it.
     pub cells: Vec<Range<usize>>,
+    /// The highlighted ranges of a fenced code block's code (sorted, absolute offsets); empty
+    /// for everything else and for blocks without a known language.
+    pub tokens: Vec<(Range<usize>, Token)>,
 }
 
 impl Span {
@@ -72,6 +77,7 @@ impl Span {
             range,
             markers,
             cells: Vec::new(),
+            tokens: Vec::new(),
         }
     }
 
@@ -83,6 +89,9 @@ impl Span {
         }
         for c in &mut self.cells {
             *c = shift(c);
+        }
+        for (r, _) in &mut self.tokens {
+            *r = shift(r);
         }
         self
     }
@@ -115,6 +124,8 @@ struct Open {
     last_child: usize,
     /// For a code block: whether it is fenced.
     fenced: bool,
+    /// For a fenced code block: the language written after the opening fence.
+    language: Option<String>,
     /// For the outermost block quote: the deepest nesting seen.
     max_quote: usize,
     /// For a table row: the cells read so far.
@@ -130,6 +141,7 @@ impl Open {
             first_child: None,
             last_child: 0,
             fenced: false,
+            language: None,
             max_quote: 0,
             cells: Vec::new(),
             is_cell: false,
@@ -214,7 +226,10 @@ pub fn parse(text: &str) -> Vec<Span> {
                     Tag::Image { .. } => open.kind = Some(SpanKind::Image),
                     Tag::CodeBlock(kind) => {
                         open.kind = Some(SpanKind::CodeBlock);
-                        open.fenced = matches!(kind, CodeBlockKind::Fenced(_));
+                        if let CodeBlockKind::Fenced(info) = &kind {
+                            open.fenced = true;
+                            open.language = crate::highlight::language_of(info).map(str::to_owned);
+                        }
                     }
                     Tag::List(first) => lists.push(first.is_some()),
                     Tag::Item => {
@@ -303,6 +318,48 @@ pub fn parse(text: &str) -> Vec<Span> {
     out
 }
 
+/// The highlighted ranges of the code between the fences of the block `range` (absolute in
+/// `body`). Blocks whose lines carry a prefix (inside a quote or a deep list) are left plain:
+/// the prefix would be read as code.
+fn code_tokens(
+    body: &str,
+    range: &Range<usize>,
+    language: Option<&str>,
+) -> Vec<(Range<usize>, Token)> {
+    let Some(language) = language else {
+        return Vec::new();
+    };
+    let first_end = line_end(body, range.start).min(range.end);
+    let opening = &body[range.start..first_end];
+    let indent = opening.len() - opening.trim_start_matches(' ').len();
+    // whatever stands before the fence on its line (`> `, a list marker, deep indent) would be
+    // read as code on the following lines too
+    let before = &body[line_start(body, range.start)..range.start];
+    if !before.chars().all(|c| c == ' ')
+        || before.len() + indent > 3
+        || !opening[indent..].starts_with(['`', '~'])
+    {
+        return Vec::new();
+    }
+    let start = (first_end + 1).min(range.end);
+    let last_start = line_start(body, range.end);
+    let end = if last_start > range.start && is_fence_line(&body[last_start..range.end]) {
+        last_start
+    } else {
+        range.end
+    };
+    if start >= end {
+        return Vec::new();
+    }
+    match crate::highlight::highlight(language, &body[start..end]) {
+        Some(tokens) => tokens
+            .iter()
+            .map(|(r, t)| (r.start + start..r.end + start, *t))
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
 /// Pushes the finished span(s) of a container; ranges are relative to `body`.
 fn finish(body: &str, kind: SpanKind, open: &Open, out: &mut Vec<Span>) {
     let range = open.range.clone();
@@ -318,7 +375,9 @@ fn finish(body: &str, kind: SpanKind, open: &Open, out: &mut Vec<Span>) {
                     markers.push(marker(last_start..range.end));
                 }
             }
-            out.push(Span::new(kind, range, markers));
+            let mut span = Span::new(kind, range.clone(), markers);
+            span.tokens = code_tokens(body, &range, open.language.as_deref());
+            out.push(span);
         }
         SpanKind::Heading(_) => {
             // ATX only: the line starts with up to three spaces and a `#`

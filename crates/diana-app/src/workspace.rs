@@ -102,6 +102,13 @@ fn editor_palette(cx: &App) -> Palette {
         image_placeholder: t.muted_foreground,
         checkbox: t.primary,
         checkbox_check: t.primary_foreground,
+        syntax_keyword: t.magenta,
+        syntax_string: t.green,
+        syntax_comment: t.muted_foreground,
+        syntax_number: t.cyan,
+        syntax_constant: t.cyan,
+        syntax_function: t.blue,
+        syntax_type: t.yellow,
     }
 }
 
@@ -252,6 +259,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // load the syntax definitions off the UI thread, so the first code block shows at once
+        cx.background_executor()
+            .spawn(async { diana_core::highlight::warm_up() })
+            .detach();
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search notes"));
         let search_sub = cx.subscribe(&search, |this, state, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {

@@ -1,6 +1,7 @@
 //! How a display run looks: fonts, colors and decorations for live rendering.
 
 use diana_core::display::RunStyle;
+use diana_core::highlight::Token;
 use gpui::{
     Font, FontStyle, FontWeight, Hsla, Pixels, StrikethroughStyle, TextRun, UnderlineStyle, hsla,
     px,
@@ -32,6 +33,14 @@ pub struct Palette {
     pub checkbox: Hsla,
     /// The tick inside a checked task box.
     pub checkbox_check: Hsla,
+    /// Syntax highlighting in code blocks.
+    pub syntax_keyword: Hsla,
+    pub syntax_string: Hsla,
+    pub syntax_comment: Hsla,
+    pub syntax_number: Hsla,
+    pub syntax_constant: Hsla,
+    pub syntax_function: Hsla,
+    pub syntax_type: Hsla,
 }
 
 impl Default for Palette {
@@ -50,14 +59,21 @@ impl Default for Palette {
             image_placeholder: hsla(0.0, 0.0, 0.5, 1.0),
             checkbox: hsla(0.6, 0.8, 0.45, 1.0),
             checkbox_check: hsla(0.0, 0.0, 1.0, 1.0),
+            syntax_keyword: hsla(0.8, 0.6, 0.45, 1.0),
+            syntax_string: hsla(0.35, 0.6, 0.35, 1.0),
+            syntax_comment: hsla(0.0, 0.0, 0.5, 1.0),
+            syntax_number: hsla(0.5, 0.7, 0.35, 1.0),
+            syntax_constant: hsla(0.5, 0.7, 0.35, 1.0),
+            syntax_function: hsla(0.6, 0.7, 0.45, 1.0),
+            syntax_type: hsla(0.1, 0.7, 0.4, 1.0),
         }
     }
 }
 
 impl Palette {
     /// The colors as bits, for cache keys.
-    pub fn bits(&self) -> [u32; 52] {
-        let mut out = [0u32; 52];
+    pub fn bits(&self) -> [u32; 80] {
+        let mut out = [0u32; 80];
         let colors = [
             self.link,
             self.code_background,
@@ -72,6 +88,13 @@ impl Palette {
             self.image_placeholder,
             self.checkbox,
             self.checkbox_check,
+            self.syntax_keyword,
+            self.syntax_string,
+            self.syntax_comment,
+            self.syntax_number,
+            self.syntax_constant,
+            self.syntax_function,
+            self.syntax_type,
         ];
         for (i, c) in colors.iter().enumerate() {
             out[i * 4] = c.h.to_bits();
@@ -149,6 +172,17 @@ pub fn run_for(
     let mut color = color;
     if style.link {
         color = palette.link;
+    }
+    if let Some(token) = style.token {
+        color = match token {
+            Token::Keyword => palette.syntax_keyword,
+            Token::String => palette.syntax_string,
+            Token::Comment => palette.syntax_comment,
+            Token::Number => palette.syntax_number,
+            Token::Constant => palette.syntax_constant,
+            Token::Function => palette.syntax_function,
+            Token::Type => palette.syntax_type,
+        };
     }
     if style.front_matter || style.marker {
         color = palette.marker;
@@ -309,6 +343,27 @@ mod tests {
         });
         assert_eq!(block.font.family, font("Mono").family);
         assert_eq!(block.background_color, None);
+    }
+
+    #[test]
+    fn syntax_tokens_take_their_palette_color() {
+        let p = Palette::default();
+        let colored = |token| {
+            run(RunStyle {
+                block_code: true,
+                token: Some(token),
+                ..RunStyle::default()
+            })
+            .color
+        };
+        // `run` uses a test palette that keeps the default syntax colors
+        assert_eq!(colored(Token::Keyword), p.syntax_keyword);
+        assert_eq!(colored(Token::String), p.syntax_string);
+        assert_eq!(colored(Token::Comment), p.syntax_comment);
+        assert_eq!(colored(Token::Number), p.syntax_number);
+        assert_eq!(colored(Token::Constant), p.syntax_constant);
+        assert_eq!(colored(Token::Function), p.syntax_function);
+        assert_eq!(colored(Token::Type), p.syntax_type);
     }
 
     #[test]
