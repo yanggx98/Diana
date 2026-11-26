@@ -1,0 +1,333 @@
+//! How a display run looks: fonts, colors and decorations for live rendering.
+
+use diana_core::display::RunStyle;
+use gpui::{
+    Font, FontStyle, FontWeight, Hsla, Pixels, StrikethroughStyle, TextRun, UnderlineStyle, hsla,
+    px,
+};
+
+/// The colors the editor draws with besides the text color (which it takes from the text style
+/// it is placed in). The code that hosts the editor builds this from whatever theme or UI
+/// library it uses; the editor itself knows nothing about them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Palette {
+    pub link: Hsla,
+    pub code_background: Hsla,
+    /// Revealed markers and frontmatter.
+    pub marker: Hsla,
+    pub caret: Hsla,
+    /// The selection highlight (include its transparency).
+    pub selection: Hsla,
+    /// The vertical bar left of quoted text.
+    pub quote_bar: Hsla,
+    /// The background behind a code block (include its transparency).
+    pub code_block_background: Hsla,
+    /// Horizontal rules.
+    pub rule: Hsla,
+    pub table_border: Hsla,
+    pub table_header_background: Hsla,
+    /// The alt text shown while an image is missing or loading.
+    pub image_placeholder: Hsla,
+}
+
+impl Default for Palette {
+    fn default() -> Self {
+        Self {
+            link: hsla(0.6, 0.8, 0.45, 1.0),
+            code_background: hsla(0.0, 0.0, 0.5, 0.15),
+            marker: hsla(0.0, 0.0, 0.5, 1.0),
+            caret: hsla(0.6, 0.8, 0.45, 1.0),
+            selection: hsla(0.6, 0.8, 0.45, 0.3),
+            quote_bar: hsla(0.0, 0.0, 0.6, 1.0),
+            code_block_background: hsla(0.0, 0.0, 0.5, 0.12),
+            rule: hsla(0.0, 0.0, 0.6, 1.0),
+            table_border: hsla(0.0, 0.0, 0.6, 1.0),
+            table_header_background: hsla(0.0, 0.0, 0.5, 0.12),
+            image_placeholder: hsla(0.0, 0.0, 0.5, 1.0),
+        }
+    }
+}
+
+impl Palette {
+    /// The colors as bits, for cache keys.
+    pub fn bits(&self) -> [u32; 44] {
+        let mut out = [0u32; 44];
+        let colors = [
+            self.link,
+            self.code_background,
+            self.marker,
+            self.caret,
+            self.selection,
+            self.quote_bar,
+            self.code_block_background,
+            self.rule,
+            self.table_border,
+            self.table_header_background,
+            self.image_placeholder,
+        ];
+        for (i, c) in colors.iter().enumerate() {
+            out[i * 4] = c.h.to_bits();
+            out[i * 4 + 1] = c.s.to_bits();
+            out[i * 4 + 2] = c.l.to_bits();
+            out[i * 4 + 3] = c.a.to_bits();
+        }
+        out
+    }
+}
+
+/// Sizes of the block elements, derived from the body font size so they follow it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlockMetrics {
+    /// How far each list nesting level moves the text right.
+    pub indent_per_level: Pixels,
+    /// Room for the bullet or number left of a list item's text.
+    pub gutter_width: Pixels,
+    /// How far quoted text sits from the left edge (the bar is inside this space).
+    pub quote_indent: Pixels,
+    pub quote_bar_width: Pixels,
+    /// Space around the text inside a code block.
+    pub code_padding: Pixels,
+    pub rule_thickness: Pixels,
+    pub table_cell_padding: Pixels,
+    pub image_max_height: Pixels,
+}
+
+impl BlockMetrics {
+    pub fn new(font_size: Pixels) -> Self {
+        Self {
+            indent_per_level: font_size * 1.6,
+            // wide enough for a two-digit number ("10.") right-aligned against the text
+            gutter_width: font_size * 2.0,
+            quote_indent: font_size * 1.0,
+            quote_bar_width: px(3.0),
+            code_padding: font_size * 0.5,
+            rule_thickness: px(1.0),
+            table_cell_padding: font_size * 0.6,
+            image_max_height: font_size * 28.0,
+        }
+    }
+}
+
+/// How much bigger than the body text a heading of `level` is (1.0 for no heading).
+pub fn heading_scale(level: u8) -> f32 {
+    match level {
+        1 => 1.75,
+        2 => 1.45,
+        3 => 1.25,
+        4 => 1.1,
+        _ => 1.0,
+    }
+}
+
+/// The text run for `len` bytes drawn in `style`. `base` and `mono` are the body and the
+/// fixed-width font; `color` is the body text color.
+pub fn run_for(
+    style: RunStyle,
+    len: usize,
+    base: &Font,
+    mono: &Font,
+    color: Hsla,
+    palette: &Palette,
+) -> TextRun {
+    let fixed = style.code || style.block_code || style.front_matter;
+    let mut font = if fixed { mono.clone() } else { base.clone() };
+    if style.bold || style.heading > 0 {
+        font.weight = FontWeight::BOLD;
+    }
+    // revealed markers stay upright so they do not lean with the text they surround
+    if style.italic && !style.marker {
+        font.style = FontStyle::Italic;
+    }
+    let mut color = color;
+    if style.link {
+        color = palette.link;
+    }
+    if style.front_matter || style.marker {
+        color = palette.marker;
+    }
+    TextRun {
+        len,
+        font,
+        color,
+        background_color: (style.code && !style.marker).then_some(palette.code_background),
+        underline: style.link.then_some(UnderlineStyle {
+            color: Some(color),
+            thickness: px(1.0),
+            wavy: false,
+        }),
+        strikethrough: style.strike.then_some(StrikethroughStyle {
+            color: Some(color),
+            thickness: px(1.0),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::font;
+
+    fn palette() -> Palette {
+        Palette {
+            link: hsla(0.6, 1.0, 0.5, 1.0),
+            code_background: hsla(0.0, 0.0, 0.9, 1.0),
+            marker: hsla(0.0, 0.0, 0.5, 1.0),
+            ..Palette::default()
+        }
+    }
+
+    fn run(style: RunStyle) -> TextRun {
+        run_for(
+            style,
+            4,
+            &font("Body"),
+            &font("Mono"),
+            hsla(0.0, 0.0, 0.0, 1.0),
+            &palette(),
+        )
+    }
+
+    #[test]
+    fn palette_bits_change_with_every_color() {
+        let base = Palette::default();
+        let other = hsla(0.123, 0.456, 0.789, 0.5);
+        let variants: [fn(&mut Palette, Hsla); 11] = [
+            |p, c| p.link = c,
+            |p, c| p.code_background = c,
+            |p, c| p.marker = c,
+            |p, c| p.caret = c,
+            |p, c| p.selection = c,
+            |p, c| p.quote_bar = c,
+            |p, c| p.code_block_background = c,
+            |p, c| p.rule = c,
+            |p, c| p.table_border = c,
+            |p, c| p.table_header_background = c,
+            |p, c| p.image_placeholder = c,
+        ];
+        for (i, set) in variants.iter().enumerate() {
+            let mut p = base;
+            set(&mut p, other);
+            assert_ne!(
+                p.bits(),
+                base.bits(),
+                "color {i} is not part of the cache key"
+            );
+        }
+    }
+
+    #[test]
+    fn metrics_scale_with_the_font_size() {
+        let (a, b) = (BlockMetrics::new(px(10.0)), BlockMetrics::new(px(20.0)));
+        assert_eq!(b.indent_per_level, a.indent_per_level * 2.0);
+        assert_eq!(b.gutter_width, a.gutter_width * 2.0);
+        assert_eq!(b.code_padding, a.code_padding * 2.0);
+        assert_eq!(b.table_cell_padding, a.table_cell_padding * 2.0);
+        assert_eq!(b.image_max_height, a.image_max_height * 2.0);
+        // lines and bars keep their thickness
+        assert_eq!(a.rule_thickness, b.rule_thickness);
+        assert_eq!(a.quote_bar_width, b.quote_bar_width);
+        assert!(a.indent_per_level > px(0.0) && a.gutter_width > px(0.0));
+    }
+
+    #[test]
+    fn heading_scales() {
+        assert_eq!(heading_scale(1), 1.75);
+        assert_eq!(heading_scale(2), 1.45);
+        assert_eq!(heading_scale(3), 1.25);
+        assert_eq!(heading_scale(4), 1.1);
+        assert_eq!(heading_scale(5), 1.0);
+        assert_eq!(heading_scale(6), 1.0);
+        assert_eq!(heading_scale(0), 1.0);
+        assert_eq!(heading_scale(7), 1.0);
+    }
+
+    #[test]
+    fn bold_sets_weight() {
+        let plain = run(RunStyle::default());
+        assert_ne!(plain.font.weight, FontWeight::BOLD);
+        let bold = run(RunStyle {
+            bold: true,
+            ..RunStyle::default()
+        });
+        assert_eq!(bold.font.weight, FontWeight::BOLD);
+    }
+
+    #[test]
+    fn heading_is_bold() {
+        let h = run(RunStyle {
+            heading: 2,
+            ..RunStyle::default()
+        });
+        assert_eq!(h.font.weight, FontWeight::BOLD);
+    }
+
+    #[test]
+    fn italic_and_strike() {
+        let r = run(RunStyle {
+            italic: true,
+            strike: true,
+            ..RunStyle::default()
+        });
+        assert_eq!(r.font.style, FontStyle::Italic);
+        assert!(r.strikethrough.is_some());
+        assert!(run(RunStyle::default()).strikethrough.is_none());
+    }
+
+    #[test]
+    fn link_has_color_and_underline() {
+        let r = run(RunStyle {
+            link: true,
+            ..RunStyle::default()
+        });
+        assert_eq!(r.color, palette().link);
+        assert!(r.underline.is_some());
+    }
+
+    #[test]
+    fn code_uses_mono_and_background() {
+        let r = run(RunStyle {
+            code: true,
+            ..RunStyle::default()
+        });
+        assert_eq!(r.font.family, font("Mono").family);
+        assert_eq!(r.background_color, Some(palette().code_background));
+        let block = run(RunStyle {
+            block_code: true,
+            ..RunStyle::default()
+        });
+        assert_eq!(block.font.family, font("Mono").family);
+        assert_eq!(block.background_color, None);
+    }
+
+    #[test]
+    fn marker_is_dimmed() {
+        let r = run(RunStyle {
+            marker: true,
+            code: true,
+            ..RunStyle::default()
+        });
+        assert_eq!(r.color, palette().marker);
+        assert_eq!(r.background_color, None);
+    }
+
+    #[test]
+    fn marker_is_not_slanted() {
+        let r = run(RunStyle {
+            marker: true,
+            italic: true,
+            ..RunStyle::default()
+        });
+        assert_eq!(r.font.style, FontStyle::Normal);
+        // the text inside the same element stays italic
+        let text = run(RunStyle {
+            italic: true,
+            ..RunStyle::default()
+        });
+        assert_eq!(text.font.style, FontStyle::Italic);
+    }
+
+    #[test]
+    fn run_length_is_kept() {
+        assert_eq!(run(RunStyle::default()).len, 4);
+    }
+}

@@ -1,3 +1,5 @@
+mod editor;
+mod save;
 mod title_bar;
 mod workspace;
 
@@ -75,6 +77,8 @@ fn seed_demo_vault(root: &Path) -> anyhow::Result<()> {
 fn main() {
     Application::new().with_assets(Assets).run(|cx: &mut App| {
         init(cx, 0x6750A4, ThemeMode::Light);
+        editor::init(cx);
+        workspace::init(cx);
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
                 cx.quit();

@@ -41,6 +41,7 @@ pub struct SegmentedButton {
     segments: Vec<Segment>,
     selected: Vec<usize>,
     on_select: Option<SelectHandler>,
+    compact: bool,
 }
 
 impl SegmentedButton {
@@ -50,7 +51,14 @@ impl SegmentedButton {
             segments: Vec::new(),
             selected: Vec::new(),
             on_select: None,
+            compact: false,
         }
+    }
+    /// Smaller variant: 32px high instead of 40px, with tighter padding, a smaller label and
+    /// a 16px icon. Off by default (the M3 spec size).
+    pub fn compact(mut self, compact: bool) -> Self {
+        self.compact = compact;
+        self
     }
     pub fn segment(mut self, s: Segment) -> Self {
         self.segments.push(s);
@@ -70,6 +78,7 @@ impl RenderOnce for SegmentedButton {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let c = cx.theme().colors.clone();
         let last = self.segments.len().saturating_sub(1);
+        let compact = self.compact;
 
         let cells: Vec<AnyElement> = self
             .segments
@@ -114,12 +123,16 @@ impl RenderOnce for SegmentedButton {
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap(px(8.0))
+                .gap(px(if compact { 6.0 } else { 8.0 }))
                 .h_full()
-                .px(px(12.0))
+                .px(px(if compact { 10.0 } else { 12.0 }))
                 .bg(bg)
                 .text_color(fg)
-                .type_style(type_scale::LABEL_LARGE)
+                .type_style(if compact {
+                    type_scale::LABEL_MEDIUM
+                } else {
+                    type_scale::LABEL_LARGE
+                })
                 .when(i > 0, |d| d.border_l_1().border_color(c.outline))
                 // overflow_hidden only clips to the rectangle, so round the end segments
                 // ourselves; otherwise their background pokes out of the pill's corners.
@@ -127,7 +140,11 @@ impl RenderOnce for SegmentedButton {
                 .when(i == last, |d| d.rounded_r(shape::FULL))
                 .cursor_pointer()
                 .when_some(lead, |d, icon| {
-                    d.child(Icon::new(icon).size(px(18.0)).color(fg))
+                    d.child(
+                        Icon::new(icon)
+                            .size(px(if compact { 16.0 } else { 18.0 }))
+                            .color(fg),
+                    )
                 })
                 .child(seg.label)
                 .when_some(handler, |d, h| d.on_click(move |_, w, cx| h(&i, w, cx)));
@@ -137,7 +154,7 @@ impl RenderOnce for SegmentedButton {
 
         div()
             .flex()
-            .h(px(40.0))
+            .h(px(if compact { 32.0 } else { 40.0 }))
             .rounded(shape::FULL)
             .border_1()
             .border_color(c.outline)

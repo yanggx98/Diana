@@ -24,6 +24,7 @@ const EDGE_PADDING: f32 = 16.0;
 #[derive(IntoElement)]
 pub struct FloatingToolbar {
     corner: Pixels,
+    height: f32,
     children: SmallVec<[AnyElement; 8]>,
 }
 
@@ -31,8 +32,16 @@ impl FloatingToolbar {
     pub fn new() -> Self {
         Self {
             corner: shape::FULL,
+            height: FLOATING_TOOLBAR_HEIGHT,
             children: SmallVec::new(),
         }
+    }
+
+    /// Height of the container in px, 64 by default (the spec size). Pair a smaller one with
+    /// smaller items, e.g. `ButtonSize::ExtraSmall` icon buttons for 48.
+    pub fn height(mut self, height: f32) -> Self {
+        self.height = height;
+        self
     }
 
     /// Corner radius of the container, `shape::FULL` (a pill) by default.
@@ -62,7 +71,7 @@ impl RenderOnce for FloatingToolbar {
             .flex_row()
             .items_center()
             .gap(px(ITEM_GAP))
-            .h(px(FLOATING_TOOLBAR_HEIGHT))
+            .h(px(self.height))
             .px(px(EDGE_PADDING))
             .rounded(self.corner)
             .bg(c.surface_container)

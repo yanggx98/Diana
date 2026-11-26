@@ -1,0 +1,888 @@
+//! Markdown spans for live rendering: where the elements are and which bytes are markers.
+
+use std::{cmp::Reverse, ops::Range};
+
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SpanKind {
+    /// An ATX heading of level 1 to 6.
+    Heading(u8),
+    Strong,
+    Emphasis,
+    Strikethrough,
+    Code,
+    Link,
+    CodeBlock,
+    FrontMatter,
+    Task {
+        checked: bool,
+    },
+    /// A list item; `depth` is the nesting level, 0 at the top.
+    ListItem {
+        ordered: bool,
+        depth: u8,
+    },
+    /// A block quote (the outermost one when they nest); `depth` is the deepest nesting in it.
+    BlockQuote {
+        depth: u8,
+    },
+    /// A horizontal rule (`---`, `***`, `___`).
+    Rule,
+    /// One row of a table, its cells in `Span::cells`.
+    TableRow {
+        header: bool,
+    },
+    /// The `|---|:-:|` row under the header.
+    TableDelimiter,
+    Image,
+}
+
+/// Horizontal alignment of a table column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+/// Source bytes of an element that live rendering hides, or shows as `replacement` instead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Marker {
+    pub range: Range<usize>,
+    pub replacement: Option<&'static str>,
+}
+
+/// One element of the note.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub kind: SpanKind,
+    /// The whole element, markers included (the reveal rule uses it).
+    pub range: Range<usize>,
+    pub markers: Vec<Marker>,
+    /// The cells of a table row (empty for everything else): the text of each cell without the
+    /// pipes and the spaces around it.
+    pub cells: Vec<Range<usize>>,
+}
+
+impl Span {
+    fn new(kind: SpanKind, range: Range<usize>, markers: Vec<Marker>) -> Span {
+        Span {
+            kind,
+            range,
+            markers,
+            cells: Vec::new(),
+        }
+    }
+
+    fn shifted(mut self, by: usize) -> Span {
+        let shift = |r: &Range<usize>| r.start + by..r.end + by;
+        self.range = shift(&self.range);
+        for m in &mut self.markers {
+            m.range = shift(&m.range);
+        }
+        for c in &mut self.cells {
+            *c = shift(c);
+        }
+        self
+    }
+}
+
+/// Length in bytes of the frontmatter block at the start of `text`, including its closing
+/// line and that line's newline; `None` when the text does not start with one.
+pub fn frontmatter_len(text: &str) -> Option<usize> {
+    let mut lines = text.split_inclusive('\n');
+    let first = lines.next()?;
+    if first.trim_end() != "---" {
+        return None;
+    }
+    let mut len = first.len();
+    for line in lines {
+        len += line.len();
+        let trimmed = line.trim_end();
+        if trimmed == "---" || trimmed == "..." {
+            return Some(len);
+        }
+    }
+    None
+}
+
+/// A container whose children are being read.
+struct Open {
+    kind: Option<SpanKind>,
+    range: Range<usize>,
+    first_child: Option<usize>,
+    last_child: usize,
+    /// For a code block: whether it is fenced.
+    fenced: bool,
+    /// For the outermost block quote: the deepest nesting seen.
+    max_quote: usize,
+    /// For a table row: the cells read so far.
+    cells: Vec<Range<usize>>,
+    is_cell: bool,
+}
+
+impl Open {
+    fn new(range: Range<usize>) -> Open {
+        Open {
+            kind: None,
+            range,
+            first_child: None,
+            last_child: 0,
+            fenced: false,
+            max_quote: 0,
+            cells: Vec::new(),
+            is_cell: false,
+        }
+    }
+}
+
+fn touch(stack: &mut [Open], range: &Range<usize>) {
+    if let Some(top) = stack.last_mut() {
+        top.first_child = Some(top.first_child.map_or(range.start, |f| f.min(range.start)));
+        top.last_child = top.last_child.max(range.end);
+    }
+}
+
+fn marker(range: Range<usize>) -> Marker {
+    Marker {
+        range,
+        replacement: None,
+    }
+}
+
+/// Whether every byte of `text[range]` is one of `chars` (and the range is not empty).
+fn only(text: &str, range: &Range<usize>, chars: &[char]) -> bool {
+    range.start < range.end
+        && text
+            .get(range.clone())
+            .is_some_and(|s| s.chars().all(|c| chars.contains(&c)))
+}
+
+/// Start of the line holding `pos`.
+fn line_start(text: &str, pos: usize) -> usize {
+    text[..pos.min(text.len())].rfind('\n').map_or(0, |i| i + 1)
+}
+
+/// End of the line holding `pos`, without its newline.
+fn line_end(text: &str, pos: usize) -> usize {
+    let pos = pos.min(text.len());
+    text[pos..].find('\n').map_or(text.len(), |i| pos + i)
+}
+
+/// `range` without trailing newlines.
+fn trim_newlines(text: &str, range: &Range<usize>) -> Range<usize> {
+    let slice = &text[range.clone()];
+    range.start..range.start + slice.trim_end_matches(['\n', '\r']).len()
+}
+
+/// `range` without the spaces and tabs around it.
+fn trim_blanks(text: &str, range: &Range<usize>) -> Range<usize> {
+    let slice = &text[range.clone()];
+    let slice_end = slice.trim_end_matches([' ', '\t', '\n', '\r']);
+    let start = range.start + (slice_end.len() - slice_end.trim_start_matches([' ', '\t']).len());
+    let end = range.start + slice_end.len();
+    if start >= end {
+        range.start..range.start
+    } else {
+        start..end
+    }
+}
+
+/// The spans of `text`, sorted by start (outer elements first at the same start).
+pub fn parse(text: &str) -> Vec<Span> {
+    let base = frontmatter_len(text).unwrap_or(0);
+    let body = &text[base..];
+    let options =
+        Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_TABLES;
+    let mut spans: Vec<Span> = Vec::new();
+    let mut stack: Vec<Open> = Vec::new();
+    let mut lists: Vec<bool> = Vec::new();
+    let mut quote_depth = 0usize;
+
+    for (event, range) in Parser::new_ext(body, options).into_offset_iter() {
+        match event {
+            Event::Start(tag) => {
+                touch(&mut stack, &range);
+                let mut open = Open::new(range);
+                match tag {
+                    Tag::Heading { level, .. } => open.kind = Some(SpanKind::Heading(level as u8)),
+                    Tag::Strong => open.kind = Some(SpanKind::Strong),
+                    Tag::Emphasis => open.kind = Some(SpanKind::Emphasis),
+                    Tag::Strikethrough => open.kind = Some(SpanKind::Strikethrough),
+                    Tag::Link { .. } => open.kind = Some(SpanKind::Link),
+                    Tag::Image { .. } => open.kind = Some(SpanKind::Image),
+                    Tag::CodeBlock(kind) => {
+                        open.kind = Some(SpanKind::CodeBlock);
+                        open.fenced = matches!(kind, CodeBlockKind::Fenced(_));
+                    }
+                    Tag::List(first) => lists.push(first.is_some()),
+                    Tag::Item => {
+                        open.kind = Some(SpanKind::ListItem {
+                            ordered: lists.last().copied().unwrap_or(false),
+                            depth: lists.len().saturating_sub(1) as u8,
+                        });
+                    }
+                    Tag::BlockQuote(_) => {
+                        quote_depth += 1;
+                        match stack
+                            .iter_mut()
+                            .rev()
+                            .find(|o| matches!(o.kind, Some(SpanKind::BlockQuote { .. })))
+                        {
+                            Some(outer) => outer.max_quote = outer.max_quote.max(quote_depth),
+                            None => {
+                                open.kind = Some(SpanKind::BlockQuote { depth: 0 });
+                                open.max_quote = quote_depth;
+                            }
+                        }
+                    }
+                    Tag::TableHead => open.kind = Some(SpanKind::TableRow { header: true }),
+                    Tag::TableRow => open.kind = Some(SpanKind::TableRow { header: false }),
+                    Tag::TableCell => open.is_cell = true,
+                    _ => {}
+                }
+                stack.push(open);
+            }
+            Event::End(end) => {
+                match end {
+                    TagEnd::List(_) => {
+                        lists.pop();
+                    }
+                    TagEnd::BlockQuote(_) => quote_depth = quote_depth.saturating_sub(1),
+                    _ => {}
+                }
+                let Some(open) = stack.pop() else { continue };
+                if open.is_cell {
+                    if let Some(parent) = stack.last_mut() {
+                        parent.cells.push(trim_blanks(body, &open.range));
+                    }
+                    continue;
+                }
+                if let Some(kind) = open.kind {
+                    finish(body, kind, &open, &mut spans);
+                }
+            }
+            Event::Code(_) => {
+                touch(&mut stack, &range);
+                if let Some(span) = code_span(body, &range) {
+                    spans.push(span);
+                }
+            }
+            Event::TaskListMarker(checked) => {
+                touch(&mut stack, &range);
+                spans.push(Span::new(
+                    SpanKind::Task { checked },
+                    range.clone(),
+                    vec![Marker {
+                        range,
+                        replacement: Some(if checked { "☑" } else { "☐" }),
+                    }],
+                ));
+            }
+            Event::Rule => {
+                touch(&mut stack, &range);
+                let range = trim_newlines(body, &range);
+                spans.push(Span::new(SpanKind::Rule, range, Vec::new()));
+            }
+            _ => touch(&mut stack, &range),
+        }
+    }
+
+    let mut out: Vec<Span> = Vec::with_capacity(spans.len() + 1);
+    if base > 0 {
+        let end = if text[..base].ends_with('\n') {
+            base - 1
+        } else {
+            base
+        };
+        out.push(Span::new(SpanKind::FrontMatter, 0..end, Vec::new()));
+    }
+    out.extend(spans.into_iter().map(|s| s.shifted(base)));
+    out.sort_by_key(|s| (s.range.start, Reverse(s.range.end)));
+    out
+}
+
+/// Pushes the finished span(s) of a container; ranges are relative to `body`.
+fn finish(body: &str, kind: SpanKind, open: &Open, out: &mut Vec<Span>) {
+    let range = open.range.clone();
+    match kind {
+        SpanKind::CodeBlock => {
+            let range = trim_newlines(body, &range);
+            let mut markers = Vec::new();
+            if open.fenced {
+                let first = range.start..line_end(body, range.start).min(range.end);
+                markers.push(marker(first.clone()));
+                let last_start = line_start(body, range.end);
+                if last_start > range.start && is_fence_line(&body[last_start..range.end]) {
+                    markers.push(marker(last_start..range.end));
+                }
+            }
+            out.push(Span::new(kind, range, markers));
+        }
+        SpanKind::Heading(_) => {
+            // ATX only: the line starts with up to three spaces and a `#`
+            let start = range.start + body[range.clone()].len()
+                - body[range.clone()].trim_start_matches(' ').len();
+            if !body[start..].starts_with('#') {
+                return;
+            }
+            let end = start + body[start..range.end].trim_end_matches(['\n', '\r']).len();
+            let hashes = body[start..end].chars().take_while(|&c| c == '#').count();
+            let after = body[start + hashes..end]
+                .chars()
+                .take_while(|&c| c == ' ' || c == '\t')
+                .count();
+            let content_start = open
+                .first_child
+                .map_or(start + hashes + after, |f| f.max(start + hashes));
+            let mut markers = vec![marker(start..content_start.min(end))];
+            if open.first_child.is_some() {
+                let tail = open.last_child..end;
+                let Some(slice) = body.get(tail.clone()) else {
+                    return;
+                };
+                if slice.contains('#') && slice.chars().all(|c| c == '#' || c == ' ' || c == '\t') {
+                    markers.push(marker(tail));
+                }
+            }
+            out.push(Span::new(kind, start..end, markers));
+        }
+        SpanKind::Strong | SpanKind::Emphasis | SpanKind::Strikethrough => {
+            let Some(first) = open.first_child else {
+                return;
+            };
+            let (left, right) = (range.start..first, open.last_child..range.end);
+            let marks = ['*', '_', '~'];
+            if !only(body, &left, &marks) || !only(body, &right, &marks) {
+                return;
+            }
+            out.push(Span::new(kind, range, vec![marker(left), marker(right)]));
+        }
+        SpanKind::Link => {
+            let Some(first) = open.first_child else {
+                return;
+            };
+            if first < range.start || open.last_child > range.end {
+                return;
+            }
+            let markers = vec![
+                marker(range.start..first),
+                marker(open.last_child..range.end),
+            ];
+            out.push(Span::new(kind, range, markers));
+        }
+        SpanKind::Image => {
+            let src = &body[range.clone()];
+            if !src.starts_with("![") {
+                return;
+            }
+            let Some(at) = src.rfind("](").or_else(|| src.rfind("][")) else {
+                return;
+            };
+            let markers = vec![
+                marker(range.start..range.start + 2),
+                marker(range.start + at..range.end),
+            ];
+            out.push(Span::new(kind, range, markers));
+        }
+        SpanKind::ListItem { .. } => {
+            let start = line_start(body, range.start);
+            let Some(marker_end) = list_marker_end(body, start) else {
+                return;
+            };
+            let end = trim_newlines(body, &range).end.max(marker_end);
+            out.push(Span::new(kind, start..end, vec![marker(start..marker_end)]));
+        }
+        SpanKind::BlockQuote { .. } => {
+            let start = line_start(body, range.start);
+            let end = trim_newlines(body, &range).end;
+            let mut markers = Vec::new();
+            let mut deepest = 0;
+            let mut pos = start;
+            while pos <= end {
+                let line_end = line_end(body, pos).min(end);
+                let (len, depth) = quote_prefix(&body[pos..line_end]);
+                if len > 0 {
+                    markers.push(marker(pos..pos + len));
+                    deepest = deepest.max(depth);
+                }
+                if line_end >= end {
+                    break;
+                }
+                pos = line_end + 1;
+            }
+            let depth = deepest.max(open.max_quote) as u8;
+            out.push(Span::new(
+                SpanKind::BlockQuote { depth },
+                start..end,
+                markers,
+            ));
+        }
+        SpanKind::TableRow { header } => {
+            let (start, end) = (line_start(body, range.start), line_end(body, range.start));
+            let mut row = Span::new(kind, start..end, Vec::new());
+            row.cells = open
+                .cells
+                .iter()
+                .filter(|c| c.end <= end)
+                .cloned()
+                .collect();
+            out.push(row);
+            if header && end < body.len() {
+                let (ds, de) = (end + 1, line_end(body, end + 1));
+                if body[ds..de].contains('-') {
+                    out.push(Span::new(SpanKind::TableDelimiter, ds..de, Vec::new()));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether `line` is a code fence (three or more backticks or tildes, nothing else).
+fn is_fence_line(line: &str) -> bool {
+    let line = line.trim_start_matches(' ').trim_end();
+    let Some(first) = line.chars().next().filter(|c| *c == '`' || *c == '~') else {
+        return false;
+    };
+    line.len() >= 3 && line.chars().all(|c| c == first)
+}
+
+/// Byte offset (from `line_start`) where a list item's marker and the spaces after it end;
+/// `None` if the line does not start with one.
+fn list_marker_end(body: &str, line_start: usize) -> Option<usize> {
+    let bytes = body.as_bytes();
+    let mut i = line_start;
+    while matches!(bytes.get(i), Some(b' ' | b'\t')) {
+        i += 1;
+    }
+    match bytes.get(i)? {
+        b'-' | b'*' | b'+' => i += 1,
+        b'0'..=b'9' => {
+            let digits = bytes[i..].iter().take_while(|b| b.is_ascii_digit()).count();
+            i += digits;
+            if !matches!(bytes.get(i), Some(b'.' | b')')) {
+                return None;
+            }
+            i += 1;
+        }
+        _ => return None,
+    }
+    while matches!(bytes.get(i), Some(b' ' | b'\t')) {
+        i += 1;
+    }
+    Some(i)
+}
+
+/// Length of the `>` markers at the start of a quoted line and how many `>` there are.
+fn quote_prefix(line: &str) -> (usize, usize) {
+    let bytes = line.as_bytes();
+    let (mut i, mut depth) = (0, 0);
+    loop {
+        let mut j = i;
+        while j < i + 3 && bytes.get(j) == Some(&b' ') {
+            j += 1;
+        }
+        if bytes.get(j) != Some(&b'>') {
+            break;
+        }
+        j += 1;
+        depth += 1;
+        if bytes.get(j) == Some(&b' ') {
+            j += 1;
+        }
+        i = j;
+    }
+    (i, depth)
+}
+
+/// A code span: the backtick runs at both ends are the markers.
+fn code_span(body: &str, range: &Range<usize>) -> Option<Span> {
+    let src = body.get(range.clone())?;
+    let n = src.chars().take_while(|&c| c == '`').count();
+    if n == 0 || src.len() < 2 * n || !src.ends_with(&"`".repeat(n)) {
+        return None;
+    }
+    Some(Span::new(
+        SpanKind::Code,
+        range.clone(),
+        vec![
+            marker(range.start..range.start + n),
+            marker(range.end - n..range.end),
+        ],
+    ))
+}
+
+/// The column alignments written in a table's delimiter row (`:--`, `:-:`, `--:`).
+pub fn table_alignments(text: &str, delimiter: &Span) -> Vec<Align> {
+    let Some(line) = text.get(delimiter.range.clone()) else {
+        return Vec::new();
+    };
+    let line = line.trim().trim_start_matches('|').trim_end_matches('|');
+    line.split('|')
+        .map(|cell| {
+            let cell = cell.trim();
+            match (cell.starts_with(':'), cell.ends_with(':')) {
+                (true, true) => Align::Center,
+                (false, true) => Align::Right,
+                _ => Align::Left,
+            }
+        })
+        .collect()
+}
+
+/// The address an image points to (`![alt](src "title")`); `None` for reference images.
+pub fn image_source(text: &str, span: &Span) -> Option<String> {
+    image_destination(text.get(span.range.clone())?)
+}
+
+/// The address in the source text of an image or inline link, `[alt](src "title")`.
+pub fn image_destination(src: &str) -> Option<String> {
+    let at = src.rfind("](")?;
+    let rest = src[at + 2..].strip_suffix(')')?.trim();
+    let url = if let Some(inner) = rest.strip_prefix('<') {
+        inner.split('>').next()?
+    } else {
+        rest.split_whitespace().next()?
+    };
+    Some(url.to_owned())
+}
+
+/// Width of the first indentation of a list line in `text`, 2 if there is none; a tab counts
+/// as 4. This is the unit the file already uses to nest lists.
+pub fn indent_unit(text: &str) -> usize {
+    for line in text.lines() {
+        let width: usize = line
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .map(|c| if c == '\t' { 4 } else { 1 })
+            .sum();
+        let rest = line.trim_start_matches([' ', '\t']);
+        let is_item = rest.starts_with(['-', '*', '+']) && rest[1..].starts_with(' ')
+            || rest.split_once(['.', ')']).is_some_and(|(n, after)| {
+                !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) && after.starts_with(' ')
+            });
+        if width > 0 && is_item {
+            return width;
+        }
+    }
+    2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kinds(spans: &[Span]) -> Vec<SpanKind> {
+        spans.iter().map(|s| s.kind).collect()
+    }
+
+    fn markers(span: &Span) -> Vec<Range<usize>> {
+        span.markers.iter().map(|m| m.range.clone()).collect()
+    }
+
+    #[test]
+    fn strong_emphasis_strikethrough_and_code() {
+        let spans = parse("a **b** *c* ~~d~~ `e`");
+        assert_eq!(
+            kinds(&spans),
+            [
+                SpanKind::Strong,
+                SpanKind::Emphasis,
+                SpanKind::Strikethrough,
+                SpanKind::Code
+            ]
+        );
+        assert_eq!(spans[0].range, 2..7);
+        assert_eq!(markers(&spans[0]), [2..4, 5..7]);
+        assert_eq!(spans[1].range, 8..11);
+        assert_eq!(markers(&spans[1]), [8..9, 10..11]);
+        assert_eq!(spans[2].range, 12..17);
+        assert_eq!(markers(&spans[2]), [12..14, 15..17]);
+        assert_eq!(spans[3].range, 18..21);
+        assert_eq!(markers(&spans[3]), [18..19, 20..21]);
+    }
+
+    #[test]
+    fn underscore_markers_and_nesting() {
+        let spans = parse("__a *b*__");
+        assert_eq!(kinds(&spans), [SpanKind::Strong, SpanKind::Emphasis]);
+        assert_eq!(markers(&spans[0]), [0..2, 7..9]);
+        assert_eq!(spans[1].range, 4..7);
+        assert_eq!(markers(&spans[1]), [4..5, 6..7]);
+    }
+
+    #[test]
+    fn atx_heading_markers() {
+        let spans = parse("## Title ##");
+        assert_eq!(kinds(&spans), [SpanKind::Heading(2)]);
+        assert_eq!(spans[0].range, 0..11);
+        assert_eq!(markers(&spans[0]), [0..3, 8..11]);
+        assert!(parse("#tag").is_empty());
+        assert!(parse("####### x").is_empty());
+        let plain = parse("# Hi\nnext");
+        assert_eq!(plain[0].range, 0..4);
+        assert_eq!(markers(&plain[0]), vec![0..2]);
+    }
+
+    #[test]
+    fn setext_heading_is_not_a_span() {
+        let spans = parse("Title\n=====");
+        assert!(!spans.iter().any(|s| matches!(s.kind, SpanKind::Heading(_))));
+    }
+
+    #[test]
+    fn link_markers() {
+        let s = "[text](https://x.y \"t\")";
+        let spans = parse(s);
+        assert_eq!(kinds(&spans), [SpanKind::Link]);
+        assert_eq!(markers(&spans[0]), [0..1, 5..s.len()]);
+        let auto = parse("<https://x.y>");
+        assert_eq!(kinds(&auto), [SpanKind::Link]);
+        assert_eq!(markers(&auto[0]), [0..1, 12..13]);
+    }
+
+    #[test]
+    fn task_markers() {
+        let spans: Vec<Span> = parse("- [ ] a\n- [X] b")
+            .into_iter()
+            .filter(|s| matches!(s.kind, SpanKind::Task { .. }))
+            .collect();
+        assert_eq!(
+            kinds(&spans),
+            [
+                SpanKind::Task { checked: false },
+                SpanKind::Task { checked: true }
+            ]
+        );
+        assert_eq!(spans[0].range, 2..5);
+        assert_eq!(spans[0].markers[0].replacement, Some("☐"));
+        assert_eq!(spans[1].range, 10..13);
+        assert_eq!(spans[1].markers[0].replacement, Some("☑"));
+    }
+
+    #[test]
+    fn unmatched_and_escaped_markers_give_no_span() {
+        for text in ["**open", "snake_case_name", "2 * 3 * 4", "\\*not\\*"] {
+            assert!(parse(text).is_empty(), "{text:?} gave {:?}", parse(text));
+        }
+    }
+
+    #[test]
+    fn code_block_content_is_not_styled() {
+        let spans = parse("```\n**x**\n```");
+        assert_eq!(kinds(&spans), [SpanKind::CodeBlock]);
+    }
+
+    #[test]
+    fn frontmatter_is_one_span_and_offsets_stay_absolute() {
+        let spans = parse("---\ntitle: **x**\n---\n**b**");
+        assert_eq!(kinds(&spans), [SpanKind::FrontMatter, SpanKind::Strong]);
+        assert_eq!(spans[0].range, 0..20);
+        assert_eq!(spans[1].range, 21..26);
+        assert_eq!(markers(&spans[1]), [21..23, 24..26]);
+    }
+
+    #[test]
+    fn frontmatter_len_cases() {
+        assert_eq!(frontmatter_len("---\na: 1\n---\nbody"), Some(13));
+        assert_eq!(frontmatter_len("---\na: 1\n"), None);
+        assert_eq!(frontmatter_len("---\na\n...\n"), Some(10));
+        assert_eq!(frontmatter_len("x\n---\na\n---\n"), None);
+        assert_eq!(frontmatter_len("---\na\n---"), Some(9));
+        assert_eq!(frontmatter_len(""), None);
+    }
+
+    #[test]
+    fn multibyte_offsets() {
+        let text = "你好 **世界** 😀";
+        let spans = parse(text);
+        assert_eq!(kinds(&spans), [SpanKind::Strong]);
+        assert_eq!(spans[0].range, 7..17);
+        assert_eq!(markers(&spans[0]), [7..9, 15..17]);
+        assert!(text.is_char_boundary(spans[0].range.start));
+        assert!(text.is_char_boundary(spans[0].range.end));
+    }
+}
+
+#[cfg(test)]
+mod block_tests {
+    use super::*;
+
+    fn kinds(spans: &[Span]) -> Vec<SpanKind> {
+        spans.iter().map(|s| s.kind).collect()
+    }
+
+    fn markers(span: &Span) -> Vec<Range<usize>> {
+        span.markers.iter().map(|m| m.range.clone()).collect()
+    }
+
+    fn items(spans: &[Span]) -> Vec<&Span> {
+        spans
+            .iter()
+            .filter(|s| matches!(s.kind, SpanKind::ListItem { .. }))
+            .collect()
+    }
+
+    #[test]
+    fn bullet_and_ordered_items() {
+        let spans = parse("- a\n  - b\n1. c");
+        let items = items(&spans);
+        let list = |ordered, depth| SpanKind::ListItem { ordered, depth };
+        assert_eq!(
+            items.iter().map(|s| s.kind).collect::<Vec<_>>(),
+            [list(false, 0), list(false, 1), list(true, 0)]
+        );
+        assert_eq!(markers(items[0]), vec![0..2]);
+        assert_eq!(markers(items[1]), vec![4..8]);
+        assert_eq!(markers(items[2]), vec![10..13]);
+    }
+
+    #[test]
+    fn list_item_range_covers_continuation_lines() {
+        let spans = parse("- a\n  more");
+        let items = items(&spans);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].range, 0..10);
+        assert_eq!(markers(items[0]), vec![0..2]);
+    }
+
+    #[test]
+    fn task_item_keeps_its_task_span() {
+        let spans = parse("- [ ] a");
+        assert_eq!(
+            kinds(&spans),
+            [
+                SpanKind::ListItem {
+                    ordered: false,
+                    depth: 0
+                },
+                SpanKind::Task { checked: false }
+            ]
+        );
+        assert_eq!(markers(&spans[0]), vec![0..2]);
+    }
+
+    #[test]
+    fn quote_markers_per_line_and_depth() {
+        let spans = parse("> a\n> b");
+        assert_eq!(kinds(&spans), [SpanKind::BlockQuote { depth: 1 }]);
+        assert_eq!(markers(&spans[0]), [0..2, 4..6]);
+        let nested = parse("> > a");
+        assert_eq!(kinds(&nested), [SpanKind::BlockQuote { depth: 2 }]);
+        assert_eq!(markers(&nested[0]), vec![0..4]);
+    }
+
+    #[test]
+    fn rule_is_not_a_setext_heading_or_frontmatter() {
+        assert_eq!(kinds(&parse("***")), [SpanKind::Rule]);
+        let spans = parse("a\n\n---");
+        assert_eq!(kinds(&spans), [SpanKind::Rule]);
+        assert_eq!(spans[0].range, 3..6);
+        assert!(parse("a\n---").is_empty());
+        assert_eq!(kinds(&parse("---\nx\n---\ny")), [SpanKind::FrontMatter]);
+    }
+
+    #[test]
+    fn table_rows_and_cells() {
+        let text = "| a | b |\n|---|:-:|\n| 1 | 2 |";
+        let spans = parse(text);
+        assert_eq!(
+            kinds(&spans),
+            [
+                SpanKind::TableRow { header: true },
+                SpanKind::TableDelimiter,
+                SpanKind::TableRow { header: false }
+            ]
+        );
+        assert_eq!(spans[0].range, 0..9);
+        assert_eq!(spans[0].cells, [2..3, 6..7]);
+        assert_eq!(spans[1].range, 10..19);
+        assert_eq!(spans[2].range, 20..29);
+        assert_eq!(spans[2].cells, [22..23, 26..27]);
+        assert_eq!(
+            table_alignments(text, &spans[1]),
+            [Align::Left, Align::Center]
+        );
+        let right = parse("| a |\n|--:|");
+        assert_eq!(table_alignments("| a |\n|--:|", &right[1]), [Align::Right]);
+    }
+
+    #[test]
+    fn table_edge_cases() {
+        for text in [
+            "| a | b |\n|---|---|\n| 1 |",
+            "| a |\n|---|\n| 1 | 2 |",
+            "| 你好 | 😀 |\n|---|---|\n| x | y |",
+        ] {
+            for span in parse(text) {
+                for cell in &span.cells {
+                    assert!(text.get(cell.clone()).is_some(), "{text:?} {cell:?}");
+                    assert!(cell.end <= span.range.end);
+                }
+            }
+        }
+        let text = "| a\\|b | c |\n|---|---|";
+        let spans = parse(text);
+        assert_eq!(&text[spans[0].cells[0].clone()], "a\\|b");
+        let text = "| `x\\|y` | c |\n|---|---|";
+        let spans = parse(text);
+        assert_eq!(&text[spans[0].cells[0].clone()], "`x\\|y`");
+    }
+
+    #[test]
+    fn fenced_code_block_markers() {
+        let spans = parse("```rust\nlet x;\n```");
+        let block = spans
+            .iter()
+            .find(|s| s.kind == SpanKind::CodeBlock)
+            .unwrap();
+        assert_eq!(block.range, 0..18);
+        assert_eq!(markers(block), [0..7, 15..18]);
+        let open = parse("```\nx");
+        let block = open.iter().find(|s| s.kind == SpanKind::CodeBlock).unwrap();
+        assert_eq!(markers(block), vec![0..3]);
+        let indented = parse("    code");
+        let block = indented
+            .iter()
+            .find(|s| s.kind == SpanKind::CodeBlock)
+            .unwrap();
+        assert!(block.markers.is_empty());
+    }
+
+    #[test]
+    fn image_span_and_source() {
+        let text = "![alt](a%20b.png \"t\")";
+        let spans = parse(text);
+        assert_eq!(kinds(&spans), [SpanKind::Image]);
+        assert_eq!(markers(&spans[0]), [0..2, 5..text.len()]);
+        assert_eq!(image_source(text, &spans[0]).as_deref(), Some("a%20b.png"));
+    }
+
+    #[test]
+    fn lookalikes_are_not_blocks() {
+        for text in ["-text", "1.5 meters", "| a |", "#tag", "a | b"] {
+            let spans = parse(text);
+            assert!(
+                !spans.iter().any(|s| matches!(
+                    s.kind,
+                    SpanKind::ListItem { .. }
+                        | SpanKind::Rule
+                        | SpanKind::TableRow { .. }
+                        | SpanKind::TableDelimiter
+                        | SpanKind::BlockQuote { .. }
+                )),
+                "{text:?} gave {spans:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn indent_unit_reads_the_first_indentation() {
+        assert_eq!(indent_unit("- a\n    - b"), 4);
+        assert_eq!(indent_unit("- a"), 2);
+        assert_eq!(indent_unit("- a\n\t- b"), 4);
+        assert_eq!(indent_unit("- a\n  - b\n      - c"), 2);
+    }
+}

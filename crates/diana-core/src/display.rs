@@ -1,0 +1,854 @@
+//! Display lines: one source line turned into what live rendering shows, with the markers of
+//! elements the caret is not in removed, and a map between source and display offsets.
+
+use std::{
+    collections::BTreeSet,
+    hash::{DefaultHasher, Hash, Hasher},
+    ops::Range,
+};
+
+use crate::markdown::{Marker, Span, SpanKind, image_destination};
+
+/// How a run of display text is styled. `heading` is 0 for none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct RunStyle {
+    pub heading: u8,
+    pub bold: bool,
+    pub italic: bool,
+    pub strike: bool,
+    pub code: bool,
+    pub link: bool,
+    pub block_code: bool,
+    pub front_matter: bool,
+    /// A marker that is shown because the caret is in its element (drawn dimmed).
+    pub marker: bool,
+}
+
+/// A run of display text (display byte offsets) with one style.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct StyledRun {
+    pub range: Range<usize>,
+    pub style: RunStyle,
+}
+
+/// What a line of a code block is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CodeLine {
+    #[default]
+    None,
+    /// An opening or closing fence line.
+    Fence,
+    Content,
+}
+
+/// A table row as cells instead of text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableLine {
+    pub header: bool,
+    /// The `|---|---|` row (it has no cells).
+    pub delimiter: bool,
+    /// The display of each cell's text.
+    pub cells: Vec<LineDisplay>,
+    /// Where each cell's text is in the source, relative to the start of the line.
+    pub ranges: Vec<Range<usize>>,
+}
+
+/// A line that is one image.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ImageLine {
+    pub alt: String,
+    /// The address as written in the note.
+    pub source: String,
+}
+
+/// What a line looks like beyond its text: the block it belongs to. Pure data (levels and
+/// strings); turning it into indents, bars and backgrounds is up to whoever draws it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LineBlock {
+    /// List nesting level plus one for every line inside a list item, 0 outside lists.
+    pub indent: u8,
+    /// The bullet or number drawn left of the item's text (first line of an item only).
+    pub gutter: Option<String>,
+    /// Quote depth, 0 when the line is not in a quote.
+    pub quote: u8,
+    pub code: CodeLine,
+    /// A horizontal rule (the text is empty).
+    pub rule: bool,
+    pub table: Option<TableLine>,
+    pub image: Option<ImageLine>,
+}
+
+impl LineBlock {
+    fn hash_into(&self, h: &mut DefaultHasher) {
+        self.indent.hash(h);
+        self.gutter.hash(h);
+        self.quote.hash(h);
+        self.code.hash(h);
+        self.rule.hash(h);
+        self.image.hash(h);
+        if let Some(t) = &self.table {
+            (t.header, t.delimiter).hash(h);
+            for cell in &t.cells {
+                cell.shape_key().hash(h);
+            }
+        }
+    }
+}
+
+/// A stretch of display text that corresponds to a stretch of source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Chunk {
+    display: Range<usize>,
+    source: Range<usize>,
+    /// The display text is a replacement, not a copy of the source.
+    replaced: bool,
+}
+
+/// One source line as live rendering shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LineDisplay {
+    pub text: String,
+    /// Runs covering all of `text`, without gaps.
+    pub runs: Vec<StyledRun>,
+    /// Heading level of the line, 0 when it is not a heading.
+    pub heading: u8,
+    /// The block the line belongs to (list, quote, code, table, ...).
+    pub block: LineBlock,
+    chunks: Vec<Chunk>,
+    source_len: usize,
+}
+
+impl LineDisplay {
+    /// The line as it is, in one default run.
+    pub fn plain(line: &str) -> LineDisplay {
+        LineDisplay {
+            text: line.to_owned(),
+            runs: if line.is_empty() {
+                Vec::new()
+            } else {
+                vec![StyledRun {
+                    range: 0..line.len(),
+                    style: RunStyle::default(),
+                }]
+            },
+            heading: 0,
+            block: LineBlock::default(),
+            chunks: if line.is_empty() {
+                Vec::new()
+            } else {
+                vec![Chunk {
+                    display: 0..line.len(),
+                    source: 0..line.len(),
+                    replaced: false,
+                }]
+            },
+            source_len: line.len(),
+        }
+    }
+
+    /// A hash of everything that decides how the line is shaped (text, runs, heading).
+    pub fn shape_key(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.text.hash(&mut h);
+        self.runs.hash(&mut h);
+        self.heading.hash(&mut h);
+        self.block.hash_into(&mut h);
+        h.finish()
+    }
+
+    /// Display offset for a source offset (both relative to the line start). An offset inside
+    /// a hidden marker maps to where the marker was.
+    pub fn display_from_source(&self, local: usize) -> usize {
+        for chunk in &self.chunks {
+            if local < chunk.source.start {
+                return chunk.display.start;
+            }
+            if local <= chunk.source.end {
+                return if !chunk.replaced {
+                    chunk.display.start + (local - chunk.source.start)
+                } else if local == chunk.source.end {
+                    chunk.display.end
+                } else {
+                    chunk.display.start
+                };
+            }
+        }
+        self.text.len()
+    }
+
+    /// Source offset for a display offset. On the boundary between two chunks the next
+    /// chunk's start wins; the end of the line maps to the end of the last chunk.
+    pub fn source_from_display(&self, display: usize) -> usize {
+        for chunk in &self.chunks {
+            if display < chunk.display.end {
+                return if !chunk.replaced {
+                    chunk.source.start + display.saturating_sub(chunk.display.start)
+                } else if display <= chunk.display.start {
+                    chunk.source.start
+                } else {
+                    chunk.source.end
+                };
+            }
+        }
+        self.chunks.last().map_or(self.source_len, |c| c.source.end)
+    }
+}
+
+/// Whether the selection touches the span (both ends of the span included).
+pub fn is_revealed(span: &Span, selection: &Range<usize>) -> bool {
+    span.range.start <= selection.end && selection.start <= span.range.end
+}
+
+/// A hash of which spans are revealed by `selection`. Equal signatures mean every line looks
+/// the same, so the layout only needs rebuilding when it changes.
+pub fn reveal_signature(spans: &[Span], selection: &Range<usize>) -> u64 {
+    let mut h = DefaultHasher::new();
+    for (i, span) in spans.iter().enumerate() {
+        if is_revealed(span, selection) {
+            i.hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+fn apply(style: &mut RunStyle, kind: SpanKind) {
+    match kind {
+        SpanKind::Heading(n) => style.heading = n,
+        SpanKind::Strong => style.bold = true,
+        SpanKind::Emphasis => style.italic = true,
+        SpanKind::Strikethrough => style.strike = true,
+        SpanKind::Code => style.code = true,
+        SpanKind::Link | SpanKind::Image => style.link = true,
+        SpanKind::CodeBlock => style.block_code = true,
+        SpanKind::FrontMatter => style.front_matter = true,
+        SpanKind::Task { .. }
+        | SpanKind::ListItem { .. }
+        | SpanKind::BlockQuote { .. }
+        | SpanKind::Rule
+        | SpanKind::TableRow { .. }
+        | SpanKind::TableDelimiter => {}
+    }
+}
+
+/// `range` (absolute) clipped to the line starting at `line_start`, relative to it.
+fn clip(range: &Range<usize>, line_start: usize, len: usize) -> Range<usize> {
+    let rel = |v: usize| v.saturating_sub(line_start).min(len);
+    rel(range.start)..rel(range.end)
+}
+
+/// Whether `span` is an image and nothing else is on the line.
+fn alone_on_line(span: &Span, line: &str, line_start: usize) -> bool {
+    let end = line_start + line.len();
+    if span.range.start < line_start || span.range.end > end {
+        return false;
+    }
+    let r = clip(&span.range, line_start, line.len());
+    !r.is_empty() && line[..r.start].trim().is_empty() && line[r.end..].trim().is_empty()
+}
+
+/// Whether the markers of `span` are shown on this line. Block elements are decided per line
+/// (the line the selection touches shows its source); inline elements by their own range.
+fn revealed_for(span: &Span, line: &str, line_start: usize, selection: &Range<usize>) -> bool {
+    let line_end = line_start + line.len();
+    let touched = selection.start <= line_end && line_start <= selection.end;
+    match span.kind {
+        SpanKind::ListItem { .. } | SpanKind::BlockQuote { .. } | SpanKind::Rule => touched,
+        // table rows are always shown as cells and edited in place
+        SpanKind::TableRow { .. } | SpanKind::TableDelimiter => false,
+        SpanKind::CodeBlock => true,
+        SpanKind::Image if alone_on_line(span, line, line_start) => touched,
+        _ => is_revealed(span, selection),
+    }
+}
+
+/// What live rendering shows for the source line `line` (no newline) that starts at byte
+/// `line_start` of the text. `spans` may hold any spans; those that miss the line are ignored.
+pub fn display_line(
+    line: &str,
+    line_start: usize,
+    spans: &[Span],
+    selection: &Range<usize>,
+) -> LineDisplay {
+    let line_end = line_start + line.len();
+    let relevant: Vec<&Span> = spans
+        .iter()
+        .filter(|s| s.range.start <= line_end && s.range.end >= line_start)
+        .collect();
+    display_line_for(line, line_start, &relevant, selection)
+}
+
+/// Like [`display_line`] for callers that already know which spans touch the line (an empty
+/// list gives the plain line without looking at anything else).
+pub fn display_line_for(
+    line: &str,
+    line_start: usize,
+    relevant: &[&Span],
+    selection: &Range<usize>,
+) -> LineDisplay {
+    let len = line.len();
+    let line_end = line_start + len;
+    if relevant.is_empty() {
+        return LineDisplay::plain(line);
+    }
+
+    // clipped spans with their markers; unrevealed markers are hidden or replaced
+    struct Local<'a> {
+        span: &'a Span,
+        range: Range<usize>,
+        revealed: bool,
+        markers: Vec<(Range<usize>, &'a Marker)>,
+    }
+    let locals: Vec<Local> = relevant
+        .iter()
+        .map(|s| Local {
+            span: s,
+            range: clip(&s.range, line_start, len),
+            revealed: revealed_for(s, line, line_start, selection),
+            markers: s
+                .markers
+                .iter()
+                .map(|m| (clip(&m.range, line_start, len), m))
+                .filter(|(r, m)| {
+                    !r.is_empty() && m.range.start < line_end && m.range.end > line_start
+                })
+                .collect(),
+        })
+        .collect();
+
+    let mut cuts: BTreeSet<usize> = BTreeSet::from([0, len]);
+    for l in &locals {
+        cuts.extend([l.range.start, l.range.end]);
+        for (r, _) in &l.markers {
+            cuts.extend([r.start, r.end]);
+        }
+    }
+    let cuts: Vec<usize> = cuts.into_iter().collect();
+
+    // the block the line belongs to; a few kinds replace the whole line
+    let touched = selection.start <= line_end && line_start <= selection.end;
+    let mut block = LineBlock::default();
+    let whole_line = |block: LineBlock| LineDisplay {
+        text: String::new(),
+        runs: Vec::new(),
+        heading: 0,
+        block,
+        chunks: Vec::new(),
+        source_len: len,
+    };
+    for l in &locals {
+        let s = l.span;
+        let covers = s.range.start <= line_start && line_end <= s.range.end;
+        match s.kind {
+            SpanKind::ListItem { ordered, depth } if covers && !touched => {
+                block.indent = block.indent.max(depth + 1);
+                if s.range.start == line_start
+                    && let Some((r, _)) = l.markers.first()
+                {
+                    block.gutter = Some(if ordered {
+                        line[r.clone()].trim().to_owned()
+                    } else {
+                        "•".to_owned()
+                    });
+                }
+            }
+            SpanKind::BlockQuote { .. } if !touched => {
+                if let Some((r, _)) = l.markers.first() {
+                    block.quote = line[r.clone()].matches('>').count() as u8;
+                }
+            }
+            SpanKind::CodeBlock if covers => {
+                let fence = l.markers.iter().any(|(r, _)| {
+                    line[..r.start].trim().is_empty() && line[r.end..].trim().is_empty()
+                });
+                block.code = if fence {
+                    CodeLine::Fence
+                } else {
+                    CodeLine::Content
+                };
+            }
+            SpanKind::Rule if covers && !touched => {
+                block.rule = true;
+                return whole_line(block);
+            }
+            SpanKind::TableDelimiter if covers => {
+                block.table = Some(TableLine {
+                    header: false,
+                    delimiter: true,
+                    cells: Vec::new(),
+                    ranges: Vec::new(),
+                });
+                return whole_line(block);
+            }
+            SpanKind::TableRow { header } if covers => {
+                let inline: Vec<&Span> = relevant
+                    .iter()
+                    .copied()
+                    .filter(|o| {
+                        matches!(
+                            o.kind,
+                            SpanKind::Strong
+                                | SpanKind::Emphasis
+                                | SpanKind::Strikethrough
+                                | SpanKind::Code
+                                | SpanKind::Link
+                                | SpanKind::Image
+                        )
+                    })
+                    .collect();
+                let ranges: Vec<Range<usize>> = s
+                    .cells
+                    .iter()
+                    .filter(|c| c.start >= line_start && c.end <= line_end)
+                    .map(|c| c.start - line_start..c.end - line_start)
+                    .collect();
+                let cells = ranges
+                    .iter()
+                    .map(|r| {
+                        display_line_for(&line[r.clone()], line_start + r.start, &inline, selection)
+                    })
+                    .collect();
+                block.table = Some(TableLine {
+                    header,
+                    delimiter: false,
+                    cells,
+                    ranges,
+                });
+                return whole_line(block);
+            }
+            SpanKind::Image if !touched && alone_on_line(s, line, line_start) => {
+                let r = clip(&s.range, line_start, len);
+                let src = &line[r];
+                if let (Some(source), Some(at)) = (image_destination(src), src.rfind("](")) {
+                    block.image = Some(ImageLine {
+                        alt: src[2..at].to_owned(),
+                        source,
+                    });
+                    return whole_line(block);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut text = String::new();
+    let mut runs: Vec<StyledRun> = Vec::new();
+    let mut chunks: Vec<Chunk> = Vec::new();
+    let mut heading = 0;
+    let mut skip_until = 0;
+
+    for pair in cuts.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if a < skip_until {
+            continue;
+        }
+        let mut style = RunStyle::default();
+        for l in &locals {
+            if l.range.start <= a && b <= l.range.end {
+                apply(&mut style, l.span.kind);
+            }
+        }
+        heading = heading.max(style.heading);
+
+        // is this interval inside the marker of an unrevealed span?
+        let hidden = locals.iter().filter(|l| !l.revealed).find_map(|l| {
+            l.markers
+                .iter()
+                .find(|(r, _)| r.start <= a && b <= r.end)
+                .map(|(r, m)| (r.clone(), *m))
+        });
+        if let Some((marker_range, marker)) = hidden {
+            if let Some(replacement) = marker.replacement
+                && a == marker_range.start
+            {
+                let start = text.len();
+                text.push_str(replacement);
+                runs.push(StyledRun {
+                    range: start..text.len(),
+                    style,
+                });
+                chunks.push(Chunk {
+                    display: start..text.len(),
+                    source: marker_range.clone(),
+                    replaced: true,
+                });
+            }
+            skip_until = skip_until.max(marker_range.end);
+            continue;
+        }
+
+        for l in locals.iter().filter(|l| l.revealed) {
+            if l.markers.iter().any(|(r, _)| r.start <= a && b <= r.end) {
+                style.marker = true;
+            }
+        }
+        let start = text.len();
+        text.push_str(&line[a..b]);
+        runs.push(StyledRun {
+            range: start..text.len(),
+            style,
+        });
+        match chunks.last_mut() {
+            Some(last) if !last.replaced && last.source.end == a && last.display.end == start => {
+                last.source.end = b;
+                last.display.end = text.len();
+            }
+            _ => chunks.push(Chunk {
+                display: start..text.len(),
+                source: a..b,
+                replaced: false,
+            }),
+        }
+    }
+
+    // merge neighbouring runs of the same style
+    let mut merged: Vec<StyledRun> = Vec::new();
+    for run in runs {
+        match merged.last_mut() {
+            Some(last) if last.style == run.style && last.range.end == run.range.start => {
+                last.range.end = run.range.end;
+            }
+            _ => merged.push(run),
+        }
+    }
+    LineDisplay {
+        text,
+        runs: merged,
+        heading,
+        block,
+        chunks,
+        source_len: len,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::markdown::parse;
+
+    fn line_of(text: &str, selection: Range<usize>) -> LineDisplay {
+        let spans = parse(text);
+        display_line(text, 0, &spans, &selection)
+    }
+
+    fn styles(d: &LineDisplay) -> Vec<(Range<usize>, RunStyle)> {
+        d.runs.iter().map(|r| (r.range.clone(), r.style)).collect()
+    }
+
+    fn bold() -> RunStyle {
+        RunStyle {
+            bold: true,
+            ..RunStyle::default()
+        }
+    }
+
+    #[test]
+    fn unrevealed_markers_are_removed() {
+        let d = line_of("a **b** c", 8..8);
+        assert_eq!(d.text, "a b c");
+        assert_eq!(
+            styles(&d),
+            [
+                (0..2, RunStyle::default()),
+                (2..3, bold()),
+                (3..5, RunStyle::default())
+            ]
+        );
+    }
+
+    #[test]
+    fn markers_show_when_the_caret_touches() {
+        for caret in [2, 4, 7] {
+            let d = line_of("a **b** c", caret..caret);
+            assert_eq!(d.text, "a **b** c", "caret at {caret}");
+            assert!(d.runs.iter().any(|r| r.style.marker));
+        }
+        let hidden = line_of("a **b** c", 1..1);
+        assert_eq!(hidden.text, "a b c");
+        let revealed = line_of("a **b** c", 4..4);
+        assert!(revealed.runs[1].style.marker && revealed.runs[1].style.bold);
+        assert!(!revealed.runs[2].style.marker && revealed.runs[2].style.bold);
+    }
+
+    #[test]
+    fn nested_styles_combine() {
+        let d = line_of("*a **b*** z", 11..11);
+        assert_eq!(d.text, "a b z");
+        let italic = RunStyle {
+            italic: true,
+            ..RunStyle::default()
+        };
+        let both = RunStyle {
+            italic: true,
+            bold: true,
+            ..RunStyle::default()
+        };
+        assert_eq!(
+            styles(&d),
+            [(0..2, italic), (2..3, both), (3..5, RunStyle::default())]
+        );
+    }
+
+    #[test]
+    fn heading_hides_hashes_unless_the_caret_is_on_the_line() {
+        let away = line_of("# Hi", 100..100);
+        assert_eq!(away.text, "Hi");
+        assert_eq!(away.heading, 1);
+        let on = line_of("# Hi", 3..3);
+        assert_eq!(on.text, "# Hi");
+        assert_eq!(on.heading, 1);
+    }
+
+    #[test]
+    fn task_marker_is_replaced() {
+        assert_eq!(line_of("- [ ] x", 100..100).text, "☐ x");
+        assert_eq!(line_of("- [x] x", 100..100).text, "☑ x");
+        assert_eq!(line_of("- [ ] x", 3..3).text, "- [ ] x");
+    }
+
+    #[test]
+    fn link_shows_only_its_text() {
+        let d = line_of("[a](b)", 100..100);
+        assert_eq!(d.text, "a");
+        assert!(d.runs[0].style.link);
+        let shown = line_of("[a](b)", 1..1);
+        assert_eq!(shown.text, "[a](b)");
+    }
+
+    #[test]
+    fn unmatched_markers_stay() {
+        let d = line_of("**open", 100..100);
+        assert_eq!(d.text, "**open");
+        assert_eq!(styles(&d), [(0..6, RunStyle::default())]);
+    }
+
+    #[test]
+    fn multi_line_span_is_clipped() {
+        let text = "**a\nb**";
+        let spans = parse(text);
+        let first = display_line("**a", 0, &spans, &(50..50));
+        let second = display_line("b**", 4, &spans, &(50..50));
+        assert_eq!((first.text.as_str(), second.text.as_str()), ("a", "b"));
+        assert!(first.runs[0].style.bold && second.runs[0].style.bold);
+        let shown = display_line("**a", 0, &spans, &(0..0));
+        assert_eq!(shown.text, "**a");
+        let shown_second = display_line("b**", 4, &spans, &(0..0));
+        assert_eq!(shown_second.text, "b**");
+    }
+
+    #[test]
+    fn offset_mapping_with_hidden_markers_and_multibyte_text() {
+        let text = "你好 **世界** 😀";
+        let d = line_of(text, 100..100);
+        assert_eq!(d.text, "你好 世界 😀");
+        assert_eq!(d.display_from_source(0), 0);
+        assert_eq!(d.display_from_source(3), 3);
+        assert_eq!(d.display_from_source(7), 7); // start of the hidden `**`
+        assert_eq!(d.display_from_source(8), 7); // inside it
+        assert_eq!(d.display_from_source(9), 7); // start of the kept text
+        assert_eq!(d.display_from_source(12), 10);
+        assert_eq!(d.display_from_source(15), 13); // start of the closing `**`
+        assert_eq!(d.display_from_source(17), 13);
+        assert_eq!(d.display_from_source(text.len()), d.text.len());
+        // back: a boundary goes to the start of the next chunk
+        assert_eq!(d.source_from_display(0), 0);
+        assert_eq!(d.source_from_display(7), 9);
+        assert_eq!(d.source_from_display(10), 12);
+        assert_eq!(d.source_from_display(13), 17);
+        assert_eq!(d.source_from_display(d.text.len()), text.len());
+        // round trip inside kept text
+        for s in [0, 3, 6, 12, 18, 22] {
+            assert_eq!(d.source_from_display(d.display_from_source(s)), s, "{s}");
+        }
+    }
+
+    #[test]
+    fn replacement_maps_to_its_edges() {
+        // "- [ ] x" shows "☐ x" (the list marker is a gutter): ☐ is 3 bytes replacing 2..5
+        let d = line_of("- [ ] x", 100..100);
+        assert_eq!(d.text, "☐ x");
+        assert_eq!(d.display_from_source(0), 0);
+        assert_eq!(d.display_from_source(2), 0);
+        assert_eq!(d.display_from_source(3), 0);
+        assert_eq!(d.display_from_source(5), 3);
+        assert_eq!(d.source_from_display(0), 2);
+        assert_eq!(d.source_from_display(1), 5);
+        assert_eq!(d.source_from_display(3), 5);
+    }
+
+    #[test]
+    fn reveal_signature_changes_only_across_spans() {
+        let text = "a **b** c **d** e";
+        let spans = parse(text);
+        let sig = |s: Range<usize>| reveal_signature(&spans, &s);
+        assert_eq!(sig(4..4), sig(6..6));
+        assert_ne!(sig(4..4), sig(12..12));
+        assert_ne!(sig(4..4), sig(8..8));
+        assert_eq!(sig(8..8), sig(9..9));
+    }
+
+    #[test]
+    fn empty_line() {
+        let d = display_line("", 0, &[], &(0..0));
+        assert_eq!(d.text, "");
+        assert!(d.runs.is_empty());
+        assert_eq!(d.display_from_source(0), 0);
+        assert_eq!(d.source_from_display(0), 0);
+    }
+}
+
+#[cfg(test)]
+mod block_tests {
+    use super::*;
+    use crate::markdown::parse;
+
+    /// The display of every line of `text` for a selection.
+    fn lines_of(text: &str, selection: Range<usize>) -> Vec<LineDisplay> {
+        let spans = parse(text);
+        let mut start = 0;
+        text.split('\n')
+            .map(|line| {
+                let d = display_line(line, start, &spans, &selection);
+                start += line.len() + 1;
+                d
+            })
+            .collect()
+    }
+
+    #[test]
+    fn unrevealed_bullet_hides_the_marker_and_sets_the_gutter() {
+        let l = lines_of("- a\n  - b\n3. c\n\nplain", 100..100);
+        assert_eq!(l[0].text, "a");
+        assert_eq!(
+            (l[0].block.indent, l[0].block.gutter.as_deref()),
+            (1, Some("•"))
+        );
+        assert_eq!(l[1].text, "b");
+        assert_eq!(
+            (l[1].block.indent, l[1].block.gutter.as_deref()),
+            (2, Some("•"))
+        );
+        assert_eq!(l[2].text, "c");
+        assert_eq!(
+            (l[2].block.indent, l[2].block.gutter.as_deref()),
+            (1, Some("3."))
+        );
+        assert_eq!(l[4].text, "plain");
+        assert_eq!(l[4].block, LineBlock::default());
+    }
+
+    #[test]
+    fn continuation_lines_are_indented_without_a_gutter() {
+        let l = lines_of("- a\n  more", 100..100);
+        assert_eq!(l[1].text, "  more");
+        assert_eq!((l[1].block.indent, l[1].block.gutter.clone()), (1, None));
+    }
+
+    #[test]
+    fn revealed_item_shows_source() {
+        let l = lines_of("- a\n- b", 1..1);
+        assert_eq!(l[0].text, "- a");
+        assert_eq!(l[0].block, LineBlock::default());
+        assert_eq!(l[1].text, "b", "the other item stays rendered");
+    }
+
+    #[test]
+    fn quote_lines() {
+        let text = "> a\n>\n> > b";
+        let l = lines_of(text, 100..100);
+        assert_eq!((l[0].text.as_str(), l[0].block.quote), ("a", 1));
+        assert_eq!((l[1].text.as_str(), l[1].block.quote), ("", 1));
+        assert_eq!((l[2].text.as_str(), l[2].block.quote), ("b", 2));
+        let on = lines_of(text, 1..1);
+        assert_eq!((on[0].text.as_str(), on[0].block.quote), ("> a", 0));
+    }
+
+    #[test]
+    fn rule_line() {
+        let l = lines_of("a\n\n---\nb", 100..100);
+        assert_eq!(l[2].text, "");
+        assert!(l[2].block.rule);
+        let on = lines_of("a\n\n---\nb", 3..3);
+        assert_eq!(on[2].text, "---");
+        assert!(!on[2].block.rule);
+    }
+
+    #[test]
+    fn code_block_lines() {
+        for caret in [100, 5] {
+            let l = lines_of("```\n**x**\n```", caret..caret);
+            assert_eq!(l[0].block.code, CodeLine::Fence);
+            assert_eq!(l[0].text, "```");
+            assert!(
+                l[0].runs
+                    .iter()
+                    .all(|r| r.style.marker && r.style.block_code)
+            );
+            assert_eq!(l[1].block.code, CodeLine::Content);
+            assert_eq!(l[1].text, "**x**");
+            assert!(
+                l[1].runs
+                    .iter()
+                    .all(|r| r.style.block_code && !r.style.bold && !r.style.marker)
+            );
+            assert_eq!(l[2].block.code, CodeLine::Fence);
+        }
+    }
+
+    #[test]
+    fn table_row_cells() {
+        let text = "| **a** | b |\n|---|---|\n| 1 | 2 |";
+        let l = lines_of(text, 100..100);
+        let head = l[0].block.table.as_ref().unwrap();
+        assert!(head.header && !head.delimiter);
+        assert_eq!(head.cells.len(), 2);
+        assert_eq!(head.cells[0].text, "a");
+        assert!(head.cells[0].runs[0].style.bold);
+        assert_eq!(head.cells[1].text, "b");
+        assert_eq!(l[0].text, "");
+        assert!(l[1].block.table.as_ref().unwrap().delimiter);
+        let body = l[2].block.table.as_ref().unwrap();
+        assert!(!body.header);
+        assert_eq!(body.cells[1].text, "2");
+        assert_eq!(body.ranges, [2..3, 6..7]);
+        // rows stay cells while the caret is in them (they are edited in place)
+        let on = lines_of(text, 25..25);
+        assert!(on[2].block.table.is_some());
+        assert_eq!(on[2].text, "");
+        assert!(on[0].block.table.is_some());
+    }
+
+    #[test]
+    fn image_line() {
+        let l = lines_of("![alt](a.png)", 100..100);
+        let image = l[0].block.image.as_ref().unwrap();
+        assert_eq!(
+            (image.alt.as_str(), image.source.as_str()),
+            ("alt", "a.png")
+        );
+        assert_eq!(l[0].text, "");
+        let on = lines_of("![alt](a.png)", 3..3);
+        assert_eq!(on[0].text, "![alt](a.png)");
+        assert!(on[0].block.image.is_none());
+        let inline = lines_of("see ![alt](a.png)", 100..100);
+        assert_eq!(inline[0].text, "see alt");
+        assert!(inline[0].block.image.is_none());
+        assert!(inline[0].runs.last().unwrap().style.link);
+    }
+
+    #[test]
+    fn lookalike_lines_are_plain() {
+        for text in ["-text", "1.5 meters", "a | b", "#tag"] {
+            let l = lines_of(text, 100..100);
+            assert_eq!(l[0].block, LineBlock::default(), "{text}");
+            assert_eq!(l[0].text, text);
+        }
+    }
+
+    #[test]
+    fn shape_key_differs_by_block_data() {
+        let item = &lines_of("- a", 100..100)[0];
+        let plain = &lines_of("a", 100..100)[0];
+        assert_eq!(item.text, plain.text);
+        assert_ne!(item.shape_key(), plain.shape_key());
+    }
+}

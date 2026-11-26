@@ -1,0 +1,1843 @@
+//! The note editor: an `Editor` entity owning a core `Document`, and a custom element that
+//! shapes, paints and hit-tests the text. Editing logic itself lives in `diana-core`.
+
+mod element;
+mod image;
+mod input;
+mod layout;
+mod style;
+mod table;
+
+pub use style::Palette;
+
+use std::{cell::RefCell, ops::Range, rc::Rc, time::Duration, time::Instant};
+
+use diana_core::{Document, Selection, markdown, markdown::Span, motion};
+use gpui::{
+    App, ClipboardItem, Context, CursorStyle, EventEmitter, FocusHandle, Focusable, IntoElement,
+    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    ScrollHandle, Window, actions, div, point, prelude::*, px,
+};
+
+use self::element::EditorElement;
+use self::layout::{EditorLayout, LayoutCache};
+
+actions!(
+    diana_editor,
+    [
+        Backspace,
+        Delete,
+        Left,
+        Right,
+        Up,
+        Down,
+        SelectLeft,
+        SelectRight,
+        SelectUp,
+        SelectDown,
+        WordLeft,
+        WordRight,
+        SelectWordLeft,
+        SelectWordRight,
+        DeleteWordBackward,
+        DeleteWordForward,
+        Home,
+        End,
+        SelectHome,
+        SelectEnd,
+        DocStart,
+        DocEnd,
+        SelectDocStart,
+        SelectDocEnd,
+        PageUp,
+        PageDown,
+        SelectPageUp,
+        SelectPageDown,
+        SelectAll,
+        Enter,
+        Tab,
+        OutdentLine,
+        Copy,
+        Cut,
+        Paste,
+        Undo,
+        Redo,
+    ]
+);
+
+const CONTEXT: &str = "DianaEditor";
+/// Spaces inserted by Tab.
+const TAB: &str = "  ";
+
+/// Registers the editor's key bindings.
+pub fn init(cx: &mut App) {
+    let c = Some(CONTEXT);
+    cx.bind_keys([
+        KeyBinding::new("backspace", Backspace, c),
+        KeyBinding::new("delete", Delete, c),
+        KeyBinding::new("left", Left, c),
+        KeyBinding::new("right", Right, c),
+        KeyBinding::new("up", Up, c),
+        KeyBinding::new("down", Down, c),
+        KeyBinding::new("shift-left", SelectLeft, c),
+        KeyBinding::new("shift-right", SelectRight, c),
+        KeyBinding::new("shift-up", SelectUp, c),
+        KeyBinding::new("shift-down", SelectDown, c),
+        KeyBinding::new("secondary-left", WordLeft, c),
+        KeyBinding::new("secondary-right", WordRight, c),
+        KeyBinding::new("secondary-shift-left", SelectWordLeft, c),
+        KeyBinding::new("secondary-shift-right", SelectWordRight, c),
+        KeyBinding::new("secondary-backspace", DeleteWordBackward, c),
+        KeyBinding::new("secondary-delete", DeleteWordForward, c),
+        KeyBinding::new("home", Home, c),
+        KeyBinding::new("end", End, c),
+        KeyBinding::new("shift-home", SelectHome, c),
+        KeyBinding::new("shift-end", SelectEnd, c),
+        KeyBinding::new("secondary-home", DocStart, c),
+        KeyBinding::new("secondary-end", DocEnd, c),
+        KeyBinding::new("secondary-shift-home", SelectDocStart, c),
+        KeyBinding::new("secondary-shift-end", SelectDocEnd, c),
+        KeyBinding::new("pageup", PageUp, c),
+        KeyBinding::new("pagedown", PageDown, c),
+        KeyBinding::new("shift-pageup", SelectPageUp, c),
+        KeyBinding::new("shift-pagedown", SelectPageDown, c),
+        KeyBinding::new("secondary-a", SelectAll, c),
+        KeyBinding::new("enter", Enter, c),
+        KeyBinding::new("tab", Tab, c),
+        KeyBinding::new("shift-tab", OutdentLine, c),
+        KeyBinding::new("secondary-c", Copy, c),
+        KeyBinding::new("secondary-x", Cut, c),
+        KeyBinding::new("secondary-v", Paste, c),
+        KeyBinding::new("secondary-z", Undo, c),
+        KeyBinding::new("secondary-y", Redo, c),
+        KeyBinding::new("secondary-shift-z", Redo, c),
+    ]);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditorEvent {
+    /// The text changed (not just the caret).
+    Changed,
+}
+
+/// A mouse selection in progress.
+#[derive(Clone, Copy, Debug)]
+struct Drag {
+    origin: Selection,
+    click_count: usize,
+}
+
+pub struct Editor {
+    pub(crate) doc: Document,
+    focus: FocusHandle,
+    cache: Rc<RefCell<LayoutCache>>,
+    /// Bumped whenever the text or the composition range changes; keys the layout cache.
+    version: u64,
+    /// Live mode: render Markdown in place instead of showing the source.
+    live: bool,
+    /// Colors for links, code, markers, caret and selection.
+    palette: Palette,
+    /// The images of the note (loaded from local files, never from the network).
+    images: Rc<RefCell<image::ImageStore>>,
+    /// The note's spans for the text `version` they were parsed from.
+    spans_cache: RefCell<Option<(u64, Rc<Vec<Span>>)>>,
+    /// The layout and bounds from the last paint, for hit testing.
+    layout: Option<Rc<EditorLayout>>,
+    last_bounds: Option<gpui::Bounds<Pixels>>,
+    /// Input-method composition range (bytes).
+    marked_range: Option<Range<usize>>,
+    /// The outer scroll container this editor sits in.
+    scroll: Option<ScrollHandle>,
+    /// Scroll the caret into view on the next paint.
+    reveal_caret: bool,
+    /// Column kept across consecutive Up / Down presses.
+    goal_x: Option<Pixels>,
+    drag: Option<Drag>,
+    last_mouse: Point<Pixels>,
+}
+
+impl EventEmitter<EditorEvent> for Editor {}
+
+impl Focusable for Editor {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+/// What a mouse press did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Press {
+    /// The selection was placed (a drag may follow).
+    Placed,
+    /// A task checkbox was toggled.
+    Toggled,
+    /// A web link was clicked with Ctrl/Cmd: the caller opens this address.
+    Link(String),
+}
+
+/// The task checkbox or link at source offset `index` (a checkbox includes its far edge, a
+/// link does not), preferring the smaller one when they nest.
+pub(crate) fn hit_span(spans: &[Span], index: usize) -> Option<&Span> {
+    spans
+        .iter()
+        .filter(|s| match s.kind {
+            markdown::SpanKind::Task { .. } => s.range.start <= index && index <= s.range.end,
+            markdown::SpanKind::Link => s.range.start <= index && index < s.range.end,
+            _ => false,
+        })
+        .min_by_key(|s| s.range.len())
+}
+
+/// The address a link points to, for inline links and autolinks; `None` for reference links.
+pub(crate) fn link_destination(text: &str, link: &Span) -> Option<String> {
+    let src = text.get(link.range.clone())?;
+    if src.starts_with('<') && src.ends_with('>') {
+        return Some(src[1..src.len() - 1].to_owned());
+    }
+    let at = src.rfind("](")?;
+    let rest = src[at + 2..].strip_suffix(')')?.trim();
+    let url = if let Some(inner) = rest.strip_prefix('<') {
+        inner.split('>').next()?
+    } else {
+        rest.split_whitespace().next()?
+    };
+    Some(url.to_owned())
+}
+
+/// The selection a click makes. `extend_from` is the old selection for a shift-click.
+pub(crate) fn click_selection(
+    text: &str,
+    index: usize,
+    click_count: usize,
+    extend_from: Option<Selection>,
+) -> Selection {
+    match click_count {
+        0 | 1 => match extend_from {
+            Some(old) => Selection {
+                anchor: old.anchor,
+                head: index,
+            },
+            None => Selection::caret(index),
+        },
+        2 => {
+            let r = motion::word_range_at(text, index);
+            Selection {
+                anchor: r.start,
+                head: r.end,
+            }
+        }
+        _ => {
+            let r = line_with_newline(text, index);
+            Selection {
+                anchor: r.start,
+                head: r.end,
+            }
+        }
+    }
+}
+
+fn line_with_newline(text: &str, index: usize) -> Range<usize> {
+    let r = motion::line_range(text, index);
+    r.start..(r.end + 1).min(text.len())
+}
+
+/// The selection while dragging from `origin` to `index`: character-wise after a single click,
+/// word-wise after a double click, line-wise after a triple click.
+pub(crate) fn drag_selection(
+    text: &str,
+    origin: Selection,
+    click_count: usize,
+    index: usize,
+) -> Selection {
+    if click_count <= 1 {
+        return Selection {
+            anchor: origin.anchor,
+            head: index,
+        };
+    }
+    let from = origin.range();
+    let to = if click_count == 2 {
+        motion::word_range_at(text, index)
+    } else {
+        line_with_newline(text, index)
+    };
+    if to.start < from.start {
+        Selection {
+            anchor: from.end,
+            head: to.start,
+        }
+    } else {
+        Selection {
+            anchor: from.start,
+            head: to.end,
+        }
+    }
+}
+
+impl Editor {
+    pub fn new(doc: Document, cx: &mut Context<Self>) -> Self {
+        Self {
+            doc,
+            focus: cx.focus_handle(),
+            cache: Rc::default(),
+            version: 0,
+            live: false,
+            palette: Palette::default(),
+            images: Rc::default(),
+            spans_cache: RefCell::new(None),
+            layout: None,
+            last_bounds: None,
+            marked_range: None,
+            scroll: None,
+            reveal_caret: false,
+            goal_x: None,
+            drag: None,
+            last_mouse: point(Pixels::ZERO, Pixels::ZERO),
+        }
+    }
+
+    /// The note's Markdown spans in Live mode (parsed once per text version), `None` in
+    /// Source mode.
+    pub(crate) fn spans(&self) -> Option<Rc<Vec<Span>>> {
+        if !self.live {
+            return None;
+        }
+        let mut cache = self.spans_cache.borrow_mut();
+        match cache.as_ref() {
+            Some((version, spans)) if *version == self.version => Some(spans.clone()),
+            _ => {
+                let spans = Rc::new(markdown::parse(self.doc.text()));
+                *cache = Some((self.version, spans.clone()));
+                Some(spans)
+            }
+        }
+    }
+
+    /// Sets the folder relative image addresses are resolved against (the note's folder).
+    pub fn set_base_dir(&mut self, dir: Option<std::path::PathBuf>, cx: &mut Context<Self>) {
+        {
+            let mut images = self.images.borrow_mut();
+            images.base_dir = dir;
+            images.clear();
+        }
+        self.version += 1;
+        cx.notify();
+    }
+
+    /// Sets the colors the editor draws with (see [`Palette`]).
+    pub fn set_palette(&mut self, palette: Palette, cx: &mut Context<Self>) {
+        if self.palette != palette {
+            self.palette = palette;
+            self.version += 1;
+            cx.notify();
+        }
+    }
+
+    /// Switches between Live rendering and Source mode. The text is never touched.
+    pub fn set_live(&mut self, live: bool, cx: &mut Context<Self>) {
+        if self.live != live {
+            self.live = live;
+            self.version += 1;
+            cx.notify();
+        }
+    }
+
+    pub fn doc(&self) -> &Document {
+        &self.doc
+    }
+
+    pub fn doc_mut(&mut self) -> &mut Document {
+        &mut self.doc
+    }
+
+    /// The scroll container the editor sits in, used to keep the caret visible.
+    pub fn set_scroll_handle(&mut self, handle: ScrollHandle) {
+        self.scroll = Some(handle);
+    }
+
+    pub fn focus(&self, window: &mut Window) {
+        window.focus(&self.focus);
+    }
+
+    /// Replaces the document (for example after the file was reloaded from disk).
+    pub fn set_document(&mut self, doc: Document, cx: &mut Context<Self>) {
+        let caret = self.doc.selection().head;
+        self.doc = doc;
+        let len = self.doc.text().len();
+        let mut at = caret.min(len);
+        while !self.doc.text().is_char_boundary(at) {
+            at -= 1;
+        }
+        self.doc.set_selection(Selection::caret(at));
+        self.marked_range = None;
+        self.images.borrow_mut().clear();
+        self.version += 1;
+        self.reveal_caret = true;
+        cx.notify();
+    }
+
+    // ---- change notification -----------------------------------------------------------
+
+    /// Ends an input-method composition without changing the text.
+    pub(crate) fn unmark(&mut self) {
+        if self.marked_range.take().is_some() {
+            self.version += 1;
+        }
+    }
+
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        self.version += 1;
+        self.reveal_caret = true;
+        self.goal_x = None;
+        cx.emit(EditorEvent::Changed);
+        cx.notify();
+    }
+
+    fn moved(&mut self, cx: &mut Context<Self>) {
+        self.reveal_caret = true;
+        self.goal_x = None;
+        cx.notify();
+    }
+
+    /// Runs an edit on the document.
+    pub(crate) fn edit(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Document, Instant)) {
+        self.marked_range = None;
+        f(&mut self.doc, Instant::now());
+        self.changed(cx);
+    }
+
+    /// Moves the caret to the next (previous) table cell when it is in a table. Returns whether
+    /// it was in a table at all (Tab then does nothing else).
+    fn table_tab(&mut self, back: bool, cx: &mut Context<Self>) -> bool {
+        let head = self.doc.selection().head;
+        let Some(layout) = self.layout.as_ref().filter(|l| l.on_table(head)) else {
+            return false;
+        };
+        if let Some(to) = layout.table_tab(head, back) {
+            self.doc.set_selection(Selection::caret(to));
+            self.moved(cx);
+        }
+        true
+    }
+
+    /// Tab: next cell in a table, indents list lines, anywhere else inserts spaces.
+    fn tab(&mut self, cx: &mut Context<Self>) {
+        if self.table_tab(false, cx) {
+            return;
+        }
+        self.unmark();
+        if self.doc.indent(false, Instant::now()) {
+            self.changed(cx);
+        } else {
+            self.edit(cx, |d, now| d.insert(TAB, now));
+        }
+    }
+
+    /// Shift+Tab: previous cell in a table, outdents list lines, does nothing elsewhere.
+    fn outdent(&mut self, cx: &mut Context<Self>) {
+        if self.table_tab(true, cx) {
+            return;
+        }
+        self.unmark();
+        if self.doc.indent(true, Instant::now()) {
+            self.changed(cx);
+        }
+    }
+
+    /// One step left or right. Inside a table the caret jumps over the pipes and spaces
+    /// between cells instead of stopping on each of them.
+    fn step(&mut self, right: bool, extend: bool, cx: &mut Context<Self>) {
+        if right {
+            self.doc.move_right(extend);
+        } else {
+            self.doc.move_left(extend);
+        }
+        let sel = self.doc.selection();
+        if let Some(to) = self
+            .layout
+            .as_ref()
+            .and_then(|l| l.table_snap(sel.head, right))
+        {
+            self.doc.set_selection(Selection {
+                anchor: if extend { sel.anchor } else { to },
+                head: to,
+            });
+        }
+        self.moved(cx);
+    }
+
+    /// Runs a caret movement on the document.
+    fn motion(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Document)) {
+        f(&mut self.doc);
+        self.moved(cx);
+    }
+
+    // ---- vertical movement (needs the layout) ------------------------------------------
+
+    fn vertical(&mut self, down: bool, extend: bool, pages: bool, cx: &mut Context<Self>) {
+        let Some(layout) = &self.layout else {
+            return;
+        };
+        let sel = self.doc.selection();
+        let at = layout.position_for_index(sel.head);
+        let x = self.goal_x.unwrap_or(at.x);
+        let len = self.doc.text().len();
+        let target = if pages {
+            let page = self
+                .scroll
+                .as_ref()
+                .map_or(px(400.0), |s| s.bounds().size.height);
+            let y = if down { at.y + page } else { at.y - page };
+            if y < Pixels::ZERO {
+                0
+            } else if y >= layout.total_height {
+                len
+            } else {
+                layout.index_for_position(point(x, y))
+            }
+        } else if down {
+            layout.index_below(sel.head, x, len)
+        } else {
+            layout.index_above(sel.head, x)
+        };
+        let anchor = if extend { sel.anchor } else { target };
+        self.doc.set_selection(Selection {
+            anchor,
+            head: target,
+        });
+        self.moved(cx);
+        self.goal_x = Some(x);
+    }
+
+    fn row_edge(&mut self, end: bool, extend: bool, cx: &mut Context<Self>) {
+        let Some(layout) = &self.layout else {
+            return;
+        };
+        let sel = self.doc.selection();
+        let row = layout.row_range(sel.head);
+        let target = if end { row.end } else { row.start };
+        let anchor = if extend { sel.anchor } else { target };
+        self.doc.set_selection(Selection {
+            anchor,
+            head: target,
+        });
+        self.moved(cx);
+    }
+
+    // ---- clipboard ---------------------------------------------------------------------
+
+    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        let range = self.doc.selection().range();
+        if !range.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(self.doc.text()[range].to_owned()));
+        }
+    }
+
+    fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
+        let range = self.doc.selection().range();
+        if range.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(
+            self.doc.text()[range.clone()].to_owned(),
+        ));
+        self.edit(cx, |d, now| {
+            d.replace(range, "", diana_core::EditKind::Other, now)
+        });
+    }
+
+    fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.edit(cx, |d, now| d.insert(&text, now));
+        }
+    }
+
+    fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
+        self.marked_range = None;
+        if self.doc.undo() {
+            self.changed(cx);
+        }
+    }
+
+    fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
+        self.marked_range = None;
+        if self.doc.redo() {
+            self.changed(cx);
+        }
+    }
+
+    // ---- mouse -------------------------------------------------------------------------
+
+    fn index_for_mouse(&self, position: Point<Pixels>) -> usize {
+        let (Some(bounds), Some(layout)) = (self.last_bounds.as_ref(), self.layout.as_ref()) else {
+            return 0;
+        };
+        layout.index_for_position(position - bounds.origin)
+    }
+
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus);
+        self.unmark();
+        let index = self.index_for_mouse(event.position);
+        let press = self.press(
+            index,
+            event.click_count,
+            event.modifiers.shift,
+            event.modifiers.secondary(),
+            cx,
+        );
+        match press {
+            Press::Placed => {
+                self.drag = Some(Drag {
+                    origin: self.doc.selection(),
+                    click_count: event.click_count,
+                });
+                self.last_mouse = event.position;
+                self.start_autoscroll(cx);
+            }
+            Press::Toggled => {}
+            Press::Link(url) => cx.open_url(&url),
+        }
+    }
+
+    /// A mouse press at source offset `index`. In Live mode a plain click on a task checkbox
+    /// toggles it (the selection stays where it was) and a Ctrl/Cmd click on a web link asks
+    /// the caller to open it; anything else places the selection.
+    pub(crate) fn press(
+        &mut self,
+        index: usize,
+        click_count: usize,
+        shift: bool,
+        link_click: bool,
+        cx: &mut Context<Self>,
+    ) -> Press {
+        if self.live
+            && click_count <= 1
+            && !shift
+            && let Some(spans) = self.spans()
+            && let Some(span) = hit_span(&spans, index)
+        {
+            match span.kind {
+                markdown::SpanKind::Task { .. } => {
+                    let (range, replacement) =
+                        diana_core::toggle_task(self.doc.text(), span.range.clone());
+                    let before = self.doc.selection();
+                    self.edit(cx, |d, now| {
+                        d.replace(range, replacement, diana_core::EditKind::Other, now)
+                    });
+                    self.doc.set_selection(before);
+                    // the caret did not move: do not scroll back to it
+                    self.reveal_caret = false;
+                    return Press::Toggled;
+                }
+                markdown::SpanKind::Link if link_click => {
+                    if let Some(url) = link_destination(self.doc.text(), span)
+                        && (url.starts_with("http://") || url.starts_with("https://"))
+                    {
+                        return Press::Link(url);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let extend = shift.then_some(self.doc.selection());
+        let selection = click_selection(self.doc.text(), index, click_count, extend);
+        self.doc.set_selection(selection);
+        self.moved(cx);
+        Press::Placed
+    }
+
+    /// Applies a toolbar format to the selection (one undo step).
+    pub fn apply_format(&mut self, format: diana_core::Format, cx: &mut Context<Self>) {
+        self.edit(cx, |d, now| d.apply_format(format, now));
+    }
+
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.drag = None;
+    }
+
+    pub(crate) fn on_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(drag) = self.drag else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.drag = None;
+            return;
+        }
+        self.last_mouse = event.position;
+        self.extend_drag(drag, cx);
+    }
+
+    fn extend_drag(&mut self, drag: Drag, cx: &mut Context<Self>) {
+        let index = self.index_for_mouse(self.last_mouse);
+        let selection = drag_selection(self.doc.text(), drag.origin, drag.click_count, index);
+        if selection != self.doc.selection() {
+            self.doc.set_selection(selection);
+            self.moved(cx);
+            self.reveal_caret = false;
+        }
+    }
+
+    /// While a drag is held past the top or bottom of the visible area, keep scrolling (the
+    /// mouse stops sending events when it rests, so a timer drives it).
+    fn start_autoscroll(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let keep_going = this
+                    .update(cx, |editor, cx| {
+                        let Some(drag) = editor.drag else {
+                            return false;
+                        };
+                        if let Some(scroll) = &editor.scroll {
+                            let view = scroll.bounds();
+                            let y = editor.last_mouse.y;
+                            let beyond = if y < view.top() {
+                                y - view.top()
+                            } else if y > view.bottom() {
+                                y - view.bottom()
+                            } else {
+                                Pixels::ZERO
+                            };
+                            if beyond != Pixels::ZERO {
+                                let mut offset = scroll.offset();
+                                let max = scroll.max_offset().height;
+                                offset.y = (offset.y - beyond * 0.25).min(Pixels::ZERO).max(-max);
+                                scroll.set_offset(offset);
+                                editor.extend_drag(drag, cx);
+                                cx.notify();
+                            }
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+}
+
+impl Render for Editor {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .key_context(CONTEXT)
+            .track_focus(&self.focus)
+            .cursor(CursorStyle::IBeam)
+            .w_full()
+            .min_h(px(240.0))
+            .on_action(cx.listener(|t, _: &Backspace, _, cx| t.edit(cx, |d, n| d.backspace(n))))
+            .on_action(cx.listener(|t, _: &Delete, _, cx| t.edit(cx, |d, n| d.delete_forward(n))))
+            .on_action(cx.listener(|t, _: &DeleteWordBackward, _, cx| {
+                t.edit(cx, |d, n| d.delete_word_backward(n))
+            }))
+            .on_action(cx.listener(|t, _: &DeleteWordForward, _, cx| {
+                t.edit(cx, |d, n| d.delete_word_forward(n))
+            }))
+            .on_action(cx.listener(|t, _: &Enter, _, cx| t.edit(cx, |d, n| d.enter(n))))
+            .on_action(cx.listener(|t, _: &Tab, _, cx| t.tab(cx)))
+            .on_action(cx.listener(|t, _: &OutdentLine, _, cx| t.outdent(cx)))
+            .on_action(cx.listener(|t, _: &Left, _, cx| t.step(false, false, cx)))
+            .on_action(cx.listener(|t, _: &Right, _, cx| t.step(true, false, cx)))
+            .on_action(cx.listener(|t, _: &SelectLeft, _, cx| t.step(false, true, cx)))
+            .on_action(cx.listener(|t, _: &SelectRight, _, cx| t.step(true, true, cx)))
+            .on_action(
+                cx.listener(|t, _: &WordLeft, _, cx| t.motion(cx, |d| d.move_word_left(false))),
+            )
+            .on_action(
+                cx.listener(|t, _: &WordRight, _, cx| t.motion(cx, |d| d.move_word_right(false))),
+            )
+            .on_action(
+                cx.listener(|t, _: &SelectWordLeft, _, cx| {
+                    t.motion(cx, |d| d.move_word_left(true))
+                }),
+            )
+            .on_action(cx.listener(|t, _: &SelectWordRight, _, cx| {
+                t.motion(cx, |d| d.move_word_right(true))
+            }))
+            .on_action(
+                cx.listener(|t, _: &DocStart, _, cx| t.motion(cx, |d| d.move_doc_start(false))),
+            )
+            .on_action(cx.listener(|t, _: &DocEnd, _, cx| t.motion(cx, |d| d.move_doc_end(false))))
+            .on_action(
+                cx.listener(|t, _: &SelectDocStart, _, cx| {
+                    t.motion(cx, |d| d.move_doc_start(true))
+                }),
+            )
+            .on_action(
+                cx.listener(|t, _: &SelectDocEnd, _, cx| t.motion(cx, |d| d.move_doc_end(true))),
+            )
+            .on_action(cx.listener(|t, _: &SelectAll, _, cx| t.motion(cx, |d| d.select_all())))
+            .on_action(cx.listener(|t, _: &Up, _, cx| t.vertical(false, false, false, cx)))
+            .on_action(cx.listener(|t, _: &Down, _, cx| t.vertical(true, false, false, cx)))
+            .on_action(cx.listener(|t, _: &SelectUp, _, cx| t.vertical(false, true, false, cx)))
+            .on_action(cx.listener(|t, _: &SelectDown, _, cx| t.vertical(true, true, false, cx)))
+            .on_action(cx.listener(|t, _: &PageUp, _, cx| t.vertical(false, false, true, cx)))
+            .on_action(cx.listener(|t, _: &PageDown, _, cx| t.vertical(true, false, true, cx)))
+            .on_action(cx.listener(|t, _: &SelectPageUp, _, cx| t.vertical(false, true, true, cx)))
+            .on_action(cx.listener(|t, _: &SelectPageDown, _, cx| t.vertical(true, true, true, cx)))
+            .on_action(cx.listener(|t, _: &Home, _, cx| t.row_edge(false, false, cx)))
+            .on_action(cx.listener(|t, _: &End, _, cx| t.row_edge(true, false, cx)))
+            .on_action(cx.listener(|t, _: &SelectHome, _, cx| t.row_edge(false, true, cx)))
+            .on_action(cx.listener(|t, _: &SelectEnd, _, cx| t.row_edge(true, true, cx)))
+            .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::cut))
+            .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::redo))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .child(EditorElement {
+                editor: cx.entity(),
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The editor must stay independent of the UI component library: colors come in through
+    /// `Palette`, set by the code that hosts the editor.
+    #[test]
+    fn the_editor_does_not_depend_on_the_ui_component_library() {
+        let needle = concat!("material", "_for_gpui");
+        for (name, source) in [
+            ("mod.rs", include_str!("mod.rs")),
+            ("element.rs", include_str!("element.rs")),
+            ("input.rs", include_str!("input.rs")),
+            ("layout.rs", include_str!("layout.rs")),
+            ("style.rs", include_str!("style.rs")),
+        ] {
+            assert!(
+                !source.contains(needle),
+                "{name} uses the UI component library"
+            );
+        }
+    }
+
+    #[test]
+    fn hit_span_finds_checkboxes_and_links() {
+        let text = "- [ ] a **[x](u)** b";
+        let spans = markdown::parse(text);
+        // the checkbox, including its far edge
+        assert!(matches!(
+            hit_span(&spans, 3).map(|s| s.kind),
+            Some(markdown::SpanKind::Task { .. })
+        ));
+        assert!(hit_span(&spans, 5).is_some());
+        assert!(hit_span(&spans, 6).is_none());
+        // a link nested in bold: the link, not the bold
+        let inside = text.find("x]").unwrap();
+        assert_eq!(
+            hit_span(&spans, inside).map(|s| s.kind),
+            Some(markdown::SpanKind::Link)
+        );
+        // the end of a link is not part of it
+        let end = spans
+            .iter()
+            .find(|s| s.kind == markdown::SpanKind::Link)
+            .unwrap()
+            .range
+            .end;
+        assert!(hit_span(&spans, end).is_none());
+    }
+
+    #[test]
+    fn link_destination_reads_the_url() {
+        let dest = |text: &str| {
+            let spans = markdown::parse(text);
+            let link = spans.iter().find(|s| s.kind == markdown::SpanKind::Link)?;
+            link_destination(text, link)
+        };
+        assert_eq!(
+            dest("[a](https://x.y \"t\")").as_deref(),
+            Some("https://x.y")
+        );
+        assert_eq!(dest("[a](<https://x.y>)").as_deref(), Some("https://x.y"));
+        assert_eq!(dest("<https://x.y>").as_deref(), Some("https://x.y"));
+        assert_eq!(
+            dest(
+                "[a][ref]
+
+[ref]: https://x.y"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn single_click_places_caret_and_shift_click_extends() {
+        assert_eq!(click_selection("abc", 2, 1, None), Selection::caret(2));
+        let old = Selection { anchor: 1, head: 1 };
+        assert_eq!(
+            click_selection("abcdef", 4, 1, Some(old)),
+            Selection { anchor: 1, head: 4 }
+        );
+    }
+
+    #[test]
+    fn double_click_selects_word() {
+        assert_eq!(
+            click_selection("foo bar", 5, 2, None),
+            Selection { anchor: 4, head: 7 }
+        );
+    }
+
+    #[test]
+    fn triple_click_selects_line_with_newline() {
+        assert_eq!(
+            click_selection("ab\ncd\nef", 4, 3, None),
+            Selection { anchor: 3, head: 6 }
+        );
+        // the last line has no newline to include
+        assert_eq!(
+            click_selection("ab\ncd", 4, 3, None),
+            Selection { anchor: 3, head: 5 }
+        );
+    }
+
+    #[test]
+    fn drag_after_single_click_keeps_the_anchor() {
+        let origin = Selection::caret(2);
+        assert_eq!(
+            drag_selection("abcdef", origin, 1, 5),
+            Selection { anchor: 2, head: 5 }
+        );
+        assert_eq!(
+            drag_selection("abcdef", origin, 1, 0),
+            Selection { anchor: 2, head: 0 }
+        );
+    }
+
+    #[test]
+    fn drag_after_double_click_extends_by_words() {
+        let text = "one two three";
+        let origin = click_selection(text, 5, 2, None); // "two" = 4..7
+        assert_eq!(origin, Selection { anchor: 4, head: 7 });
+        assert_eq!(
+            drag_selection(text, origin, 2, 10),
+            Selection {
+                anchor: 4,
+                head: 13
+            }
+        );
+        assert_eq!(
+            drag_selection(text, origin, 2, 1),
+            Selection { anchor: 7, head: 0 }
+        );
+    }
+
+    #[test]
+    fn drag_after_triple_click_extends_by_lines() {
+        let text = "ab\ncd\nef";
+        let origin = click_selection(text, 4, 3, None); // "cd\n" = 3..6
+        assert_eq!(
+            drag_selection(text, origin, 3, 7),
+            Selection { anchor: 3, head: 8 }
+        );
+        assert_eq!(
+            drag_selection(text, origin, 3, 0),
+            Selection { anchor: 6, head: 0 }
+        );
+    }
+}
+
+#[cfg(test)]
+mod gpui_tests {
+    use std::cell::Cell;
+
+    use diana_core::display::CodeLine;
+    use gpui::{EntityInputHandler, TestAppContext, VisualTestContext};
+
+    use super::*;
+
+    fn setup<'a>(
+        text: &str,
+        cx: &'a mut TestAppContext,
+    ) -> (gpui::Entity<Editor>, &'a mut VisualTestContext) {
+        cx.update(init);
+        let doc = Document::from_bytes(text.as_bytes()).unwrap();
+        let (editor, cx) = cx.add_window_view(|_, cx| Editor::new(doc, cx));
+        cx.update(|window, cx| editor.read(cx).focus(window));
+        (editor, cx)
+    }
+
+    fn text(editor: &gpui::Entity<Editor>, cx: &VisualTestContext) -> String {
+        editor.read_with(cx, |e, _| e.doc().text().to_owned())
+    }
+
+    fn text_of(editor: &gpui::Entity<Editor>, cx: &VisualTestContext) -> String {
+        editor.read_with(cx, |e, _| e.doc().text().to_owned())
+    }
+
+    fn redraw(cx: &mut VisualTestContext) {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+
+    fn setup_live<'a>(
+        text: &str,
+        cx: &'a mut TestAppContext,
+    ) -> (gpui::Entity<Editor>, &'a mut VisualTestContext) {
+        let (editor, cx) = setup(text, cx);
+        editor.update(cx, |e, cx| e.set_live(true, cx));
+        redraw(cx);
+        (editor, cx)
+    }
+
+    /// What each line shows: its display text, or the source line when it is plain.
+    fn shown(editor: &gpui::Entity<Editor>, cx: &VisualTestContext) -> Vec<String> {
+        editor.read_with(cx, |e, _| {
+            let text = e.doc().text();
+            let layout = e.layout.as_ref().unwrap();
+            layout
+                .lines
+                .iter()
+                .map(|l| {
+                    l.display.as_ref().map_or_else(
+                        || text[l.start..l.start + l.len].to_owned(),
+                        |d| d.text.clone(),
+                    )
+                })
+                .collect()
+        })
+    }
+
+    fn caret_to(editor: &gpui::Entity<Editor>, at: usize, cx: &mut VisualTestContext) {
+        editor.update(cx, |e, cx| {
+            e.doc_mut().set_selection(Selection::caret(at));
+            e.moved(cx);
+        });
+        redraw(cx);
+    }
+
+    fn selection_of(editor: &gpui::Entity<Editor>, cx: &VisualTestContext) -> Selection {
+        editor.read_with(cx, |e, _| e.doc.selection())
+    }
+
+    #[gpui::test]
+    fn live_hides_markers_until_the_caret_touches(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live(
+            "x
+**b** y",
+            cx,
+        );
+        assert_eq!(shown(&editor, cx), ["x", "b y"]);
+        caret_to(&editor, 4, cx);
+        assert_eq!(shown(&editor, cx), ["x", "**b** y"]);
+        caret_to(&editor, 0, cx);
+        assert_eq!(shown(&editor, cx), ["x", "b y"]);
+    }
+
+    #[gpui::test]
+    fn source_mode_shows_everything(cx: &mut TestAppContext) {
+        let (editor, cx) = setup(
+            "x
+**b** y
+# H",
+            cx,
+        );
+        assert_eq!(shown(&editor, cx), ["x", "**b** y", "# H"]);
+        editor.read_with(cx, |e, _| {
+            assert!(
+                e.layout
+                    .as_ref()
+                    .unwrap()
+                    .lines
+                    .iter()
+                    .all(|l| l.display.is_none())
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn typing_a_closing_marker_keeps_the_caret(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("**bold*", cx);
+        cx.dispatch_action(DocEnd);
+        cx.simulate_input("*");
+        redraw(cx);
+        assert_eq!(text(&editor, cx), "**bold**");
+        let head = editor.read_with(cx, |e, _| e.doc().selection().head);
+        assert_eq!(head, 8);
+        // the caret touches the element, so its markers are showing
+        assert_eq!(shown(&editor, cx), ["**bold**"]);
+        caret_to(&editor, 0, cx);
+        caret_to(&editor, 8, cx);
+        assert_eq!(shown(&editor, cx), ["**bold**"]);
+    }
+
+    #[gpui::test]
+    fn heading_line_is_taller(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live(
+            "# T
+body", cx,
+        );
+        editor.read_with(cx, |e, _| {
+            let lines = &e.layout.as_ref().unwrap().lines;
+            let base = lines[1].line_height;
+            assert_eq!(lines[0].line_height, base * 1.75);
+            let total = e.layout.as_ref().unwrap().total_height;
+            assert_eq!(total, lines[0].height + lines[1].height);
+        });
+    }
+
+    #[gpui::test]
+    fn select_all_copy_gives_the_source_text(cx: &mut TestAppContext) {
+        let source = "**b** y
+# H
+[a](b)";
+        let (editor, cx) = setup_live(source, cx);
+        cx.dispatch_action(SelectAll);
+        cx.dispatch_action(Copy);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some(source)
+        );
+        cx.dispatch_action(Cut);
+        assert_eq!(text(&editor, cx), "");
+    }
+
+    #[gpui::test]
+    fn moving_between_modes_never_modifies_the_note(cx: &mut TestAppContext) {
+        let original = [
+            &[0xEF, 0xBB, 0xBF][..],
+            b"# T
+**b** x
+",
+        ]
+        .concat();
+        cx.update(init);
+        let doc = Document::from_bytes(&original).unwrap();
+        let (editor, cx) = cx.add_window_view(|_, cx| Editor::new(doc, cx));
+        cx.update(|window, cx| editor.read(cx).focus(window));
+        for live in [true, false, true] {
+            editor.update(cx, |e, cx| e.set_live(live, cx));
+            redraw(cx);
+            cx.dispatch_action(DocEnd);
+            cx.dispatch_action(Left);
+            cx.dispatch_action(SelectAll);
+            cx.dispatch_action(DocStart);
+        }
+        editor.read_with(cx, |e, _| {
+            assert!(!e.doc().is_modified());
+            assert_eq!(e.doc().to_bytes(), original);
+        });
+    }
+
+    #[gpui::test]
+    fn chinese_and_emoji_inside_bold(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("**你好😀** t", cx);
+        cx.dispatch_action(DocStart);
+        let mut offsets = Vec::new();
+        for _ in 0..4 {
+            cx.dispatch_action(Right);
+            offsets.push(editor.read_with(cx, |e, _| e.doc().selection().head));
+        }
+        assert_eq!(offsets, [1, 2, 5, 8]);
+        cx.simulate_input("x");
+        assert_eq!(text(&editor, cx), "**你好x😀** t");
+        redraw(cx);
+        assert_eq!(shown(&editor, cx), ["**你好x😀** t"]);
+        caret_to(&editor, 17, cx);
+        assert_eq!(shown(&editor, cx), ["你好x😀 t"]);
+    }
+
+    #[gpui::test]
+    fn a_long_note_in_live_mode_still_shapes_only_the_screen(cx: &mut TestAppContext) {
+        let long: String = (0..3000)
+            .map(|i| {
+                format!(
+                    "line **{i}**
+"
+                )
+            })
+            .collect();
+        let (editor, cx) = setup_live(&long, cx);
+        let (shaped, total) = editor.read_with(cx, |e, _| {
+            let lines = &e.layout.as_ref().unwrap().lines;
+            (
+                lines.iter().filter(|l| l.shaped.is_some()).count(),
+                lines.len(),
+            )
+        });
+        assert_eq!(total, 3001);
+        assert!(
+            shaped > 0 && shaped < total / 4,
+            "shaped {shaped} of {total}"
+        );
+    }
+
+    #[gpui::test]
+    fn layout_is_reused_while_the_caret_stays_in_one_span(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live(
+            "a **b** c
+**d**",
+            cx,
+        );
+        caret_to(&editor, 4, cx);
+        let first = editor.read_with(cx, |e, _| e.layout.clone().unwrap());
+        caret_to(&editor, 5, cx);
+        let second = editor.read_with(cx, |e, _| e.layout.clone().unwrap());
+        assert!(Rc::ptr_eq(&first, &second));
+        caret_to(&editor, 0, cx);
+        let third = editor.read_with(cx, |e, _| e.layout.clone().unwrap());
+        assert!(!Rc::ptr_eq(&second, &third));
+    }
+
+    #[gpui::test]
+    fn clicking_a_checkbox_toggles_it(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("- [ ] a", cx);
+        let press = editor.update(cx, |e, cx| e.press(3, 1, false, false, cx));
+        assert_eq!(press, Press::Toggled);
+        assert_eq!(text(&editor, cx), "- [x] a");
+        let (modified, sel) =
+            editor.read_with(cx, |e, _| (e.doc().is_modified(), e.doc().selection()));
+        assert!(modified);
+        assert_eq!(sel, Selection::caret(0), "the caret stays where it was");
+        assert!(
+            !editor.read_with(cx, |e, _| e.reveal_caret),
+            "the view must not scroll back to the caret"
+        );
+        cx.dispatch_action(Undo);
+        assert_eq!(text(&editor, cx), "- [ ] a");
+    }
+
+    #[gpui::test]
+    fn shift_click_on_a_checkbox_only_selects(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("- [ ] a", cx);
+        let press = editor.update(cx, |e, cx| e.press(3, 1, true, false, cx));
+        assert_eq!(press, Press::Placed);
+        assert_eq!(text(&editor, cx), "- [ ] a");
+        assert_eq!(editor.read_with(cx, |e, _| e.doc().selection().head), 3);
+    }
+
+    #[gpui::test]
+    fn ctrl_click_on_a_link_returns_its_url(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("[a](https://x.y) b", cx);
+        let plain = editor.update(cx, |e, cx| e.press(1, 1, false, false, cx));
+        assert_eq!(plain, Press::Placed);
+        assert_eq!(
+            editor.read_with(cx, |e, _| e.doc().selection()),
+            Selection::caret(1)
+        );
+        let ctrl = editor.update(cx, |e, cx| e.press(1, 1, false, true, cx));
+        assert_eq!(ctrl, Press::Link("https://x.y".to_owned()));
+        // only web addresses are opened
+        let (editor, cx) = setup_live("[a](notes/b.md)", cx);
+        let local = editor.update(cx, |e, cx| e.press(1, 1, false, true, cx));
+        assert_eq!(local, Press::Placed);
+    }
+
+    #[gpui::test]
+    fn checkboxes_do_not_toggle_in_source_mode(cx: &mut TestAppContext) {
+        let (editor, cx) = setup("- [ ] a", cx);
+        let press = editor.update(cx, |e, cx| e.press(3, 1, false, false, cx));
+        assert_eq!(press, Press::Placed);
+        assert_eq!(text(&editor, cx), "- [ ] a");
+    }
+
+    #[gpui::test]
+    fn list_lines_are_indented_and_get_a_gutter(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("- a\n  - b\n\nplain", cx);
+        caret_to(&editor, 11, cx);
+        editor.read_with(cx, |e, _| {
+            let lines = &e.layout.as_ref().unwrap().lines;
+            assert!(lines[0].x > Pixels::ZERO);
+            assert!(lines[1].x > lines[0].x, "nested items sit further right");
+            assert_eq!(lines[3].x, Pixels::ZERO);
+            assert!(lines[0].gutter.is_some() && lines[1].gutter.is_some());
+            assert!(lines[3].gutter.is_none());
+        });
+        assert_eq!(shown(&editor, cx), ["a", "b", "", "plain"]);
+        // the line the caret is in shows its source and loses the indent
+        caret_to(&editor, 0, cx);
+        editor.read_with(cx, |e, _| {
+            let line = &e.layout.as_ref().unwrap().lines[0];
+            assert_eq!(line.x, Pixels::ZERO);
+            assert!(line.gutter.is_none());
+        });
+        assert_eq!(shown(&editor, cx)[0], "- a");
+    }
+
+    #[gpui::test]
+    fn quote_code_and_rule_decorations(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("> q\n\n```\nc\n```\n\n---", cx);
+        caret_to(&editor, 15, cx);
+        editor.read_with(cx, |e, _| {
+            let lines = &e.layout.as_ref().unwrap().lines;
+            assert_eq!(lines[0].quote, 1);
+            assert!(lines[0].x > Pixels::ZERO);
+            for line in &lines[2..=4] {
+                assert_ne!(line.code, CodeLine::None);
+            }
+            assert_eq!(lines[5].code, CodeLine::None);
+            assert!(lines[2].pad_top > Pixels::ZERO && lines[3].pad_top == Pixels::ZERO);
+            assert!(lines[4].pad_bottom > Pixels::ZERO && lines[3].pad_bottom == Pixels::ZERO);
+            assert!(lines[6].rule);
+        });
+    }
+
+    #[gpui::test]
+    fn code_block_text_is_never_hidden_or_restyled(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("```\n**x**\n```", cx);
+        assert_eq!(shown(&editor, cx), ["```", "**x**", "```"]);
+        caret_to(&editor, 6, cx);
+        assert_eq!(shown(&editor, cx), ["```", "**x**", "```"]);
+    }
+
+    #[gpui::test]
+    fn hit_testing_uses_the_line_offset(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("- a\n  - b\n\nplain", cx);
+        caret_to(&editor, 11, cx);
+        editor.read_with(cx, |e, _| {
+            let layout = e.layout.as_ref().unwrap();
+            let line = &layout.lines[1];
+            let at = gpui::point(line.x, line.y + line.line_height * 0.5);
+            let index = layout.index_for_position(at);
+            assert!(index >= line.start && index <= line.start + line.len);
+            assert!(layout.position_for_index(line.start + 4).x >= line.x);
+        });
+    }
+
+    #[gpui::test]
+    fn enter_continues_a_list_through_the_action(cx: &mut TestAppContext) {
+        let (editor, cx) = setup("- a", cx);
+        cx.dispatch_action(DocEnd);
+        cx.dispatch_action(Enter);
+        assert_eq!(text(&editor, cx), "- a\n- ");
+        cx.dispatch_action(Enter);
+        assert_eq!(text(&editor, cx), "- a\n");
+        cx.dispatch_action(Undo);
+        assert_eq!(text(&editor, cx), "- a\n- ");
+    }
+
+    #[gpui::test]
+    fn tab_and_shift_tab_on_a_list_line(cx: &mut TestAppContext) {
+        let (editor, cx) = setup("- a", cx);
+        cx.dispatch_action(Tab);
+        assert_eq!(text(&editor, cx), "  - a");
+        cx.dispatch_action(OutdentLine);
+        assert_eq!(text(&editor, cx), "- a");
+        cx.dispatch_action(OutdentLine);
+        assert_eq!(text(&editor, cx), "- a", "nothing left to outdent");
+    }
+
+    #[gpui::test]
+    fn tab_on_a_plain_line_inserts_spaces_and_shift_tab_does_nothing(cx: &mut TestAppContext) {
+        let (editor, cx) = setup("x", cx);
+        cx.dispatch_action(Tab);
+        assert_eq!(text(&editor, cx), "  x");
+        cx.dispatch_action(OutdentLine);
+        assert_eq!(text(&editor, cx), "  x");
+    }
+
+    #[gpui::test]
+    fn tab_over_several_list_lines(cx: &mut TestAppContext) {
+        let (editor, cx) = setup("- a\n- b\n- c", cx);
+        cx.dispatch_action(SelectAll);
+        cx.dispatch_action(Tab);
+        assert_eq!(text(&editor, cx), "  - a\n  - b\n  - c");
+    }
+
+    #[gpui::test]
+    fn block_rendering_never_modifies_the_note(cx: &mut TestAppContext) {
+        let original = [
+            &[0xEF, 0xBB, 0xBF][..],
+            b"- a\r\n> q\r\n\r\n```\r\nc\r\n```\r\n\r\n---\r\n",
+        ]
+        .concat();
+        cx.update(init);
+        let doc = Document::from_bytes(&original).unwrap();
+        let (editor, cx) = cx.add_window_view(|_, cx| Editor::new(doc, cx));
+        cx.update(|window, cx| editor.read(cx).focus(window));
+        for live in [true, false, true] {
+            editor.update(cx, |e, cx| e.set_live(live, cx));
+            redraw(cx);
+            for _ in 0..8 {
+                cx.dispatch_action(Down);
+            }
+            cx.dispatch_action(SelectAll);
+            cx.dispatch_action(DocStart);
+            for _ in 0..8 {
+                cx.dispatch_action(Right);
+            }
+        }
+        editor.read_with(cx, |e, _| {
+            assert!(!e.doc().is_modified());
+            assert_eq!(e.doc().to_bytes(), original);
+        });
+    }
+
+    #[gpui::test]
+    fn a_long_note_with_blocks_still_shapes_only_the_screen(cx: &mut TestAppContext) {
+        let long: String = (0..3000).map(|i| format!("- item **{i}**\n")).collect();
+        let (editor, cx) = setup_live(&long, cx);
+        let (shaped, total) = editor.read_with(cx, |e, _| {
+            let lines = &e.layout.as_ref().unwrap().lines;
+            (
+                lines.iter().filter(|l| l.shaped.is_some()).count(),
+                lines.len(),
+            )
+        });
+        assert_eq!(total, 3001);
+        assert!(
+            shaped > 0 && shaped < total / 4,
+            "shaped {shaped} of {total}"
+        );
+    }
+
+    const TABLE: &str = "intro\n\n| a | b |\n|---|---|\n| 1 | 2 |";
+
+    #[gpui::test]
+    fn table_rows_stay_cells_while_the_caret_is_in_them(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live(TABLE, cx);
+        caret_to(&editor, 0, cx);
+        editor.read_with(cx, |e, _| {
+            let lines = &e.layout.as_ref().unwrap().lines;
+            assert_eq!(lines[2].cells.len(), 2);
+            assert_eq!(lines[4].cells.len(), 2);
+            assert!(lines[3].cells.is_empty() && lines[3].table.is_some());
+        });
+        // the row holding the caret is edited in place: it keeps its cells
+        caret_to(&editor, 30, cx);
+        editor.read_with(cx, |e, _| {
+            let lines = &e.layout.as_ref().unwrap().lines;
+            assert_eq!(lines[4].cells.len(), 2);
+            assert_eq!(lines[2].cells.len(), 2);
+        });
+    }
+
+    #[gpui::test]
+    fn the_caret_sits_inside_its_cell(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live(TABLE, cx);
+        // before and after the `2` (33..34) in the last row
+        caret_to(&editor, 33, cx);
+        let (a, b) = editor.read_with(cx, |e, _| {
+            let l = e.layout.as_ref().unwrap();
+            (l.position_for_index(33), l.position_for_index(34))
+        });
+        assert!(b.x > a.x && a.y == b.y);
+        let columns = editor.read_with(cx, |e, _| {
+            e.layout.as_ref().unwrap().lines[4]
+                .table
+                .as_ref()
+                .unwrap()
+                .columns
+                .clone()
+        });
+        assert!(a.x >= columns[0], "caret is in the second column");
+    }
+
+    #[gpui::test]
+    fn left_and_right_jump_between_cells(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live(TABLE, cx);
+        caret_to(&editor, 9, cx); // in the header: cells are 9..10 and 13..14
+        cx.dispatch_action(Right);
+        redraw(cx);
+        assert_eq!(selection_of(&editor, cx).head, 10);
+        cx.dispatch_action(Right);
+        redraw(cx);
+        assert_eq!(
+            selection_of(&editor, cx).head,
+            13,
+            "over ` | ` to the next cell"
+        );
+        cx.dispatch_action(Left);
+        redraw(cx);
+        assert_eq!(selection_of(&editor, cx).head, 10);
+    }
+
+    #[gpui::test]
+    fn arrows_move_between_table_rows_and_skip_the_delimiter(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live(TABLE, cx);
+        caret_to(&editor, 9, cx); // in the header cell `a`
+        editor.read_with(cx, |e, _| {
+            let l = e.layout.as_ref().unwrap();
+            let x = l.position_for_index(9).x;
+            let below = l.index_below(9, x, TABLE.len());
+            // the last row starts at 27; the delimiter row (14..23) is skipped
+            assert!(below >= 27, "got {below}");
+            let back = l.index_above(below, l.position_for_index(below).x);
+            assert!((8..=11).contains(&back), "got {back}");
+        });
+    }
+
+    #[gpui::test]
+    fn selecting_across_cells_highlights_them(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live(TABLE, cx);
+        caret_to(&editor, 0, cx);
+        editor.read_with(cx, |e, _| {
+            let l = e.layout.as_ref().unwrap();
+            assert!(l.selection_rects(8, TABLE.len(), gpui::px(500.0)).len() >= 3);
+        });
+    }
+
+    #[gpui::test]
+    fn delimiter_row_takes_no_space(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live(TABLE, cx);
+        caret_to(&editor, 0, cx);
+        editor.read_with(cx, |e, _| {
+            let lines = &e.layout.as_ref().unwrap().lines;
+            assert_eq!(lines[3].height, gpui::px(0.0));
+            assert_eq!(lines[3].y, lines[4].y);
+        });
+    }
+
+    #[gpui::test]
+    fn a_table_fills_the_editor_width(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live(TABLE, cx);
+        caret_to(&editor, 0, cx);
+        editor.read_with(cx, |e, _| {
+            let layout = e.layout.as_ref().unwrap();
+            let columns = &layout.lines[2].table.as_ref().unwrap().columns;
+            let total = columns.iter().fold(gpui::px(0.0), |a, w| a + *w);
+            let width = e.last_bounds.unwrap().size.width;
+            assert!(
+                (f32::from(total) - f32::from(width)).abs() < 1.0,
+                "{total:?} vs {width:?}"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn tab_jumps_between_cells_and_never_inserts_text(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live(TABLE, cx);
+        caret_to(&editor, 9, cx); // header cell `a`
+        for expected in [13, 29, 33] {
+            // header `b`, then the next row (skipping the delimiter), then its second cell
+            cx.dispatch_action(Tab);
+            redraw(cx);
+            assert_eq!(selection_of(&editor, cx).head, expected);
+        }
+        // at the last cell Tab stays put
+        cx.dispatch_action(Tab);
+        redraw(cx);
+        assert_eq!(selection_of(&editor, cx).head, 33);
+        assert_eq!(text_of(&editor, cx), TABLE);
+        cx.dispatch_action(OutdentLine);
+        redraw(cx);
+        assert_eq!(selection_of(&editor, cx).head, 29);
+        cx.dispatch_action(OutdentLine);
+        redraw(cx);
+        assert_eq!(selection_of(&editor, cx).head, 13);
+    }
+
+    #[gpui::test]
+    fn clicking_a_cell_places_the_caret_in_its_source(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live(TABLE, cx);
+        caret_to(&editor, 0, cx);
+        editor.read_with(cx, |e, _| {
+            let layout = e.layout.as_ref().unwrap();
+            let line = &layout.lines[4];
+            let columns = &line.table.as_ref().unwrap().columns;
+            // a point inside the second column of the last row: the `2` is at 33..34
+            let at = gpui::point(
+                columns[0] + gpui::px(1.0),
+                line.y + line.pad_top + gpui::px(1.0),
+            );
+            let index = layout.index_for_position(at);
+            assert!((33..=34).contains(&index), "got {index}");
+            // a point far to the right snaps into the last cell
+            let far = gpui::point(gpui::px(5000.0), at.y);
+            assert!((33..=34).contains(&layout.index_for_position(far)));
+        });
+    }
+
+    #[gpui::test]
+    fn ragged_and_cjk_tables_do_not_panic(cx: &mut TestAppContext) {
+        let text = "x\n\n| a |\n|---|\n| 你好 | 😀 | extra |\n\n| b | c |\n|---|---|\n| 1 |\n\n| d\\|e | f |\n|---|---|\n|||";
+        let (editor, cx) = setup_live(text, cx);
+        caret_to(&editor, 0, cx);
+        editor.read_with(cx, |e, _| {
+            assert!(
+                e.layout
+                    .as_ref()
+                    .unwrap()
+                    .lines
+                    .iter()
+                    .any(|l| l.table.is_some())
+            );
+        });
+        for at in [5, 20, 40, text.len()] {
+            caret_to(&editor, at.min(text.len()), cx);
+        }
+        assert_eq!(text_of(&editor, cx), text);
+    }
+
+    #[gpui::test]
+    fn table_edits_change_only_typed_bytes(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live(TABLE, cx);
+        caret_to(&editor, 30, cx);
+        cx.simulate_input("x");
+        // the row is still shown as cells after the edit
+        editor.read_with(cx, |e, _| {
+            assert_eq!(e.layout.as_ref().unwrap().lines[4].cells.len(), 2);
+        });
+        let edited = text(&editor, cx);
+        assert_eq!(edited.replacen('x', "", 1), TABLE);
+        assert_eq!(edited.len(), TABLE.len() + 1);
+    }
+
+    #[gpui::test]
+    fn a_huge_table_falls_back_to_source(cx: &mut TestAppContext) {
+        let mut text = String::from("| a |\n|---|\n");
+        text.push_str(&"| 1 |\n".repeat(300));
+        let (editor, cx) = setup_live(&text, cx);
+        editor.read_with(cx, |e, _| {
+            let lines = &e.layout.as_ref().unwrap().lines;
+            assert!(
+                lines
+                    .iter()
+                    .all(|l| l.cells.is_empty() && l.table.is_none())
+            );
+        });
+        assert_eq!(shown(&editor, cx), text.split('\n').collect::<Vec<_>>());
+    }
+
+    /// A 1x1 PNG.
+    const PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0xDA, 0x63, 0x64,
+        0x60, 0xF8, 0x5F, 0x0F, 0x00, 0x02, 0x87, 0x01, 0x80, 0xEB, 0x47, 0xBA, 0x92, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    fn image_state(
+        editor: &gpui::Entity<Editor>,
+        source: &str,
+        cx: &VisualTestContext,
+    ) -> &'static str {
+        editor.read_with(cx, |e, _| match e.images.borrow().get(source) {
+            None => "none",
+            Some(image::ImageState::Loading) => "loading",
+            Some(image::ImageState::Ready { .. }) => "ready",
+            Some(image::ImageState::Failed) => "failed",
+        })
+    }
+
+    fn settle(cx: &mut VisualTestContext) {
+        for _ in 0..3 {
+            cx.run_until_parked();
+            redraw(cx);
+        }
+    }
+
+    #[gpui::test]
+    fn a_missing_image_shows_the_alt_text_placeholder(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (editor, cx) = setup_live("![diagram](missing.png)\n\nbelow", cx);
+        editor.update(cx, |e, cx| {
+            e.set_base_dir(Some(dir.path().to_path_buf()), cx)
+        });
+        caret_to(&editor, 25, cx);
+        settle(cx);
+        assert_eq!(image_state(&editor, "missing.png", cx), "failed");
+        editor.read_with(cx, |e, _| {
+            let line = &e.layout.as_ref().unwrap().lines[0];
+            assert!(line.image.is_none());
+            assert!(
+                line.shaped.is_some(),
+                "the alt text is shown as a placeholder"
+            );
+            assert_eq!(
+                line.display
+                    .as_ref()
+                    .unwrap()
+                    .block
+                    .image
+                    .as_ref()
+                    .unwrap()
+                    .alt,
+                "diagram"
+            );
+            assert!(line.height < line.line_height * 2.0);
+        });
+    }
+
+    #[gpui::test]
+    fn a_web_image_is_never_loaded(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (editor, cx) = setup_live("![x](http://example.com/a.png)\n\nbelow", cx);
+        editor.update(cx, |e, cx| {
+            e.set_base_dir(Some(dir.path().to_path_buf()), cx)
+        });
+        caret_to(&editor, 32, cx);
+        // it fails at once, without waiting for any load
+        assert_eq!(
+            image_state(&editor, "http://example.com/a.png", cx),
+            "failed"
+        );
+        editor.read_with(cx, |e, _| {
+            assert!(e.layout.as_ref().unwrap().lines[0].image.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn a_real_png_gets_drawn_at_a_fitted_size(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("p.png"), PNG).unwrap();
+        let (editor, cx) = setup_live("![p](p.png)\n\nbelow", cx);
+        editor.update(cx, |e, cx| {
+            e.set_base_dir(Some(dir.path().to_path_buf()), cx)
+        });
+        caret_to(&editor, 13, cx);
+        settle(cx);
+        assert_eq!(image_state(&editor, "p.png", cx), "ready");
+        editor.read_with(cx, |e, _| {
+            let line = &e.layout.as_ref().unwrap().lines[0];
+            let slot = line.image.as_ref().expect("the image is laid out");
+            assert!(slot.width > Pixels::ZERO && slot.height > Pixels::ZERO);
+            assert!(slot.height <= line.height);
+        });
+    }
+
+    #[gpui::test]
+    fn an_image_inside_text_stays_text(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("see ![a](b.png)\n\nx", cx);
+        caret_to(&editor, 17, cx);
+        assert_eq!(shown(&editor, cx)[0], "see a");
+        assert_eq!(image_state(&editor, "b.png", cx), "none");
+        editor.read_with(cx, |e, _| {
+            assert!(e.layout.as_ref().unwrap().lines[0].image.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn the_image_line_with_the_caret_shows_its_source(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("![a](b.png)\n\nx", cx);
+        caret_to(&editor, 3, cx);
+        assert_eq!(shown(&editor, cx)[0], "![a](b.png)");
+        editor.read_with(cx, |e, _| {
+            assert!(e.layout.as_ref().unwrap().lines[0].image.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn typing_backspace_and_undo(cx: &mut TestAppContext) {
+        let (editor, cx) = setup("", cx);
+        cx.simulate_input("ab");
+        assert_eq!(text(&editor, cx), "ab");
+        cx.dispatch_action(Backspace);
+        assert_eq!(text(&editor, cx), "a");
+        cx.dispatch_action(Undo);
+        assert_eq!(text(&editor, cx), "ab");
+        cx.dispatch_action(Redo);
+        assert_eq!(text(&editor, cx), "a");
+    }
+
+    #[gpui::test]
+    fn changed_is_emitted_for_edits_not_moves(cx: &mut TestAppContext) {
+        let (editor, cx) = setup("abc", cx);
+        let changes = Rc::new(Cell::new(0));
+        let seen = changes.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&editor, move |_, _: &EditorEvent, _| {
+                seen.set(seen.get() + 1)
+            })
+            .detach();
+        });
+        cx.dispatch_action(DocEnd);
+        cx.dispatch_action(Left);
+        cx.dispatch_action(SelectAll);
+        assert_eq!(changes.get(), 0);
+        cx.dispatch_action(Backspace);
+        assert_eq!(changes.get(), 1);
+        assert_eq!(text(&editor, cx), "");
+    }
+
+    #[gpui::test]
+    fn copy_cut_and_paste(cx: &mut TestAppContext) {
+        let (editor, cx) = setup("hello", cx);
+        cx.dispatch_action(SelectAll);
+        cx.dispatch_action(Copy);
+        cx.dispatch_action(DocEnd);
+        cx.dispatch_action(Paste);
+        assert_eq!(text(&editor, cx), "hellohello");
+        cx.dispatch_action(SelectAll);
+        cx.dispatch_action(Cut);
+        assert_eq!(text(&editor, cx), "");
+        cx.dispatch_action(Paste);
+        assert_eq!(text(&editor, cx), "hellohello");
+    }
+
+    #[gpui::test]
+    fn pasted_crlf_is_normalized(cx: &mut TestAppContext) {
+        let (editor, cx) = setup("", cx);
+        cx.write_to_clipboard(ClipboardItem::new_string(
+            "a
+b"
+            .to_owned(),
+        ));
+        cx.dispatch_action(Paste);
+        assert_eq!(
+            text(&editor, cx),
+            "a
+b"
+        );
+    }
+
+    #[gpui::test]
+    fn ime_composition_is_one_undo_step(cx: &mut TestAppContext) {
+        let (editor, cx) = setup("", cx);
+        editor.update_in(cx, |e, window, cx| {
+            e.replace_and_mark_text_in_range(None, "n", None, window, cx);
+            e.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+            assert!(e.marked_text_range(window, cx).is_some());
+            e.replace_text_in_range(None, "你", window, cx);
+            assert!(e.marked_text_range(window, cx).is_none());
+        });
+        assert_eq!(text(&editor, cx), "你");
+        cx.dispatch_action(Undo);
+        assert_eq!(text(&editor, cx), "");
+    }
+
+    #[gpui::test]
+    fn a_long_note_shapes_only_the_lines_near_the_screen(cx: &mut TestAppContext) {
+        let long: String = (0..3000)
+            .map(|i| {
+                format!(
+                    "line {i}
+"
+                )
+            })
+            .collect();
+        let (editor, cx) = setup(&long, cx);
+        let (shaped, total) = editor.read_with(cx, |e, _| {
+            let lines = &e.layout.as_ref().unwrap().lines;
+            (
+                lines.iter().filter(|l| l.shaped.is_some()).count(),
+                lines.len(),
+            )
+        });
+        assert_eq!(total, 3001);
+        assert!(
+            shaped > 0,
+            "the caret line and the top of the note are shaped"
+        );
+        assert!(shaped < total / 4, "shaped {shaped} of {total} lines");
+    }
+
+    #[gpui::test]
+    fn utf16_ranges_cover_emoji(cx: &mut TestAppContext) {
+        let (editor, cx) = setup("a😀b", cx);
+        editor.update_in(cx, |e, window, cx| {
+            let mut actual = None;
+            // UTF-16 units 1..3 are the emoji
+            let got = e.text_for_range(1..3, &mut actual, window, cx);
+            assert_eq!(got.as_deref(), Some("😀"));
+            assert_eq!(actual, Some(1..3));
+        });
+    }
+}

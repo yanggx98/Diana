@@ -9,6 +9,8 @@ use thiserror::Error;
 pub enum VaultError {
     #[error("vault folder does not exist: {0}")]
     Missing(PathBuf),
+    #[error("file changed on disk: {0}")]
+    Conflict(PathBuf),
     #[error("io error at {path}: {source}")]
     Io {
         path: PathBuf,
@@ -124,6 +126,81 @@ impl Vault {
             path: note.path.clone(),
             source,
         })
+    }
+
+    /// The raw bytes of a note.
+    pub fn read_bytes(&self, note: &Note) -> Result<Vec<u8>, VaultError> {
+        fs::read(&note.path).map_err(|source| VaultError::Io {
+            path: note.path.clone(),
+            source,
+        })
+    }
+
+    /// Hash of the note's bytes as they are on disk now.
+    pub fn current_hash(&self, note: &Note) -> Result<u64, VaultError> {
+        Ok(crate::content_hash(&self.read_bytes(note)?))
+    }
+
+    /// Writes `bytes` atomically, but only if the file still hashes to `expected_hash`;
+    /// otherwise (or if it is gone) returns [`VaultError::Conflict`] and writes nothing.
+    /// Returns the hash of what was written. The check and the rename are not one atomic
+    /// step, so a change in between can still be lost; the window is a few microseconds.
+    pub fn write_checked(
+        &self,
+        note: &Note,
+        bytes: &[u8],
+        expected_hash: u64,
+    ) -> Result<u64, VaultError> {
+        match fs::read(&note.path) {
+            Ok(current) if crate::content_hash(&current) == expected_hash => {}
+            Ok(_) => return Err(VaultError::Conflict(note.path.clone())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(VaultError::Conflict(note.path.clone()));
+            }
+            Err(source) => {
+                return Err(VaultError::Io {
+                    path: note.path.clone(),
+                    source,
+                });
+            }
+        }
+        let io_err = |source| VaultError::Io {
+            path: note.path.clone(),
+            source,
+        };
+        let tmp = note.path.with_extension("md.tmp");
+        fs::write(&tmp, bytes).map_err(io_err)?;
+        if let Err(source) = fs::rename(&tmp, &note.path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(io_err(source));
+        }
+        Ok(crate::content_hash(bytes))
+    }
+
+    /// Creates an empty `Untitled.md` (or `Untitled 2.md`, ...) in `folder`, never
+    /// overwriting an existing file. `folder` must be inside the vault.
+    pub fn create_note(&self, folder: &Path) -> Result<Note, VaultError> {
+        if !folder.starts_with(&self.root) || !folder.is_dir() {
+            return Err(VaultError::Missing(folder.to_path_buf()));
+        }
+        for n in 1u32.. {
+            let title = if n == 1 {
+                "Untitled".to_owned()
+            } else {
+                format!("Untitled {n}")
+            };
+            let path = folder.join(format!("{title}.md"));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(_) => return Ok(Note { path, title }),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(source) => return Err(VaultError::Io { path, source }),
+            }
+        }
+        unreachable!("the loop only ends by returning")
     }
 
     /// Atomic write: temp file in the same folder, then rename.
@@ -339,5 +416,76 @@ mod tests {
         }
         let vault = Vault::open(dir.path()).unwrap();
         assert_eq!(rel_paths(&vault), ["a/two.md", "B/one.md", "C.md"]);
+    }
+
+    fn note_in(dir: &Path, name: &str, bytes: &[u8]) -> Note {
+        let path = dir.join(name);
+        fs::write(&path, bytes).unwrap();
+        Note {
+            path,
+            title: name.trim_end_matches(".md").to_owned(),
+        }
+    }
+
+    #[test]
+    fn write_checked_writes_when_hash_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::open(dir.path()).unwrap();
+        let note = note_in(dir.path(), "n.md", b"old");
+        let hash = vault.current_hash(&note).unwrap();
+        assert_eq!(hash, crate::content_hash(&vault.read_bytes(&note).unwrap()));
+        let new_hash = vault.write_checked(&note, b"new", hash).unwrap();
+        assert_eq!(fs::read(&note.path).unwrap(), b"new");
+        assert_eq!(new_hash, crate::content_hash(b"new"));
+    }
+
+    #[test]
+    fn write_checked_rejects_external_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::open(dir.path()).unwrap();
+        let note = note_in(dir.path(), "n.md", b"old");
+        let hash = vault.current_hash(&note).unwrap();
+        fs::write(&note.path, b"changed elsewhere").unwrap();
+        let err = vault.write_checked(&note, b"mine", hash).unwrap_err();
+        assert!(matches!(err, VaultError::Conflict(_)));
+        assert_eq!(fs::read(&note.path).unwrap(), b"changed elsewhere");
+        assert!(!note.path.with_extension("md.tmp").exists());
+    }
+
+    #[test]
+    fn write_checked_missing_file_is_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::open(dir.path()).unwrap();
+        let note = Note {
+            path: dir.path().join("gone.md"),
+            title: "gone".into(),
+        };
+        let err = vault.write_checked(&note, b"x", 0).unwrap_err();
+        assert!(matches!(err, VaultError::Conflict(_)));
+        assert!(!note.path.exists());
+    }
+
+    #[test]
+    fn create_note_picks_unused_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::open(dir.path()).unwrap();
+        fs::write(dir.path().join("Untitled.md"), "mine").unwrap();
+        let note = vault.create_note(dir.path()).unwrap();
+        assert_eq!(note.title, "Untitled 2");
+        assert_eq!(fs::read(&note.path).unwrap(), b"");
+        assert_eq!(fs::read(dir.path().join("Untitled.md")).unwrap(), b"mine");
+        let third = vault.create_note(dir.path()).unwrap();
+        assert_eq!(third.title, "Untitled 3");
+    }
+
+    #[test]
+    fn create_note_outside_vault_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let vault = Vault::open(dir.path()).unwrap();
+        assert!(matches!(
+            vault.create_note(other.path()),
+            Err(VaultError::Missing(_))
+        ));
     }
 }

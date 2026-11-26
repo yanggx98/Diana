@@ -1,0 +1,1102 @@
+//! Shaping and geometry for the editor. Every hard line of the note is one entry: shaped and
+//! wrapped for real when it is near the screen, only estimated otherwise.
+//!
+//! In Live mode a line shows a [`LineDisplay`] (markers of elements the caret is not in are
+//! removed, headings are bigger, list items are indented, ...) instead of its source.
+//! Everything this module takes and returns as a text offset is a *source* offset; the
+//! conversion to and from the displayed text happens here.
+//!
+//! All coordinates are in *content* space: `(0, 0)` is the top-left of the first line.
+
+use std::{
+    collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
+    ops::Range,
+    rc::Rc,
+    sync::Arc,
+};
+
+use diana_core::{
+    display::{CodeLine, LineBlock, LineDisplay, RunStyle, display_line_for},
+    markdown::{Align, Span, SpanKind, table_alignments},
+};
+use gpui::{
+    Bounds, Font, Hsla, Pixels, Point, RenderImage, SharedString, TextRun, UnderlineStyle, Window,
+    WrappedLine, point, px, size,
+};
+
+use super::image::{ImageState, ImageStore, fit};
+use super::style::{BlockMetrics, Palette, heading_scale, run_for};
+use super::table::{MAX_TABLE_ROWS, column_at, column_widths, text_x};
+
+/// Everything about the text style that affects shaping.
+#[derive(Clone)]
+pub struct TextSetup {
+    pub font: Font,
+    pub mono_font: Font,
+    pub font_size: Pixels,
+    pub color: Hsla,
+    pub line_height: Pixels,
+    pub palette: Palette,
+}
+
+impl TextSetup {
+    fn key(&self, width: Pixels) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.font.hash(&mut h);
+        self.mono_font.hash(&mut h);
+        f32::from(self.font_size).to_bits().hash(&mut h);
+        f32::from(width).to_bits().hash(&mut h);
+        for v in [self.color.h, self.color.s, self.color.l, self.color.a] {
+            v.to_bits().hash(&mut h);
+        }
+        self.palette.bits().hash(&mut h);
+        h.finish()
+    }
+
+    /// Font size and line height of a line (headings are scaled).
+    fn metrics(&self, heading: u8) -> (Pixels, Pixels) {
+        let scale = heading_scale(heading);
+        (self.font_size * scale, self.line_height * scale)
+    }
+
+    pub fn block_metrics(&self) -> BlockMetrics {
+        BlockMetrics::new(self.font_size)
+    }
+}
+
+struct CacheEntry {
+    text: String,
+    style_key: u64,
+    shape_key: u64,
+    line: WrappedLine,
+}
+
+/// Most shaped lines kept; a note with more lines starts over.
+const MAX_CACHED_LINES: usize = 20_000;
+
+/// Shaped lines kept between frames, and the last whole layout.
+///
+/// Shaping is the expensive part, so a layout starts out with every line only *estimated* (its
+/// height guessed from its length) and lines are shaped for real when they are near the
+/// viewport or hold the caret or selection. Opening a long note, changing the font, and
+/// scrolling therefore cost a screenful of shaping, not the whole note.
+#[derive(Default)]
+pub struct LayoutCache {
+    entries: HashMap<u64, CacheEntry>,
+    /// Shaped bullets and numbers, by text and style.
+    gutters: HashMap<u64, WrappedLine>,
+    /// The last layout, reused while its key (text version, width, style, live state) holds.
+    whole: Option<(u64, Rc<EditorLayout>)>,
+}
+
+/// One hard line of the text.
+#[derive(Clone)]
+pub struct LineLayout {
+    /// Byte offset in the text where the line starts.
+    pub start: usize,
+    pub len: usize,
+    /// What the line shows in Live mode; `None` shows the source as it is.
+    pub display: Option<Rc<LineDisplay>>,
+    /// `None` while the line is only estimated (it is far from the viewport).
+    pub shaped: Option<WrappedLine>,
+    /// The shaped bullet or number of a list item's first line.
+    pub gutter: Option<WrappedLine>,
+    /// Content-space top of the line and its height (more than one row when it wraps), the
+    /// padding of a code block's first and last line included.
+    pub y: Pixels,
+    pub height: Pixels,
+    /// Height of one row of this line (bigger for headings).
+    pub line_height: Pixels,
+    /// Left edge of the text: list indent, gutter and quote indent.
+    pub x: Pixels,
+    /// The width the text wraps at.
+    pub wrap_width: Pixels,
+    /// Space above the first and below the last line of a code block.
+    pub pad_top: Pixels,
+    pub pad_bottom: Pixels,
+    /// Quote depth, code block membership and rule flag, for painting.
+    pub quote: u8,
+    pub code: CodeLine,
+    pub rule: bool,
+    /// The cells of an unrevealed table row (empty for the delimiter row and other lines).
+    pub cells: Vec<CellLayout>,
+    pub table: Option<TableGeom>,
+    /// The picture of a line that is one image, once it is loaded.
+    pub image: Option<ImageSlot>,
+}
+
+/// One cell of a table row, shaped.
+#[derive(Clone)]
+pub struct CellLayout {
+    pub shaped: WrappedLine,
+    /// What the cell shows (for turning a click back into a source offset).
+    pub display: Rc<LineDisplay>,
+    /// Offset in the note where the cell's text starts.
+    pub source_start: usize,
+    /// Length of the cell's text in the note.
+    pub source_len: usize,
+    /// Left edge of the cell's text, relative to the table's left edge.
+    pub x: Pixels,
+    pub width: Pixels,
+}
+
+/// A decoded picture and the size it is drawn at.
+#[derive(Clone)]
+pub struct ImageSlot {
+    pub data: Arc<RenderImage>,
+    pub width: Pixels,
+    pub height: Pixels,
+}
+
+/// What a table row needs to be drawn: the column widths of its table and its role.
+#[derive(Clone)]
+pub struct TableGeom {
+    pub header: bool,
+    pub delimiter: bool,
+    pub columns: Rc<Vec<Pixels>>,
+}
+
+/// The whole text, laid out at one width.
+#[derive(Clone, Default)]
+pub struct EditorLayout {
+    pub lines: Vec<LineLayout>,
+    /// Row height of body text.
+    pub line_height: Pixels,
+    pub total_height: Pixels,
+}
+
+/// A content-space vertical range: the part of the editor that is on screen.
+pub type Visible = (Pixels, Pixels);
+
+/// What the layout is built from.
+pub struct LayoutInput<'a> {
+    pub text: &'a str,
+    pub width: Pixels,
+    pub setup: &'a TextSetup,
+    /// An input-method composition range to underline (its line is shown as source).
+    pub marked: Option<&'a Range<usize>>,
+    /// Counter the editor bumps whenever the text or the composition range changes.
+    pub version: u64,
+    /// The note's spans in Live mode, `None` in Source mode.
+    pub spans: Option<&'a [Span]>,
+    pub selection: Range<usize>,
+    /// `reveal_signature` of the spans and selection (0 in Source mode).
+    pub reveal: u64,
+    /// What is known about the images of the note.
+    pub images: Option<&'a ImageStore>,
+    pub visible: Visible,
+    /// Offsets whose lines must be shaped (the caret and the other end of the selection).
+    pub force: &'a [usize],
+}
+
+/// Where a line's text starts and how wide it may be, from its block data.
+fn line_box(block: Option<&LineBlock>, width: Pixels, m: &BlockMetrics) -> (Pixels, Pixels) {
+    let Some(b) = block else {
+        return (Pixels::ZERO, width);
+    };
+    let x = if b.code != CodeLine::None {
+        m.code_padding
+    } else {
+        let list = if b.indent > 0 {
+            m.indent_per_level * f32::from(b.indent - 1) + m.gutter_width
+        } else {
+            Pixels::ZERO
+        };
+        m.quote_indent * f32::from(b.quote) + list
+    };
+    let right = if b.code != CodeLine::None {
+        m.code_padding
+    } else {
+        Pixels::ZERO
+    };
+    (x, (width - x - right).max(px(20.0)))
+}
+
+impl LineLayout {
+    /// The cell of a table row that holds (or is nearest to) source offset `index`, and the
+    /// offset inside the cell's text. `None` for the delimiter row and other lines.
+    fn cell_for_index(&self, index: usize) -> Option<(&CellLayout, usize)> {
+        let cell = self
+            .cells
+            .iter()
+            .rev()
+            .find(|c| c.source_start <= index)
+            .or_else(|| self.cells.first())?;
+        let local = index.saturating_sub(cell.source_start).min(cell.source_len);
+        Some((cell, local))
+    }
+}
+
+impl LayoutCache {
+    fn whole_key(input: &LayoutInput) -> u64 {
+        let mut h = DefaultHasher::new();
+        input.version.hash(&mut h);
+        input.spans.is_some().hash(&mut h);
+        input.reveal.hash(&mut h);
+        input.images.map_or(0, |s| s.revision).hash(&mut h);
+        input.setup.key(input.width).hash(&mut h);
+        h.finish()
+    }
+
+    /// The layout for `input`, with the lines inside `input.visible` (plus a screenful on
+    /// either side) and the lines holding the `force` offsets shaped.
+    pub fn layout(&mut self, input: &LayoutInput, window: &mut Window) -> Rc<EditorLayout> {
+        let key = Self::whole_key(input);
+        let current = match &self.whole {
+            Some((k, layout)) if *k == key => layout.clone(),
+            _ => Rc::new(self.skeleton(input, window)),
+        };
+        let filled = self.fill(current, input, window);
+        self.whole = Some((key, filled.clone()));
+        filled
+    }
+
+    /// Every line, shaped where the cache already knows it and estimated otherwise.
+    fn skeleton(&mut self, input: &LayoutInput, window: &mut Window) -> EditorLayout {
+        let setup = input.setup;
+        let metrics = setup.block_metrics();
+        let spans = input.spans.unwrap_or(&[]);
+        let mut style_keys: HashMap<u32, u64> = HashMap::new();
+        let mut lines: Vec<LineLayout> = Vec::new();
+        let mut start = 0usize;
+        // spans sorted by start: those that may touch the current line
+        let (mut next, mut active): (usize, Vec<&Span>) = (0, Vec::new());
+        for raw in input.text.split('\n') {
+            let len = raw.len();
+            let end = start + len;
+            while next < spans.len() && spans[next].range.start <= end {
+                active.push(&spans[next]);
+                next += 1;
+            }
+            active.retain(|s| s.range.end >= start);
+            let composing = local_marked(input.marked, start, len).is_some();
+            let display = (!active.is_empty() && !composing)
+                .then(|| display_line_for(raw, start, &active, &input.selection))
+                .map(Rc::new);
+            let block = display.as_ref().map(|d| &d.block);
+            let (x, wrap_width) = line_box(block, input.width, &metrics);
+            let style_key = *style_keys
+                .entry(f32::from(wrap_width).to_bits())
+                .or_insert_with(|| setup.key(wrap_width));
+            // a line that is one image: the picture once it is loaded, else its alt text
+            let (mut image, mut placeholder) = (None, None);
+            if let Some(img) = block.and_then(|b| b.image.as_ref()) {
+                match input.images.and_then(|s| s.get(&img.source)) {
+                    Some(ImageState::Ready { data, size }) => {
+                        let (w, h) = fit(*size, input.width, metrics.image_max_height);
+                        image = Some(ImageSlot {
+                            data: data.clone(),
+                            width: w,
+                            height: h,
+                        });
+                    }
+                    _ => {
+                        let alt = if img.alt.is_empty() {
+                            "image"
+                        } else {
+                            &img.alt
+                        };
+                        placeholder = Some(shape_placeholder(alt, wrap_width, setup, window));
+                    }
+                }
+            }
+            let shaped = if composing {
+                None // shaped with its underline when it is needed
+            } else if image.is_some() {
+                Some(WrappedLine::default())
+            } else if placeholder.is_some() {
+                placeholder
+            } else {
+                self.lookup(raw, display.as_deref(), style_key)
+            };
+            let (_, line_height) = setup.metrics(display.as_ref().map_or(0, |d| d.heading));
+            let code = block.map_or(CodeLine::None, |b| b.code);
+            let gutter = match (&shaped, block.and_then(|b| b.gutter.as_deref())) {
+                (Some(_), Some(g)) => Some(self.gutter(g, setup, window)),
+                _ => None,
+            };
+            lines.push(LineLayout {
+                start,
+                len,
+                gutter,
+                height: match &shaped {
+                    Some(s) => s.size(line_height).height,
+                    None => estimate_height(raw, display.as_deref(), wrap_width, setup),
+                },
+                shaped,
+                y: Pixels::ZERO,
+                line_height,
+                x,
+                wrap_width,
+                pad_top: Pixels::ZERO,
+                pad_bottom: Pixels::ZERO,
+                quote: block.map_or(0, |b| b.quote),
+                code,
+                rule: block.is_some_and(|b| b.rule),
+                cells: Vec::new(),
+                table: None,
+                image,
+                display,
+            });
+            start += len + 1;
+        }
+        self.layout_tables(&mut lines, input, window);
+        EditorLayout {
+            lines,
+            line_height: setup.line_height,
+            total_height: Pixels::ZERO,
+        }
+        .arranged(&metrics)
+    }
+
+    /// Lays out every run of table rows: shapes their cells and sizes the columns. A table
+    /// with too many rows goes back to showing its source.
+    fn layout_tables(
+        &mut self,
+        lines: &mut [LineLayout],
+        input: &LayoutInput,
+        window: &mut Window,
+    ) {
+        let setup = input.setup;
+        let metrics = setup.block_metrics();
+        let is_table = |l: &LineLayout| {
+            l.display
+                .as_deref()
+                .is_some_and(|d| d.block.table.is_some())
+        };
+        let mut i = 0;
+        while i < lines.len() {
+            if !is_table(&lines[i]) {
+                i += 1;
+                continue;
+            }
+            let mut j = i;
+            while j < lines.len() && is_table(&lines[j]) {
+                j += 1;
+            }
+            if j - i > MAX_TABLE_ROWS {
+                for line in &mut lines[i..j] {
+                    let raw = &input.text[line.start..line.start + line.len];
+                    line.display = None;
+                    line.shaped = None;
+                    line.height = estimate_height(raw, None, line.wrap_width, setup);
+                }
+            } else {
+                self.shape_table(&mut lines[i..j], input, &metrics, window);
+            }
+            i = j;
+        }
+    }
+
+    fn shape_table(
+        &mut self,
+        rows: &mut [LineLayout],
+        input: &LayoutInput,
+        metrics: &BlockMetrics,
+        window: &mut Window,
+    ) {
+        let setup = input.setup;
+        // cells never wrap; a wide table is clipped at the editor's edge
+        let no_wrap = px(100_000.0);
+        let style_key = setup.key(no_wrap);
+        let aligns: Vec<Align> = rows
+            .iter()
+            .find(|l| {
+                l.display
+                    .as_deref()
+                    .and_then(|d| d.block.table.as_ref())
+                    .is_some_and(|t| t.delimiter)
+            })
+            .and_then(|l| {
+                input
+                    .spans?
+                    .iter()
+                    .find(|s| s.kind == SpanKind::TableDelimiter && s.range.start == l.start)
+            })
+            .map(|s| table_alignments(input.text, s))
+            .unwrap_or_default();
+
+        let mut shaped_rows: Vec<Vec<CellLayout>> = Vec::with_capacity(rows.len());
+        for line in rows.iter() {
+            let Some(table) = line.display.as_deref().and_then(|d| d.block.table.as_ref()) else {
+                shaped_rows.push(Vec::new());
+                continue;
+            };
+            let mut cells = Vec::with_capacity(table.cells.len());
+            for (cell, range) in table.cells.iter().zip(&table.ranges) {
+                let shaped = self.cached("", Some(cell), style_key, no_wrap, setup, window);
+                cells.push(CellLayout {
+                    width: shaped.width(),
+                    shaped,
+                    display: Rc::new(cell.clone()),
+                    source_start: line.start + range.start,
+                    source_len: range.len(),
+                    x: Pixels::ZERO,
+                });
+            }
+            shaped_rows.push(cells);
+        }
+        let widths: Vec<Vec<Pixels>> = shaped_rows
+            .iter()
+            .map(|r| r.iter().map(|c| c.width).collect())
+            .collect();
+        let mut columns = column_widths(&widths, metrics.table_cell_padding);
+        // a table fills the editor's width: the spare room is shared out in proportion to the
+        // columns' natural widths (a table wider than the editor stays as it is and is clipped)
+        let natural: Pixels = columns.iter().fold(Pixels::ZERO, |a, w| a + *w);
+        if natural > Pixels::ZERO && natural < input.width {
+            let scale = f32::from(input.width) / f32::from(natural);
+            for w in &mut columns {
+                *w *= scale;
+            }
+        }
+        let columns = Rc::new(columns);
+        let mut starts = Vec::with_capacity(columns.len());
+        let mut at = Pixels::ZERO;
+        for w in columns.iter() {
+            starts.push(at);
+            at += *w;
+        }
+        for (line, mut cells) in rows.iter_mut().zip(shaped_rows) {
+            for (c, cell) in cells.iter_mut().enumerate() {
+                let align = aligns.get(c).copied().unwrap_or(Align::Left);
+                cell.x = text_x(
+                    align,
+                    starts[c],
+                    columns[c],
+                    cell.width,
+                    metrics.table_cell_padding,
+                );
+            }
+            let table = line.display.as_deref().and_then(|d| d.block.table.as_ref());
+            line.table = table.map(|t| TableGeom {
+                header: t.header,
+                delimiter: t.delimiter,
+                columns: columns.clone(),
+            });
+            line.cells = cells;
+            // the line's own text is empty; the cells are what is drawn
+            line.shaped = Some(WrappedLine::default());
+        }
+    }
+
+    /// Shapes the estimated lines that are near the viewport or hold a `force` offset.
+    fn fill(
+        &mut self,
+        layout: Rc<EditorLayout>,
+        input: &LayoutInput,
+        window: &mut Window,
+    ) -> Rc<EditorLayout> {
+        let setup = input.setup;
+        let visible = input.visible;
+        let margin = (visible.1 - visible.0).max(px(200.0));
+        let (lo, hi) = (visible.0 - margin, visible.1 + margin);
+        let first = layout.lines.partition_point(|l| l.y + l.height < lo);
+        let mut need: Vec<usize> = layout
+            .lines
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take_while(|(_, l)| l.y <= hi)
+            .filter(|(_, l)| l.shaped.is_none())
+            .map(|(i, _)| i)
+            .collect();
+        for &offset in input.force {
+            if let Some(i) = layout.line_for_index(offset)
+                && layout.lines[i].shaped.is_none()
+                && !need.contains(&i)
+            {
+                need.push(i);
+            }
+        }
+        if need.is_empty() {
+            return layout;
+        }
+        let mut lines = layout.lines.clone();
+        for i in need {
+            let (start, len, wrap_width) = (lines[i].start, lines[i].len, lines[i].wrap_width);
+            let raw = &input.text[start..start + len];
+            let display = lines[i].display.clone();
+            let style_key = setup.key(wrap_width);
+            let shaped = match local_marked(input.marked, start, len) {
+                Some(local) => shape(raw, None, Some(local), wrap_width, setup, window),
+                None => self.cached(
+                    raw,
+                    display.as_deref(),
+                    style_key,
+                    wrap_width,
+                    setup,
+                    window,
+                ),
+            };
+            lines[i].shaped = Some(shaped);
+            lines[i].gutter = display
+                .as_deref()
+                .and_then(|d| d.block.gutter.as_deref())
+                .map(|g| self.gutter(g, setup, window));
+        }
+        Rc::new(
+            EditorLayout {
+                lines,
+                line_height: setup.line_height,
+                total_height: Pixels::ZERO,
+            }
+            .arranged(&setup.block_metrics()),
+        )
+    }
+
+    /// The shaped bullet or number `text`, kept between frames.
+    fn gutter(&mut self, text: &str, setup: &TextSetup, window: &mut Window) -> WrappedLine {
+        let mut h = DefaultHasher::new();
+        text.hash(&mut h);
+        setup.key(Pixels::ZERO).hash(&mut h);
+        self.gutters
+            .entry(h.finish())
+            .or_insert_with(|| shape_gutter(text, setup, window))
+            .clone()
+    }
+
+    fn line_key(shown: &str, shape_key: u64, style_key: u64) -> u64 {
+        let mut h = DefaultHasher::new();
+        shown.hash(&mut h);
+        shape_key.hash(&mut h);
+        style_key.hash(&mut h);
+        h.finish()
+    }
+
+    fn lookup(
+        &self,
+        raw: &str,
+        display: Option<&LineDisplay>,
+        style_key: u64,
+    ) -> Option<WrappedLine> {
+        let shown = display.map_or(raw, |d| d.text.as_str());
+        let shape_key = display.map_or(0, LineDisplay::shape_key);
+        self.entries
+            .get(&Self::line_key(shown, shape_key, style_key))
+            .filter(|e| e.text == shown && e.style_key == style_key && e.shape_key == shape_key)
+            .map(|e| e.line.clone())
+    }
+
+    fn cached(
+        &mut self,
+        raw: &str,
+        display: Option<&LineDisplay>,
+        style_key: u64,
+        wrap_width: Pixels,
+        setup: &TextSetup,
+        window: &mut Window,
+    ) -> WrappedLine {
+        if let Some(line) = self.lookup(raw, display, style_key) {
+            return line;
+        }
+        let line = shape(raw, display, None, wrap_width, setup, window);
+        if self.entries.len() >= MAX_CACHED_LINES {
+            self.entries.clear();
+        }
+        let shown = display.map_or(raw, |d| d.text.as_str());
+        let shape_key = display.map_or(0, LineDisplay::shape_key);
+        self.entries.insert(
+            Self::line_key(shown, shape_key, style_key),
+            CacheEntry {
+                text: shown.to_owned(),
+                style_key,
+                shape_key,
+                line: line.clone(),
+            },
+        );
+        line
+    }
+}
+
+/// The composition range inside the line that starts at `start`, relative to the line.
+fn local_marked(marked: Option<&Range<usize>>, start: usize, len: usize) -> Option<Range<usize>> {
+    marked
+        .filter(|m| m.start < m.end && m.start <= start + len && m.end >= start)
+        .map(|m| m.start.saturating_sub(start).min(len)..m.end.saturating_sub(start).min(len))
+}
+
+/// A guess at a line's height before it is shaped: how many rows its characters would fill at
+/// an average character width.
+fn estimate_height(
+    raw: &str,
+    display: Option<&LineDisplay>,
+    wrap_width: Pixels,
+    setup: &TextSetup,
+) -> Pixels {
+    let (font_size, line_height) = setup.metrics(display.map_or(0, |d| d.heading));
+    let shown = display.map_or(raw, |d| d.text.as_str());
+    let char_width = (f32::from(font_size) * 0.6).max(1.0);
+    let per_row = ((f32::from(wrap_width) / char_width) as usize).max(1);
+    let rows = shown.chars().count().div_ceil(per_row).max(1);
+    line_height * rows as f32
+}
+
+/// Shapes the bullet or number of a list item.
+fn shape_gutter(text: &str, setup: &TextSetup, window: &mut Window) -> WrappedLine {
+    let run = run_for(
+        RunStyle {
+            marker: true,
+            ..RunStyle::default()
+        },
+        text.len(),
+        &setup.font,
+        &setup.mono_font,
+        setup.color,
+        &setup.palette,
+    );
+    window
+        .text_system()
+        .shape_text(
+            SharedString::from(text.to_owned()),
+            setup.font_size,
+            &[run],
+            None,
+            None,
+        )
+        .ok()
+        .and_then(|lines| lines.into_iter().next())
+        .unwrap_or_default()
+}
+
+/// Shapes the alt text shown in place of an image that is not loaded.
+fn shape_placeholder(
+    text: &str,
+    wrap_width: Pixels,
+    setup: &TextSetup,
+    window: &mut Window,
+) -> WrappedLine {
+    let run = TextRun {
+        len: text.len(),
+        font: setup.font.clone(),
+        color: setup.palette.image_placeholder,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window
+        .text_system()
+        .shape_text(
+            SharedString::from(text.to_owned()),
+            setup.font_size,
+            &[run],
+            Some(wrap_width),
+            None,
+        )
+        .ok()
+        .and_then(|lines| lines.into_iter().next())
+        .unwrap_or_default()
+}
+
+/// Shapes one line. `display` is what Live mode shows (its runs give the styles); `marked` is
+/// an input-method composition range to underline in the source text.
+fn shape(
+    raw: &str,
+    display: Option<&LineDisplay>,
+    marked: Option<Range<usize>>,
+    wrap_width: Pixels,
+    setup: &TextSetup,
+    window: &mut Window,
+) -> WrappedLine {
+    let (font_size, _) = setup.metrics(display.map_or(0, |d| d.heading));
+    let shown = display.map_or(raw, |d| d.text.as_str());
+    let plain = |len: usize| {
+        run_for(
+            RunStyle::default(),
+            len,
+            &setup.font,
+            &setup.mono_font,
+            setup.color,
+            &setup.palette,
+        )
+    };
+    let runs: Vec<TextRun> = match (display, marked) {
+        (Some(d), _) => d
+            .runs
+            .iter()
+            .map(|r| {
+                run_for(
+                    r.style,
+                    r.range.len(),
+                    &setup.font,
+                    &setup.mono_font,
+                    setup.color,
+                    &setup.palette,
+                )
+            })
+            .collect(),
+        (None, Some(m)) => [
+            plain(m.start),
+            TextRun {
+                underline: Some(UnderlineStyle {
+                    color: Some(setup.color),
+                    thickness: px(1.0),
+                    wavy: false,
+                }),
+                ..plain(m.end - m.start)
+            },
+            plain(raw.len() - m.end),
+        ]
+        .into_iter()
+        .filter(|r| r.len > 0)
+        .collect(),
+        (None, None) => vec![plain(raw.len())],
+    };
+    window
+        .text_system()
+        .shape_text(
+            SharedString::from(shown.to_owned()),
+            font_size,
+            &runs,
+            Some(wrap_width),
+            None,
+        )
+        .ok()
+        .and_then(|lines| lines.into_iter().next())
+        .unwrap_or_default()
+}
+
+impl EditorLayout {
+    /// Sets each line's padding (the first and last line of a code block) and heights, and
+    /// stacks the lines from the top.
+    fn arranged(mut self, metrics: &BlockMetrics) -> EditorLayout {
+        let codes: Vec<bool> = self
+            .lines
+            .iter()
+            .map(|l| l.code != CodeLine::None)
+            .collect();
+        let mut y = Pixels::ZERO;
+        for (i, line) in self.lines.iter_mut().enumerate() {
+            let table = line.table.as_ref().map(|t| t.delimiter);
+            let image_height = line.image.as_ref().map(|s| s.height);
+            let rows_height = match (table, image_height) {
+                (_, Some(h)) => h,
+                // the `|---|` row is not drawn: the header's bottom border stands for it
+                (Some(true), _) => Pixels::ZERO,
+                (Some(false), _) => line.line_height,
+                (None, None) => line
+                    .shaped
+                    .as_ref()
+                    .map_or(line.height - line.pad_top - line.pad_bottom, |s| {
+                        s.size(line.line_height).height
+                    }),
+            };
+            let table_pad = match table {
+                Some(false) => metrics.table_cell_padding * 0.4,
+                _ => Pixels::ZERO,
+            };
+            line.pad_top = if image_height.is_some() {
+                metrics.code_padding * 0.5
+            } else if table.is_some() {
+                table_pad
+            } else if codes[i] && (i == 0 || !codes[i - 1]) {
+                metrics.code_padding
+            } else {
+                Pixels::ZERO
+            };
+            line.pad_bottom = if image_height.is_some() {
+                metrics.code_padding * 0.5
+            } else if table.is_some() {
+                table_pad
+            } else if codes[i] && (i + 1 == codes.len() || !codes[i + 1]) {
+                metrics.code_padding
+            } else {
+                Pixels::ZERO
+            };
+            line.height = rows_height + line.pad_top + line.pad_bottom;
+            line.y = y;
+            y += line.height;
+        }
+        self.total_height = y;
+        self
+    }
+
+    pub(crate) fn line_for_index(&self, index: usize) -> Option<usize> {
+        if self.lines.is_empty() {
+            return None;
+        }
+        Some(
+            self.lines
+                .partition_point(|l| l.start <= index)
+                .saturating_sub(1),
+        )
+    }
+
+    /// Row height of the line holding source offset `index`.
+    pub fn line_height_at(&self, index: usize) -> Pixels {
+        self.line_for_index(index)
+            .map_or(self.line_height, |i| self.lines[i].line_height)
+    }
+
+    /// Top-left of the caret slot for source offset `index`.
+    pub fn position_for_index(&self, index: usize) -> Point<Pixels> {
+        let Some(i) = self.line_for_index(index) else {
+            return point(Pixels::ZERO, Pixels::ZERO);
+        };
+        let line = &self.lines[i];
+        if line.table.is_some() {
+            let Some((cell, local)) = line.cell_for_index(index) else {
+                return point(line.x, line.y + line.pad_top); // the delimiter row
+            };
+            let shown = cell.display.display_from_source(local);
+            let at = cell
+                .shaped
+                .position_for_index(shown, line.line_height)
+                .unwrap_or_default();
+            return point(cell.x + at.x, line.y + line.pad_top + at.y);
+        }
+        let local = index.saturating_sub(line.start).min(line.len);
+        let shown = line
+            .display
+            .as_ref()
+            .map_or(local, |d| d.display_from_source(local));
+        let at = line
+            .shaped
+            .as_ref()
+            .and_then(|s| s.position_for_index(shown, line.line_height))
+            .unwrap_or_default();
+        point(at.x + line.x, at.y + line.y + line.pad_top)
+    }
+
+    /// Closest source offset to a content-space point (clamped to the text).
+    pub fn index_for_position(&self, pt: Point<Pixels>) -> usize {
+        if self.lines.is_empty() {
+            return 0;
+        }
+        let y = pt.y.max(Pixels::ZERO);
+        let i = self.lines.partition_point(|l| l.y <= y).saturating_sub(1);
+        let line = &self.lines[i];
+        if let Some(table) = &line.table {
+            // the thin delimiter row has no cells: use the row nearest to the point
+            let line = if table.delimiter {
+                let upper = y < line.y + line.height * 0.5;
+                let neighbor = if upper { i.checked_sub(1) } else { Some(i + 1) };
+                match neighbor.and_then(|j| self.lines.get(j)) {
+                    Some(l) if l.table.as_ref().is_some_and(|t| !t.delimiter) => l,
+                    _ => return line.start,
+                }
+            } else {
+                line
+            };
+            let table = line.table.as_ref().unwrap_or(table);
+            if line.cells.is_empty() {
+                return line.start;
+            }
+            let column = column_at(&table.columns, pt.x).min(line.cells.len() - 1);
+            let cell = &line.cells[column];
+            let shown = match cell
+                .shaped
+                .closest_index_for_position(point(pt.x - cell.x, Pixels::ZERO), line.line_height)
+            {
+                Ok(i) | Err(i) => i,
+            };
+            return cell.source_start + cell.display.source_from_display(shown);
+        }
+        let rows = (line.height - line.pad_top - line.pad_bottom).max(px(1.0));
+        let local_y = (y - line.y - line.pad_top)
+            .min(rows - px(1.0))
+            .max(Pixels::ZERO);
+        let shown =
+            match line.shaped.as_ref().map(|s| {
+                s.closest_index_for_position(point(pt.x - line.x, local_y), line.line_height)
+            }) {
+                Some(Ok(i) | Err(i)) => i,
+                None => 0, // not shaped: far from the screen, the line start will do
+            };
+        let local = line
+            .display
+            .as_ref()
+            .map_or(shown, |d| d.source_from_display(shown));
+        line.start + local.min(line.len)
+    }
+
+    /// The offset one display row above `index`, near horizontal position `x`.
+    pub fn index_above(&self, index: usize, x: Pixels) -> usize {
+        let at = self.position_for_index(index);
+        if at.y <= Pixels::ZERO {
+            return 0;
+        }
+        // a table row is one step; its padding must not be mistaken for the next row
+        let above = match self.line_for_index(index).map(|i| &self.lines[i]) {
+            Some(l) if l.table.is_some() => l.y - px(1.0),
+            _ => at.y - px(1.0),
+        };
+        let y = self.past_delimiter(above.max(Pixels::ZERO), true);
+        self.index_for_position(point(x, y))
+    }
+
+    /// The offset one display row below `index`, near horizontal position `x`.
+    pub fn index_below(&self, index: usize, x: Pixels, text_len: usize) -> usize {
+        let at = self.position_for_index(index);
+        let row = self.line_height_at(index);
+        if at.y + row >= self.total_height {
+            return text_len;
+        }
+        let below = match self.line_for_index(index).map(|i| &self.lines[i]) {
+            Some(l) if l.table.is_some() => l.y + l.height + px(1.0),
+            _ => at.y + row + px(1.0),
+        };
+        let y = self.past_delimiter(below, false);
+        self.index_for_position(point(x, y))
+    }
+
+    /// When `index` is in the pipes, spaces or delimiter row of a table (not inside a cell's
+    /// text), the nearest cell position in the direction of travel; `None` when it is fine.
+    pub fn table_snap(&self, index: usize, right: bool) -> Option<usize> {
+        let i = self.line_for_index(index)?;
+        let line = &self.lines[i];
+        line.table.as_ref()?;
+        if line
+            .cells
+            .iter()
+            .any(|c| (c.source_start..=c.source_start + c.source_len).contains(&index))
+        {
+            return None;
+        }
+        let row = |j: usize| self.lines.get(j).filter(|l| !l.cells.is_empty());
+        let first = |l: &LineLayout| l.cells.first().map(|c| c.source_start);
+        let last = |l: &LineLayout| l.cells.last().map(|c| c.source_start + c.source_len);
+        if right {
+            line.cells
+                .iter()
+                .map(|c| c.source_start)
+                .find(|s| *s > index)
+                .or_else(|| row(i + 1).and_then(first))
+                .or_else(|| last(line))
+        } else {
+            line.cells
+                .iter()
+                .map(|c| c.source_start + c.source_len)
+                .rev()
+                .find(|e| *e < index)
+                .or_else(|| i.checked_sub(1).and_then(row).and_then(last))
+                .or_else(|| first(line))
+        }
+    }
+
+    /// Whether source offset `index` is on a row of a rendered table.
+    pub fn on_table(&self, index: usize) -> bool {
+        self.line_for_index(index)
+            .is_some_and(|i| self.lines[i].table.is_some())
+    }
+
+    /// Where Tab (or Shift+Tab with `back`) takes the caret from `index` in a table: the start
+    /// of the next (previous) cell, going on to the next (previous) row. `None` at the ends.
+    pub fn table_tab(&self, index: usize, back: bool) -> Option<usize> {
+        let i = self.line_for_index(index)?;
+        let line = &self.lines[i];
+        line.table.as_ref()?;
+        let row = |j: usize| self.lines.get(j).filter(|l| !l.cells.is_empty());
+        if back {
+            line.cells
+                .iter()
+                .map(|c| c.source_start)
+                .rev()
+                .find(|s| *s < index)
+                .or_else(|| {
+                    // skip the delimiter row (it has no cells) going up
+                    (0..i)
+                        .rev()
+                        .find_map(row)
+                        .and_then(|l| l.cells.last().map(|c| c.source_start))
+                })
+        } else {
+            line.cells
+                .iter()
+                .map(|c| c.source_start)
+                .find(|s| *s > index)
+                .or_else(|| {
+                    (i + 1..self.lines.len())
+                        .find_map(row)
+                        .and_then(|l| l.cells.first().map(|c| c.source_start))
+                })
+        }
+    }
+
+    /// `y`, moved out of a table's delimiter row (which cannot hold the caret) in the
+    /// direction of travel.
+    fn past_delimiter(&self, y: Pixels, up: bool) -> Pixels {
+        let Some(i) = self.line_for_y(y) else {
+            return y;
+        };
+        let line = &self.lines[i];
+        if line.table.as_ref().is_some_and(|t| t.delimiter) {
+            if up {
+                (line.y - px(1.0)).max(Pixels::ZERO)
+            } else {
+                line.y + line.height + px(1.0)
+            }
+        } else {
+            y
+        }
+    }
+
+    fn line_for_y(&self, y: Pixels) -> Option<usize> {
+        if self.lines.is_empty() {
+            return None;
+        }
+        Some(self.lines.partition_point(|l| l.y <= y).saturating_sub(1))
+    }
+
+    /// First and last offset of the display row holding `index`.
+    pub fn row_range(&self, index: usize) -> Range<usize> {
+        let at = self.position_for_index(index);
+        let start = self.index_for_position(point(Pixels::ZERO, at.y));
+        let end = self.index_for_position(point(Pixels::MAX, at.y));
+        start..end
+    }
+
+    /// Highlight rectangles for the source range `start..end`; `width` fills the rows a
+    /// selection runs through.
+    pub fn selection_rects(&self, start: usize, end: usize, width: Pixels) -> Vec<Bounds<Pixels>> {
+        if start >= end {
+            return Vec::new();
+        }
+        let (Some(first), Some(last)) = (self.line_for_index(start), self.line_for_index(end))
+        else {
+            return Vec::new();
+        };
+        let (a, b) = (self.position_for_index(start), self.position_for_index(end));
+        let mut rects = Vec::new();
+        for line in &self.lines[first..=last] {
+            if line.table.is_some() {
+                // the part of every cell inside the selection
+                for cell in &line.cells {
+                    let from = start.max(cell.source_start);
+                    let to = end.min(cell.source_start + cell.source_len);
+                    if from >= to {
+                        continue;
+                    }
+                    let edge = |offset: usize| {
+                        let shown = cell.display.display_from_source(offset - cell.source_start);
+                        cell.shaped
+                            .position_for_index(shown, line.line_height)
+                            .map_or(Pixels::ZERO, |p| p.x)
+                    };
+                    let (x0, x1) = (cell.x + edge(from), cell.x + edge(to));
+                    rects.push(Bounds::new(
+                        point(x0, line.y + line.pad_top),
+                        size((x1 - x0).max(px(2.0)), line.line_height),
+                    ));
+                }
+                continue;
+            }
+            let lh = line.line_height;
+            let text_height = line.height - line.pad_top - line.pad_bottom;
+            let rows = ((f32::from(text_height) / f32::from(lh).max(1.0)).round() as usize).max(1);
+            for row in 0..rows {
+                let y = line.y + line.pad_top + lh * row as f32;
+                if y + lh <= a.y || y > b.y {
+                    continue; // above the start or below the end
+                }
+                let is_start = a.y >= y && a.y < y + lh;
+                let is_end = b.y >= y && b.y < y + lh;
+                let x0 = if is_start { a.x } else { line.x };
+                let x1 = if is_end { b.x } else { width };
+                rects.push(Bounds::new(point(x0, y), size((x1 - x0).max(px(2.0)), lh)));
+            }
+        }
+        rects
+    }
+}

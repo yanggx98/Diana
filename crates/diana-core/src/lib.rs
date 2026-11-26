@@ -1,9 +1,21 @@
 //! UI-free core of Diana. Must not depend on gpui.
 
+mod buffer;
+pub mod display;
+mod document;
+mod format;
+mod history;
+mod list_edit;
+pub mod markdown;
+pub mod motion;
 mod outline;
 mod tree;
 mod vault;
 
+pub use buffer::{Buffer, Edit, Selection};
+pub use document::{Document, DocumentError, Eol, content_hash};
+pub use format::{Format, FormatEdit, apply_format, toggle_task};
+pub use history::{EditKind, History};
 pub use outline::{Heading, headings};
 pub use tree::{TreeRow, TreeRowKind, count_matches, filter_rows, top_level_folders, visible_rows};
 pub use vault::{Folder, Note, Vault, VaultError};

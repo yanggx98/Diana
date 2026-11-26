@@ -9,3 +9,7 @@ diana-core.workspace = true
 material-for-gpui.workspace = true
 gpui.workspace = true
 anyhow.workspace = true
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true

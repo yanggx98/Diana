@@ -27,6 +27,7 @@ pub struct Fab {
     label: Option<SharedString>,
     size: FabSize,
     corner: Option<Pixels>,
+    elevation: u8,
     on_click: Option<ClickHandler>,
     tooltip: Option<SharedString>,
 }
@@ -39,6 +40,7 @@ impl Fab {
             label: None,
             size: FabSize::Regular,
             corner: None,
+            elevation: 3,
             on_click: None,
             tooltip: None,
         }
@@ -47,6 +49,12 @@ impl Fab {
     /// regular and extended, `shape::EXTRA_LARGE` large).
     pub fn corner(mut self, corner: Pixels) -> Self {
         self.corner = Some(corner);
+        self
+    }
+    /// Shadow level 0–5, `3` by default (the M3 resting FAB). M3's lowered FAB uses `1`;
+    /// `0` draws no shadow.
+    pub fn elevation(mut self, level: u8) -> Self {
+        self.elevation = level;
         self
     }
     pub fn label(mut self, l: impl Into<SharedString>) -> Self {
@@ -76,6 +84,7 @@ impl RenderOnce for Fab {
             FabSize::Regular => (56.0, shape::LARGE, 24.0),
             FabSize::Large => (96.0, shape::EXTRA_LARGE, 36.0),
         };
+        let elevation_level = self.elevation;
         let extended = self.label.is_some();
         let corner = self
             .corner
@@ -97,14 +106,14 @@ impl RenderOnce for Fab {
             })
             .bg(bg)
             .text_color(fg)
-            .shadow(elevation(3, c.shadow))
+            .shadow(elevation(self.elevation, c.shadow))
             .cursor_pointer()
             .child(Icon::new(self.icon).size(px(icon_size)).color(fg))
             .when_some(self.label, |d, l| {
                 d.child(div().type_style(type_scale::LABEL_LARGE).child(l))
             })
             .when_some(self.tooltip, |d, t| d.tooltip(Tooltip::text(t)));
-        el = focusable(el, elevation(3, c.shadow), cx);
+        el = focusable(el, elevation(elevation_level, c.shadow), cx);
         if let Some(h) = self.on_click {
             el = el.on_click(move |e, w, cx| h(e, w, cx));
         }

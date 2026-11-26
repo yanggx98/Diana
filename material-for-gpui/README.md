@@ -116,7 +116,7 @@ IconButton::new("c", IconName::Favorite).size(ButtonSize::Medium).shape(ButtonSh
 
 ### 浮动工具栏
 
-`FloatingToolbar` 是 M3 Expressive 的浮动工具栏（标准配色）：全圆角、`surface_container` 底色、64dp 高、项目间距 8dp、两端内边距 16dp（来自规范的 [Toolbars 页](https://m3.material.io/components/toolbars/specs)，容器形状在 Token 表里画的是圆）。它只是容器，用 `.child(..)` 放图标按钮、按钮或输入框，位置由你自己摆；`.corner(..)` 可以换圆角。
+`FloatingToolbar` 是 M3 Expressive 的浮动工具栏（标准配色）：全圆角、`surface_container` 底色、64dp 高、项目间距 8dp、两端内边距 16dp（来自规范的 [Toolbars 页](https://m3.material.io/components/toolbars/specs)，容器形状在 Token 表里画的是圆）。它只是容器，用 `.child(..)` 放图标按钮、按钮或输入框，位置由你自己摆；`.corner(..)` 可以换圆角，`.height(..)` 可以换高度（默认 64）。
 
 没有做：vibrant 配色、竖向布局、和 FAB 搭配。规范里工具栏项目的颜色（标准图标按钮用 `primary` 等）由调用方通过项目自己的变体决定，`IconButton` 的标准变体目前未选中时是 `on_surface_variant`。
 
