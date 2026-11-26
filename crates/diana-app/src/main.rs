@@ -1,75 +1,29 @@
+mod config;
 mod editor;
 mod save;
 mod settings;
 mod workspace;
 
-use std::{fs, path::Path, path::PathBuf};
+use std::path::PathBuf;
 
 use anyhow::Context as _;
 use diana_core::Vault;
 use gpui::{App, AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
 use gpui_kit::component::TitleBar;
 
+use config::Config;
 use workspace::Workspace;
 
-/// Notes written into `./dev-vault` the first time the app runs there.
-const DEMO_NOTES: &[(&str, &str)] = &[
-    (
-        "Welcome.md",
-        "# Welcome to Diana\n\nNotes are plain Markdown files in this folder.\n",
-    ),
-    (
-        "Work/Weekly plan.md",
-        "# Weekly plan\n\n- [x] Pick a seed color\n- [ ] Write the format spec\n",
-    ),
-    (
-        "Work/Meeting notes.md",
-        "# Meeting notes\n\nSync about the file tree.\n",
-    ),
-    (
-        "Work/Projects/Diana.md",
-        "# Diana\n\nA local-first Markdown notes app.\n",
-    ),
-    (
-        "Ideas/App concepts.md",
-        "# App concepts\n\nFocus mode, outline, command palette.\n",
-    ),
-    (
-        "Reading list.md",
-        "# Reading list\n\nMaterial 3 guidelines.\n",
-    ),
-    ("Inbox.md", "# Inbox\n"),
-];
-
-/// The vault to open: the first command-line argument, else `$DIANA_VAULT`, else `./dev-vault`
-/// (created with a few demo notes if it does not exist yet; an existing one is never touched).
-fn open_vault() -> anyhow::Result<Vault> {
+/// The vault to open at start: the first command-line argument, else `$DIANA_VAULT`, else the
+/// folder that was open last time (if it still exists). `None` when there is none of them, and the
+/// app then asks the user to open a folder.
+fn open_vault() -> Option<anyhow::Result<Vault>> {
     let given = std::env::args_os()
         .nth(1)
-        .or_else(|| std::env::var_os("DIANA_VAULT"));
-    let root = match given {
-        Some(path) => PathBuf::from(path),
-        None => {
-            let dev = PathBuf::from("dev-vault");
-            if !dev.exists() {
-                seed_demo_vault(&dev)?;
-            }
-            dev
-        }
-    };
-    Vault::open(&root).with_context(|| format!("cannot open vault {}", root.display()))
-}
-
-fn seed_demo_vault(root: &Path) -> anyhow::Result<()> {
-    for (rel, text) in DEMO_NOTES {
-        let path = root.join(rel);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("cannot create {}", parent.display()))?;
-        }
-        fs::write(&path, text).with_context(|| format!("cannot write {}", path.display()))?;
-    }
-    Ok(())
+        .or_else(|| std::env::var_os("DIANA_VAULT"))
+        .map(PathBuf::from);
+    let root = given.or_else(|| Config::load().last_vault.filter(|p| p.is_dir()))?;
+    Some(Vault::open(&root).with_context(|| format!("cannot open vault {}", root.display())))
 }
 
 fn main() {

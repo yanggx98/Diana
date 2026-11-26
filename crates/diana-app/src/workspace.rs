@@ -6,8 +6,8 @@ use diana_core::{
 };
 use gpui::{
     Animation, AnimationExt, App, Context, ElementId, Entity, Focusable, IntoElement, KeyBinding,
-    Render, ScrollHandle, SharedString, Subscription, Task, Window, WindowControlArea, actions,
-    div, ease_in_out, prelude::*, px,
+    PathPromptOptions, Render, ScrollHandle, SharedString, Subscription, Task, Window,
+    WindowControlArea, actions, div, ease_in_out, prelude::*, px,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -18,6 +18,7 @@ use gpui_kit::component::{
     v_flex,
 };
 
+use crate::config::Config;
 use crate::editor::{Editor, EditorEvent, Palette};
 use crate::save::{AUTOSAVE_DELAY, ExternalAction, SaveState, external_action};
 
@@ -167,7 +168,11 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    pub fn new(vault: anyhow::Result<Vault>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        vault: Option<anyhow::Result<Vault>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search notes"));
         let search_sub = cx.subscribe(&search, |this, state, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -204,11 +209,12 @@ impl Workspace {
             outline_active: 0,
         };
         match vault {
-            Ok(vault) => {
+            Some(Ok(vault)) => {
                 this.vault = Some(vault);
                 this.reload(cx);
             }
-            Err(e) => this.status = Some(format!("{e:#}").into()),
+            Some(Err(e)) => this.status = Some(format!("{e:#}").into()),
+            None => {}
         }
         // save when the window loses focus; look for outside changes when it gets it back
         this._activation = Some(cx.observe_window_activation(window, |this, window, cx| {
@@ -644,6 +650,65 @@ impl Workspace {
     }
 
     /// Closes the open note (its file was removed).
+    /// Asks for a folder and opens it as the vault; the folder is remembered for the next start.
+    fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Open".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else {
+                return;
+            };
+            let Some(root) = paths.into_iter().next() else {
+                return;
+            };
+            this.update_in(cx, |this, window, cx| {
+                if this.switch_vault(root.clone(), cx) {
+                    this.search.update(cx, |search, cx| {
+                        search.set_value("", window, cx);
+                    });
+                    let config = Config {
+                        last_vault: Some(root),
+                    };
+                    if let Err(e) = config.save() {
+                        this.status = Some(format!("Could not remember this folder: {e}").into());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Opens `root` as the vault in place of the current one. The open note is saved first; when
+    /// that fails nothing changes. Returns whether the vault was switched.
+    fn switch_vault(&mut self, root: PathBuf, cx: &mut Context<Self>) -> bool {
+        if !self.can_close(cx) {
+            return false;
+        }
+        match Vault::open(&root) {
+            Ok(vault) => {
+                self.close_warned = false;
+                self.pending_select = None;
+                self.vault = Some(vault);
+                self.tree = None;
+                self.expanded.clear();
+                self.search_collapsed.clear();
+                self.close_note(cx);
+                true
+            }
+            Err(e) => {
+                self.status = Some(format!("Cannot open {}: {e}", root.display()).into());
+                cx.notify();
+                false
+            }
+        }
+    }
+
     fn close_note(&mut self, cx: &mut Context<Self>) {
         self.dialog = None;
         self.editor = None;
@@ -812,14 +877,15 @@ impl Workspace {
             None => Vec::new(),
         };
         let empty = self.tree.is_some() && rows.is_empty();
-        let loading = self.tree.is_none() && self.status.is_none();
+        let loading = self.vault.is_some() && self.tree.is_none() && self.status.is_none();
         let items: Vec<_> = rows.into_iter().map(|r| self.tree_row(r, cx)).collect();
         let vault_name = self
             .vault
             .as_ref()
             .and_then(|v| v.root().file_name())
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Notes".to_owned());
+            .unwrap_or_else(|| "Open folder".to_owned());
+        let no_vault = self.vault.is_none();
         let empty_text = if searching {
             "No notes match."
         } else {
@@ -851,14 +917,32 @@ impl Workspace {
                     .px_3()
                     .gap_2()
                     .window_control_area(WindowControlArea::Drag)
-                    .child(icon(IconName::Folder).text_color(t.primary))
                     .child(
-                        div()
-                            .min_w(px(0.0))
-                            .text_sm()
-                            .font_medium()
-                            .truncate()
-                            .child(vault_name),
+                        div().occlude().min_w(px(0.0)).child(
+                            Button::new("open-folder")
+                                .ghost()
+                                .small()
+                                .tooltip("Open folder…")
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.choose_folder(window, cx)
+                                    }),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(icon(IconName::Folder).text_color(t.primary))
+                                        .child(
+                                            div()
+                                                .min_w(px(0.0))
+                                                .text_sm()
+                                                .font_medium()
+                                                .truncate()
+                                                .child(vault_name),
+                                        ),
+                                ),
+                        ),
                     ),
             )
             // the same height as the format toolbar beside it
@@ -907,6 +991,7 @@ impl Workspace {
                             .min_h(px(0.0))
                             .overflow_y_scroll()
                             .children(items)
+                            .when(no_vault, |d| d.child(hint("No folder is open.")))
                             .when(empty, |d| d.child(hint(empty_text)))
                             .when(loading, |d| d.child(hint("Loading…"))),
                     ),
@@ -1069,8 +1154,29 @@ impl Workspace {
                     .when_some(self.status.clone(), |d, status| {
                         d.child(div().mb_3().text_sm().text_color(t.danger).child(status))
                     })
-                    .when(self.selected.is_none(), |d| {
+                    .when(self.selected.is_none() && self.vault.is_some(), |d| {
                         d.child(div().text_color(t.muted_foreground).child("Select a note"))
+                    })
+                    .when(self.vault.is_none(), |d| {
+                        d.child(
+                            v_flex()
+                                .gap_3()
+                                .items_start()
+                                .pt_8()
+                                .child(
+                                    div()
+                                        .text_color(t.muted_foreground)
+                                        .child("Open a folder of Markdown notes to start."),
+                                )
+                                .child(
+                                    Button::new("open-folder-empty")
+                                        .small()
+                                        .child(icon_with_label(IconName::Folder, "Open folder…"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.choose_folder(window, cx)
+                                        })),
+                                ),
+                        )
                     })
                     .when_some(self.editor.clone(), |d, editor| {
                         d.child(
@@ -1286,7 +1392,7 @@ mod tests {
         }
         let vault = Vault::open(dir.path()).unwrap();
         let v = vault.clone();
-        let (ws, cx) = cx.add_window_view(|window, cx| Workspace::new(Ok(v), window, cx));
+        let (ws, cx) = cx.add_window_view(|window, cx| Workspace::new(Some(Ok(v)), window, cx));
         cx.run_until_parked();
         (Fixture { dir, ws, vault }, cx)
     }
@@ -1368,6 +1474,35 @@ mod tests {
                 w.expanded, before,
                 "without a search the normal list changes"
             );
+        });
+    }
+
+    #[gpui::test]
+    fn switching_vault_replaces_the_tree_and_closes_the_note(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("a.md", b"a")], cx);
+        open_note(&f, "a.md", cx);
+        let other = tempfile::tempdir().unwrap();
+        fs::write(other.path().join("b.md"), b"b").unwrap();
+        let switched =
+            f.ws.update(cx, |w, cx| w.switch_vault(other.path().to_path_buf(), cx));
+        cx.run_until_parked();
+        assert!(switched);
+        f.ws.read_with(cx, |w, _| {
+            assert!(w.selected.is_none() && w.editor.is_none());
+            let tree = w.tree.as_ref().expect("the new vault is scanned");
+            assert_eq!(tree.notes.len(), 1);
+            assert_eq!(tree.notes[0].title, "b");
+        });
+    }
+
+    #[gpui::test]
+    fn switching_to_a_missing_folder_changes_nothing(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("a.md", b"a")], cx);
+        let gone = f.dir.path().join("nope");
+        let switched = f.ws.update(cx, |w, cx| w.switch_vault(gone, cx));
+        assert!(!switched);
+        f.ws.read_with(cx, |w, _| {
+            assert!(w.tree.is_some() && w.status.is_some());
         });
     }
 

@@ -52,8 +52,8 @@ Keep `diana-core` free of any gpui dependency so it can be unit-tested headlessl
 
 ```powershell
 cargo check --workspace            # fast compile check
-cargo run -p diana-app             # run the app on ./dev-vault (created with demo notes if missing)
-cargo run -p diana-app -- <folder> # run on another vault (or set DIANA_VAULT)
+cargo run -p diana-app             # run the app; it opens the folder used last time, else asks for one
+cargo run -p diana-app -- <folder> # open this folder for one run (or set DIANA_VAULT); it is not remembered
 cargo test --workspace             # tests
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
@@ -75,7 +75,7 @@ Before declaring work done: `cargo fmt --all`, clippy clean, tests pass. If you 
 - **Block rendering (editor step 3 done)**: `markdown::parse` also gives list items, quotes, rules, table rows (with `cells`), images and fence markers; `LineDisplay.block` (`LineBlock`) says per line what block it is in as plain data (list indent level and gutter text, quote depth, code line kind, rule, table cells, image). The layout turns that into geometry (`x`, `wrap_width`, code padding, quote bars, gutters, rules, column widths from the shaped cells of the whole table, images) and `element.rs` paints it. Reveal is per line: the line the selection touches shows its source and no block decoration, the other lines of the block stay rendered (except table rows, below). Code blocks are never parsed for inline Markdown and always keep their fence lines; a table with more than 200 rows is shown as source. Tables are edited in place: rows always stay cells (never revealed as source), the caret lives inside a cell, left/right/Tab jump between cells, the `|---|` row takes no space, and columns fill the editor width; typing changes only the typed bytes (no structural editing, no `|` escaping). List indent unit is the first indentation found in the file (2 spaces if none); Enter continues lists and quotes, Tab/Shift+Tab indent and outdent list lines (`list_edit`). Images load from local files only (relative to the note's folder, `%20` decoded) through gpui's asset loader, never from the network; a missing, loading or failed image shows its alt text; the asset cache remembers failures until restart.
 - **Keep the editor independent of the UI component library**: the UI library (today `gpui-kit`) may be replaced. `diana-core` has no UI at all; `diana-app/src/editor/` depends only on `gpui` and `diana-core`, takes its colors through `editor::Palette` and its text color from the text style it is placed in, and a test fails if a file in that folder mentions the component library. `workspace.rs` is the glue: it builds the `Palette` from the theme and hosts the editor. If the editor outgrows this module it can move to its own crate unchanged.
 - **GUI tests**: `diana-app` has `gpui` `test-support` as a dev-dependency; editor and workspace behaviour is tested headlessly with `#[gpui::test]`. Painting, mouse and a real IME are not covered by them; check those by running the app.
-- **Persistence**: notes → files in the vault; app settings → a TOML/JSON file in the platform config dir (`dirs`/`directories` crate). Write files atomically (temp file + rename) to avoid data loss.
+- **Persistence**: notes → files in the vault; app settings → `config.json` in the platform config dir (`<config dir>/Diana/`, see `config.rs`; so far only the last opened folder, chosen with the sidebar's folder button). Write files atomically (temp file + rename) to avoid data loss.
 - **Theming**: use `cx.theme()` tokens from `gpui-component` (colors, `radius`, font sizes) rather than hard-coded colors/sizes. Support light and dark.
 - **Errors**: `thiserror` for library crates (`diana-core`), `anyhow` at the app boundary. No `unwrap()`/`expect()` on user-data paths; surface failures to the user (toast/dialog) and log them.
 - **Logging**: use `tracing`/`log`, not `println!`.
@@ -96,6 +96,6 @@ Before declaring work done: `cargo fmt --all`, clippy clean, tests pass. If you 
 
 - Read existing code and the `gpui-component` / gpui 0.3 sources (`~/.cargo/registry/src`) before adding UI; don't invent APIs from memory.
 - Make focused changes; don't refactor unrelated code or add features that weren't requested.
-- Never delete or overwrite user notes in tests or dev runs; use temp directories or a dedicated `./dev-vault/` (git-ignored).
+- Never delete or overwrite user notes in tests or dev runs; use temp directories or a throw-away folder such as `./dev-vault/` (git-ignored) passed on the command line.
 - Don't commit build output (`target/`), local vaults, or secrets.
 - Update this file when you change the layout, commands, or conventions above.
