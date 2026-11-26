@@ -378,6 +378,35 @@ impl Editor {
         }
     }
 
+    /// Moves the caret to the start of `line` (zero-based; past the end means the last line) and
+    /// scrolls the note so that line sits near the top of the view.
+    pub fn go_to_line(&mut self, line: usize, cx: &mut Context<Self>) {
+        let text = self.doc.text();
+        let mut offset = 0;
+        for l in text.split('\n').take(line) {
+            offset += l.len() + 1;
+        }
+        let offset = offset.min(text.len());
+        self.doc.set_selection(Selection::caret(offset));
+        self.moved(cx);
+        if let (Some(layout), Some(bounds), Some(scroll)) =
+            (&self.layout, self.last_bounds, &self.scroll)
+        {
+            let on_screen = bounds.origin.y + layout.position_for_index(offset).y;
+            let wanted = scroll.bounds().top() + px(12.0);
+            let mut at = scroll.offset();
+            at.y += wanted - on_screen;
+            at.y = at.y.min(Pixels::ZERO).max(-scroll.max_offset().y);
+            scroll.set_offset(at);
+        }
+    }
+
+    /// A number that changes whenever the text changes (and for some display changes too), for
+    /// caching what is derived from the text.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
     /// Whether the caret is drawn now, and whether it blinks at all.
     pub(crate) fn caret_phase(&self, cx: &App) -> (bool, bool) {
         let blinking = cx.try_global::<CaretBlink>().is_none_or(|b| b.0);
@@ -1125,6 +1154,15 @@ mod gpui_tests {
         caret_to(&editor, 0, cx);
         caret_to(&editor, 8, cx);
         assert_eq!(shown(&editor, cx), ["**bold**"]);
+    }
+
+    #[gpui::test]
+    fn go_to_line_puts_the_caret_at_the_start_of_the_line(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("# T\n\nbody\nline4", cx);
+        editor.update(cx, |e, cx| e.go_to_line(3, cx));
+        editor.read_with(cx, |e, _| assert_eq!(e.doc().selection().head, 10));
+        editor.update(cx, |e, cx| e.go_to_line(99, cx));
+        editor.read_with(cx, |e, _| assert_eq!(e.doc().selection().head, 15));
     }
 
     #[gpui::test]

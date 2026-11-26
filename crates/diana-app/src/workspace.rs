@@ -1,13 +1,22 @@
-use std::{collections::HashSet, path::Path, path::PathBuf, time::Duration};
+use std::{
+    cell::RefCell,
+    collections::HashSet,
+    ops::Range,
+    path::Path,
+    path::PathBuf,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use diana_core::{
     Document, Folder, Format, Heading, Note, TreeRow, TreeRowKind, Vault, VaultError, filter_rows,
     headings, top_level_folders, visible_rows,
 };
 use gpui::{
-    Animation, AnimationExt, App, Context, ElementId, Entity, Focusable, IntoElement, KeyBinding,
-    PathPromptOptions, Render, ScrollHandle, SharedString, Subscription, Task, Window,
-    WindowControlArea, actions, div, ease_in_out, prelude::*, px,
+    Animation, AnimationExt, App, Context, DispatchPhase, ElementId, Entity, EntityId, Focusable,
+    IntoElement, KeyBinding, PathPromptOptions, Pixels, Render, ScrollEvent, ScrollHandle,
+    SharedString, Subscription, Task, Window, WindowControlArea, actions, canvas, div, ease_in_out,
+    prelude::*, px, uniform_list,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -28,6 +37,12 @@ const SIDEBAR_WIDTH: f32 = 210.0;
 const SIDEBAR_SLIDE: Duration = Duration::from_millis(250);
 /// Height of the status bar and of the sidebar's bottom row, so the two line up.
 const STATUS_BAR_HEIGHT: f32 = 32.0;
+/// How fast a mouse wheel scroll slows down, per second: the speed is multiplied by `e^-7` each
+/// second, so a scroll glides for a good half second. A wheel step of `d` px always travels `d` px
+/// in the end, whatever the frame rate.
+const SCROLL_FRICTION: f32 = 7.0;
+/// The fastest the note may be scrolled by the wheel, in px per second.
+const SCROLL_MAX_SPEED: f32 = 15_000.0;
 const OUTLINE_COLLAPSED: f32 = 26.0;
 const OUTLINE_EXPANDED: f32 = 150.0;
 
@@ -122,6 +137,14 @@ fn target_folder(selected: Option<&Note>, root: &Path) -> PathBuf {
         .map_or_else(|| root.to_path_buf(), Path::to_path_buf)
 }
 
+/// The headings and word count of a note's text, kept until the text changes.
+struct OutlineCache {
+    editor: EntityId,
+    version: u64,
+    headings: Rc<Vec<Heading>>,
+    words: usize,
+}
+
 /// The main window: the note list in a sidebar and the selected note.
 pub struct Workspace {
     vault: Option<Vault>,
@@ -129,6 +152,8 @@ pub struct Workspace {
     tree: Option<Folder>,
     /// Folders the user has opened.
     expanded: HashSet<PathBuf>,
+    /// The outline and word count of the open note, for the text version they were made from.
+    outline_cache: RefCell<Option<OutlineCache>>,
     /// Where the open folder and note are remembered; `None` remembers nothing (tests).
     config_path: Option<PathBuf>,
     /// A note to open as soon as the first scan has finished.
@@ -147,6 +172,11 @@ pub struct Workspace {
     editor_sub: Option<Subscription>,
     /// The note area's scroll container, which the editor keeps the caret inside.
     note_scroll: ScrollHandle,
+    /// The speed of the smooth scroll started by the mouse wheel, in px per second (positive
+    /// moves the note down the page's top), when it last advanced, and whether it is running.
+    scroll_velocity: f32,
+    scroll_last: Instant,
+    scroll_animating: bool,
     save: SaveState,
     /// Pending autosave; dropping it cancels the wait.
     save_timer: Option<Task<()>>,
@@ -189,6 +219,7 @@ impl Workspace {
             vault: None,
             tree: None,
             expanded: HashSet::new(),
+            outline_cache: RefCell::new(None),
             config_path: None,
             restore: None,
             search,
@@ -200,6 +231,9 @@ impl Workspace {
             editor_note: None,
             editor_sub: None,
             note_scroll: ScrollHandle::new(),
+            scroll_velocity: 0.0,
+            scroll_last: Instant::now(),
+            scroll_animating: false,
             save: SaveState::Saved,
             save_timer: None,
             pending_select: None,
@@ -947,7 +981,8 @@ impl Workspace {
         };
         let empty = self.tree.is_some() && rows.is_empty();
         let loading = self.tree.is_none() && self.status.is_none();
-        let items: Vec<_> = rows.into_iter().map(|r| self.tree_row(r, cx)).collect();
+        let row_count = rows.len();
+        let rows = Rc::new(rows);
         let vault_name = self
             .vault
             .as_ref()
@@ -1053,11 +1088,23 @@ impl Workspace {
                     )
                     .child(
                         v_flex()
-                            .id("tree-scroll")
                             .flex_1()
                             .min_h(px(0.0))
-                            .overflow_y_scroll()
-                            .children(items)
+                            // only the rows in view are built, however big the vault is
+                            .child(
+                                uniform_list(
+                                    "tree-list",
+                                    row_count,
+                                    cx.processor(move |this, range: Range<usize>, _, cx| {
+                                        range
+                                            .filter_map(|i| rows.get(i).cloned())
+                                            .map(|row| this.tree_row(row, cx))
+                                            .collect::<Vec<_>>()
+                                    }),
+                                )
+                                .flex_1()
+                                .min_h(px(0.0)),
+                            )
                             .when(empty, |d| d.child(hint(empty_text)))
                             .when(loading, |d| d.child(hint("Loading…"))),
                     ),
@@ -1087,13 +1134,77 @@ impl Workspace {
             )
     }
 
-    fn render_note_pane(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let text: Option<String> = self
-            .editor
+    /// Adds a mouse wheel step to the smooth scroll. The step becomes speed, so several steps in
+    /// a row add up, and friction then slows the note down to a stop.
+    fn smooth_scroll(&mut self, delta: Pixels, window: &mut Window, cx: &mut Context<Self>) {
+        self.scroll_velocity = (self.scroll_velocity + f32::from(delta) * SCROLL_FRICTION)
+            .clamp(-SCROLL_MAX_SPEED, SCROLL_MAX_SPEED);
+        if !self.scroll_animating {
+            self.scroll_animating = true;
+            // start with one frame's worth of time so the first step moves at once
+            self.scroll_last = Instant::now() - Duration::from_millis(16);
+            self.step_scroll(window, cx);
+        }
+    }
+
+    /// One frame of the smooth scroll, advanced by the real time since the last one.
+    fn step_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.scroll_last).as_secs_f32().min(0.05);
+        self.scroll_last = now;
+        let decay = (-SCROLL_FRICTION * dt).exp();
+        let travel = self.scroll_velocity * (1.0 - decay) / SCROLL_FRICTION;
+        self.scroll_velocity *= decay;
+
+        let mut offset = self.note_scroll.offset();
+        let furthest = -self.note_scroll.max_offset().y;
+        let wanted = offset.y + px(travel);
+        offset.y = wanted.min(Pixels::ZERO).max(furthest);
+        if offset.y != wanted {
+            // reached the top or the bottom
+            self.scroll_velocity = 0.0;
+        }
+        self.note_scroll.set_offset(offset);
+        window.refresh();
+
+        if self.scroll_velocity.abs() < 8.0 {
+            self.scroll_velocity = 0.0;
+            self.scroll_animating = false;
+            return;
+        }
+        let this = cx.entity();
+        window.on_next_frame(move |window, cx| {
+            this.update(cx, |this, cx| this.step_scroll(window, cx));
+        });
+    }
+
+    /// The headings and the word count of the open note. They are rebuilt only when its text
+    /// changed: scrolling and hovering redraw this view many times a second.
+    fn outline_and_words(&self, cx: &App) -> (Rc<Vec<Heading>>, Option<usize>) {
+        let Some(editor) = &self.editor else {
+            return (Rc::default(), None);
+        };
+        let (id, version) = (editor.entity_id(), editor.read(cx).version());
+        let mut cache = self.outline_cache.borrow_mut();
+        let fresh = cache
             .as_ref()
-            .map(|e| e.read(cx).doc().text().to_owned());
-        let heads: Vec<Heading> = text.as_deref().map(headings).unwrap_or_default();
-        let words = text.as_deref().map(|t| t.split_whitespace().count());
+            .is_some_and(|c| c.editor == id && c.version == version);
+        if !fresh {
+            let text = editor.read(cx).doc().text();
+            *cache = Some(OutlineCache {
+                editor: id,
+                version,
+                headings: Rc::new(headings(text)),
+                words: text.split_whitespace().count(),
+            });
+        }
+        cache.as_ref().map_or((Rc::default(), None), |c| {
+            (c.headings.clone(), Some(c.words))
+        })
+    }
+
+    fn render_note_pane(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (heads, words) = self.outline_and_words(cx);
         let title = self
             .selected
             .as_ref()
@@ -1112,6 +1223,7 @@ impl Workspace {
 
         let subtitle = self.subtitle();
         let view = self.view;
+        let wheel = cx.entity();
         let t = cx.theme();
 
         let mode_button =
@@ -1292,11 +1404,38 @@ impl Workspace {
             .child(toolbar)
             .child(
                 h_flex()
+                    .relative()
                     .flex_1()
                     .min_h(px(0.0))
                     .items_stretch()
                     .child(body)
-                    .children(outline_col),
+                    .children(outline_col)
+                    // A mouse wheel moves the note in steps; catch those before the scroll area
+                    // does and glide instead. Touchpads send pixels and keep the normal path.
+                    .child(
+                        canvas(
+                            |bounds, _, _| bounds,
+                            move |bounds, _, window, _| {
+                                window.on_mouse_event(
+                                    move |event: &ScrollEvent, phase, window, cx| {
+                                        if phase == DispatchPhase::Capture
+                                            && !event.delta.precise()
+                                            && bounds.contains(&event.position)
+                                        {
+                                            let dy =
+                                                event.delta.pixel_delta(window.line_height()).y;
+                                            cx.stop_propagation();
+                                            wheel.update(cx, |this, cx| {
+                                                this.smooth_scroll(dy, window, cx)
+                                            });
+                                        }
+                                    },
+                                );
+                            },
+                        )
+                        .absolute()
+                        .size_full(),
+                    ),
             )
             .child(status_bar)
     }
@@ -1314,14 +1453,20 @@ impl Workspace {
         let rows = heads.iter().enumerate().map(|(i, h)| {
             let active = i == self.outline_active;
             let level = usize::from(h.level);
+            let heading_line = h.line;
             let row = div()
                 .id(("outline", i))
                 .flex()
                 .items_center()
                 .h(px(26.0))
                 .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
                     this.outline_active = i;
+                    this.scroll_velocity = 0.0;
+                    if let Some(editor) = &this.editor {
+                        editor.update(cx, |e, cx| e.go_to_line(heading_line, cx));
+                        editor.read(cx).focus_handle(cx).focus(window, cx);
+                    }
                     cx.notify();
                 }));
             if expanded {
