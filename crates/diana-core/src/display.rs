@@ -22,6 +22,9 @@ pub struct RunStyle {
     pub front_matter: bool,
     /// A marker that is shown because the caret is in its element (drawn dimmed).
     pub marker: bool,
+    /// The run is a task checkbox standing in for `[ ]` / `[x]`; `Some(true)` when checked. The
+    /// text of the run is only a placeholder of the right width, the UI draws the box itself.
+    pub checkbox: Option<bool>,
 }
 
 /// A run of display text (display byte offsets) with one style.
@@ -460,6 +463,12 @@ pub fn display_line_for(
             if let Some(replacement) = marker.replacement
                 && a == marker_range.start
             {
+                let mut style = style;
+                match replacement {
+                    "\u{2611}" => style.checkbox = Some(true),
+                    "\u{2610}" => style.checkbox = Some(false),
+                    _ => {}
+                }
                 let start = text.len();
                 text.push_str(replacement);
                 runs.push(StyledRun {

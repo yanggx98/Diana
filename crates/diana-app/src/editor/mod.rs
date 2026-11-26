@@ -69,6 +69,18 @@ const CONTEXT: &str = "DianaEditor";
 /// Spaces inserted by Tab.
 const TAB: &str = "  ";
 
+/// A key binding string for `keys` with the platform's command key in front (Cmd on macOS,
+/// Ctrl elsewhere); gpui 0.3 no longer has a `secondary` modifier in keystroke strings.
+macro_rules! command {
+    ($keys:literal) => {
+        if cfg!(target_os = "macos") {
+            concat!("cmd-", $keys)
+        } else {
+            concat!("ctrl-", $keys)
+        }
+    };
+}
+
 /// Registers the editor's key bindings.
 pub fn init(cx: &mut App) {
     let c = Some(CONTEXT);
@@ -83,34 +95,34 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("shift-right", SelectRight, c),
         KeyBinding::new("shift-up", SelectUp, c),
         KeyBinding::new("shift-down", SelectDown, c),
-        KeyBinding::new("secondary-left", WordLeft, c),
-        KeyBinding::new("secondary-right", WordRight, c),
-        KeyBinding::new("secondary-shift-left", SelectWordLeft, c),
-        KeyBinding::new("secondary-shift-right", SelectWordRight, c),
-        KeyBinding::new("secondary-backspace", DeleteWordBackward, c),
-        KeyBinding::new("secondary-delete", DeleteWordForward, c),
+        KeyBinding::new(command!("left"), WordLeft, c),
+        KeyBinding::new(command!("right"), WordRight, c),
+        KeyBinding::new(command!("shift-left"), SelectWordLeft, c),
+        KeyBinding::new(command!("shift-right"), SelectWordRight, c),
+        KeyBinding::new(command!("backspace"), DeleteWordBackward, c),
+        KeyBinding::new(command!("delete"), DeleteWordForward, c),
         KeyBinding::new("home", Home, c),
         KeyBinding::new("end", End, c),
         KeyBinding::new("shift-home", SelectHome, c),
         KeyBinding::new("shift-end", SelectEnd, c),
-        KeyBinding::new("secondary-home", DocStart, c),
-        KeyBinding::new("secondary-end", DocEnd, c),
-        KeyBinding::new("secondary-shift-home", SelectDocStart, c),
-        KeyBinding::new("secondary-shift-end", SelectDocEnd, c),
+        KeyBinding::new(command!("home"), DocStart, c),
+        KeyBinding::new(command!("end"), DocEnd, c),
+        KeyBinding::new(command!("shift-home"), SelectDocStart, c),
+        KeyBinding::new(command!("shift-end"), SelectDocEnd, c),
         KeyBinding::new("pageup", PageUp, c),
         KeyBinding::new("pagedown", PageDown, c),
         KeyBinding::new("shift-pageup", SelectPageUp, c),
         KeyBinding::new("shift-pagedown", SelectPageDown, c),
-        KeyBinding::new("secondary-a", SelectAll, c),
+        KeyBinding::new(command!("a"), SelectAll, c),
         KeyBinding::new("enter", Enter, c),
         KeyBinding::new("tab", Tab, c),
         KeyBinding::new("shift-tab", OutdentLine, c),
-        KeyBinding::new("secondary-c", Copy, c),
-        KeyBinding::new("secondary-x", Cut, c),
-        KeyBinding::new("secondary-v", Paste, c),
-        KeyBinding::new("secondary-z", Undo, c),
-        KeyBinding::new("secondary-y", Redo, c),
-        KeyBinding::new("secondary-shift-z", Redo, c),
+        KeyBinding::new(command!("c"), Copy, c),
+        KeyBinding::new(command!("x"), Cut, c),
+        KeyBinding::new(command!("v"), Paste, c),
+        KeyBinding::new(command!("z"), Undo, c),
+        KeyBinding::new(command!("y"), Redo, c),
+        KeyBinding::new(command!("shift-z"), Redo, c),
     ]);
 }
 
@@ -355,10 +367,6 @@ impl Editor {
         self.scroll = Some(handle);
     }
 
-    pub fn focus(&self, window: &mut Window) {
-        window.focus(&self.focus);
-    }
-
     /// Replaces the document (for example after the file was reloaded from disk).
     pub fn set_document(&mut self, doc: Document, cx: &mut Context<Self>) {
         let caret = self.doc.selection().head;
@@ -581,14 +589,14 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         self.unmark();
         let index = self.index_for_mouse(event.position);
         let press = self.press(
             index,
             event.click_count,
             event.modifiers.shift,
-            event.modifiers.secondary(),
+            event.modifiers.secondary(cx),
             cx,
         );
         match press {
@@ -708,7 +716,7 @@ impl Editor {
                             };
                             if beyond != Pixels::ZERO {
                                 let mut offset = scroll.offset();
-                                let max = scroll.max_offset().height;
+                                let max = scroll.max_offset().y;
                                 offset.y = (offset.y - beyond * 0.25).min(Pixels::ZERO).max(-max);
                                 scroll.set_offset(offset);
                                 editor.extend_drag(drag, cx);
@@ -811,7 +819,11 @@ mod tests {
     /// `Palette`, set by the code that hosts the editor.
     #[test]
     fn the_editor_does_not_depend_on_the_ui_component_library() {
-        let needle = concat!("material", "_for_gpui");
+        let needles = [
+            concat!("gpui", "_kit"),
+            concat!("gpui", "_component"),
+            concat!("material", "_for_gpui"),
+        ];
         for (name, source) in [
             ("mod.rs", include_str!("mod.rs")),
             ("element.rs", include_str!("element.rs")),
@@ -819,10 +831,12 @@ mod tests {
             ("layout.rs", include_str!("layout.rs")),
             ("style.rs", include_str!("style.rs")),
         ] {
-            assert!(
-                !source.contains(needle),
-                "{name} uses the UI component library"
-            );
+            for needle in needles {
+                assert!(
+                    !source.contains(needle),
+                    "{name} uses the UI component library"
+                );
+            }
         }
     }
 
@@ -969,7 +983,7 @@ mod gpui_tests {
         cx.update(init);
         let doc = Document::from_bytes(text.as_bytes()).unwrap();
         let (editor, cx) = cx.add_window_view(|_, cx| Editor::new(doc, cx));
-        cx.update(|window, cx| editor.read(cx).focus(window));
+        cx.update(|window, cx| editor.read(cx).focus_handle(cx).focus(window, cx));
         (editor, cx)
     }
 
@@ -1120,7 +1134,7 @@ body", cx,
         cx.update(init);
         let doc = Document::from_bytes(&original).unwrap();
         let (editor, cx) = cx.add_window_view(|_, cx| Editor::new(doc, cx));
-        cx.update(|window, cx| editor.read(cx).focus(window));
+        cx.update(|window, cx| editor.read(cx).focus_handle(cx).focus(window, cx));
         for live in [true, false, true] {
             editor.update(cx, |e, cx| e.set_live(live, cx));
             redraw(cx);
@@ -1360,7 +1374,7 @@ body", cx,
         cx.update(init);
         let doc = Document::from_bytes(&original).unwrap();
         let (editor, cx) = cx.add_window_view(|_, cx| Editor::new(doc, cx));
-        cx.update(|window, cx| editor.read(cx).focus(window));
+        cx.update(|window, cx| editor.read(cx).focus_handle(cx).focus(window, cx));
         for live in [true, false, true] {
             editor.update(cx, |e, cx| e.set_live(live, cx));
             redraw(cx);

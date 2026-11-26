@@ -2,11 +2,11 @@
 name = "diana-app"
 version.workspace = true
 edition.workspace = true
-description = "Diana: Markdown notes app (gpui + Material You)"
+description = "Diana: Markdown notes app (gpui + gpui-kit)"
 
 [dependencies]
 diana-core.workspace = true
-material-for-gpui.workspace = true
+gpui-kit.workspace = true
 gpui.workspace = true
 anyhow.workspace = true
 

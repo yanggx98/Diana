@@ -28,6 +28,10 @@ pub struct Palette {
     pub table_header_background: Hsla,
     /// The alt text shown while an image is missing or loading.
     pub image_placeholder: Hsla,
+    /// A checked task box.
+    pub checkbox: Hsla,
+    /// The tick inside a checked task box.
+    pub checkbox_check: Hsla,
 }
 
 impl Default for Palette {
@@ -44,14 +48,16 @@ impl Default for Palette {
             table_border: hsla(0.0, 0.0, 0.6, 1.0),
             table_header_background: hsla(0.0, 0.0, 0.5, 0.12),
             image_placeholder: hsla(0.0, 0.0, 0.5, 1.0),
+            checkbox: hsla(0.6, 0.8, 0.45, 1.0),
+            checkbox_check: hsla(0.0, 0.0, 1.0, 1.0),
         }
     }
 }
 
 impl Palette {
     /// The colors as bits, for cache keys.
-    pub fn bits(&self) -> [u32; 44] {
-        let mut out = [0u32; 44];
+    pub fn bits(&self) -> [u32; 52] {
+        let mut out = [0u32; 52];
         let colors = [
             self.link,
             self.code_background,
@@ -64,6 +70,8 @@ impl Palette {
             self.table_border,
             self.table_header_background,
             self.image_placeholder,
+            self.checkbox,
+            self.checkbox_check,
         ];
         for (i, c) in colors.iter().enumerate() {
             out[i * 4] = c.h.to_bits();
@@ -144,6 +152,10 @@ pub fn run_for(
     }
     if style.front_matter || style.marker {
         color = palette.marker;
+    }
+    // a task checkbox is drawn by the editor over its placeholder text
+    if style.checkbox.is_some() {
+        color = hsla(0.0, 0.0, 0.0, 0.0);
     }
     TextRun {
         len,

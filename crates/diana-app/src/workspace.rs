@@ -1,33 +1,48 @@
-use std::{collections::HashSet, path::Path, path::PathBuf};
+use std::{collections::HashSet, path::Path, path::PathBuf, time::Duration};
 
 use diana_core::{
     Document, Folder, Format, Heading, Note, TreeRow, TreeRowKind, Vault, VaultError, headings,
     top_level_folders, visible_rows,
 };
 use gpui::{
-    App, Context, Entity, IntoElement, KeyBinding, Render, ScrollHandle, SharedString,
-    Subscription, Task, Window, actions, div, prelude::*, px,
+    Animation, AnimationExt, App, Context, Entity, Focusable, IntoElement, KeyBinding, Render,
+    ScrollHandle, SharedString, Subscription, Task, Window, WindowControlArea, actions, div,
+    ease_in_out, prelude::*, px,
 };
-use material_for_gpui::{animate_value, prelude::*};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{
+    ActiveTheme, Icon, Selectable, Sizable, StyledExt, TitleBar,
+    button::{Button, ButtonVariants},
+    h_flex, v_flex,
+};
 
 use crate::editor::{Editor, EditorEvent, Palette};
 use crate::save::{AUTOSAVE_DELAY, ExternalAction, SaveState, external_action};
-use crate::title_bar::{self, title_bar};
 
-const RAIL_WIDTH: f32 = 80.0;
-const TREE_WIDTH: f32 = 260.0;
-/// Gap between the panes, and between the panes and the window edge.
-const GAP: f32 = 8.0;
+/// Width of the sidebar (the note list).
+const SIDEBAR_WIDTH: f32 = 210.0;
+/// How long the sidebar takes to slide away or back.
+const SIDEBAR_SLIDE: Duration = Duration::from_millis(250);
 const OUTLINE_COLLAPSED: f32 = 26.0;
-const OUTLINE_EXPANDED: f32 = 124.0;
-/// How long panes take to slide in and out.
-const SLIDE_MS: u64 = 300;
+const OUTLINE_EXPANDED: f32 = 150.0;
 
 actions!(workspace, [Save]);
 
+/// A key binding string for `keys` with the platform's command key in front (Cmd on macOS,
+/// Ctrl elsewhere); gpui 0.3 no longer has a `secondary` modifier in keystroke strings.
+macro_rules! command {
+    ($keys:literal) => {
+        if cfg!(target_os = "macos") {
+            concat!("cmd-", $keys)
+        } else {
+            concat!("ctrl-", $keys)
+        }
+    };
+}
+
 /// Registers the window-level key bindings.
 pub fn init(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("secondary-s", Save, None)]);
+    cx.bind_keys([KeyBinding::new(command!("s"), Save, None)]);
 }
 
 /// Why the conflict dialog is showing.
@@ -48,19 +63,21 @@ enum ViewMode {
 /// The editor's colors from the app theme. This is the only place the editor meets the UI
 /// component library's theme.
 fn editor_palette(cx: &App) -> Palette {
-    let c = &cx.theme().colors;
+    let t = cx.theme();
     Palette {
-        link: c.primary,
-        code_background: c.surface_container_highest,
-        marker: c.on_surface_variant,
-        caret: c.primary,
-        selection: c.primary.opacity(0.3),
-        quote_bar: c.outline_variant,
-        code_block_background: c.surface_container_highest.opacity(0.6),
-        rule: c.outline_variant,
-        table_border: c.outline_variant,
-        table_header_background: c.surface_container_high,
-        image_placeholder: c.on_surface_variant,
+        link: t.link,
+        code_background: t.muted,
+        marker: t.muted_foreground,
+        caret: t.primary,
+        selection: t.selection,
+        quote_bar: t.border,
+        code_block_background: t.muted.opacity(0.6),
+        rule: t.border,
+        table_border: t.border,
+        table_header_background: t.muted,
+        image_placeholder: t.muted_foreground,
+        checkbox: t.primary,
+        checkbox_check: t.primary_foreground,
     }
 }
 
@@ -71,11 +88,7 @@ fn target_folder(selected: Option<&Note>, root: &Path) -> PathBuf {
         .map_or_else(|| root.to_path_buf(), Path::to_path_buf)
 }
 
-fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t
-}
-
-/// The main window: navigation rail, file tree and the selected note.
+/// The main window: the note list in a sidebar and the selected note.
 pub struct Workspace {
     vault: Option<Vault>,
     /// `None` until the first scan finishes.
@@ -103,10 +116,11 @@ pub struct Workspace {
     _activation: Option<Subscription>,
     /// The last error to show to the user.
     status: Option<SharedString>,
-    /// Which rail destination is highlighted. The destinations have no pages yet.
-    nav: usize,
-    /// Focus mode: the rail, the file tree and the title bar slide out and the note fills the window.
+    /// Collapsed-sidebar mode: the sidebar is hidden and the note fills the window.
     focus: bool,
+    /// The sidebar has been toggled at least once, so the next change animates (the first
+    /// frame must not slide in).
+    sidebar_toggled: bool,
     view: ViewMode,
     outline_open: bool,
     /// The outline entry that is highlighted.
@@ -132,8 +146,8 @@ impl Workspace {
             pending_focus: false,
             _activation: None,
             status: None,
-            nav: 0,
             focus: false,
+            sidebar_toggled: false,
             view: ViewMode::Live,
             outline_open: true,
             outline_active: 0,
@@ -297,7 +311,7 @@ impl Workspace {
             return;
         };
         editor.update(cx, |e, cx| e.apply_format(format, cx));
-        editor.read(cx).focus(window);
+        editor.read(cx).focus_handle(cx).focus(window, cx);
     }
 
     fn open_editor(&mut self, note: Note, doc: Document, cx: &mut Context<Self>) {
@@ -585,45 +599,67 @@ impl Workspace {
         cx.notify();
     }
 
-    fn render_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let (title, body) = match self.dialog {
-            Some(ConflictDialog::Removed) => (
+    fn render_dialog(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let dialog = self.dialog?;
+        let (title, body) = match dialog {
+            ConflictDialog::Removed => (
                 "File removed",
                 "This note's file was removed from disk. Your edits are still here.",
             ),
-            _ => (
+            ConflictDialog::Changed => (
                 "File changed on disk",
                 "This note was changed outside Diana while you have unsaved edits. Diana never overwrites the file.",
             ),
         };
-        let second = if self.dialog == Some(ConflictDialog::Removed) {
-            Button::new("dialog-close-note", "Close note")
-                .text()
+        let second = if dialog == ConflictDialog::Removed {
+            Button::new("dialog-close-note")
+                .ghost()
+                .label("Close note")
                 .on_click(cx.listener(|this, _, _, cx| this.close_note(cx)))
         } else {
-            Button::new("dialog-reload", "Reload from disk")
-                .text()
+            Button::new("dialog-reload")
+                .ghost()
+                .label("Reload from disk")
                 .on_click(cx.listener(|this, _, _, cx| this.reload_from_disk(cx)))
         };
-        let me = cx.entity();
-        Dialog::new(title)
-            .open(self.dialog.is_some())
-            .child(body)
-            .action(
-                Button::new("dialog-keep", "Keep editing")
-                    .text()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.dialog = None;
-                        cx.notify();
-                    })),
-            )
-            .action(second)
-            .on_dismiss(move |_, cx| {
-                me.update(cx, |this, cx| {
-                    this.dialog = None;
-                    cx.notify();
-                })
-            })
+        let t = cx.theme();
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui::black().opacity(0.4))
+                .child(
+                    v_flex()
+                        .w(px(380.0))
+                        .gap_3()
+                        .p_4()
+                        .rounded(t.radius)
+                        .border_1()
+                        .border_color(t.border)
+                        .bg(t.popover)
+                        .child(div().font_medium().child(title))
+                        .child(div().text_sm().text_color(t.muted_foreground).child(body))
+                        .child(
+                            h_flex()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    Button::new("dialog-keep")
+                                        .ghost()
+                                        .label("Keep editing")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.dialog = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(second),
+                        ),
+                ),
+        )
     }
 
     /// The line under the note's title: its folder and whether it is saved.
@@ -655,21 +691,46 @@ impl Workspace {
             .unwrap_or(vault_name)
     }
 
-    fn tree_row(&self, row: TreeRow, cx: &mut Context<Self>) -> TreeItem {
+    fn tree_row(&self, row: TreeRow, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let t = cx.theme();
+        let (muted, hover, selected_bg) = (t.muted_foreground, t.list_hover, t.sidebar_accent);
         let id = SharedString::from(row.path.to_string_lossy().into_owned());
+        let base = h_flex()
+            .id(id)
+            .h(px(28.0))
+            .w_full()
+            .pl(px(8.0 + row.depth as f32 * 14.0))
+            .pr_2()
+            .gap_2()
+            .items_center()
+            .rounded(t.radius)
+            .cursor_pointer()
+            .text_sm()
+            .text_color(t.sidebar_foreground)
+            .hover(move |d| d.bg(hover));
         match row.kind {
             TreeRowKind::Folder { expanded } => {
                 let path = row.path;
-                let icon = if expanded {
-                    IconName::FolderFilled
-                } else {
-                    IconName::Folder
-                };
-                TreeItem::new(id, row.label, icon)
-                    .depth(row.depth)
-                    .corner(shape::SMALL)
-                    .expanded(Some(expanded))
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_folder(&path, cx)))
+                base.on_click(cx.listener(move |this, _, _, cx| this.toggle_folder(&path, cx)))
+                    .child(
+                        Icon::new(if expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .size_3p5()
+                        .text_color(muted),
+                    )
+                    .child(
+                        Icon::new(if expanded {
+                            IconName::FolderOpen
+                        } else {
+                            IconName::Folder
+                        })
+                        .size_4()
+                        .text_color(muted),
+                    )
+                    .child(div().min_w(px(0.0)).truncate().child(row.label))
             }
             TreeRowKind::Note => {
                 let selected = self.selected.as_ref().is_some_and(|n| n.path == row.path);
@@ -677,225 +738,220 @@ impl Workspace {
                     path: row.path,
                     title: row.label.clone(),
                 };
-                TreeItem::new(id, row.label, IconName::Description)
-                    .depth(row.depth)
-                    .corner(shape::SMALL)
-                    .selected(selected)
+                base.when(selected, |d| d.bg(selected_bg))
                     .on_click(cx.listener(move |this, _, _, cx| this.select_note(note.clone(), cx)))
+                    .child(div().w(px(14.0)))
+                    .child(Icon::new(IconName::FileText).size_4().text_color(muted))
+                    .child(div().min_w(px(0.0)).truncate().child(row.label))
             }
         }
     }
 
-    fn render_rail(&self, slide: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        div()
-            .flex_none()
-            .h_full()
-            .ml(px(-(RAIL_WIDTH + GAP) * slide))
-            .mr(px(GAP))
-            .child(
-                NavigationRail::new("rail")
-                    .surface(Surface::Container)
-                    .top_inset(8.0)
-                    .item(NavItem::new(IconName::Description, "Notes"))
-                    .item(NavItem::new(IconName::Link, "Links"))
-                    .item(NavItem::new(IconName::Tag, "Tags"))
-                    .item(NavItem::new(IconName::CalendarToday, "Daily"))
-                    .selected(self.nav)
-                    .on_select(cx.listener(|this, i: &usize, _, cx| {
-                        this.nav = *i;
-                        cx.notify();
-                    }))
-                    .footer(IconButton::new("settings", IconName::Settings).tooltip("Settings")),
-            )
-    }
-
-    fn render_tree_pane(&self, slide: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let c = cx.theme().colors.clone();
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let rows = match &self.tree {
             Some(tree) => visible_rows(tree, &self.expanded),
             None => Vec::new(),
         };
         let empty = self.tree.is_some() && rows.is_empty();
-        let empty_text = "No notes yet.".to_owned();
         let loading = self.tree.is_none() && self.status.is_none();
-        let items: Vec<TreeItem> = rows.into_iter().map(|r| self.tree_row(r, cx)).collect();
-
+        let items: Vec<_> = rows.into_iter().map(|r| self.tree_row(r, cx)).collect();
         let vault_name = self
             .vault
             .as_ref()
             .and_then(|v| v.root().file_name())
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Notes".to_owned());
-        let count_text = self
-            .tree
-            .as_ref()
-            .map(|tree| format!("{} notes", tree.note_count()));
-        let hint = |text: SharedString| {
+        let t = cx.theme();
+        let hint = |text: &'static str| {
             div()
-                .px(px(16.0))
-                .py(px(8.0))
-                .type_style(type_scale::BODY_MEDIUM)
-                .text_color(c.on_surface_variant)
+                .px_2()
+                .py_2()
+                .text_sm()
+                .text_color(t.muted_foreground)
                 .child(text)
         };
 
-        div()
-            .relative()
-            .flex()
-            .flex_col()
+        v_flex()
             .flex_none()
-            .w(px(TREE_WIDTH))
+            .w(px(SIDEBAR_WIDTH))
             .h_full()
-            .ml(px(-(TREE_WIDTH + GAP) * slide))
-            .mr(px(GAP))
-            .rounded(shape::SMALL)
-            .bg(c.surface)
-            .overflow_hidden()
+            .p_2()
+            .gap_1()
+            .bg(t.sidebar)
+            .border_r_1()
+            .border_color(t.sidebar_border)
             .child(
-                div()
-                    .px(px(16.0))
-                    .pt(px(14.0))
-                    .pb(px(8.0))
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .h(px(34.0))
+                    .flex_none()
+                    .px_1()
+                    .window_control_area(WindowControlArea::Drag)
                     .child(
-                        div()
-                            .type_style(type_scale::TITLE_SMALL)
-                            .text_color(c.on_surface)
-                            .truncate()
-                            .child(vault_name),
-                    )
-                    .when_some(count_text, |d, text| {
-                        d.child(
-                            div()
-                                .type_style(type_scale::BODY_SMALL)
-                                .text_color(c.on_surface_variant)
-                                .child(text),
-                        )
-                    }),
+                        h_flex()
+                            .gap_2()
+                            .min_w(px(0.0))
+                            .child(Icon::new(IconName::Folder).size_4().text_color(t.primary))
+                            .child(div().font_medium().truncate().child(vault_name)),
+                    ),
             )
             .child(
-                div()
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .pl_2()
+                    .pt_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(t.muted_foreground)
+                            .child("Notes"),
+                    )
+                    .child(
+                        Button::new("new-note")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Plus)
+                            .tooltip("New note")
+                            .on_click(cx.listener(|this, _, _, cx| this.new_note(cx))),
+                    ),
+            )
+            .child(
+                v_flex()
                     .id("tree-scroll")
                     .flex_1()
                     .min_h(px(0.0))
                     .overflow_y_scroll()
-                    // room for the New button floating over the bottom
-                    .pb(px(80.0))
                     .children(items)
-                    .when(empty, |d| d.child(hint(empty_text.into())))
-                    .when(loading, |d| d.child(hint("Loading…".into()))),
-            )
-            .child(
-                div().absolute().left(px(12.0)).bottom(px(12.0)).child(
-                    Fab::new("new-note", IconName::Add)
-                        .tooltip("New note")
-                        .on_click(cx.listener(|this, _, _, cx| this.new_note(cx)))
-                        .elevation(1)
-                        .corner(shape::SMALL),
-                ),
+                    .when(empty, |d| d.child(hint("No notes yet.")))
+                    .when(loading, |d| d.child(hint("Loading…"))),
             )
     }
 
-    fn render_note_pane(
-        &self,
-        slide: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let c = cx.theme().colors.clone();
+    fn render_note_pane(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let text: Option<String> = self
             .editor
             .as_ref()
             .map(|e| e.read(cx).doc().text().to_owned());
         let heads: Vec<Heading> = text.as_deref().map(headings).unwrap_or_default();
-        let outline = animate_value(
-            "outline-width",
-            if self.outline_open { 1.0 } else { 0.0 },
-            250,
-            window,
-            cx,
-        );
         let words = text.as_deref().map(|t| t.split_whitespace().count());
         let title = self
             .selected
             .as_ref()
             .map_or_else(|| "Diana".to_owned(), |n| n.title.clone());
+        let outline_col = (!heads.is_empty()).then(|| {
+            self.render_outline(
+                &heads,
+                if self.outline_open {
+                    OUTLINE_EXPANDED
+                } else {
+                    OUTLINE_COLLAPSED
+                },
+                cx,
+            )
+        });
 
-        // top bar: with the title bar gone it also makes room for it
-        let bar = div()
-            .flex()
-            .items_center()
-            .gap(px(4.0))
-            .px(px(8.0))
-            .pt(px(GAP + title_bar::HEIGHT * slide))
-            .pb(px(4.0))
-            .child(
-                IconButton::new("toggle-sidebar", IconName::MenuOpen)
-                    .tooltip(if self.focus {
-                        "Show sidebar"
-                    } else {
-                        "Hide sidebar"
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.focus = !this.focus;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .child(
-                        div()
-                            .max_w_full()
-                            .type_style(type_scale::TITLE_SMALL)
-                            .text_color(c.on_surface)
-                            .truncate()
-                            .child(title.clone()),
-                    )
-                    .child(
-                        div()
-                            .max_w_full()
-                            .type_style(type_scale::BODY_SMALL)
-                            .text_color(c.on_surface_variant)
-                            .truncate()
-                            .child(self.subtitle()),
-                    ),
-            )
-            .child(
-                SegmentedButton::new("view-mode")
-                    .compact(true)
-                    .segment(Segment::new("Source").icon(IconName::Code))
-                    .segment(Segment::new("Live").icon(IconName::Visibility))
-                    .selected([match self.view {
-                        ViewMode::Source => 0,
-                        ViewMode::Live => 1,
-                    }])
-                    .on_select(cx.listener(|this, i: &usize, _, cx| {
-                        this.view = if *i == 0 {
-                            ViewMode::Source
-                        } else {
-                            ViewMode::Live
-                        };
-                        let live = this.view == ViewMode::Live;
+        let subtitle = self.subtitle();
+        let status_label = self.save.label();
+        let view = self.view;
+        let t = cx.theme();
+
+        let mode_button =
+            |id: &'static str, label: &'static str, icon: IconName, mode: ViewMode| {
+                Button::new(id)
+                    .ghost()
+                    .xsmall()
+                    .icon(icon)
+                    .label(label)
+                    .selected(view == mode)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.view = mode;
+                        let live = mode == ViewMode::Live;
                         if let Some(editor) = &this.editor {
                             editor.update(cx, |e, cx| e.set_live(live, cx));
                         }
                         cx.notify();
-                    })),
+                    }))
+            };
+
+        let bar = h_flex()
+            .flex_1()
+            .min_w(px(0.0))
+            .gap_1()
+            .pr_3()
+            .items_center()
+            .child(
+                div().occlude().child(
+                    Button::new("toggle-sidebar")
+                        .ghost()
+                        .small()
+                        .icon(IconName::PanelLeft)
+                        .tooltip(if self.focus {
+                            "Show sidebar"
+                        } else {
+                            "Hide sidebar"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.focus = !this.focus;
+                            this.sidebar_toggled = true;
+                            cx.notify();
+                        })),
+                ),
             )
             .child(
-                IconButton::new("toggle-outline", IconName::FormatListBulleted)
-                    .tooltip("Outline")
-                    .selected(self.outline_open)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.outline_open = !this.outline_open;
-                        cx.notify();
-                    })),
+                h_flex()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h_full()
+                    .gap_2()
+                    .items_center()
+                    .justify_center()
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(div().text_sm().font_medium().truncate().child(title))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(t.muted_foreground)
+                            .truncate()
+                            .child(subtitle),
+                    ),
             )
-            .child(IconButton::new("more", IconName::MoreVert).tooltip("More"));
+            .child(
+                h_flex()
+                    .occlude()
+                    .p_0p5()
+                    .gap_0p5()
+                    .rounded(t.radius)
+                    .border_1()
+                    .border_color(t.border)
+                    .child(mode_button(
+                        "view-source",
+                        "Source",
+                        IconName::Code,
+                        ViewMode::Source,
+                    ))
+                    .child(mode_button(
+                        "view-live",
+                        "Live",
+                        IconName::Eye,
+                        ViewMode::Live,
+                    )),
+            )
+            .child(
+                div().occlude().child(
+                    Button::new("toggle-outline")
+                        .ghost()
+                        .small()
+                        .icon(IconName::List)
+                        .tooltip("Outline")
+                        .selected(self.outline_open)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.outline_open = !this.outline_open;
+                            cx.notify();
+                        })),
+                ),
+            );
 
         let body = div()
             .id("note-scroll")
@@ -904,135 +960,101 @@ impl Workspace {
             .min_w(px(0.0))
             .overflow_y_scroll()
             .px(px(28.0))
-            .pt(px(12.0))
-            // room for the toolbar floating over the bottom
-            .pb(px(110.0))
+            .pt(px(16.0))
+            .pb(px(48.0))
             .child(
                 div()
                     .w_full()
                     .max_w(px(680.0))
                     .mx_auto()
                     .when_some(self.status.clone(), |d, status| {
-                        d.child(
-                            div()
-                                .mb(px(12.0))
-                                .type_style(type_scale::BODY_MEDIUM)
-                                .text_color(c.error)
-                                .child(status),
-                        )
+                        d.child(div().mb_3().text_sm().text_color(t.danger).child(status))
                     })
-                    .child(match &self.selected {
-                        Some(note) => div()
-                            .type_style(type_scale::HEADLINE_MEDIUM)
-                            .text_color(c.on_surface)
-                            .child(note.title.clone()),
-                        None => div()
-                            .type_style(type_scale::BODY_LARGE)
-                            .text_color(c.on_surface_variant)
-                            .child("Select a note"),
+                    .when(self.selected.is_none(), |d| {
+                        d.child(div().text_color(t.muted_foreground).child("Select a note"))
                     })
                     .when_some(self.editor.clone(), |d, editor| {
                         d.child(
                             div()
-                                .mt(px(12.0))
-                                .text_color(c.on_surface)
+                                .mt_3()
+                                .text_color(t.foreground)
                                 .map(|d| match self.view {
                                     ViewMode::Source => d
                                         .font_family("Consolas")
                                         .text_size(px(13.0))
                                         .line_height(px(21.0)),
-                                    ViewMode::Live => d.type_style(type_scale::BODY_LARGE),
+                                    ViewMode::Live => d.text_size(px(16.0)),
                                 })
                                 .child(editor),
                         )
                     }),
             );
 
-        let outline_col = (!heads.is_empty()).then(|| {
-            self.render_outline(
-                &heads,
-                lerp(OUTLINE_COLLAPSED, OUTLINE_EXPANDED, outline),
-                cx,
-            )
-        });
-
-        let toolbar = div()
-            .absolute()
-            .left_0()
-            .right_0()
-            .bottom(px(28.0))
-            .flex()
-            .justify_center()
-            .child(
-                FloatingToolbar::new().height(48.0).children(
-                    [
-                        ("fmt-bold", IconName::FormatBold, "Bold", Format::Bold),
-                        (
-                            "fmt-italic",
-                            IconName::FormatItalic,
-                            "Italic",
-                            Format::Italic,
-                        ),
-                        (
-                            "fmt-strike",
-                            IconName::FormatStrikethrough,
-                            "Strikethrough",
-                            Format::Strike,
-                        ),
-                        ("fmt-heading", IconName::Title, "Heading", Format::Heading),
-                        (
-                            "fmt-list",
-                            IconName::FormatListBulleted,
-                            "List",
-                            Format::List,
-                        ),
-                        ("fmt-task", IconName::CheckBox, "Task list", Format::Task),
-                        ("fmt-code", IconName::Code, "Code", Format::Code),
-                        ("fmt-link", IconName::Link, "Link", Format::Link),
-                    ]
-                    .map(|(id, icon, tip, format)| {
-                        IconButton::new(id, icon)
-                            .tooltip(tip)
-                            .size(ButtonSize::ExtraSmall)
-                            .shape(ButtonShape::Round)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.apply_format(format, window, cx)
-                            }))
-                    }),
-                ),
+        let toolbar = h_flex()
+            .h(px(40.0))
+            .flex_none()
+            .px_2()
+            .gap_0p5()
+            .items_center()
+            .border_b_1()
+            .border_color(t.border)
+            .children(
+                [
+                    ("fmt-bold", IconName::Bold, "Bold", Format::Bold),
+                    ("fmt-italic", IconName::Italic, "Italic", Format::Italic),
+                    (
+                        "fmt-strike",
+                        IconName::Strikethrough,
+                        "Strikethrough",
+                        Format::Strike,
+                    ),
+                    ("fmt-heading", IconName::Heading, "Heading", Format::Heading),
+                    ("fmt-list", IconName::List, "List", Format::List),
+                    ("fmt-task", IconName::ListChecks, "Task list", Format::Task),
+                    ("fmt-code", IconName::Code, "Code", Format::Code),
+                    ("fmt-link", IconName::Link, "Link", Format::Link),
+                ]
+                .map(|(id, icon, tip, format)| {
+                    Button::new(id)
+                        .ghost()
+                        .small()
+                        .icon(icon)
+                        .tooltip(tip)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.apply_format(format, window, cx)
+                        }))
+                }),
             );
 
-        div()
+        let status_bar = h_flex()
+            .h(px(26.0))
+            .flex_none()
+            .px_3()
+            .gap_3()
+            .items_center()
+            .text_xs()
+            .text_color(t.muted_foreground)
+            .child(status_label)
+            .child(div().flex_1())
+            .when_some(words, |d, n| d.child(format!("{n} words")));
+
+        v_flex()
             .relative()
-            .flex()
-            .flex_col()
             .flex_1()
             .min_w(px(0.0))
             .h_full()
-            .bg(c.surface)
-            .rounded(shape::SMALL * (1.0 - slide))
-            .overflow_hidden()
-            .child(bar)
+            .bg(t.background)
+            .child(TitleBar::new().bg(t.background).child(bar))
+            .child(toolbar)
             .child(
-                div()
-                    .flex()
+                h_flex()
                     .flex_1()
                     .min_h(px(0.0))
+                    .items_stretch()
                     .child(body)
                     .children(outline_col),
             )
-            .child(toolbar)
-            .when_some(words, |d, n| {
-                d.child(
-                    div()
-                        .absolute()
-                        .left(px(24.0))
-                        .bottom(px(8.0))
-                        .type_style(type_scale::BODY_SMALL)
-                        .text_color(c.on_surface_variant)
-                        .child(format!("{n} words")),
-                )
-            })
+            .child(status_bar)
     }
 
     /// The outline column on the right of the note: short ticks when narrow, titles when wide.
@@ -1042,7 +1064,8 @@ impl Workspace {
         width: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let c = cx.theme().colors.clone();
+        let t = cx.theme();
+        let (primary, line, muted) = (t.primary, t.border, t.muted_foreground);
         let expanded = self.outline_open;
         let rows = heads.iter().enumerate().map(|(i, h)| {
             let active = i == self.outline_active;
@@ -1060,13 +1083,9 @@ impl Workspace {
             if expanded {
                 row.pl(px(8.0 + (level - 1) as f32 * 10.0))
                     .border_l(px(1.5))
-                    .border_color(if active { c.primary } else { c.outline_variant })
-                    .type_style(type_scale::BODY_SMALL)
-                    .text_color(if active {
-                        c.primary
-                    } else {
-                        c.on_surface_variant
-                    })
+                    .border_color(if active { primary } else { line })
+                    .text_xs()
+                    .text_color(if active { primary } else { muted })
                     .child(div().min_w(px(0.0)).truncate().child(h.text.clone()))
             } else {
                 let tick = match level {
@@ -1074,21 +1093,20 @@ impl Workspace {
                     2 => 12.0,
                     _ => 8.0,
                 };
-                row.justify_end().child(
-                    div()
-                        .w(px(tick))
-                        .h(px(2.5))
-                        .rounded(shape::FULL)
-                        .bg(if active { c.primary } else { c.outline_variant }),
-                )
+                row.justify_end()
+                    .child(div().w(px(tick)).h(px(2.5)).rounded_full().bg(if active {
+                        primary
+                    } else {
+                        line
+                    }))
             }
         });
         div()
             .id("outline")
             .flex_none()
             .w(px(width))
-            .mr(px(12.0))
-            .pt(px(14.0))
+            .mr_3()
+            .pt_4()
             .overflow_y_scroll()
             .children(rows)
     }
@@ -1096,47 +1114,46 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let c = cx.theme().colors.clone();
-        // 0 = normal, 1 = focus mode. The panes slide off the left edge and the note pane grows
-        // over the margins and the title bar until it fills the window.
-        let slide = animate_value(
-            "focus-slide",
-            if self.focus { 1.0 } else { 0.0 },
-            SLIDE_MS,
-            window,
-            cx,
-        );
-
         if self.pending_focus
             && let Some(editor) = &self.editor
         {
-            editor.read(cx).focus(window);
+            editor.read(cx).focus_handle(cx).focus(window, cx);
             self.pending_focus = false;
         }
-        let rail = self.render_rail(slide, cx);
-        let tree = self.render_tree_pane(slide, cx);
-        let note = self.render_note_pane(slide, window, cx);
+        // The sidebar keeps its width and is squeezed out by its slot, which narrows to nothing.
+        let collapsing = self.focus;
+        let slot = div()
+            .h_full()
+            .flex_none()
+            .overflow_hidden()
+            .child(self.render_sidebar(cx));
+        let sidebar = if self.sidebar_toggled {
+            slot.with_animation(
+                ("sidebar-slide", usize::from(collapsing)),
+                Animation::new(SIDEBAR_SLIDE).with_easing(ease_in_out),
+                move |slot, delta| {
+                    let open = if collapsing { 1.0 - delta } else { delta };
+                    slot.w(px(SIDEBAR_WIDTH * open))
+                },
+            )
+            .into_any_element()
+        } else {
+            slot.w(px(if collapsing { 0.0 } else { SIDEBAR_WIDTH }))
+                .into_any_element()
+        };
+        let note = self.render_note_pane(cx);
+        let t = cx.theme();
 
-        div()
+        h_flex()
             .relative()
             .size_full()
+            .items_stretch()
             .on_action(cx.listener(|this, _: &Save, _, cx| this.flush_save(cx)))
-            .bg(c.surface_container)
-            .text_color(c.on_surface)
-            .child(
-                div()
-                    .flex()
-                    .size_full()
-                    .overflow_hidden()
-                    .pt(px(lerp(title_bar::HEIGHT, 0.0, slide)))
-                    .pb(px(lerp(GAP, 0.0, slide)))
-                    .px(px(lerp(GAP, 0.0, slide)))
-                    .child(rail)
-                    .child(tree)
-                    .child(note),
-            )
-            .child(title_bar(cx))
-            .child(self.render_dialog(cx))
+            .bg(t.background)
+            .text_color(t.foreground)
+            .child(sidebar)
+            .child(note)
+            .children(self.render_dialog(cx))
     }
 }
 
@@ -1161,7 +1178,7 @@ mod tests {
         cx: &'a mut TestAppContext,
     ) -> (Fixture, &'a mut VisualTestContext) {
         cx.update(|cx| {
-            material_for_gpui::init(cx, 0x6750A4, ThemeMode::Light);
+            gpui_kit::init(cx);
             crate::editor::init(cx);
         });
         let dir = tempfile::tempdir().unwrap();

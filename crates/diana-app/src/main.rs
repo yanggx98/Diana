@@ -1,16 +1,13 @@
 mod editor;
 mod save;
-mod title_bar;
 mod workspace;
 
 use std::{fs, path::Path, path::PathBuf};
 
 use anyhow::Context as _;
 use diana_core::Vault;
-use gpui::{
-    App, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size,
-};
-use material_for_gpui::{Assets, init, prelude::ThemeMode};
+use gpui::{App, AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
+use gpui_kit::component::TitleBar;
 
 use workspace::Workspace;
 
@@ -75,33 +72,31 @@ fn seed_demo_vault(root: &Path) -> anyhow::Result<()> {
 }
 
 fn main() {
-    Application::new().with_assets(Assets).run(|cx: &mut App| {
-        init(cx, 0x6750A4, ThemeMode::Light);
-        editor::init(cx);
-        workspace::init(cx);
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(|cx: &mut App| {
+            gpui_kit::init(cx);
+            editor::init(cx);
+            workspace::init(cx);
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
 
-        let vault = open_vault();
-        let bounds = Bounds::centered(None, size(px(1000.0), px(700.0)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Diana".into()),
-                    // hide the system title bar; `title_bar` draws our own
-                    appears_transparent: true,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            move |window, cx| cx.new(|cx| Workspace::new(vault, window, cx)),
-        )
-        .expect("failed to open window");
-        cx.activate(true);
-    });
+            let vault = open_vault();
+            let bounds = Bounds::centered(None, size(px(1000.0), px(700.0)), cx);
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    // the system title bar is hidden; `TitleBar` draws its own
+                    ..TitleBar::window_options()
+                },
+                cx,
+                move |window, cx| cx.new(|cx| Workspace::new(vault, window, cx)),
+            )
+            .expect("failed to open window");
+            cx.activate(true);
+        });
 }

@@ -29,6 +29,9 @@ use super::image::{ImageState, ImageStore, fit};
 use super::style::{BlockMetrics, Palette, heading_scale, run_for};
 use super::table::{MAX_TABLE_ROWS, column_at, column_widths, text_x};
 
+/// A shaped line, shared between the cache and the layout (`WrappedLine` is not `Clone`).
+pub type Shaped = Rc<WrappedLine>;
+
 /// Everything about the text style that affects shaping.
 #[derive(Clone)]
 pub struct TextSetup {
@@ -69,7 +72,7 @@ struct CacheEntry {
     text: String,
     style_key: u64,
     shape_key: u64,
-    line: WrappedLine,
+    line: Shaped,
 }
 
 /// Most shaped lines kept; a note with more lines starts over.
@@ -85,7 +88,7 @@ const MAX_CACHED_LINES: usize = 20_000;
 pub struct LayoutCache {
     entries: HashMap<u64, CacheEntry>,
     /// Shaped bullets and numbers, by text and style.
-    gutters: HashMap<u64, WrappedLine>,
+    gutters: HashMap<u64, Shaped>,
     /// The last layout, reused while its key (text version, width, style, live state) holds.
     whole: Option<(u64, Rc<EditorLayout>)>,
 }
@@ -99,9 +102,9 @@ pub struct LineLayout {
     /// What the line shows in Live mode; `None` shows the source as it is.
     pub display: Option<Rc<LineDisplay>>,
     /// `None` while the line is only estimated (it is far from the viewport).
-    pub shaped: Option<WrappedLine>,
+    pub shaped: Option<Shaped>,
     /// The shaped bullet or number of a list item's first line.
-    pub gutter: Option<WrappedLine>,
+    pub gutter: Option<Shaped>,
     /// Content-space top of the line and its height (more than one row when it wraps), the
     /// padding of a code block's first and last line included.
     pub y: Pixels,
@@ -129,7 +132,7 @@ pub struct LineLayout {
 /// One cell of a table row, shaped.
 #[derive(Clone)]
 pub struct CellLayout {
-    pub shaped: WrappedLine,
+    pub shaped: Shaped,
     /// What the cell shows (for turning a click back into a source offset).
     pub display: Rc<LineDisplay>,
     /// Offset in the note where the cell's text starts.
@@ -304,7 +307,7 @@ impl LayoutCache {
             let shaped = if composing {
                 None // shaped with its underline when it is needed
             } else if image.is_some() {
-                Some(WrappedLine::default())
+                Some(Rc::new(WrappedLine::default()))
             } else if placeholder.is_some() {
                 placeholder
             } else {
@@ -477,7 +480,7 @@ impl LayoutCache {
             });
             line.cells = cells;
             // the line's own text is empty; the cells are what is drawn
-            line.shaped = Some(WrappedLine::default());
+            line.shaped = Some(Rc::new(WrappedLine::default()));
         }
     }
 
@@ -547,7 +550,7 @@ impl LayoutCache {
     }
 
     /// The shaped bullet or number `text`, kept between frames.
-    fn gutter(&mut self, text: &str, setup: &TextSetup, window: &mut Window) -> WrappedLine {
+    fn gutter(&mut self, text: &str, setup: &TextSetup, window: &mut Window) -> Shaped {
         let mut h = DefaultHasher::new();
         text.hash(&mut h);
         setup.key(Pixels::ZERO).hash(&mut h);
@@ -565,12 +568,7 @@ impl LayoutCache {
         h.finish()
     }
 
-    fn lookup(
-        &self,
-        raw: &str,
-        display: Option<&LineDisplay>,
-        style_key: u64,
-    ) -> Option<WrappedLine> {
+    fn lookup(&self, raw: &str, display: Option<&LineDisplay>, style_key: u64) -> Option<Shaped> {
         let shown = display.map_or(raw, |d| d.text.as_str());
         let shape_key = display.map_or(0, LineDisplay::shape_key);
         self.entries
@@ -587,7 +585,7 @@ impl LayoutCache {
         wrap_width: Pixels,
         setup: &TextSetup,
         window: &mut Window,
-    ) -> WrappedLine {
+    ) -> Shaped {
         if let Some(line) = self.lookup(raw, display, style_key) {
             return line;
         }
@@ -634,7 +632,7 @@ fn estimate_height(
 }
 
 /// Shapes the bullet or number of a list item.
-fn shape_gutter(text: &str, setup: &TextSetup, window: &mut Window) -> WrappedLine {
+fn shape_gutter(text: &str, setup: &TextSetup, window: &mut Window) -> Shaped {
     let run = run_for(
         RunStyle {
             marker: true,
@@ -657,6 +655,7 @@ fn shape_gutter(text: &str, setup: &TextSetup, window: &mut Window) -> WrappedLi
         )
         .ok()
         .and_then(|lines| lines.into_iter().next())
+        .map(Rc::new)
         .unwrap_or_default()
 }
 
@@ -666,7 +665,7 @@ fn shape_placeholder(
     wrap_width: Pixels,
     setup: &TextSetup,
     window: &mut Window,
-) -> WrappedLine {
+) -> Shaped {
     let run = TextRun {
         len: text.len(),
         font: setup.font.clone(),
@@ -686,6 +685,7 @@ fn shape_placeholder(
         )
         .ok()
         .and_then(|lines| lines.into_iter().next())
+        .map(Rc::new)
         .unwrap_or_default()
 }
 
@@ -698,7 +698,7 @@ fn shape(
     wrap_width: Pixels,
     setup: &TextSetup,
     window: &mut Window,
-) -> WrappedLine {
+) -> Shaped {
     let (font_size, _) = setup.metrics(display.map_or(0, |d| d.heading));
     let shown = display.map_or(raw, |d| d.text.as_str());
     let plain = |len: usize| {
@@ -754,6 +754,7 @@ fn shape(
         )
         .ok()
         .and_then(|lines| lines.into_iter().next())
+        .map(Rc::new)
         .unwrap_or_default()
 }
 

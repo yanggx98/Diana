@@ -1,17 +1,17 @@
 [workspace]
 resolver = "3"
-members = ["crates/diana-core", "crates/diana-app", "material-for-gpui"]
+members = ["crates/diana-core", "crates/diana-app"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
-gpui = "0.2.2"
+gpui = { package = "gpui-pre", version = "=0.3.14" }
+gpui-kit = "0.11"
 anyhow = "1"
 thiserror = "2"
 tempfile = "3"
-material-for-gpui = { path = "material-for-gpui" }
 diana-core = { path = "crates/diana-core" }
 
 # Dev builds are otherwise too slow for text shaping: optimize dependencies fully and our own

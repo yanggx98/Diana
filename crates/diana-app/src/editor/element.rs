@@ -4,10 +4,10 @@ use std::{rc::Rc, sync::Arc};
 
 use diana_core::display::{CodeLine, reveal_signature};
 use gpui::{
-    AvailableSpace, Bounds, ContentMask, Corners, DispatchPhase, Element, ElementId,
-    ElementInputHandler, Entity, GlobalElementId, InspectorElementId, IntoElement, LayoutId,
-    MouseMoveEvent, PaintQuad, Pixels, Size, Style, TextAlign, Window, fill, point, px, relative,
-    size,
+    AvailableSpace, BorderStyle, Bounds, ContentMask, Corners, DispatchPhase, Edges, Element,
+    ElementId, ElementInputHandler, Entity, GlobalElementId, InspectorElementId, LayoutId,
+    MouseMoveEvent, PaintQuad, PathBuilder, Pixels, Point, Size, Style, TextAlign, Window, fill,
+    hsla, point, px, quad, relative, size,
 };
 use gpui::{ImageAssetLoader, Resource};
 
@@ -41,6 +41,52 @@ fn visible_range(editor: &Editor, top: Option<Pixels>) -> Visible {
         }
     }
     (Pixels::ZERO, px(900.0))
+}
+
+/// Draws a task checkbox in the `slot` (the width of its placeholder text) at `origin`: an outlined
+/// square, or a filled one with a tick when `checked`.
+fn paint_checkbox(
+    window: &mut Window,
+    origin: Point<Pixels>,
+    slot: Pixels,
+    line_height: Pixels,
+    checked: bool,
+    palette: &Palette,
+) {
+    let side = (line_height * 0.62).min(slot.max(px(12.0)));
+    let top_left = point(
+        origin.x + (slot - side) * 0.5,
+        origin.y + (line_height - side) * 0.5,
+    );
+    let bounds = Bounds::new(top_left, size(side, side));
+    let transparent = hsla(0.0, 0.0, 0.0, 0.0);
+    if checked {
+        window.paint_quad(quad(
+            bounds,
+            px(3.0),
+            palette.checkbox,
+            Edges::all(Pixels::ZERO),
+            transparent,
+            BorderStyle::Solid,
+        ));
+        let mut tick = PathBuilder::stroke(px(1.8));
+        let at = |fx: f32, fy: f32| point(top_left.x + side * fx, top_left.y + side * fy);
+        tick.move_to(at(0.24, 0.52));
+        tick.line_to(at(0.43, 0.70));
+        tick.line_to(at(0.76, 0.32));
+        if let Ok(path) = tick.build() {
+            window.paint_path(path, palette.checkbox_check);
+        }
+    } else {
+        window.paint_quad(quad(
+            bounds,
+            px(3.0),
+            transparent,
+            Edges::all(px(1.5)),
+            palette.marker,
+            BorderStyle::Solid,
+        ));
+    }
 }
 
 /// Asks gpui to load the local images in `wanted` and records what came back. Addresses that
@@ -128,13 +174,6 @@ fn layout_for(
         force,
     };
     editor.cache.borrow_mut().layout(&input, window)
-}
-
-impl IntoElement for EditorElement {
-    type Element = Self;
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for EditorElement {
@@ -419,12 +458,14 @@ impl Element for EditorElement {
             for line in prepaint.layout.lines.iter().filter(|l| on_screen(l)) {
                 if let Some(slot) = &line.image {
                     let top = bounds.origin.y + line.y + line.pad_top;
+                    let image_bounds = Bounds::new(
+                        point(bounds.origin.x + line.x, top),
+                        size(slot.width, slot.height),
+                    );
                     window
                         .paint_image(
-                            Bounds::new(
-                                point(bounds.origin.x + line.x, top),
-                                size(slot.width, slot.height),
-                            ),
+                            image_bounds,
+                            image_bounds,
                             Corners::all(px(4.0)),
                             slot.data.clone(),
                             0,
@@ -454,6 +495,24 @@ impl Element for EditorElement {
                             cx,
                         )
                         .ok();
+                }
+                if let (Some(shaped), Some(display)) = (&line.shaped, &line.display) {
+                    for run in display.runs.iter().filter(|r| r.style.checkbox.is_some()) {
+                        let (Some(a), Some(b)) = (
+                            shaped.position_for_index(run.range.start, line.line_height),
+                            shaped.position_for_index(run.range.end, line.line_height),
+                        ) else {
+                            continue;
+                        };
+                        paint_checkbox(
+                            window,
+                            point(bounds.origin.x + line.x + a.x, top + a.y),
+                            b.x - a.x,
+                            line.line_height,
+                            run.style.checkbox == Some(true),
+                            &prepaint.palette,
+                        );
+                    }
                 }
             }
             if focused && let Some(caret) = prepaint.caret.take() {
