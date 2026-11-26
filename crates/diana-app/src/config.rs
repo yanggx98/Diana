@@ -14,10 +14,12 @@ use serde::{Deserialize, Serialize};
 pub struct Config {
     /// The folder that was open when the app was last used.
     pub last_vault: Option<PathBuf>,
+    /// The note that was open in that folder.
+    pub last_note: Option<PathBuf>,
 }
 
 /// Where the settings file lives: `<config dir>/Diana/config.json`.
-fn default_path() -> Option<PathBuf> {
+pub fn default_path() -> Option<PathBuf> {
     dirs::config_dir().map(|dir| dir.join("Diana").join("config.json"))
 }
 
@@ -27,17 +29,6 @@ impl Config {
         default_path()
             .map(|path| Self::load_from(&path))
             .unwrap_or_default()
-    }
-
-    /// Saves the settings (see [`Config::save_to`]).
-    pub fn save(&self) -> io::Result<()> {
-        match default_path() {
-            Some(path) => self.save_to(&path),
-            None => Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "no config directory on this system",
-            )),
-        }
     }
 
     /// Reads `path`; a missing or unreadable file gives the defaults.
@@ -70,6 +61,7 @@ mod tests {
         let path = dir.path().join("sub").join("config.json");
         let config = Config {
             last_vault: Some(PathBuf::from("/notes")),
+            last_note: Some(PathBuf::from("/notes/a.md")),
         };
         config.save_to(&path).unwrap();
         assert_eq!(Config::load_from(&path), config);

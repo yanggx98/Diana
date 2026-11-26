@@ -18,7 +18,7 @@ use gpui_kit::component::{
     v_flex,
 };
 
-use crate::config::Config;
+use crate::config::{self, Config};
 use crate::editor::{Editor, EditorEvent, Palette};
 use crate::save::{AUTOSAVE_DELAY, ExternalAction, SaveState, external_action};
 
@@ -89,13 +89,13 @@ fn editor_palette(cx: &App) -> Palette {
 /// Side of the square that holds an icon button.
 const ICON_BUTTON_SIZE: f32 = 24.0;
 
-/// Every icon in the app is drawn at this size (the `size_3` step, 12 px). A button's own icon
+/// Every icon in the app is drawn at this size (the `size_3p5` step, 14 px). A button's own icon
 /// slot follows the button's size step, so icons are put in as children to keep them at it.
 fn icon(name: IconName) -> Icon {
-    Icon::new(name).size_3()
+    Icon::new(name).size_3p5()
 }
 
-/// A ghost icon button with a 12 px icon in a square of [`ICON_BUTTON_SIZE`].
+/// A ghost icon button with a 14 px icon in a square of [`ICON_BUTTON_SIZE`].
 fn icon_button(id: impl Into<ElementId>, name: IconName) -> Button {
     Button::new(id)
         .ghost()
@@ -106,7 +106,7 @@ fn icon_button(id: impl Into<ElementId>, name: IconName) -> Button {
         .child(icon(name))
 }
 
-/// A 12 px icon followed by a label, for a button that has both.
+/// A 14 px icon followed by a label, for a button that has both.
 fn icon_with_label(name: IconName, label: &'static str) -> impl IntoElement {
     h_flex()
         .gap_1()
@@ -129,6 +129,10 @@ pub struct Workspace {
     tree: Option<Folder>,
     /// Folders the user has opened.
     expanded: HashSet<PathBuf>,
+    /// Where the open folder and note are remembered; `None` remembers nothing (tests).
+    config_path: Option<PathBuf>,
+    /// A note to open as soon as the first scan has finished.
+    restore: Option<PathBuf>,
     /// The search box and what is typed in it.
     search: Entity<InputState>,
     query: String,
@@ -185,6 +189,8 @@ impl Workspace {
             vault: None,
             tree: None,
             expanded: HashSet::new(),
+            config_path: None,
+            restore: None,
             search,
             query: String::new(),
             search_collapsed: HashSet::new(),
@@ -231,6 +237,41 @@ impl Workspace {
         this
     }
 
+    /// Turns on remembering the open folder and note in the config file, and reopens `note` once
+    /// the vault has been scanned.
+    pub fn remember_in_config(&mut self, note: Option<PathBuf>) {
+        self.config_path = config::default_path();
+        self.restore = note;
+    }
+
+    /// Changes the remembered settings, if remembering is on.
+    fn remember(&mut self, change: impl FnOnce(&mut Config)) {
+        let Some(path) = &self.config_path else {
+            return;
+        };
+        let mut config = Config::load_from(path);
+        change(&mut config);
+        if let Err(e) = config.save_to(path) {
+            self.status = Some(format!("Could not save your settings: {e}").into());
+        }
+    }
+
+    /// Opens the note at `path` (and unfolds the folders above it) if the tree has it.
+    fn restore_note(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let Some(note) = self
+            .tree
+            .as_ref()
+            .and_then(|tree| tree.find_note(path))
+            .cloned()
+        else {
+            return;
+        };
+        for dir in path.ancestors().skip(1) {
+            self.expanded.insert(dir.to_path_buf());
+        }
+        self.select_note(note, cx);
+    }
+
     /// Scans the vault on a background thread and shows the result when it is ready.
     fn reload(&mut self, cx: &mut Context<Self>) {
         let Some(vault) = self.vault.clone() else {
@@ -249,6 +290,9 @@ impl Workspace {
                         }
                         this.tree = Some(tree);
                         this.status = None;
+                        if let Some(path) = this.restore.take() {
+                            this.restore_note(&path, cx);
+                        }
                     }
                     Err(e) => this.status = Some(e.to_string().into()),
                 }
@@ -394,6 +438,7 @@ impl Workspace {
             this.on_editor_changed(cx)
         }));
         self.editor = Some(editor);
+        self.remember(|c| c.last_note = Some(note.path.clone()));
         self.editor_note = Some(note);
         self.save = SaveState::Saved;
     }
@@ -670,12 +715,10 @@ impl Workspace {
                     this.search.update(cx, |search, cx| {
                         search.set_value("", window, cx);
                     });
-                    let config = Config {
-                        last_vault: Some(root),
-                    };
-                    if let Err(e) = config.save() {
-                        this.status = Some(format!("Could not remember this folder: {e}").into());
-                    }
+                    this.remember(|c| {
+                        c.last_vault = Some(root);
+                        c.last_note = None;
+                    });
                 }
                 cx.notify();
             })
@@ -715,10 +758,44 @@ impl Workspace {
         self.editor_note = None;
         self.editor_sub = None;
         self.selected = None;
+        self.remember(|c| c.last_note = None);
         self.save = SaveState::Saved;
         self.save_timer = None;
         self.reload(cx);
         cx.notify();
+    }
+
+    /// The whole window while no folder is open: just a centered prompt to open one.
+    fn render_welcome(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let t = cx.theme();
+        v_flex()
+            .size_full()
+            .bg(t.background)
+            .text_color(t.foreground)
+            .child(TitleBar::new().bg(t.background).border_b_0())
+            .child(
+                v_flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_color(t.muted_foreground)
+                            .child("Open a folder of Markdown notes to start."),
+                    )
+                    .when_some(self.status.clone(), |d, status| {
+                        d.child(div().text_sm().text_color(t.danger).child(status))
+                    })
+                    .child(
+                        Button::new("open-folder-empty")
+                            .small()
+                            .child(icon_with_label(IconName::Folder, "Open folder…"))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.choose_folder(window, cx)),
+                            ),
+                    ),
+            )
     }
 
     fn render_dialog(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
@@ -815,7 +892,7 @@ impl Workspace {
 
     fn tree_row(&self, row: TreeRow, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = cx.theme();
-        let (muted, hover, selected_bg) = (t.muted_foreground, t.list_hover, t.sidebar_accent);
+        let (hover, selected_bg) = (t.list_hover, t.sidebar_accent);
         let id = SharedString::from(row.path.to_string_lossy().into_owned());
         let base = h_flex()
             .id(id)
@@ -834,24 +911,16 @@ impl Workspace {
             TreeRowKind::Folder { expanded } => {
                 let path = row.path;
                 base.on_click(cx.listener(move |this, _, _, cx| this.toggle_folder(&path, cx)))
-                    .child(
-                        Icon::new(if expanded {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        })
-                        .size_3()
-                        .text_color(muted),
-                    )
-                    .child(
-                        Icon::new(if expanded {
-                            IconName::FolderOpen
-                        } else {
-                            IconName::Folder
-                        })
-                        .size_3()
-                        .text_color(muted),
-                    )
+                    .child(icon(if expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    }))
+                    .child(icon(if expanded {
+                        IconName::FolderOpen
+                    } else {
+                        IconName::Folder
+                    }))
                     .child(div().min_w(px(0.0)).truncate().child(row.label))
             }
             TreeRowKind::Note => {
@@ -863,7 +932,7 @@ impl Workspace {
                 base.when(selected, |d| d.bg(selected_bg))
                     .on_click(cx.listener(move |this, _, _, cx| this.select_note(note.clone(), cx)))
                     .child(div().w(px(14.0)))
-                    .child(icon(IconName::FileText).text_color(muted))
+                    .child(icon(IconName::FileText))
                     .child(div().min_w(px(0.0)).truncate().child(row.label))
             }
         }
@@ -877,7 +946,7 @@ impl Workspace {
             None => Vec::new(),
         };
         let empty = self.tree.is_some() && rows.is_empty();
-        let loading = self.vault.is_some() && self.tree.is_none() && self.status.is_none();
+        let loading = self.tree.is_none() && self.status.is_none();
         let items: Vec<_> = rows.into_iter().map(|r| self.tree_row(r, cx)).collect();
         let vault_name = self
             .vault
@@ -885,7 +954,6 @@ impl Workspace {
             .and_then(|v| v.root().file_name())
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Open folder".to_owned());
-        let no_vault = self.vault.is_none();
         let empty_text = if searching {
             "No notes match."
         } else {
@@ -932,7 +1000,7 @@ impl Workspace {
                                     h_flex()
                                         .gap_2()
                                         .items_center()
-                                        .child(icon(IconName::Folder).text_color(t.primary))
+                                        .child(icon(IconName::Folder))
                                         .child(
                                             div()
                                                 .min_w(px(0.0))
@@ -953,11 +1021,10 @@ impl Workspace {
                     .flex_none()
                     .px_2()
                     .child(
-                        Input::new(&self.search).small().cleanable(true).prefix(
-                            Icon::new(IconName::Search)
-                                .size_3()
-                                .text_color(t.muted_foreground),
-                        ),
+                        Input::new(&self.search)
+                            .small()
+                            .cleanable(true)
+                            .prefix(icon(IconName::Search)),
                     ),
             )
             .child(
@@ -991,7 +1058,6 @@ impl Workspace {
                             .min_h(px(0.0))
                             .overflow_y_scroll()
                             .children(items)
-                            .when(no_vault, |d| d.child(hint("No folder is open.")))
                             .when(empty, |d| d.child(hint(empty_text)))
                             .when(loading, |d| d.child(hint("Loading…"))),
                     ),
@@ -1154,29 +1220,8 @@ impl Workspace {
                     .when_some(self.status.clone(), |d, status| {
                         d.child(div().mb_3().text_sm().text_color(t.danger).child(status))
                     })
-                    .when(self.selected.is_none() && self.vault.is_some(), |d| {
+                    .when(self.selected.is_none(), |d| {
                         d.child(div().text_color(t.muted_foreground).child("Select a note"))
-                    })
-                    .when(self.vault.is_none(), |d| {
-                        d.child(
-                            v_flex()
-                                .gap_3()
-                                .items_start()
-                                .pt_8()
-                                .child(
-                                    div()
-                                        .text_color(t.muted_foreground)
-                                        .child("Open a folder of Markdown notes to start."),
-                                )
-                                .child(
-                                    Button::new("open-folder-empty")
-                                        .small()
-                                        .child(icon_with_label(IconName::Folder, "Open folder…"))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.choose_folder(window, cx)
-                                        })),
-                                ),
-                        )
                     })
                     .when_some(self.editor.clone(), |d, editor| {
                         d.child(
@@ -1313,6 +1358,9 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.vault.is_none() {
+            return self.render_welcome(cx).into_any_element();
+        }
         let palette = editor_palette(cx);
         if let Some(editor) = &self.editor {
             editor.update(cx, |e, cx| e.set_palette(palette, cx));
@@ -1357,6 +1405,7 @@ impl Render for Workspace {
             .child(sidebar)
             .child(note)
             .children(self.render_dialog(cx))
+            .into_any_element()
     }
 }
 
@@ -1492,6 +1541,37 @@ mod tests {
             let tree = w.tree.as_ref().expect("the new vault is scanned");
             assert_eq!(tree.notes.len(), 1);
             assert_eq!(tree.notes[0].title, "b");
+        });
+    }
+
+    #[gpui::test]
+    fn the_remembered_note_is_reopened_and_its_folders_unfolded(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("Work/Deep/x.md", b"x"), ("y.md", b"y")], cx);
+        let path = f.dir.path().join("Work").join("Deep").join("x.md");
+        f.ws.update(cx, |w, cx| {
+            w.expanded.clear();
+            w.restore = Some(path.clone());
+            w.reload(cx);
+        });
+        cx.run_until_parked();
+        f.ws.read_with(cx, |w, _| {
+            assert_eq!(w.selected.as_ref().map(|n| n.title.as_str()), Some("x"));
+            assert!(w.expanded.contains(&f.dir.path().join("Work")));
+            assert!(w.expanded.contains(&f.dir.path().join("Work").join("Deep")));
+            assert!(w.restore.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn a_remembered_note_that_is_gone_is_ignored(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("y.md", b"y")], cx);
+        f.ws.update(cx, |w, cx| {
+            w.restore = Some(f.dir.path().join("gone.md"));
+            w.reload(cx);
+        });
+        cx.run_until_parked();
+        f.ws.read_with(cx, |w, _| {
+            assert!(w.selected.is_none() && w.restore.is_none())
         });
     }
 

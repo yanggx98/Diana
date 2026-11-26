@@ -40,6 +40,14 @@ pub struct Folder {
 }
 
 impl Folder {
+    /// The note stored at `path`, looked up in this folder and all folders below it.
+    pub fn find_note(&self, path: &Path) -> Option<&Note> {
+        self.notes
+            .iter()
+            .find(|n| n.path == path)
+            .or_else(|| self.folders.iter().find_map(|f| f.find_note(path)))
+    }
+
     /// Notes in this folder and all folders below it.
     pub fn note_count(&self) -> usize {
         self.notes.len() + self.folders.iter().map(Folder::note_count).sum::<usize>()
@@ -279,6 +287,22 @@ mod tests {
             .map(|n| n.title)
             .collect();
         assert_eq!(titles, ["A", "b"]);
+    }
+
+    #[test]
+    fn find_note_looks_in_sub_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("a").join("b")).unwrap();
+        fs::write(dir.path().join("a").join("b").join("deep.md"), "").unwrap();
+        fs::write(dir.path().join("top.md"), "").unwrap();
+        let tree = Vault::open(dir.path()).unwrap().tree().unwrap();
+        let deep = dir.path().join("a").join("b").join("deep.md");
+        assert_eq!(tree.find_note(&deep).unwrap().title, "deep");
+        assert_eq!(
+            tree.find_note(&dir.path().join("top.md")).unwrap().title,
+            "top"
+        );
+        assert!(tree.find_note(&dir.path().join("nope.md")).is_none());
     }
 
     #[test]

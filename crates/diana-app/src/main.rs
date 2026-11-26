@@ -14,16 +14,30 @@ use gpui_kit::component::TitleBar;
 use config::Config;
 use workspace::Workspace;
 
-/// The vault to open at start: the first command-line argument, else `$DIANA_VAULT`, else the
-/// folder that was open last time (if it still exists). `None` when there is none of them, and the
-/// app then asks the user to open a folder.
-fn open_vault() -> Option<anyhow::Result<Vault>> {
+/// What the app opens at start.
+struct Start {
+    /// `None` when there is nothing to open, and the app then asks for a folder.
+    vault: Option<anyhow::Result<Vault>>,
+    /// The note to reopen once the vault is scanned (only for a remembered vault).
+    note: Option<PathBuf>,
+}
+
+/// The vault to open: the first command-line argument, else `$DIANA_VAULT`, else the folder (and
+/// note) that was open last time, if it still exists.
+fn start() -> Start {
     let given = std::env::args_os()
         .nth(1)
         .or_else(|| std::env::var_os("DIANA_VAULT"))
         .map(PathBuf::from);
-    let root = given.or_else(|| Config::load().last_vault.filter(|p| p.is_dir()))?;
-    Some(Vault::open(&root).with_context(|| format!("cannot open vault {}", root.display())))
+    let saved = Config::load();
+    let (root, note) = match given {
+        Some(root) => (Some(root), None),
+        None => (saved.last_vault.filter(|p| p.is_dir()), saved.last_note),
+    };
+    let vault = root.map(|root| {
+        Vault::open(&root).with_context(|| format!("cannot open vault {}", root.display()))
+    });
+    Start { vault, note }
 }
 
 fn main() {
@@ -41,7 +55,7 @@ fn main() {
             })
             .detach();
 
-            let vault = open_vault();
+            let start = start();
             let bounds = Bounds::centered(None, size(px(1000.0), px(700.0)), cx);
             gpui_kit::open_window(
                 WindowOptions {
@@ -50,7 +64,13 @@ fn main() {
                     ..TitleBar::window_options()
                 },
                 cx,
-                move |window, cx| cx.new(|cx| Workspace::new(vault, window, cx)),
+                move |window, cx| {
+                    cx.new(|cx| {
+                        let mut workspace = Workspace::new(start.vault, window, cx);
+                        workspace.remember_in_config(start.note);
+                        workspace
+                    })
+                },
             )
             .expect("failed to open window");
             cx.activate(true);
