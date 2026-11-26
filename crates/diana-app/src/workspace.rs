@@ -9,14 +9,14 @@ use std::{
 };
 
 use diana_core::{
-    Document, Folder, Format, Heading, Note, TreeRow, TreeRowKind, Vault, VaultError, filter_rows,
-    headings, top_level_folders, visible_rows,
+    Document, Folder, Format, Heading, Note, TreeRow, TreeRowKind, Vault, VaultError, emoji,
+    filter_rows, headings, top_level_folders, visible_rows,
 };
 use gpui::{
     Animation, AnimationExt, App, Context, DispatchPhase, ElementId, Entity, EntityId, Focusable,
-    IntoElement, KeyBinding, PathPromptOptions, Pixels, Render, ScrollEvent, ScrollHandle,
-    SharedString, Subscription, Task, Window, WindowControlArea, actions, canvas, div, ease_in_out,
-    prelude::*, px, uniform_list,
+    IntoElement, KeyBinding, MouseButton, MouseDownEvent, PathPromptOptions, Pixels, Point, Render,
+    ScrollEvent, ScrollHandle, SharedString, Subscription, Task, Window, WindowControlArea,
+    actions, canvas, div, ease_in_out, prelude::*, px, uniform_list,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -29,6 +29,7 @@ use gpui_kit::component::{
 
 use crate::config::{self, Config};
 use crate::editor::{Editor, EditorEvent, Palette};
+use crate::emoji_picker::{EmojiPicker, PickerEvent};
 use crate::save::{AUTOSAVE_DELAY, ExternalAction, SaveState, external_action};
 
 /// Width of the sidebar (the note list).
@@ -46,7 +47,7 @@ const SCROLL_MAX_SPEED: f32 = 15_000.0;
 const OUTLINE_COLLAPSED: f32 = 26.0;
 const OUTLINE_EXPANDED: f32 = 150.0;
 
-actions!(workspace, [Save]);
+actions!(workspace, [Save, OpenEmoji]);
 
 /// A key binding string for `keys` with the platform's command key in front (Cmd on macOS,
 /// Ctrl elsewhere); gpui 0.3 no longer has a `secondary` modifier in keystroke strings.
@@ -62,7 +63,10 @@ macro_rules! command {
 
 /// Registers the window-level key bindings.
 pub fn init(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new(command!("s"), Save, None)]);
+    cx.bind_keys([
+        KeyBinding::new(command!("s"), Save, None),
+        KeyBinding::new(command!("shift-;"), OpenEmoji, None),
+    ]);
 }
 
 /// Why the conflict dialog is showing.
@@ -145,8 +149,49 @@ struct OutlineCache {
     words: usize,
 }
 
+/// The rename dialog: the note being renamed and the name typed so far.
+struct Rename {
+    note: Note,
+    input: Entity<InputState>,
+    /// Why the last attempt failed.
+    error: Option<SharedString>,
+    _sub: Subscription,
+}
+
+/// What a chosen emoji is for.
+enum PickerTarget {
+    /// Insert it into the open note.
+    Insert,
+    /// Make it the icon of this note (in its file name).
+    Icon(Note),
+}
+
+/// The open emoji picker.
+struct OpenPicker {
+    view: Entity<EmojiPicker>,
+    target: PickerTarget,
+    _sub: Subscription,
+}
+
+/// What the user is told when a name was refused.
+fn rename_error(e: &VaultError) -> SharedString {
+    match e {
+        VaultError::InvalidName(_) => {
+            "A name can't be empty, end with a dot or contain \\ / : * ? \" < > |".into()
+        }
+        VaultError::Exists(_) => "A note with that name already exists here.".into(),
+        e => e.to_string().into(),
+    }
+}
+
 /// The main window: the note list in a sidebar and the selected note.
 pub struct Workspace {
+    /// The right-click menu of a note and where it was opened.
+    menu: Option<(Note, Point<Pixels>)>,
+    emoji_picker: Option<OpenPicker>,
+    rename: Option<Rename>,
+    /// The note the user is asked to confirm moving to the trash.
+    delete: Option<Note>,
     vault: Option<Vault>,
     /// `None` until the first scan finishes.
     tree: Option<Folder>,
@@ -216,6 +261,10 @@ impl Workspace {
             }
         });
         let mut this = Self {
+            menu: None,
+            emoji_picker: None,
+            rename: None,
+            delete: None,
             vault: None,
             tree: None,
             expanded: HashSet::new(),
@@ -444,6 +493,251 @@ impl Workspace {
             .ok();
         })
         .detach();
+    }
+
+    // ---- renaming and deleting ---------------------------------------------------------
+
+    fn open_menu(&mut self, note: Note, at: Point<Pixels>, cx: &mut Context<Self>) {
+        self.menu = Some((note, at));
+        cx.notify();
+    }
+
+    fn start_rename(&mut self, note: Note, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        let input = cx.new(|cx| InputState::new(window, cx));
+        input.update(cx, |input, cx| {
+            input.set_value(note.title.clone(), window, cx);
+            input.focus(window, cx);
+        });
+        let sub = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.commit_rename(cx);
+            }
+        });
+        self.rename = Some(Rename {
+            note,
+            input,
+            error: None,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    /// Whether a menu, picker or dialog is covering the window.
+    fn overlay_open(&self) -> bool {
+        self.menu.is_some()
+            || self.emoji_picker.is_some()
+            || self.rename.is_some()
+            || self.delete.is_some()
+            || self.dialog.is_some()
+    }
+
+    /// Whether `note` is the one in the editor (or being loaded into it).
+    fn is_open(&self, note: &Note) -> bool {
+        self.selected.as_ref().is_some_and(|n| n.path == note.path)
+    }
+
+    fn commit_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(rename) = self.rename.as_ref() else {
+            return;
+        };
+        let note = rename.note.clone();
+        let title = rename.input.read(cx).value().to_string();
+        self.perform_rename(note, title, cx);
+    }
+
+    /// Renames `note` to `title`. A failure is shown in the rename dialog when it is open, else in
+    /// the status line.
+    fn perform_rename(&mut self, note: Note, title: String, cx: &mut Context<Self>) {
+        let Some(vault) = self.vault.clone() else {
+            return;
+        };
+        let open = self.is_open(&note);
+        if open && self.save == SaveState::Saving {
+            self.fail_rename("Saving your changes. Try again in a moment.".into(), cx);
+            return;
+        }
+        // the open note is written first, so the rename carries every edit with it
+        if open && !self.can_close(cx) {
+            self.close_warned = false;
+            self.fail_rename(
+                "The note has changes that could not be saved first.".into(),
+                cx,
+            );
+            return;
+        }
+        self.save_timer = None;
+        cx.spawn(async move |this, cx| {
+            let target = note.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { vault.rename_note(&target, &title) })
+                .await;
+            this.update(cx, |this, cx| match result {
+                Ok(renamed) => {
+                    this.rename = None;
+                    if open {
+                        this.close_note(cx);
+                        this.select_note(renamed, cx);
+                    } else {
+                        this.reload(cx);
+                    }
+                    cx.notify();
+                }
+                Err(e) => this.fail_rename(rename_error(&e), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn fail_rename(&mut self, error: SharedString, cx: &mut Context<Self>) {
+        match &mut self.rename {
+            Some(rename) => rename.error = Some(error),
+            None => self.status = Some(error),
+        }
+        cx.notify();
+    }
+
+    // ---- emoji -------------------------------------------------------------------------
+
+    /// Opens the emoji picker for `target`.
+    fn open_emoji_picker(
+        &mut self,
+        target: PickerTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(target, PickerTarget::Insert) && self.editor.is_none() {
+            return;
+        }
+        self.menu = None;
+        let recent = self
+            .config_path
+            .as_deref()
+            .map(|p| Config::load_from(p).recent_emoji)
+            .unwrap_or_default();
+        let has_icon = match &target {
+            PickerTarget::Icon(note) => emoji::split_icon(&note.title).0.is_some(),
+            PickerTarget::Insert => false,
+        };
+        let view = cx.new(|cx| EmojiPicker::new(recent, has_icon, window, cx));
+        let sub = cx.subscribe_in(&view, window, |this, _, event: &PickerEvent, window, cx| {
+            this.on_picker_event(event, window, cx)
+        });
+        self.emoji_picker = Some(OpenPicker {
+            view,
+            target,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    fn on_picker_event(
+        &mut self,
+        event: &PickerEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(picker) = self.emoji_picker.take() else {
+            return;
+        };
+        let chosen = match event {
+            PickerEvent::Picked(emoji) => Some(Some(emoji.clone())),
+            PickerEvent::Removed => Some(None),
+            PickerEvent::Closed => None,
+        };
+        match (picker.target, chosen) {
+            (PickerTarget::Insert, Some(Some(emoji))) => {
+                self.remember(|c| c.push_recent_emoji(&emoji));
+                if let Some(editor) = self.editor.clone() {
+                    editor.update(cx, |e, cx| e.insert_text(&emoji, cx));
+                }
+            }
+            (PickerTarget::Icon(note), Some(icon)) => {
+                if let Some(emoji) = &icon {
+                    self.remember(|c| c.push_recent_emoji(emoji));
+                }
+                let title = emoji::with_icon(&note.title, icon.as_deref());
+                self.perform_rename(note, title, cx);
+            }
+            _ => {}
+        }
+        // the focus goes back to the note
+        if let Some(editor) = &self.editor {
+            editor.read(cx).focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn render_emoji_picker(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let picker = self.emoji_picker.as_ref()?;
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui::black().opacity(0.25))
+                // a click outside the picker closes it
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.emoji_picker = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(picker.view.clone()),
+                ),
+        )
+    }
+
+    fn commit_delete(&mut self, cx: &mut Context<Self>) {
+        let (Some(vault), Some(note)) = (self.vault.clone(), self.delete.take()) else {
+            return;
+        };
+        let open = self.is_open(&note);
+        if open && self.save == SaveState::Saving {
+            self.status = Some("Saving your changes. Try deleting again in a moment.".into());
+            cx.notify();
+            return;
+        }
+        // an autosave must not recreate or trip over the file while it is being removed
+        self.save_timer = None;
+        cx.spawn(async move |this, cx| {
+            let target = note.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { vault.trash_note(&target) })
+                .await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) if open => this.close_note(cx),
+                    Ok(()) => this.reload(cx),
+                    Err(e) => {
+                        this.status =
+                            Some(format!("Couldn't move {} to the trash: {e}", note.title).into());
+                        if open
+                            && this
+                                .editor
+                                .as_ref()
+                                .is_some_and(|e| e.read(cx).doc().is_modified())
+                        {
+                            this.schedule_save(cx);
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
     }
 
     /// Applies a toolbar format to the open note and puts the focus back in the editor.
@@ -771,6 +1065,10 @@ impl Workspace {
             Ok(vault) => {
                 self.close_warned = false;
                 self.pending_select = None;
+                self.menu = None;
+                self.emoji_picker = None;
+                self.rename = None;
+                self.delete = None;
                 self.vault = Some(vault);
                 self.tree = None;
                 self.expanded.clear();
@@ -895,6 +1193,175 @@ impl Workspace {
         )
     }
 
+    /// The right-click menu of a note, over a backdrop that closes it when clicked.
+    fn render_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let (note, at) = self.menu.clone()?;
+        let t = cx.theme();
+        let hover = t.list_hover;
+        let item = |id: &'static str, name: IconName, label: &'static str| {
+            h_flex()
+                .id(id)
+                .h(px(28.0))
+                .px_2()
+                .gap_2()
+                .items_center()
+                .rounded(t.radius)
+                .cursor_pointer()
+                .text_sm()
+                .hover(move |d| d.bg(hover))
+                .child(icon(name))
+                .child(label)
+        };
+        let (rename_note, icon_note, delete_note) = (note.clone(), note.clone(), note);
+        let close =
+            |this: &mut Self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
+                this.menu = None;
+                cx.notify();
+            };
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, cx.listener(close))
+                .on_mouse_down(MouseButton::Right, cx.listener(close))
+                .child(
+                    v_flex()
+                        .absolute()
+                        .left(at.x)
+                        .top(at.y)
+                        .w(px(160.0))
+                        .p_1()
+                        .rounded(t.radius)
+                        .border_1()
+                        .border_color(t.border)
+                        .bg(t.popover)
+                        .text_color(t.popover_foreground)
+                        // a click inside the menu must not reach the backdrop
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(item("menu-rename", IconName::Pencil, "Rename").on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                this.start_rename(rename_note.clone(), window, cx)
+                            }),
+                        ))
+                        .child(item("menu-icon", IconName::Sticker, "Set icon…").on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                this.open_emoji_picker(
+                                    PickerTarget::Icon(icon_note.clone()),
+                                    window,
+                                    cx,
+                                )
+                            }),
+                        ))
+                        .child(
+                            item("menu-delete", IconName::Trash, "Move to trash").on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.menu = None;
+                                    this.delete = Some(delete_note.clone());
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                ),
+        )
+    }
+
+    /// A dialog box centred over a dimmed backdrop.
+    fn modal(&self, cx: &App, content: impl IntoElement) -> gpui::Div {
+        let t = cx.theme();
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::black().opacity(0.4))
+            .child(
+                v_flex()
+                    .w(px(380.0))
+                    .gap_3()
+                    .p_4()
+                    .rounded(t.radius)
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.popover)
+                    .child(content),
+            )
+    }
+
+    fn render_rename(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let rename = self.rename.as_ref()?;
+        let danger = cx.theme().danger;
+        let content = v_flex()
+            .gap_3()
+            .child(div().font_medium().child("Rename note"))
+            .child(Input::new(&rename.input))
+            .when_some(rename.error.clone(), |d, e| {
+                d.child(div().text_sm().text_color(danger).child(e))
+            })
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("rename-cancel")
+                            .ghost()
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.rename = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("rename-ok")
+                            .primary()
+                            .label("Rename")
+                            .on_click(cx.listener(|this, _, _, cx| this.commit_rename(cx))),
+                    ),
+            );
+        Some(self.modal(cx, content))
+    }
+
+    fn render_delete(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let note = self.delete.as_ref()?;
+        let muted = cx.theme().muted_foreground;
+        let content = v_flex()
+            .gap_3()
+            .child(
+                div()
+                    .font_medium()
+                    .child(format!("Move “{}” to the trash?", note.title)),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child("The file goes to the system trash, where you can restore it."),
+            )
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("delete-cancel")
+                            .ghost()
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.delete = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("delete-ok")
+                            .danger()
+                            .label("Move to trash")
+                            .on_click(cx.listener(|this, _, _, cx| this.commit_delete(cx))),
+                    ),
+            );
+        Some(self.modal(cx, content))
+    }
+
     /// The line under the note's title: its folder and whether it is saved.
     fn subtitle(&self) -> String {
         let folder = self.folder_label();
@@ -963,11 +1430,31 @@ impl Workspace {
                     path: row.path,
                     title: row.label.clone(),
                 };
+                let menu_note = note.clone();
+                let (note_icon, label) = match emoji::split_icon(&row.label) {
+                    (Some(icon), rest) => (Some(icon.to_owned()), rest.to_owned()),
+                    (None, _) => (None, row.label.clone()),
+                };
                 base.when(selected, |d| d.bg(selected_bg))
                     .on_click(cx.listener(move |this, _, _, cx| this.select_note(note.clone(), cx)))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                            this.open_menu(menu_note.clone(), e.position, cx)
+                        }),
+                    )
                     .child(div().w(px(14.0)))
-                    .child(icon(IconName::FileText))
-                    .child(div().min_w(px(0.0)).truncate().child(row.label))
+                    .child(match note_icon {
+                        // the emoji at the start of the file name is the note's icon
+                        Some(emoji) => div()
+                            .w(px(14.0))
+                            .flex_none()
+                            .text_size(px(13.0))
+                            .child(emoji)
+                            .into_any_element(),
+                        None => icon(IconName::FileText).into_any_element(),
+                    })
+                    .child(div().min_w(px(0.0)).truncate().child(label))
             }
         }
     }
@@ -1382,6 +1869,13 @@ impl Workspace {
                             move |this, _, window, cx| this.apply_format(format, window, cx),
                         ))
                     }),
+                )
+                .child(
+                    icon_button("fmt-emoji", IconName::Sticker)
+                        .tooltip("Emoji")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_emoji_picker(PickerTarget::Insert, window, cx)
+                        })),
                 );
 
         let status_bar = h_flex()
@@ -1418,9 +1912,11 @@ impl Workspace {
                             move |bounds, _, window, _| {
                                 window.on_mouse_event(
                                     move |event: &ScrollEvent, phase, window, cx| {
+                                        // a menu or dialog over the note scrolls on its own
                                         if phase == DispatchPhase::Capture
                                             && !event.delta.precise()
                                             && bounds.contains(&event.position)
+                                            && !wheel.read(cx).overlay_open()
                                         {
                                             let dy =
                                                 event.delta.pixel_delta(window.line_height()).y;
@@ -1545,11 +2041,18 @@ impl Render for Workspace {
             .size_full()
             .items_stretch()
             .on_action(cx.listener(|this, _: &Save, _, cx| this.flush_save(cx)))
+            .on_action(cx.listener(|this, _: &OpenEmoji, window, cx| {
+                this.open_emoji_picker(PickerTarget::Insert, window, cx)
+            }))
             .bg(t.background)
             .text_color(t.foreground)
             .child(sidebar)
             .child(note)
             .children(self.render_dialog(cx))
+            .children(self.render_menu(cx))
+            .children(self.render_rename(cx))
+            .children(self.render_emoji_picker(cx))
+            .children(self.render_delete(cx))
             .into_any_element()
     }
 }
@@ -1647,6 +2150,161 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(f.dir.path().join("Untitled 2.md").exists());
+    }
+
+    fn start_rename(f: &Fixture, name: &str, to: &str, cx: &mut VisualTestContext) {
+        let n = note(f, name);
+        cx.update(|window, cx| f.ws.update(cx, |w, cx| w.start_rename(n, window, cx)));
+        let to = to.to_owned();
+        cx.update(|window, cx| {
+            f.ws.update(cx, |w, cx| {
+                let input = w.rename.as_ref().unwrap().input.clone();
+                input.update(cx, |i, cx| i.set_value(to, window, cx));
+            })
+        });
+        f.ws.update(cx, |w, cx| w.commit_rename(cx));
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn renaming_the_open_note_saves_it_first_and_reopens_it(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("a.md", b"a")], cx);
+        open_note(&f, "a.md", cx);
+        type_text(&f, "!", cx);
+        start_rename(&f, "a.md", "b", cx);
+        assert!(!f.dir.path().join("a.md").exists());
+        assert_eq!(fs::read(f.dir.path().join("b.md")).unwrap(), b"!a");
+        f.ws.read_with(cx, |w, _| {
+            assert!(w.rename.is_none());
+            assert_eq!(w.selected.as_ref().unwrap().title, "b");
+            assert!(w.editor.is_some());
+            assert_eq!(w.tree.as_ref().unwrap().notes[0].title, "b");
+        });
+    }
+
+    #[gpui::test]
+    fn a_refused_rename_keeps_the_dialog_open_with_the_reason(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("a.md", b"a"), ("b.md", b"b")], cx);
+        start_rename(&f, "a.md", "b", cx);
+        f.ws.read_with(cx, |w, _| {
+            assert!(w.rename.as_ref().unwrap().error.is_some());
+        });
+        assert!(f.dir.path().join("a.md").exists());
+        assert_eq!(fs::read(f.dir.path().join("b.md")).unwrap(), b"b");
+    }
+
+    #[gpui::test]
+    fn deleting_the_open_note_closes_it(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("a.md", b"a"), ("b.md", b"b")], cx);
+        open_note(&f, "a.md", cx);
+        let n = note(&f, "a.md");
+        f.ws.update(cx, |w, cx| {
+            w.delete = Some(n);
+            w.commit_delete(cx)
+        });
+        cx.run_until_parked();
+        assert!(!f.dir.path().join("a.md").exists());
+        f.ws.read_with(cx, |w, _| {
+            assert!(w.selected.is_none() && w.editor.is_none());
+            assert_eq!(w.tree.as_ref().unwrap().notes.len(), 1);
+        });
+    }
+
+    fn pick(f: &Fixture, target: PickerTarget, event: PickerEvent, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            f.ws.update(cx, |w, cx| w.open_emoji_picker(target, window, cx))
+        });
+        let view =
+            f.ws.read_with(cx, |w, _| w.emoji_picker.as_ref().map(|p| p.view.clone()));
+        let view = view.expect("the picker opened");
+        view.update(cx, |_, cx| cx.emit(event));
+        cx.run_until_parked();
+        assert!(f.ws.read_with(cx, |w, _| w.emoji_picker.is_none()));
+    }
+
+    #[gpui::test]
+    fn a_picked_emoji_is_inserted_at_the_caret_as_its_own_undo_step(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("a.md", b"a")], cx);
+        open_note(&f, "a.md", cx);
+        pick(
+            &f,
+            PickerTarget::Insert,
+            PickerEvent::Picked("🚀".into()),
+            cx,
+        );
+        let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+        assert_eq!(
+            editor.read_with(cx, |e, _| e.doc().text().to_owned()),
+            "🚀a"
+        );
+        editor.update(cx, |e, cx| {
+            e.edit(cx, |d, _| {
+                d.undo();
+            })
+        });
+        assert_eq!(editor.read_with(cx, |e, _| e.doc().text().to_owned()), "a");
+    }
+
+    #[gpui::test]
+    fn the_emoji_picker_needs_an_open_note_to_insert_into(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("a.md", b"a")], cx);
+        cx.update(|window, cx| {
+            f.ws.update(cx, |w, cx| {
+                w.open_emoji_picker(PickerTarget::Insert, window, cx)
+            })
+        });
+        assert!(f.ws.read_with(cx, |w, _| w.emoji_picker.is_none()));
+    }
+
+    #[gpui::test]
+    fn the_icon_picker_sets_replaces_and_removes_the_icon_in_the_file_name(
+        cx: &mut TestAppContext,
+    ) {
+        let (f, cx) = open_vault(&[("a.md", b"a")], cx);
+        let named = |name: &str| Note {
+            path: f.dir.path().join(format!("{name}.md")),
+            title: name.to_owned(),
+        };
+        pick(
+            &f,
+            PickerTarget::Icon(named("a")),
+            PickerEvent::Picked("📚".into()),
+            cx,
+        );
+        assert!(f.dir.path().join("📚 a.md").exists() && !f.dir.path().join("a.md").exists());
+        pick(
+            &f,
+            PickerTarget::Icon(named("📚 a")),
+            PickerEvent::Picked("🎉".into()),
+            cx,
+        );
+        assert!(f.dir.path().join("🎉 a.md").exists() && !f.dir.path().join("📚 a.md").exists());
+        pick(
+            &f,
+            PickerTarget::Icon(named("🎉 a")),
+            PickerEvent::Removed,
+            cx,
+        );
+        assert!(f.dir.path().join("a.md").exists());
+        assert_eq!(
+            f.ws.read_with(cx, |w, _| w.tree.as_ref().unwrap().notes[0].title.clone()),
+            "a"
+        );
+    }
+
+    #[gpui::test]
+    fn an_icon_that_clashes_with_another_note_is_reported(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("a.md", b"a"), ("📚 a.md", b"b")], cx);
+        let a = note(&f, "a.md");
+        pick(
+            &f,
+            PickerTarget::Icon(a),
+            PickerEvent::Picked("📚".into()),
+            cx,
+        );
+        assert_eq!(fs::read(f.dir.path().join("a.md")).unwrap(), b"a");
+        assert_eq!(fs::read(f.dir.path().join("📚 a.md")).unwrap(), b"b");
+        assert!(f.ws.read_with(cx, |w, _| w.status.is_some()));
     }
 
     #[gpui::test]

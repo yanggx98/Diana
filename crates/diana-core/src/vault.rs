@@ -11,6 +11,10 @@ pub enum VaultError {
     Missing(PathBuf),
     #[error("file changed on disk: {0}")]
     Conflict(PathBuf),
+    #[error("a note with that name already exists: {0}")]
+    Exists(PathBuf),
+    #[error("not a valid note name: {0}")]
+    InvalidName(String),
     #[error("io error at {path}: {source}")]
     Io {
         path: PathBuf,
@@ -211,6 +215,52 @@ impl Vault {
         unreachable!("the loop only ends by returning")
     }
 
+    /// Renames `note` to `new_title` (the `.md` extension is added) in the same folder and returns
+    /// the renamed note. Never overwrites: a different existing file with that name is
+    /// [`VaultError::Exists`]. A name that cannot be a file name is [`VaultError::InvalidName`].
+    pub fn rename_note(&self, note: &Note, new_title: &str) -> Result<Note, VaultError> {
+        let title = new_title.trim();
+        check_title(title)?;
+        let folder = note
+            .path
+            .parent()
+            .filter(|f| f.starts_with(&self.root))
+            .ok_or_else(|| VaultError::Missing(note.path.clone()))?;
+        let path = folder.join(format!("{title}.md"));
+        if path == note.path {
+            return Ok(note.clone());
+        }
+        if path.exists() {
+            // the same file under a different letter case (Windows, macOS) is a plain rename
+            let same_file = matches!(
+                (fs::canonicalize(&path), fs::canonicalize(&note.path)),
+                (Ok(a), Ok(b)) if a == b
+            );
+            if !same_file {
+                return Err(VaultError::Exists(path));
+            }
+        }
+        fs::rename(&note.path, &path).map_err(|source| VaultError::Io {
+            path: note.path.clone(),
+            source,
+        })?;
+        Ok(Note {
+            path,
+            title: title.to_owned(),
+        })
+    }
+
+    /// Moves the note to the system trash (it can be restored from there).
+    pub fn trash_note(&self, note: &Note) -> Result<(), VaultError> {
+        if !note.path.starts_with(&self.root) {
+            return Err(VaultError::Missing(note.path.clone()));
+        }
+        trash::delete(&note.path).map_err(|e| VaultError::Io {
+            path: note.path.clone(),
+            source: io::Error::other(e.to_string()),
+        })
+    }
+
     /// Atomic write: temp file in the same folder, then rename.
     pub fn write(&self, note: &Note, text: &str) -> Result<(), VaultError> {
         let io_err = |source| VaultError::Io {
@@ -220,6 +270,20 @@ impl Vault {
         let tmp = note.path.with_extension("md.tmp");
         fs::write(&tmp, text).map_err(io_err)?;
         fs::rename(&tmp, &note.path).map_err(io_err)
+    }
+}
+
+/// Rejects titles that are empty or cannot be a file name on Windows, macOS or Linux.
+fn check_title(title: &str) -> Result<(), VaultError> {
+    let bad = title.is_empty()
+        || title.ends_with('.')
+        || title
+            .chars()
+            .any(|c| c.is_control() || "\\/:*?\"<>|".contains(c));
+    if bad {
+        Err(VaultError::InvalidName(title.to_owned()))
+    } else {
+        Ok(())
     }
 }
 
@@ -500,6 +564,62 @@ mod tests {
         assert_eq!(fs::read(dir.path().join("Untitled.md")).unwrap(), b"mine");
         let third = vault.create_note(dir.path()).unwrap();
         assert_eq!(third.title, "Untitled 3");
+    }
+
+    #[test]
+    fn rename_moves_the_file_and_never_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::open(dir.path()).unwrap();
+        let a = note_in(dir.path(), "a.md", b"A");
+        note_in(dir.path(), "b.md", b"B");
+        let renamed = vault.rename_note(&a, "  c d ").unwrap();
+        assert_eq!(renamed.title, "c d");
+        assert_eq!(fs::read(dir.path().join("c d.md")).unwrap(), b"A");
+        assert!(!a.path.exists());
+        assert!(matches!(
+            vault.rename_note(&renamed, "b"),
+            Err(VaultError::Exists(_))
+        ));
+        assert_eq!(fs::read(dir.path().join("b.md")).unwrap(), b"B");
+        // renaming to its own name changes nothing
+        assert_eq!(vault.rename_note(&renamed, "c d").unwrap(), renamed);
+    }
+
+    #[test]
+    fn rename_can_change_only_the_letter_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::open(dir.path()).unwrap();
+        let a = note_in(dir.path(), "a.md", b"A");
+        let renamed = vault.rename_note(&a, "A").unwrap();
+        assert_eq!(renamed.title, "A");
+        assert_eq!(fs::read(&renamed.path).unwrap(), b"A");
+    }
+
+    #[test]
+    fn rename_rejects_bad_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::open(dir.path()).unwrap();
+        let a = note_in(dir.path(), "a.md", b"A");
+        for bad in ["", "  ", "x/y", "x\\y", "what?", "end.", "a:b", "a\tb"] {
+            assert!(
+                matches!(vault.rename_note(&a, bad), Err(VaultError::InvalidName(_))),
+                "{bad:?}"
+            );
+        }
+        assert!(a.path.exists());
+    }
+
+    #[test]
+    fn trash_removes_the_note_and_refuses_outside_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let vault = Vault::open(dir.path()).unwrap();
+        let a = note_in(dir.path(), "a.md", b"A");
+        let outside = note_in(other.path(), "o.md", b"O");
+        assert!(vault.trash_note(&outside).is_err());
+        assert!(outside.path.exists());
+        vault.trash_note(&a).unwrap();
+        assert!(!a.path.exists());
     }
 
     #[test]

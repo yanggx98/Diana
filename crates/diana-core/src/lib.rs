@@ -3,6 +3,7 @@
 mod buffer;
 pub mod display;
 mod document;
+pub mod emoji;
 mod format;
 mod history;
 mod list_edit;

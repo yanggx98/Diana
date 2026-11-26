@@ -730,6 +730,24 @@ impl Editor {
         self.edit(cx, |d, now| d.apply_format(format, now));
     }
 
+    /// Inserts `text` over the selection as its own undo step (an emoji from the picker, say).
+    /// Does nothing and returns `false` while an input-method composition is open, so the
+    /// composition is never torn apart.
+    pub fn insert_text(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        if self.marked_range.is_some() || text.is_empty() {
+            return false;
+        }
+        self.edit(cx, |d, now| {
+            d.replace(
+                d.selection().range(),
+                text,
+                diana_core::EditKind::Other,
+                now,
+            )
+        });
+        true
+    }
+
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
         self.drag = None;
     }

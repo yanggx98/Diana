@@ -1,5 +1,6 @@
 mod config;
 mod editor;
+mod emoji_picker;
 mod save;
 mod settings;
 mod workspace;

@@ -6,8 +6,10 @@ description = "UI-free core of Diana: vault and notes"
 
 [dependencies]
 thiserror.workspace = true
+trash = "5"
 unicode-segmentation = "1.13.3"
 pulldown-cmark = { version = "0.13", default-features = false }
+emojis = "0.9.1"
 
 [dev-dependencies]
 tempfile.workspace = true

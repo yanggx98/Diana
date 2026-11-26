@@ -16,7 +16,12 @@ pub struct Config {
     pub last_vault: Option<PathBuf>,
     /// The note that was open in that folder.
     pub last_note: Option<PathBuf>,
+    /// Emojis picked lately, newest first.
+    pub recent_emoji: Vec<String>,
 }
+
+/// How many recent emojis are kept.
+pub const RECENT_EMOJI_LIMIT: usize = 24;
 
 /// Where the settings file lives: `<config dir>/Diana/config.json`.
 pub fn default_path() -> Option<PathBuf> {
@@ -29,6 +34,13 @@ impl Config {
         default_path()
             .map(|path| Self::load_from(&path))
             .unwrap_or_default()
+    }
+
+    /// Puts `emoji` first in the recent list, without duplicates and within the limit.
+    pub fn push_recent_emoji(&mut self, emoji: &str) {
+        self.recent_emoji.retain(|e| e != emoji);
+        self.recent_emoji.insert(0, emoji.to_owned());
+        self.recent_emoji.truncate(RECENT_EMOJI_LIMIT);
     }
 
     /// Reads `path`; a missing or unreadable file gives the defaults.
@@ -62,6 +74,7 @@ mod tests {
         let config = Config {
             last_vault: Some(PathBuf::from("/notes")),
             last_note: Some(PathBuf::from("/notes/a.md")),
+            recent_emoji: vec!["😀".into()],
         };
         config.save_to(&path).unwrap();
         assert_eq!(Config::load_from(&path), config);
@@ -75,6 +88,28 @@ mod tests {
         assert_eq!(Config::load_from(&path), Config::default());
         fs::write(&path, "{ not json").unwrap();
         assert_eq!(Config::load_from(&path), Config::default());
+    }
+
+    #[test]
+    fn recent_emoji_are_newest_first_unique_and_limited() {
+        let mut config = Config::default();
+        for e in ["a", "b", "c", "a"] {
+            config.push_recent_emoji(e);
+        }
+        assert_eq!(config.recent_emoji, ["a", "c", "b"]);
+        for i in 0..40 {
+            config.push_recent_emoji(&i.to_string());
+        }
+        assert_eq!(config.recent_emoji.len(), RECENT_EMOJI_LIMIT);
+        assert_eq!(config.recent_emoji[0], "39");
+    }
+
+    #[test]
+    fn an_old_file_without_recent_emoji_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(&path, r#"{"last_vault": "/a"}"#).unwrap();
+        assert!(Config::load_from(&path).recent_emoji.is_empty());
     }
 
     #[test]
