@@ -1,0 +1,12 @@
+[package]
+name = "material-for-gpui"
+version = "0.1.0"
+edition = "2024"
+description = "Material You (Material Design 3) UI components for GPUI"
+
+[dependencies]
+gpui = "0.2.2"
+material-colors = "0.5.0"
+anyhow = "1"
+smallvec = "1.16.6"
+unicode-segmentation = "1.13.3"

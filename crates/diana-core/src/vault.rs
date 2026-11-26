@@ -1,0 +1,343 @@
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum VaultError {
+    #[error("vault folder does not exist: {0}")]
+    Missing(PathBuf),
+    #[error("io error at {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+}
+
+/// A Markdown note on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Note {
+    pub path: PathBuf,
+    /// File name without the `.md` extension.
+    pub title: String,
+}
+
+/// A folder in the vault with its sub-folders and notes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Folder {
+    /// The folder's own name (for the vault root, the root folder's name).
+    pub name: String,
+    pub path: PathBuf,
+    /// Sub-folders, sorted by name (case-insensitive). Empty folders are included.
+    pub folders: Vec<Folder>,
+    /// Notes directly in this folder, sorted by title (case-insensitive).
+    pub notes: Vec<Note>,
+}
+
+impl Folder {
+    /// Notes in this folder and all folders below it.
+    pub fn note_count(&self) -> usize {
+        self.notes.len() + self.folders.iter().map(Folder::note_count).sum::<usize>()
+    }
+}
+
+/// A folder of `.md` files.
+#[derive(Debug, Clone)]
+pub struct Vault {
+    root: PathBuf,
+}
+
+impl Vault {
+    pub fn open(root: impl Into<PathBuf>) -> Result<Self, VaultError> {
+        let root = root.into();
+        if !root.is_dir() {
+            return Err(VaultError::Missing(root));
+        }
+        Ok(Self { root })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Every note in the vault, including those in nested folders.
+    ///
+    /// Folders whose name starts with `.` (e.g. `.git`) are skipped, and so are symlinked
+    /// folders (to rule out cycles). `*.md.tmp` files are not notes. Sorted by path relative to
+    /// the vault root, case-insensitively; use [`Vault::relative_path`] to build a tree.
+    ///
+    /// Any unreadable folder fails the whole listing: silently dropping notes would be worse.
+    pub fn list_notes(&self) -> Result<Vec<Note>, VaultError> {
+        let mut notes = Vec::new();
+        let mut dirs = vec![self.root.clone()];
+        while let Some(dir) = dirs.pop() {
+            let io_err = |source| VaultError::Io {
+                path: dir.clone(),
+                source,
+            };
+            for entry in fs::read_dir(&dir).map_err(io_err)? {
+                let entry = entry.map_err(io_err)?;
+                let file_type = entry.file_type().map_err(io_err)?;
+                let path = entry.path();
+                if file_type.is_dir() {
+                    if !is_hidden(&entry.file_name()) {
+                        dirs.push(path);
+                    }
+                } else if is_markdown(&path)
+                    && path.is_file()
+                    && let Some(title) = path.file_stem().and_then(|s| s.to_str())
+                {
+                    notes.push(Note {
+                        title: title.to_owned(),
+                        path,
+                    });
+                }
+            }
+        }
+        notes.sort_by_cached_key(|n| {
+            self.relative_path(n)
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+                .collect::<Vec<_>>()
+        });
+        Ok(notes)
+    }
+
+    /// The note's path relative to the vault root (the note's own path if it lies outside).
+    pub fn relative_path<'a>(&self, note: &'a Note) -> &'a Path {
+        note.path.strip_prefix(&self.root).unwrap_or(&note.path)
+    }
+
+    /// The vault as a tree: folders first (empty ones too), then notes, each sorted by name.
+    ///
+    /// Skips the same things as [`Vault::list_notes`] and fails on any unreadable folder. The
+    /// walk recurses once per nesting level, which path-length limits keep shallow.
+    pub fn tree(&self) -> Result<Folder, VaultError> {
+        read_folder(&self.root)
+    }
+
+    pub fn read(&self, note: &Note) -> Result<String, VaultError> {
+        fs::read_to_string(&note.path).map_err(|source| VaultError::Io {
+            path: note.path.clone(),
+            source,
+        })
+    }
+
+    /// Atomic write: temp file in the same folder, then rename.
+    pub fn write(&self, note: &Note, text: &str) -> Result<(), VaultError> {
+        let io_err = |source| VaultError::Io {
+            path: note.path.clone(),
+            source,
+        };
+        let tmp = note.path.with_extension("md.tmp");
+        fs::write(&tmp, text).map_err(io_err)?;
+        fs::rename(&tmp, &note.path).map_err(io_err)
+    }
+}
+
+fn read_folder(dir: &Path) -> Result<Folder, VaultError> {
+    let io_err = |source| VaultError::Io {
+        path: dir.to_path_buf(),
+        source,
+    };
+    let mut folder = Folder {
+        name: dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        path: dir.to_path_buf(),
+        folders: Vec::new(),
+        notes: Vec::new(),
+    };
+    for entry in fs::read_dir(dir).map_err(io_err)? {
+        let entry = entry.map_err(io_err)?;
+        let file_type = entry.file_type().map_err(io_err)?;
+        let path = entry.path();
+        if file_type.is_dir() {
+            if !is_hidden(&entry.file_name()) {
+                folder.folders.push(read_folder(&path)?);
+            }
+        } else if is_markdown(&path)
+            && path.is_file()
+            && let Some(title) = path.file_stem().and_then(|s| s.to_str())
+        {
+            folder.notes.push(Note {
+                title: title.to_owned(),
+                path,
+            });
+        }
+    }
+    folder.folders.sort_by_cached_key(|f| f.name.to_lowercase());
+    folder.notes.sort_by_cached_key(|n| n.title.to_lowercase());
+    Ok(folder)
+}
+
+fn is_markdown(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+}
+
+fn is_hidden(name: &std::ffi::OsStr) -> bool {
+    name.to_string_lossy().starts_with('.')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_only_markdown_sorted() {
+        let dir = tempfile::tempdir().unwrap();
+        for f in ["b.md", "A.MD", "c.txt"] {
+            fs::write(dir.path().join(f), "").unwrap();
+        }
+        let titles: Vec<_> = Vault::open(dir.path())
+            .unwrap()
+            .list_notes()
+            .unwrap()
+            .into_iter()
+            .map(|n| n.title)
+            .collect();
+        assert_eq!(titles, ["A", "b"]);
+    }
+
+    #[test]
+    fn write_roundtrips_and_leaves_no_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::open(dir.path()).unwrap();
+        let note = Note {
+            path: dir.path().join("n.md"),
+            title: "n".into(),
+        };
+        vault.write(&note, "# hi\n").unwrap();
+        assert_eq!(vault.read(&note).unwrap(), "# hi\n");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn missing_folder_errors() {
+        assert!(matches!(
+            Vault::open("/definitely/not/here"),
+            Err(VaultError::Missing(_))
+        ));
+    }
+
+    fn touch(root: &Path, rel: &str) {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "").unwrap();
+    }
+
+    fn rel_paths(vault: &Vault) -> Vec<String> {
+        vault
+            .list_notes()
+            .unwrap()
+            .iter()
+            .map(|n| {
+                vault
+                    .relative_path(n)
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn scans_nested_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        for f in ["top.md", "a/mid.md", "a/b/deep.md", "z/last.md"] {
+            touch(dir.path(), f);
+        }
+        let vault = Vault::open(dir.path()).unwrap();
+        assert_eq!(
+            rel_paths(&vault),
+            ["a/b/deep.md", "a/mid.md", "top.md", "z/last.md"]
+        );
+    }
+
+    #[test]
+    fn same_title_in_different_folders_is_listed_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        for f in ["x/note.md", "y/note.md"] {
+            touch(dir.path(), f);
+        }
+        let notes = Vault::open(dir.path()).unwrap().list_notes().unwrap();
+        assert_eq!(notes.len(), 2);
+        assert!(notes.iter().all(|n| n.title == "note"));
+    }
+
+    #[test]
+    fn skips_dot_folders_and_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        for f in [
+            "keep.md",
+            ".git/x.md",
+            ".obsidian/plugins/y.md",
+            "sub/.hidden/z.md",
+            "sub/n.md.tmp",
+            "sub/ok.md",
+        ] {
+            touch(dir.path(), f);
+        }
+        let vault = Vault::open(dir.path()).unwrap();
+        assert_eq!(rel_paths(&vault), ["keep.md", "sub/ok.md"]);
+    }
+
+    #[test]
+    fn folder_named_like_a_note_is_descended_not_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        touch(dir.path(), "weird.md/inner.md");
+        let vault = Vault::open(dir.path()).unwrap();
+        assert_eq!(rel_paths(&vault), ["weird.md/inner.md"]);
+    }
+
+    #[test]
+    fn tree_has_folders_first_includes_empty_ones_and_skips_hidden() {
+        let dir = tempfile::tempdir().unwrap();
+        for f in ["b.md", "A.md", "work/x.md", "work/deep/y.md", ".git/z.md"] {
+            touch(dir.path(), f);
+        }
+        fs::create_dir(dir.path().join("empty")).unwrap();
+        let tree = Vault::open(dir.path()).unwrap().tree().unwrap();
+
+        let names = |fs: &[Folder]| fs.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&tree.folders), ["empty", "work"]);
+        let titles = |ns: &[Note]| ns.iter().map(|n| n.title.clone()).collect::<Vec<_>>();
+        assert_eq!(titles(&tree.notes), ["A", "b"]);
+
+        let work = &tree.folders[1];
+        assert_eq!(titles(&work.notes), ["x"]);
+        assert_eq!(names(&work.folders), ["deep"]);
+        assert_eq!(work.folders[0].notes.len(), 1);
+        assert!(tree.folders[0].folders.is_empty() && tree.folders[0].notes.is_empty());
+        assert_eq!(tree.note_count(), 4);
+    }
+
+    #[test]
+    fn tree_and_flat_listing_agree() {
+        let dir = tempfile::tempdir().unwrap();
+        for f in ["a.md", "p/b.md", "p/q/c.md", "r/d.md"] {
+            touch(dir.path(), f);
+        }
+        let vault = Vault::open(dir.path()).unwrap();
+        assert_eq!(
+            vault.tree().unwrap().note_count(),
+            vault.list_notes().unwrap().len()
+        );
+    }
+
+    #[test]
+    fn sorts_case_insensitively_by_relative_path() {
+        let dir = tempfile::tempdir().unwrap();
+        for f in ["B/one.md", "a/two.md", "C.md"] {
+            touch(dir.path(), f);
+        }
+        let vault = Vault::open(dir.path()).unwrap();
+        assert_eq!(rel_paths(&vault), ["a/two.md", "B/one.md", "C.md"]);
+    }
+}

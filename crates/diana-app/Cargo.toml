@@ -1,0 +1,11 @@
+[package]
+name = "diana-app"
+version.workspace = true
+edition.workspace = true
+description = "Diana: Markdown notes app (gpui + Material You)"
+
+[dependencies]
+diana-core.workspace = true
+material-for-gpui.workspace = true
+gpui.workspace = true
+anyhow.workspace = true

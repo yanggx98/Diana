@@ -1,0 +1,11 @@
+[package]
+name = "diana-core"
+version.workspace = true
+edition.workspace = true
+description = "UI-free core of Diana: vault and notes"
+
+[dependencies]
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
