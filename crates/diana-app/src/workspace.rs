@@ -5,9 +5,9 @@ use diana_core::{
     headings, top_level_folders, visible_rows,
 };
 use gpui::{
-    Animation, AnimationExt, App, Context, Entity, Focusable, IntoElement, KeyBinding, Render,
-    ScrollHandle, SharedString, Subscription, Task, Window, WindowControlArea, actions, div,
-    ease_in_out, prelude::*, px,
+    Animation, AnimationExt, App, Context, ElementId, Entity, Focusable, IntoElement, KeyBinding,
+    Render, ScrollHandle, SharedString, Subscription, Task, Window, WindowControlArea, actions,
+    div, ease_in_out, prelude::*, px,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -25,6 +25,8 @@ use crate::save::{AUTOSAVE_DELAY, ExternalAction, SaveState, external_action};
 const SIDEBAR_WIDTH: f32 = 210.0;
 /// How long the sidebar takes to slide away or back.
 const SIDEBAR_SLIDE: Duration = Duration::from_millis(250);
+/// Height of the status bar and of the sidebar's bottom row, so the two line up.
+const STATUS_BAR_HEIGHT: f32 = 32.0;
 const OUTLINE_COLLAPSED: f32 = 26.0;
 const OUTLINE_EXPANDED: f32 = 150.0;
 
@@ -81,6 +83,35 @@ fn editor_palette(cx: &App) -> Palette {
         checkbox: t.primary,
         checkbox_check: t.primary_foreground,
     }
+}
+
+/// Side of the square that holds an icon button.
+const ICON_BUTTON_SIZE: f32 = 24.0;
+
+/// Every icon in the app is drawn at this size (the `size_3` step, 12 px). A button's own icon
+/// slot follows the button's size step, so icons are put in as children to keep them at it.
+fn icon(name: IconName) -> Icon {
+    Icon::new(name).size_3()
+}
+
+/// A ghost icon button with a 12 px icon in a square of [`ICON_BUTTON_SIZE`].
+fn icon_button(id: impl Into<ElementId>, name: IconName) -> Button {
+    Button::new(id)
+        .ghost()
+        .small()
+        .w(px(ICON_BUTTON_SIZE))
+        .h(px(ICON_BUTTON_SIZE))
+        .px_0()
+        .child(icon(name))
+}
+
+/// A 12 px icon followed by a label, for a button that has both.
+fn icon_with_label(name: IconName, label: &'static str) -> impl IntoElement {
+    h_flex()
+        .gap_1()
+        .items_center()
+        .child(icon(name))
+        .child(label)
 }
 
 /// The folder a new note goes in: the selected note's folder, else the vault root.
@@ -744,7 +775,7 @@ impl Workspace {
                         } else {
                             IconName::ChevronRight
                         })
-                        .size_3p5()
+                        .size_3()
                         .text_color(muted),
                     )
                     .child(
@@ -753,7 +784,7 @@ impl Workspace {
                         } else {
                             IconName::Folder
                         })
-                        .size_4()
+                        .size_3()
                         .text_color(muted),
                     )
                     .child(div().min_w(px(0.0)).truncate().child(row.label))
@@ -767,7 +798,7 @@ impl Workspace {
                 base.when(selected, |d| d.bg(selected_bg))
                     .on_click(cx.listener(move |this, _, _, cx| this.select_note(note.clone(), cx)))
                     .child(div().w(px(14.0)))
-                    .child(Icon::new(IconName::FileText).size_4().text_color(muted))
+                    .child(icon(IconName::FileText).text_color(muted))
                     .child(div().min_w(px(0.0)).truncate().child(row.label))
             }
         }
@@ -820,7 +851,7 @@ impl Workspace {
                     .px_3()
                     .gap_2()
                     .window_control_area(WindowControlArea::Drag)
-                    .child(Icon::new(IconName::Folder).size_4().text_color(t.primary))
+                    .child(icon(IconName::Folder).text_color(t.primary))
                     .child(
                         div()
                             .min_w(px(0.0))
@@ -840,7 +871,7 @@ impl Workspace {
                     .child(
                         Input::new(&self.search).small().cleanable(true).prefix(
                             Icon::new(IconName::Search)
-                                .size_4()
+                                .size_3()
                                 .text_color(t.muted_foreground),
                         ),
                     ),
@@ -864,10 +895,7 @@ impl Workspace {
                                     .child("Notes"),
                             )
                             .child(
-                                Button::new("new-note")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Plus)
+                                icon_button("new-note", IconName::Plus)
                                     .tooltip("New note")
                                     .on_click(cx.listener(|this, _, _, cx| this.new_note(cx))),
                             ),
@@ -881,16 +909,29 @@ impl Workspace {
                             .children(items)
                             .when(empty, |d| d.child(hint(empty_text)))
                             .when(loading, |d| d.child(hint("Loading…"))),
-                    )
+                    ),
+            )
+            // the same height as the status bar beside it, so the two line up
+            .child(
+                h_flex()
+                    .h(px(STATUS_BAR_HEIGHT))
+                    .flex_none()
+                    .px_2()
+                    .items_center()
                     .child(
-                        h_flex().flex_none().pt_1().child(
-                            Button::new("open-settings")
-                                .ghost()
-                                .small()
-                                .icon(IconName::Settings)
-                                .tooltip("Settings")
-                                .on_click(|_, _, cx| crate::settings::open(cx)),
-                        ),
+                        Button::new("open-settings")
+                            .ghost()
+                            .small()
+                            .w_full()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(icon(IconName::Settings))
+                                    .child("Settings"),
+                            )
+                            .on_click(|_, _, cx| crate::settings::open(cx)),
                     ),
             )
     }
@@ -919,7 +960,6 @@ impl Workspace {
         });
 
         let subtitle = self.subtitle();
-        let status_label = self.save.label();
         let view = self.view;
         let t = cx.theme();
 
@@ -928,8 +968,7 @@ impl Workspace {
                 Button::new(id)
                     .ghost()
                     .xsmall()
-                    .icon(icon)
-                    .label(label)
+                    .child(icon_with_label(icon, label))
                     .selected(view == mode)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.view = mode;
@@ -949,10 +988,7 @@ impl Workspace {
             .items_center()
             .child(
                 div().occlude().child(
-                    Button::new("toggle-sidebar")
-                        .ghost()
-                        .small()
-                        .icon(IconName::PanelLeft)
+                    icon_button("toggle-sidebar", IconName::PanelLeft)
                         .tooltip(if self.focus {
                             "Show sidebar"
                         } else {
@@ -1006,10 +1042,7 @@ impl Workspace {
             )
             .child(
                 div().occlude().child(
-                    Button::new("toggle-outline")
-                        .ghost()
-                        .small()
-                        .icon(IconName::List)
+                    icon_button("toggle-outline", IconName::List)
                         .tooltip("Outline")
                         .selected(self.outline_open)
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1056,52 +1089,46 @@ impl Workspace {
                     }),
             );
 
-        let toolbar = h_flex()
-            .h(px(40.0))
-            .flex_none()
-            .px_2()
-            .gap_0p5()
-            .items_center()
-            .border_b_1()
-            .border_color(t.border)
-            .children(
-                [
-                    ("fmt-bold", IconName::Bold, "Bold", Format::Bold),
-                    ("fmt-italic", IconName::Italic, "Italic", Format::Italic),
-                    (
-                        "fmt-strike",
-                        IconName::Strikethrough,
-                        "Strikethrough",
-                        Format::Strike,
-                    ),
-                    ("fmt-heading", IconName::Heading, "Heading", Format::Heading),
-                    ("fmt-list", IconName::List, "List", Format::List),
-                    ("fmt-task", IconName::ListChecks, "Task list", Format::Task),
-                    ("fmt-code", IconName::Code, "Code", Format::Code),
-                    ("fmt-link", IconName::Link, "Link", Format::Link),
-                ]
-                .map(|(id, icon, tip, format)| {
-                    Button::new(id)
-                        .ghost()
-                        .small()
-                        .icon(icon)
-                        .tooltip(tip)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.apply_format(format, window, cx)
-                        }))
-                }),
-            );
+        let toolbar =
+            h_flex()
+                .h(px(40.0))
+                .flex_none()
+                .px_2()
+                .gap_0p5()
+                .items_center()
+                .border_b_1()
+                .border_color(t.border)
+                .children(
+                    [
+                        ("fmt-bold", IconName::Bold, "Bold", Format::Bold),
+                        ("fmt-italic", IconName::Italic, "Italic", Format::Italic),
+                        (
+                            "fmt-strike",
+                            IconName::Strikethrough,
+                            "Strikethrough",
+                            Format::Strike,
+                        ),
+                        ("fmt-heading", IconName::Heading, "Heading", Format::Heading),
+                        ("fmt-list", IconName::List, "List", Format::List),
+                        ("fmt-task", IconName::ListChecks, "Task list", Format::Task),
+                        ("fmt-code", IconName::Code, "Code", Format::Code),
+                        ("fmt-link", IconName::Link, "Link", Format::Link),
+                    ]
+                    .map(|(id, icon, tip, format)| {
+                        icon_button(id, icon).tooltip(tip).on_click(cx.listener(
+                            move |this, _, window, cx| this.apply_format(format, window, cx),
+                        ))
+                    }),
+                );
 
         let status_bar = h_flex()
-            .h(px(26.0))
+            .h(px(STATUS_BAR_HEIGHT))
             .flex_none()
             .px_3()
-            .gap_3()
             .items_center()
+            .justify_end()
             .text_xs()
             .text_color(t.muted_foreground)
-            .child(status_label)
-            .child(div().flex_1())
             .when_some(words, |d, n| d.child(format!("{n} words")));
 
         v_flex()
