@@ -1,8 +1,8 @@
 use std::{collections::HashSet, path::Path, path::PathBuf, time::Duration};
 
 use diana_core::{
-    Document, Folder, Format, Heading, Note, TreeRow, TreeRowKind, Vault, VaultError, headings,
-    top_level_folders, visible_rows,
+    Document, Folder, Format, Heading, Note, TreeRow, TreeRowKind, Vault, VaultError, filter_rows,
+    headings, top_level_folders, visible_rows,
 };
 use gpui::{
     Animation, AnimationExt, App, Context, Entity, Focusable, IntoElement, KeyBinding, Render,
@@ -13,7 +13,9 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Icon, Selectable, Sizable, StyledExt, TitleBar,
     button::{Button, ButtonVariants},
-    h_flex, v_flex,
+    h_flex,
+    input::{Input, InputEvent, InputState},
+    v_flex,
 };
 
 use crate::editor::{Editor, EditorEvent, Palette};
@@ -95,6 +97,12 @@ pub struct Workspace {
     tree: Option<Folder>,
     /// Folders the user has opened.
     expanded: HashSet<PathBuf>,
+    /// The search box and what is typed in it.
+    search: Entity<InputState>,
+    query: String,
+    /// Folders closed by hand while a search is showing.
+    search_collapsed: HashSet<PathBuf>,
+    _search_sub: Subscription,
     selected: Option<Note>,
     /// The editor for the selected note, once it has been read.
     editor: Option<Entity<Editor>>,
@@ -129,10 +137,22 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn new(vault: anyhow::Result<Vault>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search notes"));
+        let search_sub = cx.subscribe(&search, |this, state, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.query = state.read(cx).value().to_string();
+                this.search_collapsed.clear();
+                cx.notify();
+            }
+        });
         let mut this = Self {
             vault: None,
             tree: None,
             expanded: HashSet::new(),
+            search,
+            query: String::new(),
+            search_collapsed: HashSet::new(),
+            _search_sub: search_sub,
             selected: None,
             editor: None,
             editor_note: None,
@@ -203,8 +223,14 @@ impl Workspace {
     }
 
     fn toggle_folder(&mut self, path: &Path, cx: &mut Context<Self>) {
-        if !self.expanded.remove(path) {
-            self.expanded.insert(path.to_path_buf());
+        // while searching, folders open and close on their own list so the normal one is kept
+        let set = if self.query.trim().is_empty() {
+            &mut self.expanded
+        } else {
+            &mut self.search_collapsed
+        };
+        if !set.remove(path) {
+            set.insert(path.to_path_buf());
         }
         cx.notify();
     }
@@ -748,7 +774,9 @@ impl Workspace {
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let searching = !self.query.trim().is_empty();
         let rows = match &self.tree {
+            Some(tree) if searching => filter_rows(tree, &self.query, &self.search_collapsed),
             Some(tree) => visible_rows(tree, &self.expanded),
             None => Vec::new(),
         };
@@ -761,6 +789,11 @@ impl Workspace {
             .and_then(|v| v.root().file_name())
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Notes".to_owned());
+        let empty_text = if searching {
+            "No notes match."
+        } else {
+            "No notes yet."
+        };
         let t = cx.theme();
         let hint = |text: &'static str| {
             div()
@@ -775,57 +808,90 @@ impl Workspace {
             .flex_none()
             .w(px(SIDEBAR_WIDTH))
             .h_full()
-            .p_2()
-            .gap_1()
             .bg(t.sidebar)
             .border_r_1()
             .border_color(t.sidebar_border)
+            // the same height as the title bar beside it
             .child(
                 h_flex()
-                    .justify_between()
                     .items_center()
                     .h(px(34.0))
                     .flex_none()
-                    .px_1()
+                    .px_3()
+                    .gap_2()
                     .window_control_area(WindowControlArea::Drag)
+                    .child(Icon::new(IconName::Folder).size_4().text_color(t.primary))
                     .child(
-                        h_flex()
-                            .gap_2()
+                        div()
                             .min_w(px(0.0))
-                            .child(Icon::new(IconName::Folder).size_4().text_color(t.primary))
-                            .child(div().font_medium().truncate().child(vault_name)),
+                            .text_sm()
+                            .font_medium()
+                            .truncate()
+                            .child(vault_name),
                     ),
             )
+            // the same height as the format toolbar beside it
             .child(
                 h_flex()
                     .items_center()
-                    .justify_between()
-                    .pl_2()
-                    .pt_1()
+                    .h(px(40.0))
+                    .flex_none()
+                    .px_2()
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(t.muted_foreground)
-                            .child("Notes"),
-                    )
-                    .child(
-                        Button::new("new-note")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Plus)
-                            .tooltip("New note")
-                            .on_click(cx.listener(|this, _, _, cx| this.new_note(cx))),
+                        Input::new(&self.search).small().cleanable(true).prefix(
+                            Icon::new(IconName::Search)
+                                .size_4()
+                                .text_color(t.muted_foreground),
+                        ),
                     ),
             )
             .child(
                 v_flex()
-                    .id("tree-scroll")
                     .flex_1()
                     .min_h(px(0.0))
-                    .overflow_y_scroll()
-                    .children(items)
-                    .when(empty, |d| d.child(hint("No notes yet.")))
-                    .when(loading, |d| d.child(hint("Loading…"))),
+                    .p_2()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .pl_2()
+                            .pt_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.muted_foreground)
+                                    .child("Notes"),
+                            )
+                            .child(
+                                Button::new("new-note")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Plus)
+                                    .tooltip("New note")
+                                    .on_click(cx.listener(|this, _, _, cx| this.new_note(cx))),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .id("tree-scroll")
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .overflow_y_scroll()
+                            .children(items)
+                            .when(empty, |d| d.child(hint(empty_text)))
+                            .when(loading, |d| d.child(hint("Loading…"))),
+                    )
+                    .child(
+                        h_flex().flex_none().pt_1().child(
+                            Button::new("open-settings")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Settings)
+                                .tooltip("Settings")
+                                .on_click(|_, _, cx| crate::settings::open(cx)),
+                        ),
+                    ),
             )
     }
 
@@ -1044,7 +1110,7 @@ impl Workspace {
             .min_w(px(0.0))
             .h_full()
             .bg(t.background)
-            .child(TitleBar::new().bg(t.background).child(bar))
+            .child(TitleBar::new().bg(t.background).border_b_0().child(bar))
             .child(toolbar)
             .child(
                 h_flex()
@@ -1114,6 +1180,10 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = editor_palette(cx);
+        if let Some(editor) = &self.editor {
+            editor.update(cx, |e, cx| e.set_palette(palette, cx));
+        }
         if self.pending_focus
             && let Some(editor) = &self.editor
         {
@@ -1250,6 +1320,28 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(f.dir.path().join("Untitled 2.md").exists());
+    }
+
+    #[gpui::test]
+    fn toggling_a_folder_while_searching_keeps_the_normal_open_set(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("A/x.md", b"x")], cx);
+        f.ws.update(cx, |w, cx| {
+            let before = w.expanded.clone();
+            let folder = w.tree.as_ref().unwrap().folders[0].path.clone();
+            w.query = "x".into();
+            w.toggle_folder(&folder, cx);
+            assert_eq!(
+                w.expanded, before,
+                "the normal open folders are not touched"
+            );
+            assert!(w.search_collapsed.contains(&folder));
+            w.query.clear();
+            w.toggle_folder(&folder, cx);
+            assert_ne!(
+                w.expanded, before,
+                "without a search the normal list changes"
+            );
+        });
     }
 
     #[gpui::test]

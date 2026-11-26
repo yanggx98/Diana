@@ -10,13 +10,19 @@ mod table;
 
 pub use style::Palette;
 
-use std::{cell::RefCell, ops::Range, rc::Rc, time::Duration, time::Instant};
+use std::{
+    cell::{Cell, RefCell},
+    ops::Range,
+    rc::Rc,
+    time::Duration,
+    time::Instant,
+};
 
 use diana_core::{Document, Selection, markdown, markdown::Span, motion};
 use gpui::{
-    App, ClipboardItem, Context, CursorStyle, EventEmitter, FocusHandle, Focusable, IntoElement,
-    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    ScrollHandle, Window, actions, div, point, prelude::*, px,
+    App, ClipboardItem, Context, CursorStyle, EventEmitter, FocusHandle, Focusable, Global,
+    IntoElement, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, ScrollHandle, Window, actions, div, point, prelude::*, px,
 };
 
 use self::element::EditorElement;
@@ -81,8 +87,20 @@ macro_rules! command {
     };
 }
 
-/// Registers the editor's key bindings.
+/// Whether the caret blinks. The app sets it (see [`init`] for the default, on).
+#[derive(Clone, Copy)]
+pub struct CaretBlink(pub bool);
+
+impl Global for CaretBlink {}
+
+/// How long the caret stays on, then off, while blinking.
+const BLINK_PERIOD: Duration = Duration::from_millis(530);
+
+/// Registers the editor's key bindings and the default preferences.
 pub fn init(cx: &mut App) {
+    if !cx.has_global::<CaretBlink>() {
+        cx.set_global(CaretBlink(true));
+    }
     let c = Some(CONTEXT);
     cx.bind_keys([
         KeyBinding::new("backspace", Backspace, c),
@@ -162,6 +180,10 @@ pub struct Editor {
     scroll: Option<ScrollHandle>,
     /// Scroll the caret into view on the next paint.
     reveal_caret: bool,
+    /// When the caret last moved or the text last changed; a blinking caret starts visible.
+    blink_epoch: Instant,
+    /// A repaint for the next blink phase is already scheduled.
+    blink_pending: Rc<Cell<bool>>,
     /// Column kept across consecutive Up / Down presses.
     goal_x: Option<Pixels>,
     drag: Option<Drag>,
@@ -302,6 +324,8 @@ impl Editor {
             marked_range: None,
             scroll: None,
             reveal_caret: false,
+            blink_epoch: Instant::now(),
+            blink_pending: Rc::default(),
             goal_x: None,
             drag: None,
             last_mouse: point(Pixels::ZERO, Pixels::ZERO),
@@ -354,6 +378,16 @@ impl Editor {
         }
     }
 
+    /// Whether the caret is drawn now, and whether it blinks at all.
+    pub(crate) fn caret_phase(&self, cx: &App) -> (bool, bool) {
+        let blinking = cx.try_global::<CaretBlink>().is_none_or(|b| b.0);
+        if !blinking {
+            return (true, false);
+        }
+        let phase = self.blink_epoch.elapsed().as_millis() / BLINK_PERIOD.as_millis();
+        (phase.is_multiple_of(2), true)
+    }
+
     pub fn doc(&self) -> &Document {
         &self.doc
     }
@@ -396,6 +430,7 @@ impl Editor {
     fn changed(&mut self, cx: &mut Context<Self>) {
         self.version += 1;
         self.reveal_caret = true;
+        self.blink_epoch = Instant::now();
         self.goal_x = None;
         cx.emit(EditorEvent::Changed);
         cx.notify();
@@ -403,6 +438,7 @@ impl Editor {
 
     fn moved(&mut self, cx: &mut Context<Self>) {
         self.reveal_caret = true;
+        self.blink_epoch = Instant::now();
         self.goal_x = None;
         cx.notify();
     }

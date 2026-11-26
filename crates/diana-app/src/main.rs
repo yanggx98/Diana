@@ -1,5 +1,6 @@
 mod editor;
 mod save;
+mod settings;
 mod workspace;
 
 use std::{fs, path::Path, path::PathBuf};
@@ -79,7 +80,8 @@ fn main() {
             editor::init(cx);
             workspace::init(cx);
             cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
+                // the settings window alone does not keep the app running
+                if settings::only_settings_left(cx) {
                     cx.quit();
                 }
             })

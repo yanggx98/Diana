@@ -515,8 +515,30 @@ impl Element for EditorElement {
                     }
                 }
             }
-            if focused && let Some(caret) = prepaint.caret.take() {
-                window.paint_quad(caret);
+            if focused {
+                let (visible, blinking, pending) = {
+                    let editor = self.editor.read(cx);
+                    let (visible, blinking) = editor.caret_phase(cx);
+                    (visible, blinking, editor.blink_pending.clone())
+                };
+                if let Some(caret) = prepaint.caret.take()
+                    && visible
+                {
+                    window.paint_quad(caret);
+                }
+                // a blinking caret needs a repaint for its next phase
+                if blinking && !pending.get() {
+                    pending.set(true);
+                    window
+                        .spawn(cx, async move |cx| {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(250))
+                                .await;
+                            pending.set(false);
+                            cx.update(|window, _| window.refresh()).ok();
+                        })
+                        .detach();
+                }
             }
         });
 
