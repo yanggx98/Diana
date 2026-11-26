@@ -16,9 +16,9 @@ Guidance for AI coding agents working on **Diana**, a Markdown note-taking deskt
 - **gpui-kit `0.11`** (crates.io) is the one UI dependency: it re-exports GPUI and brings `gpui-component` (shadcn-style components, theme, `TitleBar`, `Button`, `Icon`) and `gpui-kit-assets` (Lucide icons). It pins GPUI to the `gpui-pre` snapshot **`=0.3.14`**, so `Cargo.toml` names that package as `gpui` (`gpui = { package = "gpui-pre", version = "=0.3.14" }`) and the code keeps writing `use gpui::...`. Never mix it with `gpui 0.2.2`.
 - App startup: `gpui_kit::application().with_assets(gpui_kit::assets::Assets)`, then `gpui_kit::init(cx)` before opening windows, and `gpui_kit::open_window(...)` (it mounts the `Root` the components need). The window uses `TitleBar::window_options()`.
 - Components come from `gpui_kit::component::*` (`Button` with `ButtonVariants`, `Icon`, `TitleBar`, `h_flex`/`v_flex`, `ActiveTheme` for `cx.theme()`), icons from `gpui_kit::assets::IconName` (the full Lucide catalog). Theme tokens are fields of `cx.theme()` (`background`, `foreground`, `muted`, `muted_foreground`, `border`, `primary`, `sidebar`, `sidebar_accent`, `popover`, `list_hover`, `selection`, ...).
-- `material-for-gpui/` is no longer a workspace member or a dependency on this branch. It stays in the tree for reference only (it needs gpui 0.2.2).
+- The old `material-for-gpui` library was removed from this branch. It still exists on `main` and `editor-step1` (and in `D:\Workspaces\coding\material-rust`), where it needs gpui 0.2.2.
 - Known gpui 0.3 differences already handled: `KeyBinding::new` takes a `&'static str` and has no `secondary-` modifier (use the `command!` macro), `Window::focus` takes `cx`, `Modifiers::secondary` takes `cx`, `WrappedLine` is not `Clone` (the editor shares it as `Rc`), `paint_image` takes the image bounds as well.
-- `gpui-component` has no floating toolbar and no tab-less tree like Material's `TreeItem`; the sidebar rows and the pill toolbar are plain `div`s styled with theme tokens in `workspace.rs`.
+- `gpui-component` has no floating toolbar and no folder tree; the sidebar rows and the toolbar are plain `div`s styled with theme tokens in `workspace.rs`.
 
 ### Library limitations that matter for a notes app
 
@@ -32,7 +32,6 @@ Guidance for AI coding agents working on **Diana**, a Markdown note-taking deskt
 Diana/
 ├── Cargo.toml            # workspace root
 ├── AGENTS.md
-├── material-for-gpui/    # old M3 component library, kept for reference (not built on this branch)
 ├── crates/
 │   ├── diana-core/       # UI-free logic: vault, note model, markdown parsing, search, file watching
 │   │                     #   editing model: buffer (text, edits, selection), motion (grapheme/word/line,
