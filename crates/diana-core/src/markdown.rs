@@ -202,7 +202,47 @@ fn trim_blanks(text: &str, range: &Range<usize>) -> Range<usize> {
 }
 
 /// The spans of `text`, sorted by start (outer elements first at the same start).
+///
+/// A code fence that is never closed is not a code block here: CommonMark would make everything
+/// after it code, which turns the rest of the note into a code block as soon as the opening
+/// fence is typed. Such a fence is read as plain text, and the text after it as Markdown, until
+/// the closing fence is written.
 pub fn parse(text: &str) -> Vec<Span> {
+    let mut spans = parse_once(text);
+    let mut masked: Option<String> = None;
+    // each round hides one unclosed fence; the ones after it may only show up then
+    for _ in 0..16 {
+        let Some(open) = spans
+            .iter()
+            .find(|s| s.kind == SpanKind::CodeBlock && s.markers.len() == 1)
+        else {
+            break;
+        };
+        let source = masked.as_deref().unwrap_or(text);
+        let line = &source[open.markers[0].range.clone()];
+        let Some(at) = line.find(['`', '~']) else {
+            break;
+        };
+        let fence = line.as_bytes()[at];
+        let run = line.as_bytes()[at..]
+            .iter()
+            .take_while(|b| **b == fence)
+            .count();
+        let start = open.markers[0].range.start + at;
+        // same length, so every offset stays valid
+        let next = format!(
+            "{}{}{}",
+            &source[..start],
+            "x".repeat(run),
+            &source[start + run..]
+        );
+        spans = parse_once(&next);
+        masked = Some(next);
+    }
+    spans
+}
+
+fn parse_once(text: &str) -> Vec<Span> {
     let base = frontmatter_len(text).unwrap_or(0);
     let body = &text[base..];
     let options =
@@ -890,6 +930,52 @@ mod block_tests {
         assert_eq!(&text[spans[0].cells[0].clone()], "`x\\|y`");
     }
 
+    fn code_blocks(text: &str) -> Vec<(usize, usize)> {
+        parse(text)
+            .iter()
+            .filter(|s| s.kind == SpanKind::CodeBlock)
+            .map(|s| (s.range.start, s.range.end))
+            .collect()
+    }
+
+    #[test]
+    fn a_fence_that_is_not_closed_is_not_a_code_block() {
+        for text in [
+            "```",
+            "```\n",
+            "```rust",
+            "```rust\nlet x;",
+            "~~~\nx",
+            "> ```\n> x",
+        ] {
+            assert!(code_blocks(text).is_empty(), "{text:?}");
+        }
+        // the text after it is still Markdown
+        let text = "```\n**bold** `c`";
+        let spans = parse(text);
+        assert!(
+            spans.iter().any(|s| s.kind == SpanKind::Strong),
+            "{spans:?}"
+        );
+        assert!(spans.iter().any(|s| s.kind == SpanKind::Code));
+        assert!(spans.iter().all(|s| s.tokens.is_empty()));
+    }
+
+    #[test]
+    fn closing_the_fence_makes_it_a_code_block() {
+        assert_eq!(code_blocks("```\nx\n```"), [(0, 9)]);
+        assert_eq!(code_blocks("a\n\n```rust\nlet x;\n```\n\nb"), [(3, 21)]);
+        // a closed block before an unclosed one: only the closed one counts
+        assert_eq!(code_blocks("```\na\n```\n\n```\nb"), [(0, 9)]);
+        // two unclosed fences in a row (the second has an info string, so it cannot close)
+        assert!(code_blocks("```a\nx\n```b\ny").is_empty());
+    }
+
+    #[test]
+    fn indented_code_is_still_a_code_block() {
+        assert_eq!(code_blocks("    code").len(), 1);
+    }
+
     #[test]
     fn fenced_code_block_markers() {
         let spans = parse("```rust\nlet x;\n```");
@@ -899,9 +985,6 @@ mod block_tests {
             .unwrap();
         assert_eq!(block.range, 0..18);
         assert_eq!(markers(block), [0..7, 15..18]);
-        let open = parse("```\nx");
-        let block = open.iter().find(|s| s.kind == SpanKind::CodeBlock).unwrap();
-        assert_eq!(markers(block), vec![0..3]);
         let indented = parse("    code");
         let block = indented
             .iter()
