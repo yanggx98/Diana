@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>Diana</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0.8" y2="1">
+      <stop offset="0" stop-color="#34336e"/>
+      <stop offset="1" stop-color="#13122f"/>
+    </linearGradient>
+    <linearGradient id="moon" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#fff6e0"/>
+      <stop offset="1" stop-color="#f3d9a4"/>
+    </linearGradient>
+    <!-- the crescent: a full disc with a second disc cut out of it -->
+    <mask id="crescent">
+      <rect width="1024" height="1024" fill="#fff"/>
+      <circle cx="640" cy="440" r="262" fill="#000"/>
+    </mask>
+  </defs>
+
+  <rect width="1024" height="1024" rx="228" fill="url(#bg)"/>
+
+  <!-- a few stars -->
+  <g fill="#fff6e0">
+    <circle cx="790" cy="238" r="9" opacity=".9"/>
+    <circle cx="858" cy="318" r="6" opacity=".6"/>
+    <circle cx="214" cy="248" r="7" opacity=".55"/>
+  </g>
+
+  <circle cx="470" cy="520" r="300" fill="url(#moon)" mask="url(#crescent)"/>
+
+  <!-- the note held in the hollow of the moon: a heading and two lines of text -->
+  <g stroke-linecap="round" fill="none">
+    <path d="M600 380H800" stroke="#ffc766" stroke-width="44"/>
+    <path d="M600 472H838" stroke="#fff6e0" stroke-width="30" opacity=".9"/>
+    <path d="M600 548H760" stroke="#fff6e0" stroke-width="30" opacity=".9"/>
+    <path d="M600 624H700" stroke="#fff6e0" stroke-width="30" opacity=".55"/>
+  </g>
+</svg>
