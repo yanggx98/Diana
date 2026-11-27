@@ -1,2 +1,7 @@
 /target
 /dev-vault
+
+# icon design drafts (the final icon is assets/icon.*)
+/assets/diana-icon*.png
+/assets/icon-brush
+/assets/icon-variants
