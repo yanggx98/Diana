@@ -23,6 +23,41 @@ pub fn column_widths(rows: &[Vec<Pixels>], padding: Pixels) -> Vec<Pixels> {
         .collect()
 }
 
+/// Scales `columns` to match `available` width: expands proportionally when narrower, and shrinks
+/// proportionally when wider (while keeping each column at least `padding * 2 + 16px` if possible).
+pub fn fit_columns(mut columns: Vec<Pixels>, available: Pixels, padding: Pixels) -> Vec<Pixels> {
+    let natural = columns.iter().fold(Pixels::ZERO, |a, w| a + *w);
+    if natural <= Pixels::ZERO || available <= Pixels::ZERO {
+        return columns;
+    }
+    if natural < available {
+        let scale = f32::from(available) / f32::from(natural);
+        for w in &mut columns {
+            *w *= scale;
+        }
+        return columns;
+    }
+    if natural > available {
+        let min_col = (padding * 2.0 + gpui::px(16.0)).min(available / columns.len() as f32);
+        let floor_sum = min_col * columns.len() as f32;
+        let spare_avail = (available - floor_sum).max(Pixels::ZERO);
+        let spare_nat: Pixels = columns
+            .iter()
+            .map(|&w| (w - min_col).max(Pixels::ZERO))
+            .fold(Pixels::ZERO, |a, w| a + w);
+        if spare_nat > Pixels::ZERO {
+            let scale = f32::from(spare_avail) / f32::from(spare_nat);
+            for w in &mut columns {
+                *w = min_col + (*w - min_col).max(Pixels::ZERO) * scale;
+            }
+        } else {
+            let equal = available / columns.len() as f32;
+            columns.fill(equal);
+        }
+    }
+    columns
+}
+
 /// Left edge of a cell's text inside its column.
 pub fn text_x(
     align: Align,

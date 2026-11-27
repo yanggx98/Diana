@@ -1651,6 +1651,32 @@ body", cx,
     }
 
     #[gpui::test]
+    fn a_wide_table_wraps_to_fit_the_editor_width(cx: &mut TestAppContext) {
+        let long_cell = "word ".repeat(40);
+        let wide = format!(
+            "| OnCommissioningSessionEstablishmentError() | {long_cell} |\n|---|---|\n| MarkCommissioningComplete() | kIdle |"
+        );
+        let (editor, cx) = setup_live(&wide, cx);
+        caret_to(&editor, 0, cx);
+        editor.read_with(cx, |e, _| {
+            let layout = e.layout.as_ref().unwrap();
+            let header = &layout.lines[0];
+            let columns = &header.table.as_ref().unwrap().columns;
+            let total = columns.iter().fold(gpui::px(0.0), |a, w| a + *w);
+            let width = e.last_bounds.unwrap().size.width;
+            assert!(
+                (f32::from(total) - f32::from(width)).abs() < 1.0,
+                "{total:?} vs {width:?}"
+            );
+            assert!(
+                header.height > header.line_height * 1.5,
+                "expected wrapped header row to grow vertically, got {:?}",
+                header.height
+            );
+        });
+    }
+
+    #[gpui::test]
     fn tab_jumps_between_cells_and_never_inserts_text(cx: &mut TestAppContext) {
         let (editor, cx) = setup_live(TABLE, cx);
         caret_to(&editor, 9, cx); // header cell `a`

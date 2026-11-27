@@ -1,6 +1,6 @@
 use std::{
     cell::RefCell,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ops::Range,
     path::Path,
     path::PathBuf,
@@ -9,7 +9,7 @@ use std::{
 };
 
 use diana_core::{
-    Document, Folder, Format, Heading, Note, TreeRow, TreeRowKind, Vault, VaultError, emoji,
+    Document, Folder, Format, Heading, Note, TreeRow, TreeRowKind, Vault, VaultDb, VaultError,
     filter_rows, headings, top_level_folders, visible_rows,
 };
 use gpui::{
@@ -219,6 +219,9 @@ pub struct Workspace {
     /// The note the user is asked to confirm moving to the trash.
     delete: Option<Note>,
     vault: Option<Vault>,
+    db: Option<VaultDb>,
+    /// Note icons keyed by full note path, loaded from `<vault>/.diana/diana.db`.
+    note_icons: HashMap<PathBuf, String>,
     /// `None` until the first scan finishes.
     tree: Option<Folder>,
     /// Folders the user has opened.
@@ -299,6 +302,8 @@ impl Workspace {
             rename: None,
             delete: None,
             vault: None,
+            db: None,
+            note_icons: HashMap::new(),
             tree: None,
             expanded: HashSet::new(),
             outline_cache: RefCell::new(None),
@@ -394,24 +399,43 @@ impl Workspace {
         let Some(vault) = self.vault.clone() else {
             return;
         };
+        let existing_db = self.db.clone();
         cx.spawn(async move |this, cx| {
-            let tree = cx
+            let result = cx
                 .background_executor()
-                .spawn(async move { vault.tree() })
+                .spawn(async move {
+                    let tree = vault.tree().map_err(|e| e.to_string())?;
+                    let db = match existing_db {
+                        Some(db) => db,
+                        None => VaultDb::open(vault.root()).map_err(|e| e.to_string())?,
+                    };
+                    let raw_icons = db.load_icons().map_err(|e| e.to_string())?;
+                    let mut icons = HashMap::with_capacity(raw_icons.len());
+                    for (rel, icon) in raw_icons {
+                        let mut full = vault.root().to_path_buf();
+                        for part in rel.split('/') {
+                            full.push(part);
+                        }
+                        icons.insert(full, icon);
+                    }
+                    Ok::<_, String>((tree, db, icons))
+                })
                 .await;
             this.update(cx, |this, cx| {
-                match tree {
-                    Ok(tree) => {
+                match result {
+                    Ok((tree, db, icons)) => {
                         if this.tree.is_none() {
                             this.expanded = top_level_folders(&tree);
                         }
                         this.tree = Some(tree);
+                        this.db = Some(db);
+                        this.note_icons = icons;
                         this.status = None;
                         if let Some(path) = this.restore.take() {
                             this.restore_note(&path, cx);
                         }
                     }
-                    Err(e) => this.status = Some(e.to_string().into()),
+                    Err(e) => this.status = Some(e.into()),
                 }
                 cx.notify();
             })
@@ -601,15 +625,29 @@ impl Workspace {
             return;
         }
         self.save_timer = None;
+        let db = self.db.clone();
         cx.spawn(async move |this, cx| {
             let target = note.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { vault.rename_note(&target, &title) })
+                .spawn(async move {
+                    let renamed = vault.rename_note(&target, &title)?;
+                    if let (Some(db), Some(old_rel), Some(new_rel)) = (
+                        db,
+                        VaultDb::rel_key(vault.root(), &target.path),
+                        VaultDb::rel_key(vault.root(), &renamed.path),
+                    ) {
+                        let _ = db.rename_note(&old_rel, &new_rel);
+                    }
+                    Ok::<_, VaultError>(renamed)
+                })
                 .await;
             this.update(cx, |this, cx| match result {
                 Ok(renamed) => {
                     this.rename = None;
+                    if let Some(icon) = this.note_icons.remove(&note.path) {
+                        this.note_icons.insert(renamed.path.clone(), icon);
+                    }
                     if open {
                         this.close_note(cx);
                         this.select_note(renamed, cx);
@@ -748,7 +786,7 @@ impl Workspace {
             .map(|p| Config::load_from(p).recent_emoji)
             .unwrap_or_default();
         let has_icon = match &target {
-            PickerTarget::Icon(note) => emoji::split_icon(&note.title).0.is_some(),
+            PickerTarget::Icon(note) => self.note_icons.contains_key(&note.path),
             PickerTarget::Insert => false,
         };
         let view = cx.new(|cx| EmojiPicker::new(recent, has_icon, window, cx));
@@ -788,8 +826,7 @@ impl Workspace {
                 if let Some(emoji) = &icon {
                     self.remember(|c| c.push_recent_emoji(emoji));
                 }
-                let title = emoji::with_icon(&note.title, icon.as_deref());
-                self.perform_rename(note, title, cx);
+                self.set_note_icon(note, icon, cx);
             }
             _ => {}
         }
@@ -798,6 +835,51 @@ impl Workspace {
             editor.read(cx).focus_handle(cx).focus(window, cx);
         }
         cx.notify();
+    }
+
+    fn set_note_icon(&mut self, note: Note, icon: Option<String>, cx: &mut Context<Self>) {
+        let Some(vault) = self.vault.clone() else {
+            return;
+        };
+        let Some(rel) = VaultDb::rel_key(vault.root(), &note.path) else {
+            return;
+        };
+        let db = self.db.clone();
+        let path = note.path;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let db = match db {
+                        Some(db) => db,
+                        None => VaultDb::open(vault.root())?,
+                    };
+                    db.set_icon(&rel, icon.as_deref())?;
+                    Ok::<_, diana_core::DbError>((db, icon))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok((db, icon)) => {
+                        this.db = Some(db);
+                        match icon {
+                            Some(icon) => {
+                                this.note_icons.insert(path, icon);
+                            }
+                            None => {
+                                this.note_icons.remove(&path);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        this.status = Some(format!("Couldn't save icon: {e}").into());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn render_emoji_picker(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
@@ -839,16 +921,31 @@ impl Workspace {
         }
         // an autosave must not recreate or trip over the file while it is being removed
         self.save_timer = None;
+        let db = self.db.clone();
         cx.spawn(async move |this, cx| {
             let target = note.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { vault.trash_note(&target) })
+                .spawn(async move {
+                    vault.trash_note(&target)?;
+                    if let (Some(db), Some(rel)) =
+                        (db, VaultDb::rel_key(vault.root(), &target.path))
+                    {
+                        let _ = db.remove_note(&rel);
+                    }
+                    Ok::<_, VaultError>(())
+                })
                 .await;
             this.update(cx, |this, cx| {
                 match result {
-                    Ok(()) if open => this.close_note(cx),
-                    Ok(()) => this.reload(cx),
+                    Ok(()) => {
+                        this.note_icons.remove(&note.path);
+                        if open {
+                            this.close_note(cx);
+                        } else {
+                            this.reload(cx);
+                        }
+                    }
                     Err(e) => {
                         this.status =
                             Some(format!("Couldn't move {} to the trash: {e}", note.title).into());
@@ -1208,6 +1305,8 @@ impl Workspace {
                 self.rename = None;
                 self.delete = None;
                 self.vault = Some(vault);
+                self.db = None;
+                self.note_icons.clear();
                 self.tree = None;
                 self.expanded.clear();
                 self.search_collapsed.clear();
@@ -1569,10 +1668,8 @@ impl Workspace {
                     title: row.label.clone(),
                 };
                 let menu_note = note.clone();
-                let (note_icon, label) = match emoji::split_icon(&row.label) {
-                    (Some(icon), rest) => (Some(icon.to_owned()), rest.to_owned()),
-                    (None, _) => (None, row.label.clone()),
-                };
+                let note_icon = self.note_icons.get(&note.path).cloned();
+                let label = row.label;
                 base.when(selected, |d| d.bg(selected_bg))
                     .on_click(cx.listener(move |this, _, _, cx| this.select_note(note.clone(), cx)))
                     .on_mouse_down(
@@ -2563,35 +2660,39 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_icon_picker_sets_replaces_and_removes_the_icon_in_the_file_name(
-        cx: &mut TestAppContext,
-    ) {
+    fn the_icon_picker_sets_replaces_and_removes_the_icon_in_the_database(cx: &mut TestAppContext) {
         let (f, cx) = open_vault(&[("a.md", b"a")], cx);
-        let named = |name: &str| Note {
-            path: f.dir.path().join(format!("{name}.md")),
-            title: name.to_owned(),
-        };
+        let a = note(&f, "a.md");
         pick(
             &f,
-            PickerTarget::Icon(named("a")),
+            PickerTarget::Icon(a.clone()),
             PickerEvent::Picked("📚".into()),
             cx,
         );
-        assert!(f.dir.path().join("📚 a.md").exists() && !f.dir.path().join("a.md").exists());
+        assert!(f.dir.path().join("a.md").exists());
+        assert_eq!(
+            f.ws.read_with(cx, |w, _| w.note_icons.get(&a.path).cloned()),
+            Some("📚".to_owned())
+        );
         pick(
             &f,
-            PickerTarget::Icon(named("📚 a")),
+            PickerTarget::Icon(a.clone()),
             PickerEvent::Picked("🎉".into()),
             cx,
         );
-        assert!(f.dir.path().join("🎉 a.md").exists() && !f.dir.path().join("📚 a.md").exists());
-        pick(
-            &f,
-            PickerTarget::Icon(named("🎉 a")),
-            PickerEvent::Removed,
-            cx,
+        assert_eq!(
+            f.ws.read_with(cx, |w, _| w.note_icons.get(&a.path).cloned()),
+            Some("🎉".to_owned())
         );
-        assert!(f.dir.path().join("a.md").exists());
+        let db = VaultDb::open(f.dir.path()).unwrap();
+        assert_eq!(db.icon("a.md").unwrap().as_deref(), Some("🎉"));
+
+        pick(&f, PickerTarget::Icon(a.clone()), PickerEvent::Removed, cx);
+        assert_eq!(
+            f.ws.read_with(cx, |w, _| w.note_icons.get(&a.path).cloned()),
+            None
+        );
+        assert_eq!(db.icon("a.md").unwrap(), None);
         assert_eq!(
             f.ws.read_with(cx, |w, _| w.tree.as_ref().unwrap().notes[0].title.clone()),
             "a"
@@ -2599,18 +2700,33 @@ mod tests {
     }
 
     #[gpui::test]
-    fn an_icon_that_clashes_with_another_note_is_reported(cx: &mut TestAppContext) {
-        let (f, cx) = open_vault(&[("a.md", b"a"), ("📚 a.md", b"b")], cx);
+    fn renaming_a_note_keeps_its_database_icon(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("a.md", b"a"), ("b.md", b"b")], cx);
         let a = note(&f, "a.md");
+        let b = note(&f, "b.md");
         pick(
             &f,
-            PickerTarget::Icon(a),
+            PickerTarget::Icon(a.clone()),
             PickerEvent::Picked("📚".into()),
             cx,
         );
-        assert_eq!(fs::read(f.dir.path().join("a.md")).unwrap(), b"a");
-        assert_eq!(fs::read(f.dir.path().join("📚 a.md")).unwrap(), b"b");
-        assert!(f.ws.read_with(cx, |w, _| w.status.is_some()));
+        pick(
+            &f,
+            PickerTarget::Icon(b.clone()),
+            PickerEvent::Picked("📚".into()),
+            cx,
+        );
+        assert_eq!(f.ws.read_with(cx, |w, _| w.note_icons.len()), 2);
+        f.ws.update(cx, |w, cx| w.perform_rename(a, "c".into(), cx));
+        cx.run_until_parked();
+        let c_path = f.dir.path().join("c.md");
+        assert_eq!(
+            f.ws.read_with(cx, |w, _| w.note_icons.get(&c_path).cloned()),
+            Some("📚".to_owned())
+        );
+        let db = VaultDb::open(f.dir.path()).unwrap();
+        assert_eq!(db.icon("a.md").unwrap(), None);
+        assert_eq!(db.icon("c.md").unwrap().as_deref(), Some("📚"));
     }
 
     #[gpui::test]

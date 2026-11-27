@@ -1,6 +1,7 @@
 //! UI-free core of Diana. Must not depend on gpui.
 
 mod buffer;
+pub mod db;
 pub mod display;
 mod document;
 pub mod emoji;
@@ -16,6 +17,7 @@ mod tree;
 mod vault;
 
 pub use buffer::{Buffer, Edit, Selection};
+pub use db::{DbError, VaultDb};
 pub use document::{Document, DocumentError, Eol, content_hash};
 pub use format::{Format, FormatEdit, apply_format, toggle_task};
 pub use history::{EditKind, History};

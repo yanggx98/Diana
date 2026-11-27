@@ -27,7 +27,7 @@ use gpui::{
 
 use super::image::{ImageState, ImageStore, fit};
 use super::style::{BlockMetrics, Palette, heading_scale, run_for};
-use super::table::{MAX_TABLE_ROWS, column_at, column_widths, text_x};
+use super::table::{MAX_TABLE_ROWS, column_at, column_widths, fit_columns, text_x};
 
 /// A shaped line, shared between the cache and the layout (`WrappedLine` is not `Clone`).
 pub type Shaped = Rc<WrappedLine>;
@@ -444,14 +444,26 @@ impl LayoutCache {
             .iter()
             .map(|r| r.iter().map(|c| c.width).collect())
             .collect();
-        let mut columns = column_widths(&widths, metrics.table_cell_padding);
-        // a table fills the editor's width: the spare room is shared out in proportion to the
-        // columns' natural widths (a table wider than the editor stays as it is and is clipped)
-        let natural: Pixels = columns.iter().fold(Pixels::ZERO, |a, w| a + *w);
-        if natural > Pixels::ZERO && natural < input.width {
-            let scale = f32::from(input.width) / f32::from(natural);
-            for w in &mut columns {
-                *w *= scale;
+        let natural_columns = column_widths(&widths, metrics.table_cell_padding);
+        let natural: Pixels = natural_columns.iter().fold(Pixels::ZERO, |a, w| a + *w);
+        let columns = fit_columns(natural_columns, input.width, metrics.table_cell_padding);
+        if natural > input.width && input.width > Pixels::ZERO {
+            for cells in &mut shaped_rows {
+                for (c, cell) in cells.iter_mut().enumerate() {
+                    let wrap = (columns[c] - metrics.table_cell_padding * 2.0).max(px(1.0));
+                    if cell.width > wrap {
+                        let shaped = self.cached(
+                            "",
+                            Some(&cell.display),
+                            setup.key(wrap),
+                            wrap,
+                            setup,
+                            window,
+                        );
+                        cell.width = shaped.width();
+                        cell.shaped = shaped;
+                    }
+                }
             }
         }
         let columns = Rc::new(columns);
@@ -775,7 +787,11 @@ impl EditorLayout {
                 (_, Some(h)) => h,
                 // the `|---|` row is not drawn: the header's bottom border stands for it
                 (Some(true), _) => Pixels::ZERO,
-                (Some(false), _) => line.line_height,
+                (Some(false), _) => line
+                    .cells
+                    .iter()
+                    .map(|c| c.shaped.size(line.line_height).height)
+                    .fold(line.line_height, Pixels::max),
                 (None, None) => line
                     .shaped
                     .as_ref()
@@ -886,9 +902,13 @@ impl EditorLayout {
             }
             let column = column_at(&table.columns, pt.x).min(line.cells.len() - 1);
             let cell = &line.cells[column];
+            let rows = (line.height - line.pad_top - line.pad_bottom).max(px(1.0));
+            let local_y = (y - line.y - line.pad_top)
+                .min(rows - px(1.0))
+                .max(Pixels::ZERO);
             let shown = match cell
                 .shaped
-                .closest_index_for_position(point(pt.x - cell.x, Pixels::ZERO), line.line_height)
+                .closest_index_for_position(point(pt.x - cell.x, local_y), line.line_height)
             {
                 Ok(i) | Err(i) => i,
             };
@@ -1061,25 +1081,49 @@ impl EditorLayout {
         let (a, b) = (self.position_for_index(start), self.position_for_index(end));
         let mut rects = Vec::new();
         for line in &self.lines[first..=last] {
-            if line.table.is_some() {
+            if let Some(table_geom) = &line.table {
                 // the part of every cell inside the selection
-                for cell in &line.cells {
+                for (c, cell) in line.cells.iter().enumerate() {
                     let from = start.max(cell.source_start);
                     let to = end.min(cell.source_start + cell.source_len);
                     if from >= to {
                         continue;
                     }
-                    let edge = |offset: usize| {
+                    let pos = |offset: usize| {
                         let shown = cell.display.display_from_source(offset - cell.source_start);
                         cell.shaped
                             .position_for_index(shown, line.line_height)
-                            .map_or(Pixels::ZERO, |p| p.x)
+                            .unwrap_or_default()
                     };
-                    let (x0, x1) = (cell.x + edge(from), cell.x + edge(to));
-                    rects.push(Bounds::new(
-                        point(x0, line.y + line.pad_top),
-                        size((x1 - x0).max(px(2.0)), line.line_height),
-                    ));
+                    let (p0, p1) = (pos(from), pos(to));
+                    let lh = line.line_height;
+                    let col_right = table_geom.columns[..=c]
+                        .iter()
+                        .fold(Pixels::ZERO, |acc, w| acc + *w);
+                    if (p0.y - p1.y).abs() < px(0.5) {
+                        rects.push(Bounds::new(
+                            point(cell.x + p0.x, line.y + line.pad_top + p0.y),
+                            size((p1.x - p0.x).max(px(2.0)), lh),
+                        ));
+                    } else {
+                        let cell_end = col_right.max(cell.x + cell.width);
+                        let rows = ((f32::from(p1.y - p0.y) / f32::from(lh).max(1.0)).round()
+                            as usize)
+                            + 1;
+                        for row in 0..rows {
+                            let y = line.y + line.pad_top + p0.y + lh * row as f32;
+                            let left = if row == 0 { cell.x + p0.x } else { cell.x };
+                            let right = if row + 1 == rows {
+                                cell.x + p1.x
+                            } else {
+                                cell_end
+                            };
+                            rects.push(Bounds::new(
+                                point(left, y),
+                                size((right - left).max(px(2.0)), lh),
+                            ));
+                        }
+                    }
                 }
                 continue;
             }

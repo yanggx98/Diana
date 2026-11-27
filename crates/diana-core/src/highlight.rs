@@ -120,16 +120,20 @@ fn classify(stack: &ScopeStack, scopes: &Scopes) -> Option<Token> {
         if hit(scopes.number) {
             return Some(Token::Number);
         }
-        if hit(scopes.constant) {
+        if hit(scopes.constant) || hit(scopes.support_constant) {
             return Some(Token::Constant);
         }
         if hit(scopes.operator) {
             return None;
         }
-        if hit(scopes.keyword) || hit(scopes.storage) || hit(scopes.tag) {
+        if hit(scopes.keyword)
+            || hit(scopes.storage)
+            || hit(scopes.tag)
+            || hit(scopes.variable_language)
+        {
             return Some(Token::Keyword);
         }
-        if hit(scopes.function) || hit(scopes.support_function) {
+        if hit(scopes.function) || hit(scopes.support_function) || hit(scopes.variable_function) {
             return Some(Token::Function);
         }
         if hit(scopes.entity_type) || hit(scopes.support_type) {
@@ -144,12 +148,15 @@ struct Scopes {
     string: Scope,
     number: Scope,
     constant: Scope,
+    support_constant: Scope,
     operator: Scope,
     keyword: Scope,
     storage: Scope,
     tag: Scope,
+    variable_language: Scope,
     function: Scope,
     support_function: Scope,
+    variable_function: Scope,
     entity_type: Scope,
     support_type: Scope,
 }
@@ -161,12 +168,15 @@ fn scopes() -> Option<Scopes> {
         string: s("string")?,
         number: s("constant.numeric")?,
         constant: s("constant")?,
+        support_constant: s("support.constant")?,
         operator: s("keyword.operator")?,
         keyword: s("keyword")?,
         storage: s("storage")?,
         tag: s("entity.name.tag")?,
+        variable_language: s("variable.language")?,
         function: s("entity.name.function")?,
         support_function: s("support.function")?,
+        variable_function: s("variable.function")?,
         entity_type: s("entity.name")?,
         support_type: s("support")?,
     })
@@ -240,6 +250,16 @@ mod tests {
         assert!(has(&t, "42", Token::Number));
         assert!(has(&t, "// answer", Token::Comment));
         assert!(has(&t, "\"hi\"", Token::String));
+    }
+
+    #[test]
+    fn cpp_function_calls_and_comments() {
+        let code =
+            "/* note */\nk_work_init_delayable(&work, Handler);\nSetObserver(EventHandler);\n";
+        let t = tokens_of("c++", code);
+        assert!(has(&t, "/* note */", Token::Comment), "{t:?}");
+        assert!(has(&t, "k_work_init_delayable", Token::Function), "{t:?}");
+        assert!(has(&t, "SetObserver", Token::Function), "{t:?}");
     }
 
     #[test]
