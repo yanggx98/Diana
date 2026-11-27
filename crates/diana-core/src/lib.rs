@@ -7,6 +7,7 @@ mod document;
 pub mod emoji;
 pub mod emoji_pack;
 mod format;
+pub mod git;
 pub mod highlight;
 mod history;
 mod list_edit;

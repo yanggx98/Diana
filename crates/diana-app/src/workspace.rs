@@ -31,6 +31,7 @@ use crate::config::{self, Config};
 use crate::editor::{Editor, EditorEvent, Palette};
 use crate::emoji_picker::{EmojiPicker, PickerEvent};
 use crate::find_bar::{FindBar, FindBarEvent};
+use crate::git_panel::{GitPanel, GitPanelEvent};
 use crate::save::{AUTOSAVE_DELAY, ExternalAction, SaveState, external_action};
 use crate::search_panel::{SearchEvent, SearchPanel};
 
@@ -219,6 +220,12 @@ struct OpenFind {
     _sub: Subscription,
 }
 
+/// The open right-side Git panel.
+struct OpenGit {
+    view: Entity<GitPanel>,
+    _sub: Subscription,
+}
+
 /// What the user is told when a name was refused.
 fn rename_error(e: &VaultError) -> SharedString {
     match e {
@@ -237,6 +244,9 @@ pub struct Workspace {
     emoji_picker: Option<OpenPicker>,
     search_panel: Option<OpenSearch>,
     find_bar: Option<OpenFind>,
+    git_panel: Option<OpenGit>,
+    git_open: bool,
+    git_toggled: bool,
     /// A note to open and the text to select in it, once it has loaded (a search result).
     pending_jump: Option<(PathBuf, Range<usize>)>,
     rename: Option<Rename>,
@@ -323,6 +333,9 @@ impl Workspace {
             emoji_picker: None,
             search_panel: None,
             find_bar: None,
+            git_panel: None,
+            git_open: false,
+            git_toggled: false,
             pending_jump: None,
             rename: None,
             delete: None,
@@ -826,6 +839,57 @@ impl Workspace {
             }
             self.focus_editor_or_root(window, cx);
             cx.notify();
+        }
+    }
+
+    // ---- git panel ---------------------------------------------------------------------
+
+    fn toggle_git_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.git_open {
+            self.git_open = false;
+            self.git_toggled = true;
+            cx.notify();
+            return;
+        }
+        if let Some(gp) = &self.git_panel {
+            gp.view.update(cx, |v, cx| v.refresh(cx));
+            self.git_open = true;
+            self.git_toggled = true;
+            cx.notify();
+            return;
+        }
+        let Some(vault) = &self.vault else {
+            return;
+        };
+        let view = cx.new(|cx| GitPanel::new(vault.root().to_path_buf(), window, cx));
+        let sub = cx.subscribe(&view, |this, _, event: &GitPanelEvent, cx| match event {
+            GitPanelEvent::FlushSave => this.flush_save(cx),
+            GitPanelEvent::VaultChanged => {
+                this.reload(cx);
+                this.check_external(cx);
+            }
+            GitPanelEvent::OpenFile(rel) => this.open_relative_note(rel, cx),
+            GitPanelEvent::Closed => {
+                this.git_open = false;
+                this.git_toggled = true;
+                cx.notify();
+            }
+        });
+        self.git_panel = Some(OpenGit { view, _sub: sub });
+        self.git_open = true;
+        self.git_toggled = true;
+        cx.notify();
+    }
+
+    fn open_relative_note(&mut self, rel: &Path, cx: &mut Context<Self>) {
+        let Some(vault) = &self.vault else {
+            return;
+        };
+        let full = vault.root().join(rel);
+        if let Ok(notes) = vault.list_notes()
+            && let Some(note) = notes.into_iter().find(|n| n.path == full)
+        {
+            self.select_note(note, cx);
         }
     }
 
@@ -1369,6 +1433,9 @@ impl Workspace {
                 self.menu = None;
                 self.emoji_picker = None;
                 self.search_panel = None;
+                self.git_panel = None;
+                self.git_open = false;
+                self.git_toggled = false;
                 self.pending_jump = None;
                 self.rename = None;
                 self.delete = None;
@@ -2134,6 +2201,16 @@ impl Workspace {
                             cx.notify();
                         })),
                 ),
+            )
+            .child(
+                div().occlude().child(
+                    icon_button("toggle-git", IconName::GitBranch)
+                        .tooltip("Git")
+                        .selected(self.git_open)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.toggle_git_panel(window, cx)),
+                        ),
+                ),
             );
 
         let body = div()
@@ -2235,13 +2312,41 @@ impl Workspace {
             .text_color(t.muted_foreground)
             .when_some(words, |d, n| d.child(format!("{n} words")));
 
+        let header = h_flex()
+            .h(px(34.0))
+            .flex_none()
+            .pl_3()
+            .bg(t.background)
+            .items_center()
+            .child(bar);
+        let top_bar = if cfg!(target_os = "macos") {
+            header.into_any_element()
+        } else if self.git_toggled {
+            let closing = !self.git_open;
+            header
+                .with_animation(
+                    ("note-bar-pad", usize::from(closing)),
+                    Animation::new(SIDEBAR_SLIDE).with_easing(ease_in_out),
+                    move |h, delta| {
+                        let open = if closing { 1.0 - delta } else { delta };
+                        let pad = (108.0 - crate::git_panel::WIDTH * open).max(0.0);
+                        h.pr(px(pad))
+                    },
+                )
+                .into_any_element()
+        } else {
+            header
+                .pr(px(if self.git_open { 0.0 } else { 108.0 }))
+                .into_any_element()
+        };
+
         v_flex()
             .relative()
             .flex_1()
             .min_w(px(0.0))
             .h_full()
             .bg(t.background)
-            .child(TitleBar::new().bg(t.background).border_b_0().child(bar))
+            .child(top_bar)
             .child(toolbar)
             .child(
                 h_flex()
@@ -2401,6 +2506,32 @@ impl Render for Workspace {
                 .into_any_element()
         };
         let note = self.render_note_pane(cx);
+        let git_col = self.git_panel.as_ref().map(|gp| {
+            let closing = !self.git_open;
+            let slot = div()
+                .h_full()
+                .flex_none()
+                .overflow_hidden()
+                .child(gp.view.clone());
+            if self.git_toggled {
+                slot.with_animation(
+                    ("git-slide", usize::from(closing)),
+                    Animation::new(SIDEBAR_SLIDE).with_easing(ease_in_out),
+                    move |slot, delta| {
+                        let open = if closing { 1.0 - delta } else { delta };
+                        slot.w(px(crate::git_panel::WIDTH * open))
+                    },
+                )
+                .into_any_element()
+            } else {
+                slot.w(px(if closing {
+                    0.0
+                } else {
+                    crate::git_panel::WIDTH
+                }))
+                .into_any_element()
+            }
+        });
         let t = cx.theme();
 
         h_flex()
@@ -2420,6 +2551,23 @@ impl Render for Workspace {
             .text_color(t.foreground)
             .child(sidebar)
             .child(note)
+            .children(git_col)
+            .when(!cfg!(target_os = "macos"), |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .w(px(116.0))
+                        .h(px(34.0))
+                        .child(
+                            TitleBar::new()
+                                .pl_0()
+                                .bg(gpui::transparent_black())
+                                .border_b_0(),
+                        ),
+                )
+            })
             .children(self.render_dialog(cx))
             .children(self.render_menu(cx))
             .children(self.render_rename(cx))
@@ -3140,5 +3288,17 @@ mod tests {
             assert_eq!(b.input.read(cx).value(), "hello");
             assert_eq!(b.matches, vec![0..5, 12..17]);
         });
+    }
+
+    #[gpui::test]
+    fn toggle_git_panel_opens_and_closes(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("a.md", b"hello")], cx);
+        cx.update(|window, cx| f.ws.update(cx, |w, cx| w.toggle_git_panel(window, cx)));
+        cx.run_until_parked();
+        assert!(f.ws.read_with(cx, |w, _| w.git_open && w.git_panel.is_some()));
+
+        cx.update(|window, cx| f.ws.update(cx, |w, cx| w.toggle_git_panel(window, cx)));
+        cx.run_until_parked();
+        assert!(f.ws.read_with(cx, |w, _| !w.git_open));
     }
 }

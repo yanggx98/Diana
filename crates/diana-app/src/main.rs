@@ -3,6 +3,7 @@ mod editor;
 mod emoji_packs;
 mod emoji_picker;
 mod find_bar;
+mod git_panel;
 mod save;
 mod search_panel;
 mod settings;
