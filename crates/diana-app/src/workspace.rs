@@ -186,9 +186,18 @@ struct OutlineCache {
     words: usize,
 }
 
-/// The rename dialog: the note being renamed and the name typed so far.
+/// What the name dialog is for.
+#[derive(Clone)]
+enum RenameTarget {
+    Note(Note),
+    Folder(PathBuf),
+    /// A new folder, created inside this folder.
+    NewFolder(PathBuf),
+}
+
+/// The name dialog: what it is for and the name typed so far.
 struct Rename {
-    note: Note,
+    target: RenameTarget,
     input: Entity<InputState>,
     /// Why the last attempt failed.
     error: Option<SharedString>,
@@ -237,10 +246,8 @@ struct OpenGit {
 /// What the user is told when a name was refused.
 fn rename_error(e: &VaultError) -> SharedString {
     match e {
-        VaultError::InvalidName(_) => {
-            "A name can't be empty, end with a dot or contain \\ / : * ? \" < > |".into()
-        }
-        VaultError::Exists(_) => "A note with that name already exists here.".into(),
+        VaultError::InvalidName(_) => "A name can't be empty, end with a dot or contain \\ / : * ? \" < > | (a folder's can't start with a dot either).".into(),
+        VaultError::Exists(_) => "A note or folder with that name already exists here.".into(),
         e => e.to_string().into(),
     }
 }
@@ -264,6 +271,10 @@ pub struct Workspace {
     rename: Option<Rename>,
     /// The note the user is asked to confirm moving to the trash.
     delete: Option<Note>,
+    /// The right-click menu of a folder and where it was opened.
+    folder_menu: Option<(PathBuf, Point<Pixels>)>,
+    /// The folder the user is asked to confirm moving to the trash.
+    delete_folder: Option<PathBuf>,
     vault: Option<Vault>,
     db: Option<VaultDb>,
     /// Note icons keyed by full note path, loaded from `<vault>/.diana/diana.db`.
@@ -353,6 +364,8 @@ impl Workspace {
             pending_jump: None,
             rename: None,
             delete: None,
+            folder_menu: None,
+            delete_folder: None,
             vault: None,
             db: None,
             note_icons: HashMap::new(),
@@ -401,6 +414,10 @@ impl Workspace {
             if window.is_window_active() {
                 this.check_external(cx);
             } else {
+                // a menu left open would still be there, floating, when the user comes back
+                if let Some(editor) = this.editor.clone() {
+                    editor.update(cx, |e, cx| e.close_slash(cx));
+                }
                 this.flush_save(cx);
             }
         }));
@@ -427,6 +444,35 @@ impl Workspace {
         change(&mut config);
         if let Err(e) = config.save_to(path) {
             self.status = Some(format!("Could not save your settings: {e}").into());
+        }
+    }
+
+    /// Opens the note the open note's clicked link points to. A link to a note that does not
+    /// exist is reported in the status line and changes nothing.
+    fn open_note_link(&mut self, cx: &mut Context<Self>) {
+        let (Some(editor), Some(note), Some(vault)) = (
+            self.editor.clone(),
+            self.editor_note.clone(),
+            self.vault.clone(),
+        ) else {
+            return;
+        };
+        let Some(address) = editor.update(cx, |e, _| e.take_note_link()) else {
+            return;
+        };
+        let target = note
+            .path
+            .parent()
+            .and_then(|dir| diana_core::link::resolve_note_link(vault.root(), dir, &address));
+        let known = target
+            .as_deref()
+            .is_some_and(|p| self.tree.as_ref().is_some_and(|t| t.find_note(p).is_some()));
+        match target {
+            Some(path) if known => self.restore_note(&path, cx),
+            _ => {
+                self.status = Some(format!("No note found for the link “{address}”.").into());
+                cx.notify();
+            }
         }
     }
 
@@ -576,6 +622,15 @@ impl Workspace {
             return;
         };
         let folder = target_folder(self.selected.as_ref(), vault.root());
+        self.create_note_in(folder, cx);
+    }
+
+    /// Creates an empty note in `folder` and opens it.
+    fn create_note_in(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        let Some(vault) = self.vault.clone() else {
+            return;
+        };
+        self.folder_menu = None;
         cx.spawn(async move |this, cx| {
             let (v, f) = (vault.clone(), folder.clone());
             let result = cx
@@ -612,10 +667,40 @@ impl Workspace {
     }
 
     fn start_rename(&mut self, note: Note, window: &mut Window, cx: &mut Context<Self>) {
+        let name = note.title.clone();
+        self.open_name_dialog(RenameTarget::Note(note), name, window, cx);
+    }
+
+    fn start_rename_folder(
+        &mut self,
+        folder: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = folder
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.open_name_dialog(RenameTarget::Folder(folder), name, window, cx);
+    }
+
+    /// Asks for the name of a new folder inside `parent`.
+    fn start_new_folder(&mut self, parent: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_name_dialog(RenameTarget::NewFolder(parent), String::new(), window, cx);
+    }
+
+    fn open_name_dialog(
+        &mut self,
+        target: RenameTarget,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.menu = None;
+        self.folder_menu = None;
         let input = cx.new(|cx| InputState::new(window, cx));
         input.update(cx, |input, cx| {
-            input.set_value(note.title.clone(), window, cx);
+            input.set_value(name, window, cx);
             input.focus(window, cx);
         });
         let sub = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
@@ -624,7 +709,7 @@ impl Workspace {
             }
         });
         self.rename = Some(Rename {
-            note,
+            target,
             input,
             error: None,
             _sub: sub,
@@ -635,10 +720,12 @@ impl Workspace {
     /// Whether a menu, picker or dialog is covering the window.
     fn overlay_open(&self) -> bool {
         self.menu.is_some()
+            || self.folder_menu.is_some()
             || self.emoji_picker.is_some()
             || self.search_panel.is_some()
             || self.rename.is_some()
             || self.delete.is_some()
+            || self.delete_folder.is_some()
             || self.dialog.is_some()
     }
 
@@ -651,9 +738,173 @@ impl Workspace {
         let Some(rename) = self.rename.as_ref() else {
             return;
         };
-        let note = rename.note.clone();
-        let title = rename.input.read(cx).value().to_string();
-        self.perform_rename(note, title, cx);
+        let target = rename.target.clone();
+        let name = rename.input.read(cx).value().to_string();
+        match target {
+            RenameTarget::Note(note) => self.perform_rename(note, name, cx),
+            RenameTarget::Folder(folder) => self.perform_rename_folder(folder, name, cx),
+            RenameTarget::NewFolder(parent) => self.perform_create_folder(parent, name, cx),
+        }
+    }
+
+    /// Creates the folder `name` inside `parent` and shows it in the tree. A failure is shown in
+    /// the dialog.
+    fn perform_create_folder(&mut self, parent: PathBuf, name: String, cx: &mut Context<Self>) {
+        let Some(vault) = self.vault.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let (v, p) = (vault.clone(), parent.clone());
+            let result = cx
+                .background_executor()
+                .spawn(async move { v.create_folder(&p, &name) })
+                .await;
+            this.update(cx, |this, cx| match result {
+                Ok(created) => {
+                    this.rename = None;
+                    // show the new folder: open its parents (it is empty, so not itself)
+                    for dir in created.ancestors().skip(1) {
+                        if dir != vault.root() {
+                            this.expanded.insert(dir.to_path_buf());
+                        }
+                    }
+                    this.reload(cx);
+                    cx.notify();
+                }
+                Err(e) => this.fail_rename(rename_error(&e), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Renames `folder` to `name`. When the open note is inside it, that note is saved first and
+    /// reopened at its new place. A failure is shown in the dialog.
+    fn perform_rename_folder(&mut self, folder: PathBuf, name: String, cx: &mut Context<Self>) {
+        let Some(vault) = self.vault.clone() else {
+            return;
+        };
+        let open = self
+            .selected
+            .clone()
+            .filter(|n| n.path.starts_with(&folder));
+        if open.is_some() && self.save == SaveState::Saving {
+            self.fail_rename("Saving your changes. Try again in a moment.".into(), cx);
+            return;
+        }
+        if open.is_some() && !self.can_close(cx) {
+            self.close_warned = false;
+            self.fail_rename(
+                "The note has changes that could not be saved first.".into(),
+                cx,
+            );
+            return;
+        }
+        self.save_timer = None;
+        let db = self.db.clone();
+        cx.spawn(async move |this, cx| {
+            let target = folder.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let renamed = vault.rename_folder(&target, &name)?;
+                    if let (Some(db), Some(old_rel), Some(new_rel)) = (
+                        db,
+                        VaultDb::rel_key(vault.root(), &target),
+                        VaultDb::rel_key(vault.root(), &renamed),
+                    ) {
+                        let _ = db.rename_folder(&old_rel, &new_rel);
+                    }
+                    Ok::<_, VaultError>(renamed)
+                })
+                .await;
+            this.update(cx, |this, cx| match result {
+                Ok(renamed) => {
+                    this.rename = None;
+                    // everything that remembered a path inside the folder follows it
+                    let moved =
+                        |p: &Path| p.strip_prefix(&folder).ok().map(|rest| renamed.join(rest));
+                    this.expanded = this
+                        .expanded
+                        .drain()
+                        .map(|p| moved(&p).unwrap_or(p))
+                        .collect();
+                    this.search_collapsed.clear();
+                    match open.and_then(|n| moved(&n.path).map(|path| Note { path, ..n })) {
+                        Some(note) => {
+                            this.close_note(cx);
+                            this.select_note(note, cx);
+                        }
+                        None => this.reload(cx),
+                    }
+                    cx.notify();
+                }
+                Err(e) => this.fail_rename(rename_error(&e), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Moves the confirmed folder to the system trash; the open note, if inside it, is closed.
+    fn commit_delete_folder(&mut self, cx: &mut Context<Self>) {
+        let (Some(vault), Some(folder)) = (self.vault.clone(), self.delete_folder.take()) else {
+            return;
+        };
+        let open = self
+            .selected
+            .as_ref()
+            .is_some_and(|n| n.path.starts_with(&folder));
+        if open && self.save == SaveState::Saving {
+            self.status = Some("Saving your changes. Try deleting again in a moment.".into());
+            cx.notify();
+            return;
+        }
+        // an autosave must not recreate the folder's files while it is being removed
+        self.save_timer = None;
+        let db = self.db.clone();
+        cx.spawn(async move |this, cx| {
+            let target = folder.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    vault.trash_folder(&target)?;
+                    if let (Some(db), Some(rel)) = (db, VaultDb::rel_key(vault.root(), &target)) {
+                        let _ = db.remove_folder(&rel);
+                    }
+                    Ok::<_, VaultError>(())
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        this.expanded.retain(|p| !p.starts_with(&folder));
+                        this.search_collapsed.clear();
+                        if open {
+                            this.close_note(cx);
+                        } else {
+                            this.reload(cx);
+                        }
+                    }
+                    Err(e) => {
+                        this.status =
+                            Some(format!("Couldn't move the folder to the trash: {e}").into());
+                        if open
+                            && this
+                                .editor
+                                .as_ref()
+                                .is_some_and(|e| e.read(cx).doc().is_modified())
+                        {
+                            this.schedule_save(cx);
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
     }
 
     /// Renames `note` to `title`. A failure is shown in the rename dialog when it is open, else in
@@ -749,7 +1000,15 @@ impl Workspace {
         };
         self.menu = None;
         self.emoji_picker = None;
-        let view = cx.new(|cx| SearchPanel::new(vault, window, cx));
+        // an open note with edits that are not on disk yet is searched as it is in the editor
+        let mut unsaved = HashMap::new();
+        if let (Some(editor), Some(note)) = (&self.editor, &self.editor_note) {
+            let doc = editor.read(cx).doc();
+            if doc.is_modified() {
+                unsaved.insert(note.path.clone(), doc.text().to_owned());
+            }
+        }
+        let view = cx.new(|cx| SearchPanel::new(vault, unsaved, window, cx));
         let sub = cx.subscribe_in(&view, window, |this, _, event: &SearchEvent, window, cx| {
             this.on_search_event(event, window, cx)
         });
@@ -1136,6 +1395,7 @@ impl Workspace {
                 EditorEvent::Changed => this.on_editor_changed(cx),
                 EditorEvent::Slash => this.on_slash_changed(cx),
                 EditorEvent::SlashKey(key) => this.on_slash_key(key, cx),
+                EditorEvent::NoteLink => this.open_note_link(cx),
             },
         ));
         // a search result was chosen: show the match
@@ -1178,8 +1438,7 @@ impl Workspace {
             self.slash_menu = Some(OpenSlash { view, _sub: sub });
         }
         if let Some(menu) = &self.slash_menu {
-            menu.view
-                .update(cx, |v, cx| v.set(&state.query, state.block_ok, cx));
+            menu.view.update(cx, |v, cx| v.set(&state, cx));
         }
         cx.notify();
     }
@@ -1559,6 +1818,8 @@ impl Workspace {
                 self.pending_jump = None;
                 self.rename = None;
                 self.delete = None;
+                self.folder_menu = None;
+                self.delete_folder = None;
                 self.vault = Some(vault);
                 self.db = None;
                 self.note_icons.clear();
@@ -1786,9 +2047,14 @@ impl Workspace {
     fn render_rename(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let rename = self.rename.as_ref()?;
         let danger = cx.theme().danger;
+        let (title, ok_label) = match rename.target {
+            RenameTarget::Note(_) => ("Rename note", "Rename"),
+            RenameTarget::Folder(_) => ("Rename folder", "Rename"),
+            RenameTarget::NewFolder(_) => ("New folder", "Create"),
+        };
         let content = v_flex()
             .gap_3()
-            .child(div().font_medium().child("Rename note"))
+            .child(div().font_medium().child(title))
             .child(Input::new(&rename.input))
             .when_some(rename.error.clone(), |d, e| {
                 d.child(div().text_sm().text_color(danger).child(e))
@@ -1809,8 +2075,139 @@ impl Workspace {
                     .child(
                         Button::new("rename-ok")
                             .primary()
-                            .label("Rename")
+                            .label(ok_label)
                             .on_click(cx.listener(|this, _, _, cx| this.commit_rename(cx))),
+                    ),
+            );
+        Some(self.modal(cx, content))
+    }
+
+    /// The right-click menu of a folder, over a backdrop that closes it when clicked.
+    fn render_folder_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let (folder, at) = self.folder_menu.clone()?;
+        let t = cx.theme();
+        let hover = t.list_hover;
+        let item = |id: &'static str, name: IconName, label: &'static str| {
+            h_flex()
+                .id(id)
+                .h(px(28.0))
+                .px_2()
+                .gap_2()
+                .items_center()
+                .rounded(t.radius)
+                .cursor_pointer()
+                .text_sm()
+                .hover(move |d| d.bg(hover))
+                .child(icon(name))
+                .child(label)
+        };
+        let (note_in, folder_in, rename_folder, delete_folder) =
+            (folder.clone(), folder.clone(), folder.clone(), folder);
+        let close =
+            |this: &mut Self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
+                this.folder_menu = None;
+                cx.notify();
+            };
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, cx.listener(close))
+                .on_mouse_down(MouseButton::Right, cx.listener(close))
+                .child(
+                    v_flex()
+                        .absolute()
+                        .left(at.x)
+                        .top(at.y)
+                        .w(px(160.0))
+                        .p_1()
+                        .rounded(t.radius)
+                        .border_1()
+                        .border_color(t.border)
+                        .bg(t.popover)
+                        .text_color(t.popover_foreground)
+                        // a click inside the menu must not reach the backdrop
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(item("fmenu-note", IconName::Plus, "New note").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.expanded.insert(note_in.clone());
+                                this.create_note_in(note_in.clone(), cx)
+                            }),
+                        ))
+                        .child(
+                            item("fmenu-folder", IconName::Folder, "New folder").on_click(
+                                cx.listener(move |this, _, window, cx| {
+                                    this.expanded.insert(folder_in.clone());
+                                    this.start_new_folder(folder_in.clone(), window, cx)
+                                }),
+                            ),
+                        )
+                        .child(item("fmenu-rename", IconName::Pencil, "Rename").on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                this.start_rename_folder(rename_folder.clone(), window, cx)
+                            }),
+                        ))
+                        .child(
+                            item("fmenu-delete", IconName::Trash, "Move to trash").on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.folder_menu = None;
+                                    this.delete_folder = Some(delete_folder.clone());
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                ),
+        )
+    }
+
+    fn render_delete_folder(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let folder = self.delete_folder.as_ref()?;
+        let name = folder
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let notes = self
+            .tree
+            .as_ref()
+            .and_then(|t| t.find_folder(folder))
+            .map_or(0, Folder::note_count);
+        let detail = match notes {
+            0 => "The folder is empty. It goes to the system trash, where you can restore it."
+                .to_owned(),
+            1 => "The folder and its 1 note go to the system trash, where you can restore them."
+                .to_owned(),
+            n => format!(
+                "The folder and its {n} notes go to the system trash, where you can restore them."
+            ),
+        };
+        let muted = cx.theme().muted_foreground;
+        let content = v_flex()
+            .gap_3()
+            .child(
+                div()
+                    .font_medium()
+                    .child(format!("Move the folder “{name}” to the trash?")),
+            )
+            .child(div().text_sm().text_color(muted).child(detail))
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("delete-folder-cancel")
+                            .ghost()
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.delete_folder = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("delete-folder-ok")
+                            .danger()
+                            .label("Move to trash")
+                            .on_click(cx.listener(|this, _, _, cx| this.commit_delete_folder(cx))),
                     ),
             );
         Some(self.modal(cx, content))
@@ -1903,8 +2300,15 @@ impl Workspace {
             .hover(move |d| d.bg(hover));
         match row.kind {
             TreeRowKind::Folder { expanded } => {
-                let path = row.path;
+                let (path, menu_path) = (row.path.clone(), row.path);
                 base.on_click(cx.listener(move |this, _, _, cx| this.toggle_folder(&path, cx)))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                            this.folder_menu = Some((menu_path.clone(), e.position));
+                            cx.notify();
+                        }),
+                    )
                     .child(icon(if expanded {
                         IconName::ChevronDown
                     } else {
@@ -2060,6 +2464,20 @@ impl Workspace {
                                             .tooltip("Search the text of all notes")
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.open_search(window, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        icon_button("new-folder", IconName::FolderPlus)
+                                            .tooltip("New folder")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                let Some(vault) = this.vault.as_ref() else {
+                                                    return;
+                                                };
+                                                let parent = target_folder(
+                                                    this.selected.as_ref(),
+                                                    vault.root(),
+                                                );
+                                                this.start_new_folder(parent, window, cx)
                                             })),
                                     )
                                     .child(
@@ -2694,7 +3112,9 @@ impl Render for Workspace {
             })
             .children(self.render_dialog(cx))
             .children(self.render_menu(cx))
+            .children(self.render_folder_menu(cx))
             .children(self.render_rename(cx))
+            .children(self.render_delete_folder(cx))
             .children(self.render_emoji_picker(cx))
             .children(self.render_search_panel(cx))
             .children(self.render_delete(cx))
@@ -2856,6 +3276,125 @@ mod tests {
         });
     }
 
+    /// Fills the open name dialog with `name` and confirms it.
+    fn confirm_name(f: &Fixture, name: &str, cx: &mut VisualTestContext) {
+        let name = name.to_owned();
+        cx.update(|window, cx| {
+            f.ws.update(cx, |w, cx| {
+                let input = w.rename.as_ref().unwrap().input.clone();
+                input.update(cx, |i, cx| i.set_value(name, window, cx));
+            })
+        });
+        f.ws.update(cx, |w, cx| w.commit_rename(cx));
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_new_folder_is_created_and_shown(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("a.md", b"a")], cx);
+        let root = f.dir.path().to_path_buf();
+        cx.update(|window, cx| {
+            f.ws.update(cx, |w, cx| w.start_new_folder(root.clone(), window, cx))
+        });
+        confirm_name(&f, "Projects", cx);
+        assert!(f.dir.path().join("Projects").is_dir());
+        f.ws.read_with(cx, |w, _| {
+            assert!(w.rename.is_none());
+            assert_eq!(w.tree.as_ref().unwrap().folders[0].name, "Projects");
+        });
+        // a taken name keeps the dialog open with the reason
+        cx.update(|window, cx| {
+            f.ws.update(cx, |w, cx| w.start_new_folder(root.clone(), window, cx))
+        });
+        confirm_name(&f, "Projects", cx);
+        f.ws.read_with(cx, |w, _| {
+            assert!(w.rename.as_ref().unwrap().error.is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn renaming_a_folder_reopens_the_open_note_inside_it(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("Work/x.md", b"x"), ("Work/Deep/y.md", b"y")], cx);
+        open_note(&f, "Work/x.md", cx);
+        type_text(&f, "!", cx);
+        let work = f.dir.path().join("Work");
+        f.ws.update(cx, |w, _| w.expanded.insert(work.join("Deep")));
+        cx.update(|window, cx| {
+            f.ws.update(cx, |w, cx| w.start_rename_folder(work.clone(), window, cx))
+        });
+        confirm_name(&f, "Job", cx);
+        assert!(!work.exists());
+        assert_eq!(
+            fs::read(f.dir.path().join("Job").join("x.md")).unwrap(),
+            b"!x"
+        );
+        f.ws.read_with(cx, |w, _| {
+            assert_eq!(
+                w.selected.as_ref().unwrap().path,
+                f.dir.path().join("Job").join("x.md")
+            );
+            assert!(w.editor.is_some());
+            assert!(w.expanded.contains(&f.dir.path().join("Job").join("Deep")));
+            assert_eq!(w.tree.as_ref().unwrap().folders[0].name, "Job");
+        });
+    }
+
+    #[gpui::test]
+    fn deleting_a_folder_closes_the_open_note_inside_it(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("Work/x.md", b"x"), ("keep.md", b"k")], cx);
+        open_note(&f, "Work/x.md", cx);
+        let work = f.dir.path().join("Work");
+        f.ws.update(cx, |w, cx| {
+            w.delete_folder = Some(work.clone());
+            w.commit_delete_folder(cx)
+        });
+        cx.run_until_parked();
+        assert!(!work.exists());
+        assert!(f.dir.path().join("keep.md").exists());
+        f.ws.read_with(cx, |w, _| {
+            assert!(w.selected.is_none() && w.editor.is_none());
+            assert!(w.tree.as_ref().unwrap().folders.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn a_note_link_opens_the_note_and_a_broken_one_says_so(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(
+            &[
+                ("Work/x.md", b"[b](../b%20c.md) [gone](nope.md)"),
+                ("b c.md", b"b"),
+            ],
+            cx,
+        );
+        open_note(&f, "Work/x.md", cx);
+        // Ctrl-click inside the first link, then inside the second
+        for at in [1, 21] {
+            // reopening the note made a new editor
+            let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+            // what the mouse handler does with the press
+            editor.update(cx, |e, cx| {
+                if let crate::editor::Press::NoteLink(address) = e.press(at, 1, false, true, cx) {
+                    e.request_note_link(address, cx);
+                }
+            });
+            cx.run_until_parked();
+            if at == 1 {
+                f.ws.read_with(cx, |w, _| {
+                    assert_eq!(
+                        w.selected.as_ref().unwrap().path,
+                        f.dir.path().join("b c.md")
+                    );
+                });
+                open_note(&f, "Work/x.md", cx);
+            }
+        }
+        f.ws.read_with(cx, |w, _| {
+            let open = w.selected.as_ref().unwrap();
+            assert_eq!(open.path, f.dir.path().join("Work").join("x.md"));
+            assert!(w.status.as_ref().unwrap().contains("nope.md"));
+        });
+    }
+
     fn pick(f: &Fixture, target: PickerTarget, event: PickerEvent, cx: &mut VisualTestContext) {
         cx.update(|window, cx| {
             f.ws.update(cx, |w, cx| w.open_emoji_picker(target, window, cx))
@@ -2909,6 +3448,42 @@ mod tests {
             (hits, notes)
         });
         assert_eq!((hits, notes), (2, 2));
+    }
+
+    #[gpui::test]
+    fn the_search_includes_unsaved_edits_and_can_use_a_regex(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("a.md", b"plain"), ("b.md", b"Find")], cx);
+        open_note(&f, "a.md", cx);
+        type_text(&f, "find7 ", cx);
+        let panel = search_panel(&f, cx);
+        let input = panel.read_with(cx, |p, _| p.input.clone());
+        let hits = |cx: &mut VisualTestContext, query: &str| {
+            let query = query.to_owned();
+            cx.update(|window, cx| input.update(cx, |i, cx| i.set_value(query, window, cx)));
+            panel.update(cx, |p, cx| p.query_changed(cx));
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            panel.read_with(cx, |p, _| {
+                p.rows
+                    .iter()
+                    .filter(|r| matches!(r, crate::search_panel::Row::Hit { .. }))
+                    .count()
+            })
+        };
+        // the typed text is not on disk, yet it is found next to the other note's hit
+        assert_eq!(hits(cx, "find"), 2);
+        // match case: only `Find` in b.md
+        panel.update(cx, |p, _| p.options.case_sensitive = true);
+        assert_eq!(hits(cx, "find"), 1);
+        assert_eq!(hits(cx, "Find"), 1);
+        // regular expression
+        panel.update(cx, |p, _| {
+            p.options.case_sensitive = false;
+            p.options.regex = true;
+        });
+        assert_eq!(hits(cx, r"find\d"), 1);
+        // a broken expression lists nothing instead of failing
+        assert_eq!(hits(cx, "find("), 0);
     }
 
     #[gpui::test]

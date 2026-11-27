@@ -65,8 +65,8 @@ impl SlashMenu {
 
     /// Shows the commands matching `query`. The selection stays where it is while the list is
     /// the same and goes back to the first row when the list changes.
-    pub fn set(&mut self, query: &str, block_ok: bool, cx: &mut Context<Self>) {
-        let items = slash::filter(query, block_ok);
+    pub fn set(&mut self, trigger: &slash::SlashTrigger, cx: &mut Context<Self>) {
+        let items = slash::filter_for(trigger);
         let same = items.len() == self.items.len()
             && items.iter().zip(&self.items).all(|(a, b)| a.id == b.id);
         if !same {

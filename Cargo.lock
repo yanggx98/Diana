@@ -1409,6 +1409,7 @@ version = "0.1.0"
 dependencies = [
  "emojis",
  "pulldown-cmark",
+ "regex",
  "rusqlite",
  "syntect",
  "tempfile",

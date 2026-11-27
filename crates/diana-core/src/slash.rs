@@ -12,6 +12,12 @@ use crate::{
     motion,
 };
 
+/// The characters that open the menu: `/`, and the full-width `／` and `、` that Chinese and
+/// Japanese input methods type for the same key.
+fn is_slash(c: char) -> bool {
+    matches!(c, '/' | '\u{FF0F}' | '\u{3001}')
+}
+
 /// The longest query (in characters) after the `/`; a longer run is just text.
 const MAX_QUERY_CHARS: usize = 20;
 
@@ -23,9 +29,14 @@ pub struct SlashTrigger {
     /// What was typed after the `/` (no whitespace, at most 20 characters).
     pub query: String,
     /// Whether block commands (headings, lists, code block, table, ...) fit here: only when the
-    /// line holds nothing but indentation and quote markers before the `/` and nothing after
-    /// the caret.
+    /// line holds nothing but indentation, quote markers and at most one list marker (with its
+    /// task box) before the `/`, and nothing after the caret.
     pub block_ok: bool,
+    /// The `/` follows a list marker (`- /`, `1. /`, `- [ ] /`): the command's text goes
+    /// inside that list item.
+    pub in_list: bool,
+    /// The list item already has a task box.
+    pub in_task: bool,
 }
 
 /// What a command does.
@@ -175,7 +186,7 @@ pub fn trigger(text: &str, caret: usize, spans: &[Span]) -> Option<SlashTrigger>
     // the nearest `/` before the caret, with no whitespace between it and the caret
     let mut start = None;
     for (i, c) in before.char_indices().rev() {
-        if c == '/' {
+        if is_slash(c) {
             start = Some(line.start + i);
             break;
         }
@@ -192,20 +203,78 @@ pub fn trigger(text: &str, caret: usize, spans: &[Span]) -> Option<SlashTrigger>
     {
         return None; // `a/b`, `https://`
     }
-    let query = &text[start + 1..caret];
+    let query = &text[start + text[start..].chars().next().map_or(1, char::len_utf8)..caret];
     if query.chars().count() > MAX_QUERY_CHARS {
         return None;
     }
     if spans.iter().any(|s| blocks_menu(s, start)) {
         return None;
     }
-    let block_ok = prefix.chars().all(|c| matches!(c, ' ' | '\t' | '>'))
-        && text[caret..line.end].trim().is_empty();
+    let list = list_prefix(prefix);
+    let block_ok = list.is_some() && text[caret..line.end].trim().is_empty();
     Some(SlashTrigger {
         start,
         query: query.to_owned(),
         block_ok,
+        in_list: list.is_some_and(|l| l.marker_end.is_some()),
+        in_task: list.is_some_and(|l| l.task_box),
     })
+}
+
+/// What the text before the `/` is, when it is only structure.
+#[derive(Clone, Copy)]
+struct ListPrefix {
+    /// Where the list marker and the spaces after it end; `None` without a list marker.
+    marker_end: Option<usize>,
+    task_box: bool,
+}
+
+/// Reads `prefix` as indentation and quote markers, then at most one list marker and task box.
+/// `None` when anything else comes before the `/`.
+fn list_prefix(prefix: &str) -> Option<ListPrefix> {
+    let rest = prefix.trim_start_matches([' ', '\t', '>']);
+    if rest.is_empty() {
+        return Some(ListPrefix {
+            marker_end: None,
+            task_box: false,
+        });
+    }
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let marker = if digits > 0 {
+        if digits > 9 {
+            return None;
+        }
+        rest[digits..].strip_prefix(['.', ')'])
+    } else {
+        rest.strip_prefix(['-', '*', '+'])
+    }?;
+    // the marker needs a space after it (the `/` itself follows whitespace, see `trigger`)
+    if !marker.starts_with([' ', '\t']) {
+        return None;
+    }
+    let after_spaces = marker.trim_start_matches([' ', '\t']);
+    let marker_end = Some(prefix.len() - after_spaces.len());
+    let (after_box, task_box) = match after_spaces.get(..3) {
+        Some("[ ]" | "[x]" | "[X]") => (after_spaces[3..].trim_start_matches([' ', '\t']), true),
+        _ => (after_spaces, false),
+    };
+    after_box.is_empty().then_some(ListPrefix {
+        marker_end,
+        task_box,
+    })
+}
+
+/// The text each further line of a multi-line block must start with so it stays in the same
+/// quote and list item: the line's structure before the `/`, with a list marker (and its task
+/// box) replaced by as many spaces.
+fn continuation(prefix: &str) -> String {
+    let end = list_prefix(prefix)
+        .and_then(|l| l.marker_end)
+        .unwrap_or(prefix.len());
+    prefix[..end]
+        .chars()
+        .map(|c| if matches!(c, '\t' | '>') { c } else { ' ' })
+        .collect()
 }
 
 fn blocks_menu(span: &Span, at: usize) -> bool {
@@ -247,6 +316,18 @@ pub fn filter(query: &str, block_ok: bool) -> Vec<&'static SlashCommand> {
     hits.into_iter().map(|(_, c)| c).collect()
 }
 
+/// The commands the menu offers for `trigger`: [`filter`] for its query, without the ones that do
+/// not fit in a list item (a divider would read as `- ---`; a task box needs no second one).
+pub fn filter_for(trigger: &SlashTrigger) -> Vec<&'static SlashCommand> {
+    let mut hits = filter(&trigger.query, trigger.block_ok);
+    hits.retain(|c| match c.action {
+        SlashAction::Divider => !trigger.in_list,
+        SlashAction::Task => !trigger.in_task,
+        _ => true,
+    });
+    hits
+}
+
 /// The edit that runs `action` for `trigger` with the caret at `caret` (the end of the query):
 /// the `/query` is replaced by what the command writes. `None` for [`SlashAction::Emoji`]
 /// (not a text edit) and for a block command where blocks do not fit.
@@ -256,12 +337,17 @@ pub fn apply(
     caret: usize,
     action: SlashAction,
 ) -> Option<FormatEdit> {
-    if action == SlashAction::Emoji || (action.is_block() && !trigger.block_ok) {
+    if action == SlashAction::Emoji
+        || (action.is_block() && !trigger.block_ok)
+        || (action == SlashAction::Divider && trigger.in_list)
+        || (action == SlashAction::Task && trigger.in_task)
+    {
         return None;
     }
     let line = motion::line_range(text, trigger.start);
     // what the following lines of a multi-line block must repeat: indentation and quote markers
-    let p = &text[line.start..trigger.start];
+    let p = continuation(&text[line.start..trigger.start]);
+    let p = p.as_str();
     let range = trigger.start..caret;
     // (replacement, selection in bytes relative to `range.start`)
     let (replacement, sel): (String, Range<usize>) = match action {
@@ -272,6 +358,8 @@ pub fn apply(
         }
         SlashAction::Bullet => ("- ".into(), 2..2),
         SlashAction::Numbered => ("1. ".into(), 3..3),
+        // after a list marker the item only needs the box
+        SlashAction::Task if trigger.in_list => ("[ ] ".into(), 4..4),
         SlashAction::Task => ("- [ ] ".into(), 6..6),
         SlashAction::Quote => ("> ".into(), 2..2),
         SlashAction::CodeBlock => {
@@ -409,8 +497,74 @@ mod tests {
     fn quote_and_indent_keep_blocks_allowed_but_other_text_does_not() {
         assert!(trig("> /‸").expect("trigger").block_ok);
         assert!(trig("> > /‸").expect("trigger").block_ok);
-        assert!(!trig("- /‸").expect("trigger").block_ok);
         assert!(!trig("word /‸").expect("trigger").block_ok);
+        assert!(!trig("- word /‸").expect("trigger").block_ok);
+        assert!(!trig("-x /‸").expect("trigger").block_ok);
+    }
+
+    #[test]
+    fn a_list_marker_before_the_slash_keeps_blocks_allowed() {
+        for input in [
+            "- /‸",
+            "  * /‸",
+            "+ /‸",
+            "1. /‸",
+            "12) /‸",
+            "> - /‸",
+            "- [ ] /‸",
+        ] {
+            let t = trig(input).unwrap_or_else(|| panic!("{input:?}"));
+            assert!(t.block_ok && t.in_list, "{input:?}");
+        }
+        assert!(!trig("/‸").expect("trigger").in_list);
+        assert!(trig("- [x] /‸").expect("trigger").in_task);
+        assert!(!trig("- /‸").expect("trigger").in_task);
+        // too many digits is not a marker
+        assert!(!trig("1234567890. /‸").expect("trigger").block_ok);
+    }
+
+    #[test]
+    fn full_width_slashes_open_the_menu_too() {
+        for (input, query) in [
+            ("/‸", ""),
+            ("／he‸", "he"),
+            ("、表格‸", "表格"),
+            ("行\n 、ta‸", "ta"),
+        ] {
+            let t = trig(input).unwrap_or_else(|| panic!("{input:?}"));
+            assert_eq!(t.query, query, "{input:?}");
+        }
+        // inside a word the Chinese enumeration comma is just punctuation
+        assert_eq!(trig("苹果、香蕉‸"), None);
+        assert_eq!(run("、h1‸", "h1"), "# ‸");
+        assert_eq!(run("好 ／li‸", "link"), "好 [‸]()");
+    }
+
+    #[test]
+    fn commands_inside_a_list_item_go_after_the_marker() {
+        assert_eq!(run("- /h2‸", "h2"), "- ## ‸");
+        assert_eq!(run("1. /q‸", "quote"), "1. > ‸");
+        // a bullet gets its box; a box is not added twice
+        assert_eq!(run("- /ta‸", "task"), "- [ ] ‸");
+        assert_eq!(run("1. /ta‸", "task"), "1. [ ] ‸");
+        let (text, caret) = split("- [ ] /ta‸");
+        let t = trigger(&text, caret, &[]).expect("trigger");
+        assert_eq!(apply(&text, &t, caret, SlashAction::Task), None);
+        // further lines of a block stay inside the item
+        assert_eq!(run("- /co‸", "code"), "- ```\n  ‸\n  ```");
+        let out = run("1. /ta‸", "table");
+        assert!(
+            out.contains("\n   | --- | --- | --- |\n   |  |  |  |"),
+            "{out}"
+        );
+        // a divider would read as `- ---`
+        let (text, caret) = split("- /di‸");
+        let t = trigger(&text, caret, &[]).expect("trigger");
+        assert_eq!(apply(&text, &t, caret, SlashAction::Divider), None);
+        assert!(filter_for(&t).iter().all(|c| c.id != "divider"));
+        let t = trig("- /‸").expect("trigger");
+        assert!(filter_for(&t).iter().all(|c| c.id != "divider"));
+        assert!(filter_for(&t).iter().any(|c| c.id == "task"));
     }
 
     #[test]

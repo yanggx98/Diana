@@ -164,6 +164,8 @@ pub enum EditorEvent {
     Slash,
     /// A key the open slash menu takes over (the editor does not act on it).
     SlashKey(SlashKey),
+    /// A link to a note was Ctrl/Cmd-clicked; read its address with [`Editor::take_note_link`].
+    NoteLink,
 }
 
 /// A key pressed while the slash menu is open.
@@ -227,6 +229,8 @@ pub struct Editor {
     slash: Option<SlashTrigger>,
     /// The `/` (byte offset) the user closed the menu for with Escape.
     slash_dismissed: Option<usize>,
+    /// The address of a clicked note link, until the owner has taken it.
+    note_link: Option<String>,
 }
 
 impl EventEmitter<EditorEvent> for Editor {}
@@ -246,6 +250,9 @@ pub(crate) enum Press {
     Toggled,
     /// A web link was clicked with Ctrl/Cmd: the caller opens this address.
     Link(String),
+    /// A link to a local file (a note) was clicked with Ctrl/Cmd; this is its address as
+    /// written in the note.
+    NoteLink(String),
 }
 
 /// The task checkbox or link at source offset `index` (a checkbox includes its far edge, a
@@ -374,6 +381,7 @@ impl Editor {
             active_match: None,
             slash: None,
             slash_dismissed: None,
+            note_link: None,
         }
     }
 
@@ -409,7 +417,7 @@ impl Editor {
         } else {
             self.spans().and_then(|spans| {
                 slash::trigger(self.doc.text(), sel.head, &spans)
-                    .filter(|t| !slash::filter(&t.query, t.block_ok).is_empty())
+                    .filter(|t| !slash::filter_for(t).is_empty())
             })
         };
         match (self.slash_dismissed, &next) {
@@ -421,6 +429,11 @@ impl Editor {
             self.slash = next;
             cx.emit(EditorEvent::Slash);
         }
+    }
+
+    /// Closes the slash menu for its `/` (as Escape does), e.g. when the window loses the focus.
+    pub fn close_slash(&mut self, cx: &mut Context<Self>) {
+        self.slash_key(SlashKey::Close, cx);
     }
 
     /// Passes `key` to the slash menu when it is open. Returns whether it was taken.
@@ -813,7 +826,19 @@ impl Editor {
             }
             Press::Toggled => {}
             Press::Link(url) => cx.open_url(&url),
+            Press::NoteLink(address) => self.request_note_link(address, cx),
         }
+    }
+
+    /// Tells the owner that the note link `address` was clicked (see [`EditorEvent::NoteLink`]).
+    pub(crate) fn request_note_link(&mut self, address: String, cx: &mut Context<Self>) {
+        self.note_link = Some(address);
+        cx.emit(EditorEvent::NoteLink);
+    }
+
+    /// The address of the note link that was just clicked (see [`EditorEvent::NoteLink`]).
+    pub fn take_note_link(&mut self) -> Option<String> {
+        self.note_link.take()
     }
 
     /// A mouse press at source offset `index`. In Live mode a plain click on a task checkbox
@@ -847,10 +872,14 @@ impl Editor {
                     return Press::Toggled;
                 }
                 markdown::SpanKind::Link if link_click => {
-                    if let Some(url) = link_destination(self.doc.text(), span)
-                        && (url.starts_with("http://") || url.starts_with("https://"))
-                    {
-                        return Press::Link(url);
+                    if let Some(url) = link_destination(self.doc.text(), span) {
+                        if url.starts_with("http://") || url.starts_with("https://") {
+                            return Press::Link(url);
+                        }
+                        // other schemes (mailto:, ...) are not opened; the rest is a file
+                        if !diana_core::link::has_scheme(&url) && !url.trim().is_empty() {
+                            return Press::NoteLink(url);
+                        }
                     }
                 }
                 _ => {}
@@ -1544,10 +1573,13 @@ body", cx,
         );
         let ctrl = editor.update(cx, |e, cx| e.press(1, 1, false, true, cx));
         assert_eq!(ctrl, Press::Link("https://x.y".to_owned()));
-        // only web addresses are opened
+        // a local address is a note link; other schemes are left alone
         let (editor, cx) = setup_live("[a](notes/b.md)", cx);
         let local = editor.update(cx, |e, cx| e.press(1, 1, false, true, cx));
-        assert_eq!(local, Press::Placed);
+        assert_eq!(local, Press::NoteLink("notes/b.md".to_owned()));
+        let (editor, cx) = setup_live("[a](mailto:x@y.z)", cx);
+        let mail = editor.update(cx, |e, cx| e.press(1, 1, false, true, cx));
+        assert_eq!(mail, Press::Placed);
     }
 
     #[gpui::test]

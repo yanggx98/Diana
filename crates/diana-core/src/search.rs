@@ -2,10 +2,15 @@
 //! thread.
 
 use std::{
+    collections::HashMap,
     fs,
     ops::Range,
+    path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
 };
+
+use regex::{Regex, RegexBuilder};
+use thiserror::Error;
 
 use crate::vault::{Note, Vault, VaultError};
 
@@ -58,25 +63,102 @@ fn fold(c: char) -> char {
     c.to_lowercase().next().unwrap_or(c)
 }
 
+/// How a query is read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SearchOptions {
+    /// Upper and lower case letters are different (off: they are the same).
+    pub case_sensitive: bool,
+    /// The query is a regular expression, matched within one line at a time.
+    pub regex: bool,
+}
+
+/// Why a search could not run.
+#[derive(Debug, Error)]
+pub enum SearchError {
+    #[error(transparent)]
+    Vault(#[from] VaultError),
+    /// The query is not a valid regular expression; this says what is wrong with it.
+    #[error("Invalid regular expression: {0}")]
+    Regex(String),
+}
+
+/// A query ready to look for, built once for a whole search.
+pub struct Matcher(Kind);
+
+enum Kind {
+    /// Case-insensitive text, already folded.
+    Folded(Vec<char>),
+    Exact(String),
+    Regex(Regex),
+}
+
+impl Matcher {
+    /// `None` for an empty (or blank) query, which matches nothing. A plain query is trimmed.
+    pub fn new(query: &str, options: SearchOptions) -> Result<Option<Self>, SearchError> {
+        if query.trim().is_empty() {
+            return Ok(None);
+        }
+        let kind = if options.regex {
+            let regex = RegexBuilder::new(query)
+                .case_insensitive(!options.case_sensitive)
+                .build()
+                .map_err(|e| {
+                    // the library's message spans several lines; the last one says what is wrong
+                    let text = e.to_string();
+                    SearchError::Regex(text.lines().last().unwrap_or_default().trim().to_owned())
+                })?;
+            Kind::Regex(regex)
+        } else if options.case_sensitive {
+            Kind::Exact(query.trim().to_owned())
+        } else {
+            Kind::Folded(query.trim().chars().map(fold).collect())
+        };
+        Ok(Some(Self(kind)))
+    }
+
+    /// Every match in `text`, the note as the editor holds it (LF line ends).
+    pub fn find(&self, text: &str) -> Vec<Match> {
+        let mut out = Vec::new();
+        let mut line_start = 0;
+        for (index, line) in text.split('\n').enumerate() {
+            for range in self.in_line(line) {
+                out.push(make_match(index + 1, line, line_start, range));
+            }
+            line_start += line.len() + 1;
+        }
+        out
+    }
+
+    fn in_line(&self, line: &str) -> Vec<Range<usize>> {
+        match &self.0 {
+            // cheap test first: most lines do not even hold the first character
+            Kind::Folded(query) => {
+                if line.chars().any(|c| fold(c) == query[0]) {
+                    find_in_line(line, query)
+                } else {
+                    Vec::new()
+                }
+            }
+            Kind::Exact(query) => line
+                .match_indices(query.as_str())
+                .map(|(i, s)| i..i + s.len())
+                .collect(),
+            Kind::Regex(regex) => regex
+                .find_iter(line)
+                .filter(|m| !m.is_empty())
+                .map(|m| m.range())
+                .collect(),
+        }
+    }
+}
+
 /// Every place `query` occurs in `text`, ignoring case. `text` is the note as the editor holds
 /// it (LF line ends). An empty (or blank) query matches nothing.
 pub fn search_text(text: &str, query: &str) -> Vec<Match> {
-    let query: Vec<char> = query.trim().chars().map(fold).collect();
-    let Some(&first) = query.first() else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    let mut line_start = 0;
-    for (index, line) in text.split('\n').enumerate() {
-        // cheap test first: most lines do not even hold the first character
-        if line.chars().any(|c| fold(c) == first) {
-            for range in find_in_line(line, &query) {
-                out.push(make_match(index + 1, line, line_start, range));
-            }
-        }
-        line_start += line.len() + 1;
-    }
-    out
+    Matcher::new(query, SearchOptions::default())
+        .ok()
+        .flatten()
+        .map_or_else(Vec::new, |m| m.find(text))
 }
 
 /// Byte ranges of every non-overlapping occurrence of `query` in `text` (in editor coordinates:
@@ -169,20 +251,44 @@ pub fn search_vault(
     vault: &Vault,
     query: &str,
     cancel: &AtomicBool,
-) -> Result<SearchResults, VaultError> {
+) -> Result<SearchResults, SearchError> {
+    search_vault_with(
+        vault,
+        query,
+        SearchOptions::default(),
+        &HashMap::new(),
+        cancel,
+    )
+}
+
+/// Like [`search_vault`], reading the query as `options` say. `unsaved` holds the text of notes
+/// open with edits that are not on disk yet (by note path, in the editor's form); it is searched
+/// in place of the file, whatever its size. A bad regular expression is
+/// [`SearchError::Regex`].
+pub fn search_vault_with(
+    vault: &Vault,
+    query: &str,
+    options: SearchOptions,
+    unsaved: &HashMap<PathBuf, String>,
+    cancel: &AtomicBool,
+) -> Result<SearchResults, SearchError> {
     let mut results = SearchResults::default();
-    if query.trim().is_empty() {
+    let Some(matcher) = Matcher::new(query, options)? else {
         return Ok(results);
-    }
+    };
     for note in vault.list_notes()? {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let Some(text) = read_text(&note) else {
+        let Some(text) = unsaved
+            .get(&note.path)
+            .cloned()
+            .or_else(|| read_text(&note))
+        else {
             results.skipped += 1;
             continue;
         };
-        let mut matches = search_text(&text, query);
+        let mut matches = matcher.find(&text);
         if matches.is_empty() {
             continue;
         }
@@ -344,6 +450,86 @@ mod tests {
             crate::Document::from_bytes(&std::fs::read(&r.notes[0].note.path).unwrap()).unwrap();
         assert_eq!(&doc.text()[m.range.clone()], "needle");
         assert_eq!(m.line, 2);
+    }
+
+    #[test]
+    fn case_sensitive_and_regex_searches() {
+        let text = "Rust rust RUST\nr1 r22 rx";
+        let n = |query: &str, o: SearchOptions| {
+            Matcher::new(query, o)
+                .unwrap()
+                .map_or(0, |m| m.find(text).len())
+        };
+        let plain = SearchOptions::default();
+        let case = SearchOptions {
+            case_sensitive: true,
+            regex: false,
+        };
+        let re = SearchOptions {
+            case_sensitive: false,
+            regex: true,
+        };
+        let re_case = SearchOptions {
+            case_sensitive: true,
+            regex: true,
+        };
+        assert_eq!(n("rust", plain), 3);
+        assert_eq!(n("rust", case), 1);
+        assert_eq!(n("Rust", case), 1);
+        assert_eq!(n(r"r\d+", re), 2);
+        assert_eq!(n("rust", re), 3);
+        assert_eq!(n("rust", re_case), 1);
+        // an empty match (`x*`) is not a hit, and `^`/`$` work per line
+        assert_eq!(n("x*", re), 1);
+        assert_eq!(n("^r1", re), 1);
+        assert_eq!(n(r"RUST$", re_case), 1);
+        assert_eq!(n("  ", re), 0);
+    }
+
+    #[test]
+    fn a_bad_regex_says_what_is_wrong() {
+        let err = Matcher::new(
+            "a(",
+            SearchOptions {
+                case_sensitive: false,
+                regex: true,
+            },
+        )
+        .err()
+        .expect("an error");
+        assert!(
+            matches!(&err, SearchError::Regex(m) if !m.is_empty()),
+            "{err}"
+        );
+        // the same text is fine as plain text
+        assert!(
+            Matcher::new("a(", SearchOptions::default())
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn unsaved_text_is_searched_instead_of_the_file() {
+        let (dir, vault) = vault_with(&[("a.md", b"old needle"), ("b.md", b"nothing")]);
+        let unsaved = HashMap::from([
+            (dir.path().join("a.md"), "no more".to_owned()),
+            (dir.path().join("b.md"), "typed needle".to_owned()),
+        ]);
+        let r = search_vault_with(
+            &vault,
+            "needle",
+            SearchOptions::default(),
+            &unsaved,
+            &no_cancel(),
+        )
+        .unwrap();
+        let titles: Vec<_> = r.notes.iter().map(|n| n.note.title.as_str()).collect();
+        assert_eq!(titles, ["b"]);
+        assert_eq!(
+            &"typed needle"[r.notes[0].matches[0].range.clone()],
+            "needle"
+        );
     }
 
     #[test]

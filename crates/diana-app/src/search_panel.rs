@@ -2,7 +2,9 @@
 //! which match was chosen; the code that opens it decides what to do.
 
 use std::{
+    collections::HashMap,
     ops::Range,
+    path::PathBuf,
     rc::Rc,
     sync::{
         Arc,
@@ -13,14 +15,16 @@ use std::{
 
 use diana_core::{
     Note, Vault,
-    search::{Match, SearchResults, search_vault},
+    search::{Match, SearchError, SearchOptions, SearchResults, search_vault_with},
 };
 use gpui::{
     Context, Entity, EventEmitter, FocusHandle, Focusable, HighlightStyle, IntoElement,
     SharedString, StyledText, Subscription, Task, Window, div, prelude::*, px, uniform_list,
 };
 use gpui_kit::component::{
-    ActiveTheme, Sizable, StyledExt, h_flex,
+    ActiveTheme, Selectable, Sizable, StyledExt,
+    button::{Button, ButtonVariants},
+    h_flex,
     input::{Input, InputEvent, InputState},
     v_flex,
 };
@@ -71,6 +75,9 @@ enum Status {
 
 pub struct SearchPanel {
     vault: Vault,
+    /// Text of open notes with edits not yet on disk, searched in place of their files.
+    unsaved: Arc<HashMap<PathBuf, String>>,
+    pub(crate) options: SearchOptions,
     pub(crate) input: Entity<InputState>,
     pub(crate) rows: Rc<Vec<Row>>,
     status: Status,
@@ -113,7 +120,13 @@ fn rows_for(vault: &Vault, results: &SearchResults) -> Vec<Row> {
 }
 
 impl SearchPanel {
-    pub fn new(vault: Vault, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// `unsaved` is the text of notes that are open with changes not saved yet.
+    pub fn new(
+        vault: Vault,
+        unsaved: HashMap<PathBuf, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search the text of all notes"));
         input.update(cx, |s, cx| s.focus(window, cx));
@@ -124,6 +137,8 @@ impl SearchPanel {
         });
         Self {
             vault,
+            unsaved: Arc::new(unsaved),
+            options: SearchOptions::default(),
             input,
             rows: Rc::new(Vec::new()),
             status: Status::Idle,
@@ -152,13 +167,16 @@ impl SearchPanel {
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = cancel.clone();
         let vault = self.vault.clone();
+        let (options, unsaved) = (self.options, self.unsaved.clone());
         self._pending = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(DEBOUNCE).await;
             let run_vault = vault.clone();
-            let result = cx
-                .background_executor()
-                .spawn(async move { search_vault(&run_vault, &query, &cancel) })
-                .await;
+            let result =
+                cx.background_executor()
+                    .spawn(async move {
+                        search_vault_with(&run_vault, &query, options, &unsaved, &cancel)
+                    })
+                    .await;
             this.update(cx, |this, cx| {
                 if this.generation != generation {
                     return;
@@ -173,7 +191,7 @@ impl SearchPanel {
                             skipped: results.skipped,
                         };
                     }
-                    Err(e) => {
+                    Err(e @ (SearchError::Regex(_) | SearchError::Vault(_))) => {
                         this.rows = Rc::new(Vec::new());
                         this.status = Status::Failed(e.to_string().into());
                     }
@@ -183,6 +201,28 @@ impl SearchPanel {
             .ok();
         }));
         cx.notify();
+    }
+
+    /// A toggle button of the search box ("Aa" for case, ".*" for regular expressions).
+    fn option_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        tip: &'static str,
+        on: bool,
+        flip: fn(&mut SearchOptions),
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        Button::new(id)
+            .ghost()
+            .small()
+            .selected(on)
+            .label(label)
+            .tooltip(tip)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                flip(&mut this.options);
+                this.query_changed(cx);
+            }))
     }
 
     fn open(&mut self, note: Note, range: Range<usize>, cx: &mut Context<Self>) {
@@ -330,7 +370,28 @@ impl Render for SearchPanel {
                     cx.emit(SearchEvent::Closed);
                 }
             }))
-            .child(Input::new(&self.input).small())
+            .child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(div().flex_1().child(Input::new(&self.input).small()))
+                    .child(self.option_button(
+                        "search-case",
+                        "Aa",
+                        "Match case",
+                        self.options.case_sensitive,
+                        |o| o.case_sensitive = !o.case_sensitive,
+                        cx,
+                    ))
+                    .child(self.option_button(
+                        "search-regex",
+                        ".*",
+                        "Regular expression",
+                        self.options.regex,
+                        |o| o.regex = !o.regex,
+                        cx,
+                    )),
+            )
             .when(expanded, |d| {
                 d.child(
                     uniform_list(

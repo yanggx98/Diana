@@ -129,6 +129,48 @@ fn build_rows(
     rows
 }
 
+/// A cell of the grid: its row in the list of rows and its column in that row.
+type Pos = (usize, usize);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// The first emoji of the grid.
+fn first_pos(rows: &[Row]) -> Option<Pos> {
+    rows.iter()
+        .position(|r| matches!(r, Row::Cells(c) if !c.is_empty()))
+        .map(|row| (row, 0))
+}
+
+/// Where one arrow key takes the highlight from `from`. Without a highlight any arrow gives the
+/// first emoji. Left and right wrap to the neighbouring row, up and down keep the column (as far
+/// as the shorter row allows); at the ends the highlight stays.
+fn step(rows: &[Row], from: Option<Pos>, dir: Step) -> Option<Pos> {
+    let Some((row, col)) = from else {
+        return first_pos(rows);
+    };
+    let len = |i: usize| match rows.get(i) {
+        Some(Row::Cells(c)) if !c.is_empty() => Some(c.len()),
+        _ => None,
+    };
+    let previous = || (0..row).rev().find_map(|i| len(i).map(|n| (i, n)));
+    let next = || (row + 1..rows.len()).find_map(|i| len(i).map(|n| (i, n)));
+    let moved = match dir {
+        Step::Left if col > 0 => Some((row, col - 1)),
+        Step::Left => previous().map(|(i, n)| (i, n - 1)),
+        Step::Right if len(row).is_some_and(|n| col + 1 < n) => Some((row, col + 1)),
+        Step::Right => next().map(|(i, _)| (i, 0)),
+        Step::Up => previous().map(|(i, n)| (i, col.min(n - 1))),
+        Step::Down => next().map(|(i, n)| (i, col.min(n - 1))),
+    };
+    moved.or(from)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct SectionTab {
     title: SharedString,
@@ -174,6 +216,8 @@ pub struct EmojiPicker {
     tabs: Vec<SectionTab>,
     active_tab: usize,
     scroll: UniformListScrollHandle,
+    /// The highlighted emoji; Enter picks it.
+    cursor: Option<Pos>,
     /// The emoji whose skin tone variants are being shown.
     variants_of: Option<&'static Emoji>,
     allow_remove: bool,
@@ -213,18 +257,15 @@ impl EmojiPicker {
                     Vec::new()
                 };
                 this.active_tab = 0;
+                this.cursor = first_pos(&rows);
                 this.rows = Rc::new(rows);
                 this.variants_of = None;
                 this.scroll.scroll_to_item(0, ScrollStrategy::Top);
                 cx.notify();
             }
             InputEvent::PressEnter { .. } => {
-                // Enter takes the first match
-                let first = this.rows.iter().find_map(|r| match r {
-                    Row::Cells(c) => c.first().copied(),
-                    Row::Heading(_) => None,
-                });
-                if let Some(e) = first {
+                // Enter takes the highlighted emoji (the first match until an arrow moved it)
+                if let Some(e) = this.cursor.and_then(|pos| this.emoji_at(pos)) {
                     this.pick(e, cx);
                 }
             }
@@ -235,6 +276,7 @@ impl EmojiPicker {
         });
         let tabs = build_tabs(&rows);
         Self {
+            cursor: first_pos(&rows),
             rows: Rc::new(rows),
             tabs,
             active_tab: 0,
@@ -253,7 +295,29 @@ impl EmojiPicker {
         cx.emit(PickerEvent::Picked(emoji.as_str().to_owned()));
     }
 
-    fn cell(&self, emoji: &'static Emoji, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn emoji_at(&self, (row, col): Pos) -> Option<&'static Emoji> {
+        match self.rows.get(row)? {
+            Row::Cells(cells) => cells.get(col).copied(),
+            Row::Heading(_) => None,
+        }
+    }
+
+    /// Moves the highlight and scrolls it into view.
+    fn step_cursor(&mut self, dir: Step, cx: &mut Context<Self>) {
+        self.cursor = step(&self.rows, self.cursor, dir);
+        if let Some((row, _)) = self.cursor {
+            self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+        }
+        self.variants_of = None;
+        cx.notify();
+    }
+
+    fn cell(
+        &self,
+        emoji: &'static Emoji,
+        highlighted: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let id = SharedString::from(format!("emoji-{}", emoji.as_str()));
         let has_variants = emoji.skin_tones().is_some();
         let content = match emoji_packs::image_for(emoji.as_str(), cx) {
@@ -268,6 +332,7 @@ impl EmojiPicker {
             .w(px(CELL))
             .h(px(CELL))
             .px_0()
+            .selected(highlighted)
             .tooltip(emoji.name().to_owned())
             .child(content)
             .on_click(cx.listener(move |this, _, _, cx| this.pick(emoji, cx)))
@@ -281,7 +346,7 @@ impl EmojiPicker {
             )
     }
 
-    fn render_row(&self, row: &Row, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_row(&self, index: usize, row: &Row, cx: &mut Context<Self>) -> gpui::AnyElement {
         match row {
             Row::Heading(title) => div()
                 .h(px(CELL))
@@ -295,7 +360,12 @@ impl EmojiPicker {
                 .into_any_element(),
             Row::Cells(cells) => h_flex()
                 .h(px(CELL))
-                .children(cells.iter().map(|e| self.cell(e, cx)))
+                .children(
+                    cells
+                        .iter()
+                        .enumerate()
+                        .map(|(col, e)| self.cell(e, self.cursor == Some((index, col)), cx)),
+                )
                 .into_any_element(),
         }
     }
@@ -332,6 +402,24 @@ impl Render for EmojiPicker {
                 if e.keystroke.key == "escape" {
                     cx.emit(PickerEvent::Closed);
                 }
+            }))
+            // arrows move the highlight; the search box would take them first, so this listens in
+            // the capture phase. Left and right keep editing the query while there is one.
+            .capture_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, cx| {
+                let m = &e.keystroke.modifiers;
+                if m.control || m.alt || m.shift || m.platform {
+                    return;
+                }
+                let typing = !this.search.read(cx).value().is_empty();
+                let dir = match e.keystroke.key.as_str() {
+                    "up" => Step::Up,
+                    "down" => Step::Down,
+                    "left" if !typing => Step::Left,
+                    "right" if !typing => Step::Right,
+                    _ => return,
+                };
+                this.step_cursor(dir, cx);
+                cx.stop_propagation();
             }))
             .child(Input::new(&self.search).small())
             .when(!self.tabs.is_empty(), |d| {
@@ -374,7 +462,7 @@ impl Render for EmojiPicker {
                         .items_center()
                         .gap_1()
                         .child(div().text_xs().text_color(muted).child("Skin tone"))
-                        .children(variants.iter().map(|e| self.cell(e, cx))),
+                        .children(variants.iter().map(|e| self.cell(e, false, cx))),
                 )
             })
             .child(
@@ -383,8 +471,8 @@ impl Render for EmojiPicker {
                     count,
                     cx.processor(move |this, range: Range<usize>, _, cx| {
                         range
-                            .filter_map(|i| rows.get(i))
-                            .map(|row| this.render_row(row, cx))
+                            .filter_map(|i| rows.get(i).map(|row| (i, row)))
+                            .map(|(i, row)| this.render_row(i, row, cx))
                             .collect::<Vec<_>>()
                     }),
                 )
@@ -464,6 +552,26 @@ mod tests {
         assert_eq!(cells.len(), 1);
         assert_eq!(cells[0].as_str(), "🚀");
         assert!(build_rows("smile", &[], Some(&only_rocket), |_| false).is_empty());
+    }
+
+    #[test]
+    fn arrows_move_the_highlight_across_rows_and_stop_at_the_ends() {
+        let rows = build_rows("", &["🚀".into()], None, |_| false);
+        // row 0: "Recent" heading, row 1: one recent emoji, row 2: heading, row 3: a full row
+        let first = first_pos(&rows).unwrap();
+        assert_eq!(first, (1, 0));
+        assert_eq!(step(&rows, None, Step::Left), Some(first));
+        assert_eq!(step(&rows, Some(first), Step::Left), Some(first));
+        assert_eq!(step(&rows, Some(first), Step::Up), Some(first));
+        assert_eq!(step(&rows, Some(first), Step::Right), Some((3, 0)));
+        assert_eq!(step(&rows, Some(first), Step::Down), Some((3, 0)));
+        // down keeps the column up to the end of the shorter row; up from row 3 skips the heading
+        assert_eq!(step(&rows, Some((3, 5)), Step::Up), Some((1, 0)));
+        assert_eq!(step(&rows, Some((3, 0)), Step::Left), Some((1, 0)));
+        assert_eq!(step(&rows, Some((3, 7)), Step::Right), Some((4, 0)));
+        assert_eq!(step(&rows, Some((3, 3)), Step::Left), Some((3, 2)));
+        assert_eq!(step(&rows, Some((3, 3)), Step::Right), Some((3, 4)));
+        assert_eq!(first_pos(&[]), None);
     }
 
     #[test]

@@ -9,6 +9,7 @@ use std::{
     sync::Arc,
 };
 
+use diana_core::link;
 use gpui::{Pixels, RenderImage, px};
 
 /// What is known about one image address.
@@ -71,49 +72,15 @@ impl ImageStore {
 /// relative paths are joined to `base`.
 pub fn resolve(base: &Path, source: &str) -> Option<PathBuf> {
     let source = source.trim();
-    if source.is_empty() || has_scheme(source) {
+    if source.is_empty() || link::has_scheme(source) {
         return None;
     }
-    let path = PathBuf::from(percent_decode(source));
+    let path = PathBuf::from(link::percent_decode(source));
     Some(if path.is_absolute() {
         path
     } else {
         base.join(path)
     })
-}
-
-/// Whether the address starts with a URL scheme (`http:`, `data:`, ...). A single letter
-/// before the colon is a Windows drive, not a scheme.
-fn has_scheme(source: &str) -> bool {
-    let Some((scheme, _)) = source.split_once(':') else {
-        return false;
-    };
-    scheme.len() > 1
-        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-        && scheme
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-}
-
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Some(byte) = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .ok()
-                .and_then(|h| u8::from_str_radix(h, 16).ok())
-        {
-            out.push(byte);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The size an image of `natural` size is drawn at: scaled down to fit both limits, never

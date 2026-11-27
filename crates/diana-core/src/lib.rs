@@ -10,6 +10,7 @@ mod format;
 pub mod git;
 pub mod highlight;
 mod history;
+pub mod link;
 mod list_edit;
 pub mod markdown;
 pub mod motion;

@@ -131,6 +131,30 @@ impl VaultDb {
         Ok(())
     }
 
+    /// Moves the metadata of every note below the folder `old_rel` to `new_rel` after a folder
+    /// rename.
+    pub fn rename_folder(&self, old_rel: &str, new_rel: &str) -> Result<(), DbError> {
+        let conn = self.lock()?;
+        // compared as plain text (not LIKE), so `%` and `_` in a folder name are not wildcards
+        conn.execute(
+            "UPDATE note_meta
+             SET path = ?2 || substr(path, length(?1) + 1), updated_at = unixepoch()
+             WHERE substr(path, 1, length(?1) + 1) = ?1 || '/'",
+            params![old_rel, new_rel],
+        )?;
+        Ok(())
+    }
+
+    /// Removes the metadata of every note below the folder `rel_path` after it is deleted.
+    pub fn remove_folder(&self, rel_path: &str) -> Result<(), DbError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "DELETE FROM note_meta WHERE substr(path, 1, length(?1) + 1) = ?1 || '/'",
+            params![rel_path],
+        )?;
+        Ok(())
+    }
+
     /// Removes metadata for `rel_path` after a note is deleted.
     pub fn remove_note(&self, rel_path: &str) -> Result<(), DbError> {
         let conn = self.lock()?;
@@ -177,6 +201,23 @@ mod tests {
         db.set_icon("c.md", Some("🔥")).unwrap();
         db.remove_note("c.md").unwrap();
         assert!(db.load_icons().unwrap().is_empty());
+    }
+
+    #[test]
+    fn folder_rename_and_remove_touch_only_notes_below_it() {
+        let dir = TempDir::new().unwrap();
+        let db = VaultDb::open(dir.path()).unwrap();
+        for p in ["a/x.md", "a/b/y.md", "a_b/z.md", "ab.md"] {
+            db.set_icon(p, Some("📚")).unwrap();
+        }
+        db.rename_folder("a", "c").unwrap();
+        let mut keys: Vec<_> = db.load_icons().unwrap().into_keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["a_b/z.md", "ab.md", "c/b/y.md", "c/x.md"]);
+        db.remove_folder("c").unwrap();
+        let mut keys: Vec<_> = db.load_icons().unwrap().into_keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["a_b/z.md", "ab.md"]);
     }
 
     #[test]

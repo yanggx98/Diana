@@ -11,7 +11,7 @@ pub enum VaultError {
     Missing(PathBuf),
     #[error("file changed on disk: {0}")]
     Conflict(PathBuf),
-    #[error("a note with that name already exists: {0}")]
+    #[error("a note or folder with that name already exists: {0}")]
     Exists(PathBuf),
     #[error("not a valid note name: {0}")]
     InvalidName(String),
@@ -50,6 +50,14 @@ impl Folder {
             .iter()
             .find(|n| n.path == path)
             .or_else(|| self.folders.iter().find_map(|f| f.find_note(path)))
+    }
+
+    /// The folder at `path`, this one or any below it.
+    pub fn find_folder(&self, path: &Path) -> Option<&Folder> {
+        if self.path == path {
+            return Some(self);
+        }
+        self.folders.iter().find_map(|f| f.find_folder(path))
     }
 
     /// Notes in this folder and all folders below it.
@@ -232,11 +240,7 @@ impl Vault {
         }
         if path.exists() {
             // the same file under a different letter case (Windows, macOS) is a plain rename
-            let same_file = matches!(
-                (fs::canonicalize(&path), fs::canonicalize(&note.path)),
-                (Ok(a), Ok(b)) if a == b
-            );
-            if !same_file {
+            if !same_file(&path, &note.path) {
                 return Err(VaultError::Exists(path));
             }
         }
@@ -259,6 +263,66 @@ impl Vault {
             path: note.path.clone(),
             source: io::Error::other(e.to_string()),
         })
+    }
+
+    /// Creates the folder `name` inside `parent` (which must be in the vault) and returns its
+    /// path. Never touches an existing file or folder: that is [`VaultError::Exists`]. A name
+    /// that cannot be a folder name (see [`Vault::rename_folder`]) is
+    /// [`VaultError::InvalidName`].
+    pub fn create_folder(&self, parent: &Path, name: &str) -> Result<PathBuf, VaultError> {
+        let name = name.trim();
+        check_folder_name(name)?;
+        if !parent.starts_with(&self.root) || !parent.is_dir() {
+            return Err(VaultError::Missing(parent.to_path_buf()));
+        }
+        let path = parent.join(name);
+        match fs::create_dir(&path) {
+            Ok(()) => Ok(path),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(VaultError::Exists(path)),
+            Err(source) => Err(VaultError::Io { path, source }),
+        }
+    }
+
+    /// Renames `folder` to `new_name` in the same parent folder and returns the new path. The
+    /// notes inside move with it. Never overwrites: a different existing entry with that name is
+    /// [`VaultError::Exists`]. The vault root cannot be renamed. A folder name follows the note
+    /// name rules and may not start with a dot (such folders are hidden from the vault).
+    pub fn rename_folder(&self, folder: &Path, new_name: &str) -> Result<PathBuf, VaultError> {
+        let name = new_name.trim();
+        check_folder_name(name)?;
+        let parent = self.inner_folder_parent(folder)?;
+        let path = parent.join(name);
+        if path == folder {
+            return Ok(path);
+        }
+        if path.exists() && !same_file(&path, folder) {
+            return Err(VaultError::Exists(path));
+        }
+        fs::rename(folder, &path).map_err(|source| VaultError::Io {
+            path: folder.to_path_buf(),
+            source,
+        })?;
+        Ok(path)
+    }
+
+    /// Moves `folder` and everything in it to the system trash (it can be restored from there).
+    /// The vault root cannot be trashed.
+    pub fn trash_folder(&self, folder: &Path) -> Result<(), VaultError> {
+        self.inner_folder_parent(folder)?;
+        trash::delete(folder).map_err(|e| VaultError::Io {
+            path: folder.to_path_buf(),
+            source: io::Error::other(e.to_string()),
+        })
+    }
+
+    /// The parent of `folder`, which must be an existing folder below the vault root.
+    fn inner_folder_parent<'a>(&self, folder: &'a Path) -> Result<&'a Path, VaultError> {
+        if folder == self.root || !folder.starts_with(&self.root) || !folder.is_dir() {
+            return Err(VaultError::Missing(folder.to_path_buf()));
+        }
+        folder
+            .parent()
+            .ok_or_else(|| VaultError::Missing(folder.to_path_buf()))
     }
 
     /// Atomic write: temp file in the same folder, then rename.
@@ -285,6 +349,20 @@ fn check_title(title: &str) -> Result<(), VaultError> {
     } else {
         Ok(())
     }
+}
+
+/// Like [`check_title`], and the name may not start with a dot: such folders are not shown.
+fn check_folder_name(name: &str) -> Result<(), VaultError> {
+    check_title(name)?;
+    if name.starts_with('.') {
+        return Err(VaultError::InvalidName(name.to_owned()));
+    }
+    Ok(())
+}
+
+/// Whether both paths are the same file, e.g. one name in two letter cases on Windows.
+fn same_file(a: &Path, b: &Path) -> bool {
+    matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 fn read_folder(dir: &Path) -> Result<Folder, VaultError> {
@@ -620,6 +698,98 @@ mod tests {
         assert!(outside.path.exists());
         vault.trash_note(&a).unwrap();
         assert!(!a.path.exists());
+    }
+
+    #[test]
+    fn create_folder_never_overwrites_and_checks_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::open(dir.path()).unwrap();
+        let made = vault.create_folder(dir.path(), " Work ").unwrap();
+        assert_eq!(made, dir.path().join("Work"));
+        assert!(made.is_dir());
+        let inner = vault.create_folder(&made, "Deep").unwrap();
+        assert!(inner.is_dir());
+        assert!(matches!(
+            vault.create_folder(dir.path(), "Work"),
+            Err(VaultError::Exists(_))
+        ));
+        for bad in ["", "a/b", ".hidden", "end.", "q?"] {
+            assert!(
+                matches!(
+                    vault.create_folder(dir.path(), bad),
+                    Err(VaultError::InvalidName(_))
+                ),
+                "{bad:?}"
+            );
+        }
+        let other = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            vault.create_folder(other.path(), "x"),
+            Err(VaultError::Missing(_))
+        ));
+    }
+
+    #[test]
+    fn rename_folder_moves_its_notes_and_never_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::open(dir.path()).unwrap();
+        let a = vault.create_folder(dir.path(), "a").unwrap();
+        vault.create_folder(dir.path(), "taken").unwrap();
+        fs::write(a.join("n.md"), "N").unwrap();
+        assert!(matches!(
+            vault.rename_folder(&a, "taken"),
+            Err(VaultError::Exists(_))
+        ));
+        assert!(matches!(
+            vault.rename_folder(&a, ".b"),
+            Err(VaultError::InvalidName(_))
+        ));
+        let b = vault.rename_folder(&a, "b").unwrap();
+        assert_eq!(b, dir.path().join("b"));
+        assert!(!a.exists());
+        assert_eq!(fs::read(b.join("n.md")).unwrap(), b"N");
+        // the same name again is not an error; a different letter case is a plain rename
+        assert_eq!(vault.rename_folder(&b, "b").unwrap(), b);
+        let upper = vault.rename_folder(&b, "B").unwrap();
+        assert!(upper.join("n.md").exists());
+    }
+
+    #[test]
+    fn the_vault_root_and_outside_folders_cannot_be_renamed_or_trashed() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let vault = Vault::open(dir.path()).unwrap();
+        for target in [dir.path(), other.path()] {
+            assert!(matches!(
+                vault.rename_folder(target, "x"),
+                Err(VaultError::Missing(_))
+            ));
+            assert!(matches!(
+                vault.trash_folder(target),
+                Err(VaultError::Missing(_))
+            ));
+            assert!(target.exists());
+        }
+    }
+
+    #[test]
+    fn trash_folder_removes_it_with_its_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::open(dir.path()).unwrap();
+        let a = vault.create_folder(dir.path(), "a").unwrap();
+        fs::write(a.join("n.md"), "N").unwrap();
+        vault.trash_folder(&a).unwrap();
+        assert!(!a.exists());
+    }
+
+    #[test]
+    fn find_folder_looks_in_sub_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("a").join("b")).unwrap();
+        let tree = Vault::open(dir.path()).unwrap().tree().unwrap();
+        let deep = dir.path().join("a").join("b");
+        assert_eq!(tree.find_folder(&deep).unwrap().name, "b");
+        assert!(tree.find_folder(&dir.path().join("zz")).is_none());
     }
 
     #[test]
