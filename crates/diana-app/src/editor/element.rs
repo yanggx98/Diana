@@ -418,6 +418,8 @@ impl Element for EditorElement {
             }
             boxes.extend(run);
             for (top, bottom) in boxes {
+                // the margin above and below the block is part of its lines' height
+                let (top, bottom) = (top + metrics.code_margin, bottom - metrics.code_margin);
                 if bottom < visible.top() || top > visible.bottom() {
                     continue;
                 }
@@ -428,7 +430,9 @@ impl Element for EditorElement {
                     ),
                     palette.code_block_background,
                 );
-                quad.corner_radii = Corners::all(px(6.0));
+                quad.corner_radii = Corners::all(metrics.code_radius);
+                quad.border_widths = Edges::all(px(1.0));
+                quad.border_color = palette.code_block_border;
                 window.paint_quad(quad);
             }
             // quote bars and rules

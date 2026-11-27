@@ -21,6 +21,11 @@ pub enum Token {
     Constant,
     Function,
     Type,
+    /// `+`, `=`, `->`, `&&`, ...
+    Operator,
+    /// Brackets, separators and terminators: `(`, `{`, `,`, `;`. Not the quotes of a string or
+    /// the marks of a comment, which belong to those.
+    Punctuation,
 }
 
 /// Code longer than this is shown without highlighting, so one huge block cannot stall typing.
@@ -109,6 +114,9 @@ pub fn highlight(language: &str, code: &str) -> Option<Tokens> {
 
 /// Which token a scope stack is in: the innermost scope that means something wins.
 fn classify(stack: &ScopeStack, scopes: &Scopes) -> Option<Token> {
+    // punctuation only counts when nothing around it says more (the quote that opens a string
+    // is part of the string)
+    let mut punctuation = false;
     for scope in stack.as_slice().iter().rev() {
         let hit = |s: Scope| s.is_prefix_of(*scope);
         if hit(scopes.comment) {
@@ -124,7 +132,11 @@ fn classify(stack: &ScopeStack, scopes: &Scopes) -> Option<Token> {
             return Some(Token::Constant);
         }
         if hit(scopes.operator) {
-            return None;
+            return Some(Token::Operator);
+        }
+        if hit(scopes.punctuation) {
+            punctuation = true;
+            continue;
         }
         if hit(scopes.keyword)
             || hit(scopes.storage)
@@ -140,7 +152,7 @@ fn classify(stack: &ScopeStack, scopes: &Scopes) -> Option<Token> {
             return Some(Token::Type);
         }
     }
-    None
+    punctuation.then_some(Token::Punctuation)
 }
 
 struct Scopes {
@@ -150,6 +162,7 @@ struct Scopes {
     constant: Scope,
     support_constant: Scope,
     operator: Scope,
+    punctuation: Scope,
     keyword: Scope,
     storage: Scope,
     tag: Scope,
@@ -170,6 +183,7 @@ fn scopes() -> Option<Scopes> {
         constant: s("constant")?,
         support_constant: s("support.constant")?,
         operator: s("keyword.operator")?,
+        punctuation: s("punctuation")?,
         keyword: s("keyword")?,
         storage: s("storage")?,
         tag: s("entity.name.tag")?,
@@ -239,6 +253,23 @@ mod tests {
 
     fn has(tokens: &[(String, Token)], text: &str, token: Token) -> bool {
         tokens.iter().any(|(s, t)| s.contains(text) && *t == token)
+    }
+
+    #[test]
+    fn operators_and_punctuation_are_their_own_tokens() {
+        let code = "int f(int a) {\n    return a + 1;\n}\n";
+        let t = tokens_of("c", code);
+        assert!(has(&t, "+", Token::Operator), "{t:?}");
+        assert!(has(&t, ";", Token::Punctuation), "{t:?}");
+        assert!(has(&t, "{", Token::Punctuation), "{t:?}");
+        // the quotes of a string stay part of the string, and so does a comment's `//`
+        let t = tokens_of("c", "puts(\"hi\"); // x\n");
+        assert!(has(&t, "\"hi\"", Token::String), "{t:?}");
+        assert!(has(&t, "// x", Token::Comment), "{t:?}");
+        assert!(
+            !t.iter()
+                .any(|(s, tk)| s.contains('"') && *tk == Token::Punctuation)
+        );
     }
 
     #[test]

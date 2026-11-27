@@ -27,6 +27,8 @@ pub struct Palette {
     pub quote_bar: Hsla,
     /// The background behind a code block (include its transparency).
     pub code_block_background: Hsla,
+    /// The 1 px outline of a code block.
+    pub code_block_border: Hsla,
     /// Horizontal rules.
     pub rule: Hsla,
     pub table_border: Hsla,
@@ -45,6 +47,9 @@ pub struct Palette {
     pub syntax_constant: Hsla,
     pub syntax_function: Hsla,
     pub syntax_type: Hsla,
+    /// Operators (`+`, `=`, `->`) and punctuation (brackets, `;`, `,`): quieter than the text.
+    pub syntax_operator: Hsla,
+    pub syntax_punctuation: Hsla,
 }
 
 impl Default for Palette {
@@ -59,6 +64,7 @@ impl Default for Palette {
             search_active_match: hsla(0.08, 0.9, 0.55, 0.45),
             quote_bar: hsla(0.0, 0.0, 0.6, 1.0),
             code_block_background: hsla(0.0, 0.0, 0.5, 0.12),
+            code_block_border: hsla(0.0, 0.0, 0.5, 0.3),
             rule: hsla(0.0, 0.0, 0.6, 1.0),
             table_border: hsla(0.0, 0.0, 0.6, 1.0),
             table_header_background: hsla(0.0, 0.0, 0.5, 0.12),
@@ -72,14 +78,49 @@ impl Default for Palette {
             syntax_constant: hsla(0.5, 0.7, 0.35, 1.0),
             syntax_function: hsla(0.6, 0.7, 0.45, 1.0),
             syntax_type: hsla(0.1, 0.7, 0.4, 1.0),
+            syntax_operator: hsla(0.55, 0.3, 0.4, 1.0),
+            syntax_punctuation: hsla(0.0, 0.0, 0.42, 1.0),
         }
     }
 }
 
 impl Palette {
+    /// The same palette with the syntax colors of a fixed code theme (after One Light and One
+    /// Dark) for a light or a dark page. They are tuned to read on the code block background,
+    /// which the theme's own accent colors are not.
+    pub fn with_syntax(self, dark: bool) -> Self {
+        if dark {
+            Self {
+                syntax_keyword: hsla(0.794, 0.60, 0.67, 1.0),
+                syntax_string: hsla(0.264, 0.38, 0.62, 1.0),
+                syntax_comment: hsla(0.611, 0.09, 0.52, 1.0),
+                syntax_number: hsla(0.08, 0.54, 0.61, 1.0),
+                syntax_constant: hsla(0.52, 0.47, 0.55, 1.0),
+                syntax_function: hsla(0.575, 0.82, 0.66, 1.0),
+                syntax_type: hsla(0.108, 0.67, 0.69, 1.0),
+                syntax_operator: hsla(0.52, 0.30, 0.62, 1.0),
+                syntax_punctuation: hsla(0.0, 0.0, 0.62, 1.0),
+                ..self
+            }
+        } else {
+            Self {
+                syntax_keyword: hsla(0.833, 0.63, 0.40, 1.0),
+                syntax_string: hsla(0.331, 0.34, 0.40, 1.0),
+                syntax_comment: hsla(0.64, 0.06, 0.52, 1.0),
+                syntax_number: hsla(0.07, 0.85, 0.38, 1.0),
+                syntax_constant: hsla(0.547, 0.98, 0.36, 1.0),
+                syntax_function: hsla(0.614, 0.87, 0.55, 1.0),
+                syntax_type: hsla(0.114, 0.99, 0.34, 1.0),
+                syntax_operator: hsla(0.556, 0.30, 0.40, 1.0),
+                syntax_punctuation: hsla(0.0, 0.0, 0.42, 1.0),
+                ..self
+            }
+        }
+    }
+
     /// The colors as bits, for cache keys.
-    pub fn bits(&self) -> [u32; 88] {
-        let mut out = [0u32; 88];
+    pub fn bits(&self) -> [u32; 100] {
+        let mut out = [0u32; 100];
         let colors = [
             self.link,
             self.code_background,
@@ -90,6 +131,7 @@ impl Palette {
             self.search_active_match,
             self.quote_bar,
             self.code_block_background,
+            self.code_block_border,
             self.rule,
             self.table_border,
             self.table_header_background,
@@ -103,6 +145,8 @@ impl Palette {
             self.syntax_constant,
             self.syntax_function,
             self.syntax_type,
+            self.syntax_operator,
+            self.syntax_punctuation,
         ];
         for (i, c) in colors.iter().enumerate() {
             out[i * 4] = c.h.to_bits();
@@ -124,12 +168,22 @@ pub struct BlockMetrics {
     /// How far quoted text sits from the left edge (the bar is inside this space).
     pub quote_indent: Pixels,
     pub quote_bar_width: Pixels,
-    /// Space around the text inside a code block.
-    pub code_padding: Pixels,
+    /// Space between a code block's edge and its text, sideways and above the first and below
+    /// the last line.
+    pub code_padding_x: Pixels,
+    pub code_padding_y: Pixels,
+    /// Empty space outside a code block, above and below it.
+    pub code_margin: Pixels,
+    pub code_radius: Pixels,
+    /// Space above and below an image.
+    pub image_padding: Pixels,
     pub rule_thickness: Pixels,
     pub table_cell_padding: Pixels,
     pub image_max_height: Pixels,
 }
+
+/// The size of a code block's text, and its line height, relative to the body text.
+pub const CODE_SCALE: f32 = 0.9;
 
 impl BlockMetrics {
     pub fn new(font_size: Pixels) -> Self {
@@ -139,7 +193,11 @@ impl BlockMetrics {
             gutter_width: font_size * 2.0,
             quote_indent: font_size * 1.0,
             quote_bar_width: px(3.0),
-            code_padding: font_size * 0.5,
+            code_padding_x: font_size * 1.0,
+            code_padding_y: font_size * 0.75,
+            code_margin: font_size * 0.4,
+            code_radius: px(8.0),
+            image_padding: font_size * 0.25,
             rule_thickness: px(1.0),
             table_cell_padding: font_size * 0.6,
             image_max_height: font_size * 28.0,
@@ -174,7 +232,7 @@ pub fn run_for(
         font.weight = FontWeight::BOLD;
     }
     // revealed markers stay upright so they do not lean with the text they surround
-    if style.italic && !style.marker {
+    if (style.italic && !style.marker) || style.token == Some(Token::Comment) {
         font.style = FontStyle::Italic;
     }
     let mut color = color;
@@ -190,6 +248,8 @@ pub fn run_for(
             Token::Constant => palette.syntax_constant,
             Token::Function => palette.syntax_function,
             Token::Type => palette.syntax_type,
+            Token::Operator => palette.syntax_operator,
+            Token::Punctuation => palette.syntax_punctuation,
         };
     }
     if style.front_matter || style.marker {
@@ -245,7 +305,7 @@ mod tests {
     fn palette_bits_change_with_every_color() {
         let base = Palette::default();
         let other = hsla(0.123, 0.456, 0.789, 0.5);
-        let variants: [fn(&mut Palette, Hsla); 13] = [
+        let variants: [fn(&mut Palette, Hsla); 25] = [
             |p, c| p.link = c,
             |p, c| p.code_background = c,
             |p, c| p.marker = c,
@@ -259,6 +319,18 @@ mod tests {
             |p, c| p.table_border = c,
             |p, c| p.table_header_background = c,
             |p, c| p.image_placeholder = c,
+            |p, c| p.checkbox = c,
+            |p, c| p.checkbox_check = c,
+            |p, c| p.code_block_border = c,
+            |p, c| p.syntax_keyword = c,
+            |p, c| p.syntax_string = c,
+            |p, c| p.syntax_comment = c,
+            |p, c| p.syntax_number = c,
+            |p, c| p.syntax_constant = c,
+            |p, c| p.syntax_function = c,
+            |p, c| p.syntax_type = c,
+            |p, c| p.syntax_operator = c,
+            |p, c| p.syntax_punctuation = c,
         ];
         for (i, set) in variants.iter().enumerate() {
             let mut p = base;
@@ -276,7 +348,10 @@ mod tests {
         let (a, b) = (BlockMetrics::new(px(10.0)), BlockMetrics::new(px(20.0)));
         assert_eq!(b.indent_per_level, a.indent_per_level * 2.0);
         assert_eq!(b.gutter_width, a.gutter_width * 2.0);
-        assert_eq!(b.code_padding, a.code_padding * 2.0);
+        assert_eq!(b.code_padding_x, a.code_padding_x * 2.0);
+        assert_eq!(b.code_padding_y, a.code_padding_y * 2.0);
+        assert_eq!(b.code_margin, a.code_margin * 2.0);
+        assert_eq!(b.image_padding, a.image_padding * 2.0);
         assert_eq!(b.table_cell_padding, a.table_cell_padding * 2.0);
         assert_eq!(b.image_max_height, a.image_max_height * 2.0);
         // lines and bars keep their thickness
@@ -374,6 +449,34 @@ mod tests {
         assert_eq!(colored(Token::Constant), p.syntax_constant);
         assert_eq!(colored(Token::Function), p.syntax_function);
         assert_eq!(colored(Token::Type), p.syntax_type);
+        assert_eq!(colored(Token::Operator), p.syntax_operator);
+        assert_eq!(colored(Token::Punctuation), p.syntax_punctuation);
+    }
+
+    #[test]
+    fn comments_are_slanted_and_the_code_themes_differ() {
+        let comment = run(RunStyle {
+            block_code: true,
+            token: Some(Token::Comment),
+            ..RunStyle::default()
+        });
+        assert_eq!(comment.font.style, FontStyle::Italic);
+        let keyword = run(RunStyle {
+            block_code: true,
+            token: Some(Token::Keyword),
+            ..RunStyle::default()
+        });
+        assert_eq!(keyword.font.style, FontStyle::Normal);
+        let (light, dark) = (
+            Palette::default().with_syntax(false),
+            Palette::default().with_syntax(true),
+        );
+        assert_ne!(light.syntax_keyword, dark.syntax_keyword);
+        // only the syntax colors change
+        assert_eq!(light.link, dark.link);
+        assert_eq!(light.code_block_background, dark.code_block_background);
+        // dark code is lighter than light code
+        assert!(dark.syntax_string.l > light.syntax_string.l);
     }
 
     #[test]

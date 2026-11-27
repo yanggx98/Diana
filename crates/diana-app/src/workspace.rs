@@ -95,6 +95,8 @@ enum ViewMode {
 /// component library's theme.
 fn editor_palette(cx: &App) -> Palette {
     let t = cx.theme();
+    // a code block is a faint veil of the text color over the page, so it shows on any theme
+    let veil = if t.is_dark() { 0.07 } else { 0.045 };
     Palette {
         link: t.link,
         code_background: t.muted,
@@ -104,21 +106,18 @@ fn editor_palette(cx: &App) -> Palette {
         search_match: t.yellow.opacity(0.28),
         search_active_match: t.yellow.opacity(0.58),
         quote_bar: t.border,
-        code_block_background: t.muted.opacity(0.6),
+        code_block_background: t.foreground.opacity(veil),
+        code_block_border: t.border,
         rule: t.border,
         table_border: t.border,
         table_header_background: t.muted,
         image_placeholder: t.muted_foreground,
         checkbox: t.primary,
         checkbox_check: t.primary_foreground,
-        syntax_keyword: t.magenta,
-        syntax_string: t.green,
-        syntax_comment: t.muted_foreground,
-        syntax_number: t.cyan,
-        syntax_constant: t.cyan,
-        syntax_function: t.blue,
-        syntax_type: t.yellow,
+        // replaced by the code theme just below
+        ..Palette::default()
     }
+    .with_syntax(t.is_dark())
 }
 
 /// Side of the square that holds an icon button.

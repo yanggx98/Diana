@@ -26,7 +26,7 @@ use gpui::{
 };
 
 use super::image::{ImageState, ImageStore, fit};
-use super::style::{BlockMetrics, Palette, heading_scale, run_for};
+use super::style::{BlockMetrics, CODE_SCALE, Palette, heading_scale, run_for};
 use super::table::{MAX_TABLE_ROWS, column_at, column_widths, fit_columns, text_x};
 
 /// A shaped line, shared between the cache and the layout (`WrappedLine` is not `Clone`).
@@ -58,8 +58,14 @@ impl TextSetup {
     }
 
     /// Font size and line height of a line (headings are scaled).
-    fn metrics(&self, heading: u8) -> (Pixels, Pixels) {
-        let scale = heading_scale(heading);
+    fn metrics(&self, display: Option<&LineDisplay>) -> (Pixels, Pixels) {
+        let heading = display.map_or(0, |d| d.heading);
+        let code = display.is_some_and(|d| d.block.code != CodeLine::None);
+        let scale = if code {
+            CODE_SCALE
+        } else {
+            heading_scale(heading)
+        };
         (self.font_size * scale, self.line_height * scale)
     }
 
@@ -199,7 +205,7 @@ fn line_box(block: Option<&LineBlock>, width: Pixels, m: &BlockMetrics) -> (Pixe
         return (Pixels::ZERO, width);
     };
     let x = if b.code != CodeLine::None {
-        m.code_padding
+        m.code_padding_x
     } else {
         let list = if b.indent > 0 {
             m.indent_per_level * f32::from(b.indent - 1) + m.gutter_width
@@ -209,7 +215,7 @@ fn line_box(block: Option<&LineBlock>, width: Pixels, m: &BlockMetrics) -> (Pixe
         m.quote_indent * f32::from(b.quote) + list
     };
     let right = if b.code != CodeLine::None {
-        m.code_padding
+        m.code_padding_x
     } else {
         Pixels::ZERO
     };
@@ -313,7 +319,7 @@ impl LayoutCache {
             } else {
                 self.lookup(raw, display.as_deref(), style_key)
             };
-            let (_, line_height) = setup.metrics(display.as_ref().map_or(0, |d| d.heading));
+            let (_, line_height) = setup.metrics(display.as_deref());
             let code = block.map_or(CodeLine::None, |b| b.code);
             let gutter = match (&shaped, block.and_then(|b| b.gutter.as_deref())) {
                 (Some(_), Some(g)) => Some(self.gutter(g, setup, window)),
@@ -635,7 +641,7 @@ fn estimate_height(
     wrap_width: Pixels,
     setup: &TextSetup,
 ) -> Pixels {
-    let (font_size, line_height) = setup.metrics(display.map_or(0, |d| d.heading));
+    let (font_size, line_height) = setup.metrics(display);
     let shown = display.map_or(raw, |d| d.text.as_str());
     let char_width = (f32::from(font_size) * 0.6).max(1.0);
     let per_row = ((f32::from(wrap_width) / char_width) as usize).max(1);
@@ -711,7 +717,7 @@ fn shape(
     setup: &TextSetup,
     window: &mut Window,
 ) -> Shaped {
-    let (font_size, _) = setup.metrics(display.map_or(0, |d| d.heading));
+    let (font_size, _) = setup.metrics(display);
     let shown = display.map_or(raw, |d| d.text.as_str());
     let plain = |len: usize| {
         run_for(
@@ -804,20 +810,20 @@ impl EditorLayout {
                 _ => Pixels::ZERO,
             };
             line.pad_top = if image_height.is_some() {
-                metrics.code_padding * 0.5
+                metrics.image_padding
             } else if table.is_some() {
                 table_pad
             } else if codes[i] && (i == 0 || !codes[i - 1]) {
-                metrics.code_padding
+                metrics.code_margin + metrics.code_padding_y
             } else {
                 Pixels::ZERO
             };
             line.pad_bottom = if image_height.is_some() {
-                metrics.code_padding * 0.5
+                metrics.image_padding
             } else if table.is_some() {
                 table_pad
             } else if codes[i] && (i + 1 == codes.len() || !codes[i + 1]) {
-                metrics.code_padding
+                metrics.code_margin + metrics.code_padding_y
             } else {
                 Pixels::ZERO
             };
