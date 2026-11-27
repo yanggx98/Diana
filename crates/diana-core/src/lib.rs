@@ -11,6 +11,7 @@ mod list_edit;
 pub mod markdown;
 pub mod motion;
 mod outline;
+pub mod search;
 mod tree;
 mod vault;
 

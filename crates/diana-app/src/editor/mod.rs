@@ -730,6 +730,25 @@ impl Editor {
         self.edit(cx, |d, now| d.apply_format(format, now));
     }
 
+    /// Selects `range` (clamped to the text, moved to character boundaries) and scrolls it into
+    /// view; the way to show a search result.
+    pub fn select_range(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        let text = self.doc.text();
+        let floor = |mut at: usize| {
+            at = at.min(text.len());
+            while !text.is_char_boundary(at) {
+                at -= 1;
+            }
+            at
+        };
+        let (start, end) = (floor(range.start), floor(range.end));
+        self.doc.set_selection(Selection {
+            anchor: start,
+            head: end,
+        });
+        self.moved(cx);
+    }
+
     /// Inserts `text` over the selection as its own undo step (an emoji from the picker, say).
     /// Does nothing and returns `false` while an input-method composition is open, so the
     /// composition is never torn apart.

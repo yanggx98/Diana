@@ -31,6 +31,7 @@ use crate::config::{self, Config};
 use crate::editor::{Editor, EditorEvent, Palette};
 use crate::emoji_picker::{EmojiPicker, PickerEvent};
 use crate::save::{AUTOSAVE_DELAY, ExternalAction, SaveState, external_action};
+use crate::search_panel::{SearchEvent, SearchPanel};
 
 /// Width of the sidebar (the note list).
 const SIDEBAR_WIDTH: f32 = 210.0;
@@ -47,7 +48,7 @@ const SCROLL_MAX_SPEED: f32 = 15_000.0;
 const OUTLINE_COLLAPSED: f32 = 26.0;
 const OUTLINE_EXPANDED: f32 = 150.0;
 
-actions!(workspace, [Save, OpenEmoji]);
+actions!(workspace, [Save, OpenEmoji, FindInVault]);
 
 /// A key binding string for `keys` with the platform's command key in front (Cmd on macOS,
 /// Ctrl elsewhere); gpui 0.3 no longer has a `secondary` modifier in keystroke strings.
@@ -66,6 +67,7 @@ pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(command!("s"), Save, None),
         KeyBinding::new(command!("shift-;"), OpenEmoji, None),
+        KeyBinding::new(command!("shift-f"), FindInVault, None),
     ]);
 }
 
@@ -180,6 +182,12 @@ struct OpenPicker {
     _sub: Subscription,
 }
 
+/// The open vault search panel.
+struct OpenSearch {
+    view: Entity<SearchPanel>,
+    _sub: Subscription,
+}
+
 /// What the user is told when a name was refused.
 fn rename_error(e: &VaultError) -> SharedString {
     match e {
@@ -196,6 +204,9 @@ pub struct Workspace {
     /// The right-click menu of a note and where it was opened.
     menu: Option<(Note, Point<Pixels>)>,
     emoji_picker: Option<OpenPicker>,
+    search_panel: Option<OpenSearch>,
+    /// A note to open and the text to select in it, once it has loaded (a search result).
+    pending_jump: Option<(PathBuf, Range<usize>)>,
     rename: Option<Rename>,
     /// The note the user is asked to confirm moving to the trash.
     delete: Option<Note>,
@@ -274,6 +285,8 @@ impl Workspace {
         let mut this = Self {
             menu: None,
             emoji_picker: None,
+            search_panel: None,
+            pending_jump: None,
             rename: None,
             delete: None,
             vault: None,
@@ -538,6 +551,7 @@ impl Workspace {
     fn overlay_open(&self) -> bool {
         self.menu.is_some()
             || self.emoji_picker.is_some()
+            || self.search_panel.is_some()
             || self.rename.is_some()
             || self.delete.is_some()
             || self.dialog.is_some()
@@ -608,6 +622,88 @@ impl Workspace {
             None => self.status = Some(error),
         }
         cx.notify();
+    }
+
+    // ---- searching the vault -----------------------------------------------------------
+
+    fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(vault) = self.vault.clone() else {
+            return;
+        };
+        self.menu = None;
+        self.emoji_picker = None;
+        let view = cx.new(|cx| SearchPanel::new(vault, window, cx));
+        let sub = cx.subscribe_in(&view, window, |this, _, event: &SearchEvent, window, cx| {
+            this.on_search_event(event, window, cx)
+        });
+        self.search_panel = Some(OpenSearch { view, _sub: sub });
+        cx.notify();
+    }
+
+    fn on_search_event(
+        &mut self,
+        event: &SearchEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_panel = None;
+        match event {
+            SearchEvent::Open { note, range } => self.jump_to(note.clone(), range.clone(), cx),
+            SearchEvent::Closed => {
+                if let Some(editor) = &self.editor {
+                    editor.read(cx).focus_handle(cx).focus(window, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Opens `note` and selects `range` in it.
+    fn jump_to(&mut self, note: Note, range: Range<usize>, cx: &mut Context<Self>) {
+        // folders above the note are opened so it shows in the sidebar
+        for dir in note.path.ancestors().skip(1) {
+            self.expanded.insert(dir.to_path_buf());
+        }
+        if self
+            .editor_note
+            .as_ref()
+            .is_some_and(|n| n.path == note.path)
+            && let Some(editor) = self.editor.clone()
+        {
+            editor.update(cx, |e, cx| e.select_range(range, cx));
+            self.pending_focus = true;
+            return;
+        }
+        self.pending_jump = Some((note.path.clone(), range));
+        self.pending_focus = true;
+        self.select_note(note, cx);
+    }
+
+    fn render_search_panel(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let panel = self.search_panel.as_ref()?;
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .justify_center()
+                .pt(px(64.0))
+                .bg(gpui::black().opacity(0.25))
+                // a click outside the panel closes it
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.search_panel = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(panel.view.clone()),
+                ),
+        )
     }
 
     // ---- emoji -------------------------------------------------------------------------
@@ -776,6 +872,12 @@ impl Workspace {
         self.editor_sub = Some(cx.subscribe(&editor, |this, _, _: &EditorEvent, cx| {
             this.on_editor_changed(cx)
         }));
+        // a search result was chosen: show the match
+        if let Some((path, range)) = self.pending_jump.take()
+            && path == note.path
+        {
+            editor.update(cx, |e, cx| e.select_range(range, cx));
+        }
         self.editor = Some(editor);
         self.remember(|c| c.last_note = Some(note.path.clone()));
         self.editor_note = Some(note);
@@ -1078,6 +1180,8 @@ impl Workspace {
                 self.pending_select = None;
                 self.menu = None;
                 self.emoji_picker = None;
+                self.search_panel = None;
+                self.pending_jump = None;
                 self.rename = None;
                 self.delete = None;
                 self.vault = Some(vault);
@@ -1579,9 +1683,22 @@ impl Workspace {
                                     .child("Notes"),
                             )
                             .child(
-                                icon_button("new-note", IconName::Plus)
-                                    .tooltip("New note")
-                                    .on_click(cx.listener(|this, _, _, cx| this.new_note(cx))),
+                                h_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        icon_button("search-vault", IconName::TextSearch)
+                                            .tooltip("Search the text of all notes")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_search(window, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        icon_button("new-note", IconName::Plus)
+                                            .tooltip("New note")
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| this.new_note(cx)),
+                                            ),
+                                    ),
                             ),
                     )
                     .child(
@@ -2055,6 +2172,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &OpenEmoji, window, cx| {
                 this.open_emoji_picker(PickerTarget::Insert, window, cx)
             }))
+            .on_action(
+                cx.listener(|this, _: &FindInVault, window, cx| this.open_search(window, cx)),
+            )
             .bg(t.background)
             .text_color(t.foreground)
             .child(sidebar)
@@ -2063,6 +2183,7 @@ impl Render for Workspace {
             .children(self.render_menu(cx))
             .children(self.render_rename(cx))
             .children(self.render_emoji_picker(cx))
+            .children(self.render_search_panel(cx))
             .children(self.render_delete(cx))
             .into_any_element()
     }
@@ -2231,6 +2352,86 @@ mod tests {
         view.update(cx, |_, cx| cx.emit(event));
         cx.run_until_parked();
         assert!(f.ws.read_with(cx, |w, _| w.emoji_picker.is_none()));
+    }
+
+    fn search_panel(f: &Fixture, cx: &mut VisualTestContext) -> Entity<SearchPanel> {
+        cx.update(|window, cx| f.ws.update(cx, |w, cx| w.open_search(window, cx)));
+        f.ws.read_with(cx, |w, _| w.search_panel.as_ref().map(|p| p.view.clone()))
+            .expect("the panel opened")
+    }
+
+    fn selection_text(f: &Fixture, cx: &mut VisualTestContext) -> String {
+        let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+        editor.read_with(cx, |e, _| {
+            let range = e.doc().selection().range();
+            e.doc().text()[range].to_owned()
+        })
+    }
+
+    #[gpui::test]
+    fn typing_in_the_search_panel_lists_the_matches(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(
+            &[
+                ("a.md", b"one\nfind me"),
+                ("b.md", b"nothing"),
+                ("c.md", b"Find"),
+            ],
+            cx,
+        );
+        let panel = search_panel(&f, cx);
+        let input = panel.read_with(cx, |p, _| p.input.clone());
+        cx.update(|window, cx| input.update(cx, |i, cx| i.set_value("find", window, cx)));
+        // `set_value` is silent; a keystroke would report the change
+        panel.update(cx, |p, cx| p.query_changed(cx));
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        let (hits, notes) = panel.read_with(cx, |p, _| {
+            let hits = p
+                .rows
+                .iter()
+                .filter(|r| matches!(r, crate::search_panel::Row::Hit { .. }))
+                .count();
+            let notes = p.rows.len() - hits;
+            (hits, notes)
+        });
+        assert_eq!((hits, notes), (2, 2));
+    }
+
+    #[gpui::test]
+    fn choosing_a_match_opens_the_note_and_selects_it(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("a.md", b"first"), ("b.md", b"say needle now")], cx);
+        open_note(&f, "a.md", cx);
+        let panel = search_panel(&f, cx);
+        let b = note(&f, "b.md");
+        panel.update(cx, |_, cx| {
+            cx.emit(SearchEvent::Open {
+                note: b,
+                range: 4..10,
+            })
+        });
+        cx.run_until_parked();
+        assert!(f.ws.read_with(cx, |w, _| w.search_panel.is_none()));
+        assert_eq!(
+            f.ws.read_with(cx, |w, _| w.selected.clone()).unwrap().title,
+            "b"
+        );
+        assert_eq!(selection_text(&f, cx), "needle");
+    }
+
+    #[gpui::test]
+    fn choosing_a_match_in_the_open_note_just_selects_it(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("a.md", b"say needle now")], cx);
+        open_note(&f, "a.md", cx);
+        let panel = search_panel(&f, cx);
+        let a = note(&f, "a.md");
+        panel.update(cx, |_, cx| {
+            cx.emit(SearchEvent::Open {
+                note: a,
+                range: 4..10,
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(selection_text(&f, cx), "needle");
     }
 
     #[gpui::test]
