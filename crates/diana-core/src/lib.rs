@@ -15,6 +15,7 @@ pub mod markdown;
 pub mod motion;
 mod outline;
 pub mod search;
+pub mod slash;
 mod tree;
 mod vault;
 

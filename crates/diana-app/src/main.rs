@@ -7,6 +7,7 @@ mod git_panel;
 mod save;
 mod search_panel;
 mod settings;
+mod slash_menu;
 mod workspace;
 
 use std::path::PathBuf;

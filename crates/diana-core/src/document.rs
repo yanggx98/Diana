@@ -298,6 +298,13 @@ impl Document {
         self.selection = edit.selection;
     }
 
+    /// Applies a ready-made edit (a slash command, say) as one undo step and selects what it
+    /// says.
+    pub fn apply_edit(&mut self, edit: crate::FormatEdit, now: Instant) {
+        self.replace(edit.range, &edit.replacement, EditKind::Other, now);
+        self.selection = edit.selection;
+    }
+
     pub fn undo(&mut self) -> bool {
         match self.history.undo(&mut self.buffer) {
             Some(selection) => {

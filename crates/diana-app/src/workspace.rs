@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use diana_core::slash::SlashAction;
 use diana_core::{
     Document, Folder, Format, Heading, Note, TreeRow, TreeRowKind, Vault, VaultDb, VaultError,
     filter_rows, headings, top_level_folders, visible_rows,
@@ -28,12 +29,13 @@ use gpui_kit::component::{
 };
 
 use crate::config::{self, Config};
-use crate::editor::{Editor, EditorEvent, Palette};
+use crate::editor::{Editor, EditorEvent, Palette, SlashKey};
 use crate::emoji_picker::{EmojiPicker, PickerEvent};
 use crate::find_bar::{FindBar, FindBarEvent};
 use crate::git_panel::{GitPanel, GitPanelEvent};
 use crate::save::{AUTOSAVE_DELAY, ExternalAction, SaveState, external_action};
 use crate::search_panel::{SearchEvent, SearchPanel};
+use crate::slash_menu::{self, SlashMenu, SlashMenuEvent};
 
 /// Width of the sidebar (the note list).
 const SIDEBAR_WIDTH: f32 = 210.0;
@@ -220,6 +222,12 @@ struct OpenFind {
     _sub: Subscription,
 }
 
+/// The open slash menu.
+struct OpenSlash {
+    view: Entity<SlashMenu>,
+    _sub: Subscription,
+}
+
 /// The open right-side Git panel.
 struct OpenGit {
     view: Entity<GitPanel>,
@@ -244,6 +252,10 @@ pub struct Workspace {
     emoji_picker: Option<OpenPicker>,
     search_panel: Option<OpenSearch>,
     find_bar: Option<OpenFind>,
+    slash_menu: Option<OpenSlash>,
+    /// The slash menu's Emoji command ran: open the picker at the next frame (it needs the
+    /// window, which the editor's events do not carry).
+    pending_emoji: bool,
     git_panel: Option<OpenGit>,
     git_open: bool,
     git_toggled: bool,
@@ -333,6 +345,8 @@ impl Workspace {
             emoji_picker: None,
             search_panel: None,
             find_bar: None,
+            slash_menu: None,
+            pending_emoji: false,
             git_panel: None,
             git_open: false,
             git_toggled: false,
@@ -1115,9 +1129,15 @@ impl Workspace {
             editor.set_palette(palette, cx);
             editor
         });
-        self.editor_sub = Some(cx.subscribe(&editor, |this, _, _: &EditorEvent, cx| {
-            this.on_editor_changed(cx)
-        }));
+        self.slash_menu = None;
+        self.editor_sub = Some(cx.subscribe(
+            &editor,
+            |this, _, event: &EditorEvent, cx| match *event {
+                EditorEvent::Changed => this.on_editor_changed(cx),
+                EditorEvent::Slash => this.on_slash_changed(cx),
+                EditorEvent::SlashKey(key) => this.on_slash_key(key, cx),
+            },
+        ));
         // a search result was chosen: show the match
         if let Some((path, range)) = self.pending_jump.take()
             && path == note.path
@@ -1131,6 +1151,106 @@ impl Workspace {
         self.remember(|c| c.last_note = Some(note.path.clone()));
         self.editor_note = Some(note);
         self.save = SaveState::Saved;
+    }
+
+    // ---- slash menu --------------------------------------------------------------------
+
+    /// The editor says the menu opened, changed its query or closed.
+    fn on_slash_changed(&mut self, cx: &mut Context<Self>) {
+        let state = self
+            .editor
+            .as_ref()
+            .and_then(|e| e.read(cx).slash().cloned());
+        let Some(state) = state else {
+            self.slash_menu = None;
+            cx.notify();
+            return;
+        };
+        if self.slash_menu.is_none()
+            && let Some(editor) = &self.editor
+        {
+            let focus = editor.focus_handle(cx);
+            let view = cx.new(|_| SlashMenu::new(focus));
+            let sub = cx.subscribe(&view, |this, _, event: &SlashMenuEvent, cx| {
+                let SlashMenuEvent::Picked(action) = event;
+                this.on_slash_picked(*action, cx)
+            });
+            self.slash_menu = Some(OpenSlash { view, _sub: sub });
+        }
+        if let Some(menu) = &self.slash_menu {
+            menu.view
+                .update(cx, |v, cx| v.set(&state.query, state.block_ok, cx));
+        }
+        cx.notify();
+    }
+
+    /// A key the open menu took from the editor.
+    fn on_slash_key(&mut self, key: SlashKey, cx: &mut Context<Self>) {
+        let Some(menu) = &self.slash_menu else {
+            return;
+        };
+        match key {
+            SlashKey::Up => menu.view.update(cx, |v, cx| v.step(false, cx)),
+            SlashKey::Down => menu.view.update(cx, |v, cx| v.step(true, cx)),
+            SlashKey::Accept => menu.view.update(cx, |v, cx| v.accept(cx)),
+            // the editor has closed it already and told us
+            SlashKey::Close => {}
+        }
+    }
+
+    fn on_slash_picked(&mut self, action: SlashAction, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.clone() else {
+            return;
+        };
+        let done = editor.update(cx, |e, cx| e.run_slash(action, cx));
+        if done && action == SlashAction::Emoji {
+            self.pending_emoji = true;
+        }
+        cx.notify();
+    }
+
+    /// The menu under the `/`, flipped above it near the bottom of the window and kept inside
+    /// the window at the sides. Hidden while something covers the note or the note has lost the
+    /// focus (it shows again if the focus returns while the `/` is still there).
+    fn render_slash_menu(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        const GAP: f32 = 4.0;
+        const MARGIN: f32 = 8.0;
+        let open = self.slash_menu.as_ref()?;
+        let editor = self.editor.as_ref()?;
+        if self.overlay_open() || !editor.focus_handle(cx).is_focused(window) {
+            return None;
+        }
+        let anchor = editor.read(cx).slash_anchor()?;
+        let height = {
+            let menu = open.view.read(cx);
+            if menu.is_empty() {
+                return None;
+            }
+            menu.height()
+        };
+        let view = window.viewport_size();
+        let (view_w, view_h) = (f32::from(view.width), f32::from(view.height));
+        let (top, bottom) = (f32::from(anchor.top()), f32::from(anchor.bottom()));
+        let below = bottom + GAP;
+        let y = if below + height + MARGIN > view_h && top - GAP - height >= MARGIN {
+            top - GAP - height
+        } else {
+            below
+        };
+        let x = f32::from(anchor.left())
+            .min(view_w - slash_menu::WIDTH - MARGIN)
+            .max(MARGIN);
+        Some(
+            div()
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .child(open.view.clone()),
+        )
     }
 
     // ---- saving ------------------------------------------------------------------------
@@ -2484,6 +2604,10 @@ impl Render for Workspace {
             editor.read(cx).focus_handle(cx).focus(window, cx);
             self.pending_focus = false;
         }
+        if self.pending_emoji {
+            self.pending_emoji = false;
+            self.open_emoji_picker(PickerTarget::Insert, window, cx);
+        }
         // The sidebar keeps its width and is squeezed out by its slot, which narrows to nothing.
         let collapsing = self.focus;
         let slot = div()
@@ -2574,6 +2698,7 @@ impl Render for Workspace {
             .children(self.render_emoji_picker(cx))
             .children(self.render_search_panel(cx))
             .children(self.render_delete(cx))
+            .children(self.render_slash_menu(window, cx))
             .into_any_element()
     }
 }
@@ -3300,5 +3425,97 @@ mod tests {
         cx.update(|window, cx| f.ws.update(cx, |w, cx| w.toggle_git_panel(window, cx)));
         cx.run_until_parked();
         assert!(f.ws.read_with(cx, |w, _| !w.git_open));
+    }
+
+    /// Opens `a.md` with `text`, puts the caret at its end and types `typed`.
+    fn open_and_type<'a>(
+        text: &str,
+        typed: &str,
+        cx: &'a mut TestAppContext,
+    ) -> (Fixture, Entity<Editor>, &'a mut VisualTestContext) {
+        let (f, cx) = open_vault(&[("a.md", text.as_bytes())], cx);
+        open_note(&f, "a.md", cx);
+        let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+        cx.update(|window, cx| editor.read(cx).focus_handle(cx).focus(window, cx));
+        editor.update(cx, |e, cx| {
+            let end = e.doc().text().len();
+            e.select_range(end..end, cx);
+        });
+        cx.simulate_input(typed);
+        cx.run_until_parked();
+        (f, editor, cx)
+    }
+
+    fn editor_text(editor: &Entity<Editor>, cx: &VisualTestContext) -> String {
+        editor.read_with(cx, |e, _| e.doc().text().to_owned())
+    }
+
+    fn slash_open(f: &Fixture, cx: &VisualTestContext) -> bool {
+        f.ws.read_with(cx, |w, _| w.slash_menu.is_some())
+    }
+
+    #[gpui::test]
+    fn typing_a_slash_shows_the_menu_and_enter_runs_the_command(cx: &mut TestAppContext) {
+        let (f, editor, cx) = open_and_type("x\n\n", "/tab", cx);
+        assert!(slash_open(&f, cx));
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(editor_text(&editor, cx).starts_with("x\n\n| Column 1 |"));
+        assert!(!slash_open(&f, cx));
+    }
+
+    #[gpui::test]
+    fn down_moves_the_selection_and_tab_accepts(cx: &mut TestAppContext) {
+        let (f, editor, cx) = open_and_type("x\n\n", "/", cx);
+        assert!(slash_open(&f, cx));
+        cx.simulate_keystrokes("down");
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        // the first row is Heading 1, the second Heading 2
+        assert_eq!(editor_text(&editor, cx), "x\n\n## ");
+        assert!(!slash_open(&f, cx));
+    }
+
+    #[gpui::test]
+    fn up_wraps_to_the_last_command(cx: &mut TestAppContext) {
+        let (_f, editor, cx) = open_and_type("x ", "/", cx);
+        // inline-only after text: image, link, emoji; Up from the first is the last (Emoji)
+        cx.simulate_keystrokes("up");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(editor_text(&editor, cx), "x ");
+    }
+
+    #[gpui::test]
+    fn the_emoji_command_opens_the_picker(cx: &mut TestAppContext) {
+        let (f, editor, cx) = open_and_type("x ", "/emo", cx);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(editor_text(&editor, cx), "x ");
+        assert!(f.ws.read_with(cx, |w, _| w.emoji_picker.is_some()));
+        assert!(!slash_open(&f, cx));
+    }
+
+    #[gpui::test]
+    fn escape_closes_the_menu_and_leaves_the_text(cx: &mut TestAppContext) {
+        let (f, editor, cx) = open_and_type("x\n\n", "/ta", cx);
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!slash_open(&f, cx));
+        assert_eq!(editor_text(&editor, cx), "x\n\n/ta");
+    }
+
+    #[gpui::test]
+    fn switching_notes_closes_the_menu(cx: &mut TestAppContext) {
+        let (f, _editor, cx) = open_and_type("x\n\n", "/", cx);
+        assert!(slash_open(&f, cx));
+        let other = Note {
+            path: f.dir.path().join("b.md"),
+            title: "b".into(),
+        };
+        fs::write(&other.path, "y").unwrap();
+        f.ws.update(cx, |w, cx| w.select_note(other, cx));
+        cx.run_until_parked();
+        assert!(!slash_open(&f, cx));
     }
 }

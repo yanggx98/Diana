@@ -18,7 +18,12 @@ use std::{
     time::Instant,
 };
 
-use diana_core::{Document, Selection, markdown, markdown::Span, motion};
+use diana_core::{
+    Document, Selection, markdown,
+    markdown::Span,
+    motion, slash,
+    slash::{SlashAction, SlashTrigger},
+};
 use gpui::{
     App, ClipboardItem, Context, CursorStyle, EventEmitter, FocusHandle, Focusable, Global,
     IntoElement, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
@@ -63,6 +68,7 @@ actions!(
         Enter,
         Tab,
         OutdentLine,
+        Escape,
         Copy,
         Cut,
         Paste,
@@ -139,6 +145,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("enter", Enter, c),
         KeyBinding::new("tab", Tab, c),
         KeyBinding::new("shift-tab", OutdentLine, c),
+        KeyBinding::new("escape", Escape, c),
         KeyBinding::new(command!("c"), Copy, c),
         KeyBinding::new(command!("x"), Cut, c),
         KeyBinding::new(command!("v"), Paste, c),
@@ -152,6 +159,22 @@ pub fn init(cx: &mut App) {
 pub enum EditorEvent {
     /// The text changed (not just the caret).
     Changed,
+    /// The slash menu is due, changed its query or is no longer due; read it with
+    /// [`Editor::slash`].
+    Slash,
+    /// A key the open slash menu takes over (the editor does not act on it).
+    SlashKey(SlashKey),
+}
+
+/// A key pressed while the slash menu is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlashKey {
+    Up,
+    Down,
+    /// Enter or Tab: run the selected command.
+    Accept,
+    /// Escape: close the menu (it stays closed for this `/`).
+    Close,
 }
 
 /// A mouse selection in progress.
@@ -200,6 +223,10 @@ pub struct Editor {
     search_matches: Vec<Range<usize>>,
     /// Index of the active in-note search match in `search_matches`.
     active_match: Option<usize>,
+    /// The slash menu that is due now (always has at least one matching command).
+    slash: Option<SlashTrigger>,
+    /// The `/` (byte offset) the user closed the menu for with Escape.
+    slash_dismissed: Option<usize>,
 }
 
 impl EventEmitter<EditorEvent> for Editor {}
@@ -345,7 +372,92 @@ impl Editor {
             last_mouse: point(Pixels::ZERO, Pixels::ZERO),
             search_matches: Vec::new(),
             active_match: None,
+            slash: None,
+            slash_dismissed: None,
         }
+    }
+
+    /// The `/query` the slash menu is open for, if it is.
+    pub fn slash(&self) -> Option<&SlashTrigger> {
+        self.slash.as_ref()
+    }
+
+    /// Where the open slash menu's `/` is on screen (window coordinates, from the last paint
+    /// and the scroll movement since); the menu goes just below it.
+    pub fn slash_anchor(&self) -> Option<gpui::Bounds<Pixels>> {
+        let trigger = self.slash.as_ref()?;
+        let layout = self.layout.as_ref()?;
+        let bounds = self.last_bounds?;
+        let moved = self
+            .scroll
+            .as_ref()
+            .map_or(Pixels::ZERO, |s| s.offset().y - self.last_scroll_y);
+        let at = layout.position_for_index(trigger.start);
+        Some(gpui::Bounds::new(
+            point(bounds.origin.x + at.x, bounds.origin.y + moved + at.y),
+            gpui::size(px(1.0), layout.line_height_at(trigger.start)),
+        ))
+    }
+
+    /// Recomputes the slash menu from the text and caret; tells listeners when it changed.
+    /// Only in Live mode (Source mode has no spans), and never over a selection or while an
+    /// input-method composition is open.
+    fn refresh_slash(&mut self, cx: &mut Context<Self>) {
+        let sel = self.doc.selection();
+        let mut next = if self.marked_range.is_some() || !sel.is_empty() {
+            None
+        } else {
+            self.spans().and_then(|spans| {
+                slash::trigger(self.doc.text(), sel.head, &spans)
+                    .filter(|t| !slash::filter(&t.query, t.block_ok).is_empty())
+            })
+        };
+        match (self.slash_dismissed, &next) {
+            (Some(at), Some(t)) if t.start == at => next = None,
+            (Some(_), _) => self.slash_dismissed = None,
+            _ => {}
+        }
+        if next != self.slash {
+            self.slash = next;
+            cx.emit(EditorEvent::Slash);
+        }
+    }
+
+    /// Passes `key` to the slash menu when it is open. Returns whether it was taken.
+    fn slash_key(&mut self, key: SlashKey, cx: &mut Context<Self>) -> bool {
+        if self.slash.is_none() {
+            return false;
+        }
+        if key == SlashKey::Close {
+            self.slash_dismissed = self.slash.as_ref().map(|t| t.start);
+            self.slash = None;
+            cx.emit(EditorEvent::Slash);
+            cx.notify();
+        } else {
+            cx.emit(EditorEvent::SlashKey(key));
+        }
+        true
+    }
+
+    /// Runs a slash command on the open menu's `/query`: it is replaced by what the command
+    /// writes, as one undo step. For [`SlashAction::Emoji`] only the `/query` is removed (the
+    /// caller then opens the picker). Returns whether anything was done.
+    pub fn run_slash(&mut self, action: SlashAction, cx: &mut Context<Self>) -> bool {
+        let Some(trigger) = self.slash.clone() else {
+            return false;
+        };
+        let caret = self.doc.selection().head;
+        if action == SlashAction::Emoji {
+            self.edit(cx, |d, now| {
+                d.replace(trigger.start..caret, "", diana_core::EditKind::Other, now)
+            });
+            return true;
+        }
+        let Some(edit) = slash::apply(self.doc.text(), &trigger, caret, action) else {
+            return false;
+        };
+        self.edit(cx, |d, now| d.apply_edit(edit, now));
+        true
     }
 
     /// The note's Markdown spans in Live mode (parsed once per text version), `None` in
@@ -390,6 +502,7 @@ impl Editor {
         if self.live != live {
             self.live = live;
             self.version += 1;
+            self.refresh_slash(cx);
             cx.notify();
         }
     }
@@ -465,6 +578,8 @@ impl Editor {
         self.images.borrow_mut().clear();
         self.version += 1;
         self.reveal_caret = true;
+        self.slash_dismissed = None;
+        self.refresh_slash(cx);
         cx.notify();
     }
 
@@ -483,6 +598,7 @@ impl Editor {
         self.blink_epoch = Instant::now();
         self.goal_x = None;
         cx.emit(EditorEvent::Changed);
+        self.refresh_slash(cx);
         cx.notify();
     }
 
@@ -490,6 +606,7 @@ impl Editor {
         self.reveal_caret = true;
         self.blink_epoch = Instant::now();
         self.goal_x = None;
+        self.refresh_slash(cx);
         cx.notify();
     }
 
@@ -516,7 +633,7 @@ impl Editor {
 
     /// Tab: next cell in a table, indents list lines, anywhere else inserts spaces.
     fn tab(&mut self, cx: &mut Context<Self>) {
-        if self.table_tab(false, cx) {
+        if self.slash_key(SlashKey::Accept, cx) || self.table_tab(false, cx) {
             return;
         }
         self.unmark();
@@ -904,7 +1021,17 @@ impl Render for Editor {
             .on_action(cx.listener(|t, _: &DeleteWordForward, _, cx| {
                 t.edit(cx, |d, n| d.delete_word_forward(n))
             }))
-            .on_action(cx.listener(|t, _: &Enter, _, cx| t.edit(cx, |d, n| d.enter(n))))
+            .on_action(cx.listener(|t, _: &Enter, _, cx| {
+                if !t.slash_key(SlashKey::Accept, cx) {
+                    t.edit(cx, |d, n| d.enter(n));
+                }
+            }))
+            .on_action(cx.listener(|t, _: &Escape, _, cx| {
+                // without a menu Escape is not ours: let the window handle it
+                if !t.slash_key(SlashKey::Close, cx) {
+                    cx.propagate();
+                }
+            }))
             .on_action(cx.listener(|t, _: &Tab, _, cx| t.tab(cx)))
             .on_action(cx.listener(|t, _: &OutdentLine, _, cx| t.outdent(cx)))
             .on_action(cx.listener(|t, _: &Left, _, cx| t.step(false, false, cx)))
@@ -938,8 +1065,16 @@ impl Render for Editor {
                 cx.listener(|t, _: &SelectDocEnd, _, cx| t.motion(cx, |d| d.move_doc_end(true))),
             )
             .on_action(cx.listener(|t, _: &SelectAll, _, cx| t.motion(cx, |d| d.select_all())))
-            .on_action(cx.listener(|t, _: &Up, _, cx| t.vertical(false, false, false, cx)))
-            .on_action(cx.listener(|t, _: &Down, _, cx| t.vertical(true, false, false, cx)))
+            .on_action(cx.listener(|t, _: &Up, _, cx| {
+                if !t.slash_key(SlashKey::Up, cx) {
+                    t.vertical(false, false, false, cx);
+                }
+            }))
+            .on_action(cx.listener(|t, _: &Down, _, cx| {
+                if !t.slash_key(SlashKey::Down, cx) {
+                    t.vertical(true, false, false, cx);
+                }
+            }))
             .on_action(cx.listener(|t, _: &SelectUp, _, cx| t.vertical(false, true, false, cx)))
             .on_action(cx.listener(|t, _: &SelectDown, _, cx| t.vertical(true, true, false, cx)))
             .on_action(cx.listener(|t, _: &PageUp, _, cx| t.vertical(false, false, true, cx)))
@@ -2040,6 +2175,191 @@ b"
             let got = e.text_for_range(1..3, &mut actual, window, cx);
             assert_eq!(got.as_deref(), Some("😀"));
             assert_eq!(actual, Some(1..3));
+        });
+    }
+
+    fn record_events(
+        editor: &gpui::Entity<Editor>,
+        cx: &mut VisualTestContext,
+    ) -> Rc<RefCell<Vec<EditorEvent>>> {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let sink = seen.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(editor, move |_, e: &EditorEvent, _| {
+                sink.borrow_mut().push(*e)
+            })
+            .detach();
+        });
+        seen
+    }
+
+    fn slash_query(editor: &gpui::Entity<Editor>, cx: &VisualTestContext) -> Option<String> {
+        editor.read_with(cx, |e, _| e.slash().map(|t| t.query.clone()))
+    }
+
+    fn slash_events(seen: &Rc<RefCell<Vec<EditorEvent>>>) -> usize {
+        seen.borrow()
+            .iter()
+            .filter(|e| **e == EditorEvent::Slash)
+            .count()
+    }
+
+    #[gpui::test]
+    fn typing_a_slash_opens_the_menu_and_more_typing_filters_it(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("intro\n\n", cx);
+        cx.dispatch_action(DocEnd);
+        let seen = record_events(&editor, cx);
+        cx.simulate_input("/");
+        assert_eq!(slash_query(&editor, cx).as_deref(), Some(""));
+        cx.simulate_input("ta");
+        assert_eq!(slash_query(&editor, cx).as_deref(), Some("ta"));
+        assert_eq!(slash_events(&seen), 3);
+        // a query nothing matches closes it, and Enter is a plain newline again
+        cx.simulate_input("zz");
+        assert_eq!(slash_query(&editor, cx), None);
+        cx.dispatch_action(Enter);
+        assert_eq!(text(&editor, cx), "intro\n\n/tazz\n");
+    }
+
+    #[gpui::test]
+    fn moving_the_caret_away_or_deleting_the_slash_closes_the_menu(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("a\n", cx);
+        cx.dispatch_action(DocEnd);
+        cx.simulate_input("/h");
+        assert!(slash_query(&editor, cx).is_some());
+        cx.dispatch_action(Left);
+        cx.dispatch_action(Left);
+        assert_eq!(slash_query(&editor, cx), None);
+        cx.dispatch_action(DocEnd);
+        assert!(slash_query(&editor, cx).is_some());
+        cx.dispatch_action(Backspace);
+        cx.dispatch_action(Backspace);
+        assert_eq!(slash_query(&editor, cx), None);
+    }
+
+    #[gpui::test]
+    fn no_menu_in_source_mode_in_code_or_with_a_selection(cx: &mut TestAppContext) {
+        let (editor, cx) = setup("", cx);
+        cx.simulate_input("/");
+        assert_eq!(slash_query(&editor, cx), None, "source mode");
+
+        let (editor, cx) = setup_live("```\n\n```", cx);
+        caret_to(&editor, 4, cx);
+        cx.simulate_input("/");
+        assert_eq!(slash_query(&editor, cx), None, "inside a code block");
+
+        let (editor, cx) = setup_live("/ab", cx);
+        cx.dispatch_action(SelectAll);
+        assert_eq!(slash_query(&editor, cx), None, "with a selection");
+    }
+
+    #[gpui::test]
+    fn an_open_menu_takes_up_down_enter_and_tab(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("a\nb\n", cx);
+        cx.dispatch_action(DocEnd);
+        cx.simulate_input("/");
+        let seen = record_events(&editor, cx);
+        let before = selection_of(&editor, cx);
+        cx.dispatch_action(Up);
+        cx.dispatch_action(Down);
+        cx.dispatch_action(Enter);
+        cx.dispatch_action(Tab);
+        assert_eq!(
+            *seen.borrow(),
+            [
+                EditorEvent::SlashKey(SlashKey::Up),
+                EditorEvent::SlashKey(SlashKey::Down),
+                EditorEvent::SlashKey(SlashKey::Accept),
+                EditorEvent::SlashKey(SlashKey::Accept),
+            ]
+        );
+        // nothing moved, nothing was typed
+        assert_eq!(selection_of(&editor, cx), before);
+        assert_eq!(text(&editor, cx), "a\nb\n/");
+    }
+
+    #[gpui::test]
+    fn without_a_menu_those_keys_act_normally(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("a\nb", cx);
+        cx.dispatch_action(DocEnd);
+        let seen = record_events(&editor, cx);
+        cx.dispatch_action(Up);
+        assert_eq!(selection_of(&editor, cx).head, 1);
+        cx.dispatch_action(Tab);
+        assert_eq!(text(&editor, cx), "a  \nb");
+        assert!(
+            seen.borrow()
+                .iter()
+                .all(|e| !matches!(e, EditorEvent::SlashKey(_)))
+        );
+    }
+
+    #[gpui::test]
+    fn escape_closes_the_menu_for_this_slash_only(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("a\n", cx);
+        cx.dispatch_action(DocEnd);
+        cx.simulate_input("/h");
+        cx.dispatch_action(Escape);
+        assert_eq!(slash_query(&editor, cx), None);
+        // more typing on the same slash does not bring it back
+        cx.simulate_input("1");
+        assert_eq!(slash_query(&editor, cx), None);
+        // a new slash does
+        cx.simulate_input(" /");
+        assert_eq!(slash_query(&editor, cx).as_deref(), Some(""));
+    }
+
+    #[gpui::test]
+    fn running_a_command_replaces_the_query_in_one_undo_step(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("a\n\n", cx);
+        cx.dispatch_action(DocEnd);
+        cx.simulate_input("/h2");
+        assert!(editor.update(cx, |e, cx| e.run_slash(SlashAction::Heading(2), cx)));
+        assert_eq!(text(&editor, cx), "a\n\n## ");
+        assert_eq!(slash_query(&editor, cx), None);
+        assert_eq!(selection_of(&editor, cx), Selection::caret(6));
+        cx.dispatch_action(Undo);
+        assert_eq!(text(&editor, cx), "a\n\n/h2");
+    }
+
+    #[gpui::test]
+    fn the_table_command_selects_the_first_header(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("", cx);
+        cx.simulate_input("/ta");
+        assert!(editor.update(cx, |e, cx| e.run_slash(SlashAction::Table, cx)));
+        assert!(text(&editor, cx).starts_with("| Column 1 |"));
+        assert_eq!(
+            selection_of(&editor, cx),
+            Selection {
+                anchor: 2,
+                head: 10
+            }
+        );
+    }
+
+    #[gpui::test]
+    fn the_emoji_command_only_removes_the_query(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("x ", cx);
+        cx.dispatch_action(DocEnd);
+        cx.simulate_input("/emo");
+        assert!(editor.update(cx, |e, cx| e.run_slash(SlashAction::Emoji, cx)));
+        assert_eq!(text(&editor, cx), "x ");
+        assert_eq!(selection_of(&editor, cx), Selection::caret(2));
+        // with no menu open, running a command does nothing
+        assert!(!editor.update(cx, |e, cx| e.run_slash(SlashAction::Emoji, cx)));
+    }
+
+    #[gpui::test]
+    fn the_menu_has_an_anchor_once_painted(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("line\n", cx);
+        cx.dispatch_action(DocEnd);
+        cx.simulate_input("/");
+        redraw(cx);
+        editor.read_with(cx, |e, _| {
+            let anchor = e.slash_anchor().expect("an anchor");
+            assert!(anchor.size.height > Pixels::ZERO);
+            // below the first line
+            assert!(anchor.origin.y > e.last_bounds.unwrap().origin.y);
         });
     }
 }
