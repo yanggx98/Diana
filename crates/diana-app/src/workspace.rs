@@ -15,9 +15,10 @@ use diana_core::{
 };
 use gpui::{
     Animation, AnimationExt, App, Context, DispatchPhase, ElementId, Entity, EntityId, FocusHandle,
-    Focusable, IntoElement, KeyBinding, MouseButton, MouseDownEvent, PathPromptOptions, Pixels,
-    Point, Render, ScrollEvent, ScrollHandle, SharedString, Subscription, Task, Window,
-    WindowControlArea, actions, canvas, div, ease_in_out, img, prelude::*, px, uniform_list,
+    Focusable, IntoElement, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent,
+    PathPromptOptions, Pixels, Point, Render, ScrollEvent, ScrollHandle, SharedString,
+    Subscription, Task, Window, WindowControlArea, actions, canvas, div, ease_in_out, img,
+    prelude::*, px, uniform_list,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -28,6 +29,7 @@ use gpui_kit::component::{
     v_flex,
 };
 
+use crate::anim::Anim;
 use crate::config::{self, Config};
 use crate::editor::{Editor, EditorEvent, Palette, SlashKey};
 use crate::emoji_picker::{EmojiPicker, PickerEvent};
@@ -51,8 +53,52 @@ const SCROLL_FRICTION: f32 = 7.0;
 const SCROLL_MAX_SPEED: f32 = 15_000.0;
 const OUTLINE_COLLAPSED: f32 = 26.0;
 const OUTLINE_EXPANDED: f32 = 150.0;
+/// Heights of the title bar and the toolbar of the note pane (and of the status bar). The peek over
+/// the note in minimal mode is the title bar only: a toolbar would cover the note's name.
+const HEADER_HEIGHT: f32 = 34.0;
+const TOOLBAR_HEIGHT: f32 = 40.0;
+const PEEK_HEIGHT: f32 = HEADER_HEIGHT;
+/// How far below the peek the mouse may go before it starts to close.
+const PEEK_SLACK: f32 = 8.0;
+/// The strip at the top edge that brings the peek in when the mouse is over it.
+const PEEK_ZONE_HEIGHT: f32 = 6.0;
+/// How long the peek waits after the mouse left it before it goes away.
+const PEEK_CLOSE_DELAY: Duration = Duration::from_millis(300);
+/// Seconds the transition into or out of minimal mode takes, and the one of the peek.
+const MINIMAL_SECONDS: f32 = 0.22;
+const PEEK_SECONDS: f32 = 0.16;
+/// Space above the note's text (and the outline) in normal and in minimal mode; the latter
+/// keeps clear of the window buttons.
+const NOTE_TOP: f32 = 16.0;
+const NOTE_TOP_MINIMAL: f32 = 44.0;
+/// Height of the note's name block in minimal mode (the name, the line under it and the gap).
+const TITLE_BLOCK_HEIGHT: f32 = 72.0;
 
-actions!(workspace, [Save, OpenEmoji, FindInVault, FindInNote]);
+actions!(
+    workspace,
+    [
+        Save,
+        OpenEmoji,
+        FindInVault,
+        FindInNote,
+        ToggleMinimal,
+        ToggleView
+    ]
+);
+
+/// The space above the note's text when the minimal transition is `m` of the way (0 to 1).
+fn note_top_padding(m: f32) -> f32 {
+    NOTE_TOP + (NOTE_TOP_MINIMAL - NOTE_TOP) * m
+}
+
+/// Whether the first line of `text` that has anything on it is a level 1 heading with exactly the
+/// note's name `title` (then showing the name above the text would say it twice).
+fn duplicates_title(text: &str, title: &str) -> bool {
+    text.lines()
+        .find(|l| !l.trim().is_empty())
+        .and_then(|l| l.trim_start().strip_prefix("# "))
+        .is_some_and(|heading| heading.trim().trim_end_matches('#').trim() == title.trim())
+}
 
 /// A key binding string for `keys` with the platform's command key in front (Cmd on macOS,
 /// Ctrl elsewhere); gpui 0.3 no longer has a `secondary` modifier in keystroke strings.
@@ -73,6 +119,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new(command!("shift-;"), OpenEmoji, None),
         KeyBinding::new("ctrl-space", FindInVault, None),
         KeyBinding::new(command!("f"), FindInNote, None),
+        KeyBinding::new(command!("shift-m"), ToggleMinimal, None),
+        KeyBinding::new(command!("shift-l"), ToggleView, None),
     ]);
 }
 
@@ -125,12 +173,17 @@ const ICON_BUTTON_SIZE: f32 = 24.0;
 
 /// An emoji icon from the active pack, or the system-font glyph when none is installed.
 fn emoji_icon(emoji: String, cx: &App) -> gpui::AnyElement {
+    emoji_icon_sized(emoji, 14.0, cx)
+}
+
+/// [`emoji_icon`] drawn in a square of `size` px.
+fn emoji_icon_sized(emoji: String, size: f32, cx: &App) -> gpui::AnyElement {
     match crate::emoji_packs::image_for(&emoji, cx) {
-        Some(image) => img(image).size(px(14.0)).flex_none().into_any_element(),
+        Some(image) => img(image).size(px(size)).flex_none().into_any_element(),
         None => div()
-            .w(px(14.0))
+            .w(px(size))
             .flex_none()
-            .text_size(px(13.0))
+            .text_size(px(size - 1.0))
             .child(emoji)
             .into_any_element(),
     }
@@ -323,13 +376,20 @@ pub struct Workspace {
     root_focus: FocusHandle,
     /// The last error to show to the user.
     status: Option<SharedString>,
-    /// Collapsed-sidebar mode: the sidebar is hidden and the note fills the window.
-    focus: bool,
-    /// The sidebar has been toggled at least once, so the next change animates (the first
-    /// frame must not slide in).
-    sidebar_toggled: bool,
     view: ViewMode,
     outline_open: bool,
+    /// Minimal mode: 1 is on. The title bar, toolbar, status bar, sidebar and Git panel fold away
+    /// with it (see `set_minimal`).
+    minimal: Anim,
+    /// The title bar, toolbar and status shown over the note while minimal.
+    peek: Anim,
+    /// Waiting to hide the peek after the mouse left it.
+    peek_close: Option<Task<()>>,
+    /// The frame loop of the transitions is running, and when it last stepped.
+    animating: bool,
+    animation_last: Instant,
+    /// The window title last set (the open note's name).
+    window_title: String,
 }
 
 impl Workspace {
@@ -394,10 +454,14 @@ impl Workspace {
             _activation: None,
             root_focus: cx.focus_handle(),
             status: None,
-            focus: false,
-            sidebar_toggled: false,
             view: ViewMode::Live,
             outline_open: true,
+            minimal: Anim::new(MINIMAL_SECONDS),
+            peek: Anim::new(PEEK_SECONDS),
+            peek_close: None,
+            animating: false,
+            animation_last: Instant::now(),
+            window_title: String::new(),
         };
         match vault {
             Some(Ok(vault)) => {
@@ -2616,13 +2680,165 @@ impl Workspace {
             .unwrap_or_default()
     }
 
-    fn render_note_pane(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let (heads, words) = self.outline_and_words(cx);
-        // the heading the top of the view is under (or the first one before any)
-        let active_heading = active_heading(
-            &heads,
-            self.editor.as_ref().and_then(|e| e.read(cx).top_line()),
-        );
+    // ---- minimal mode ------------------------------------------------------------------
+
+    /// Turns minimal mode (the sidebar folded away) on or off, with the transition. It hides the sidebar, the
+    /// title bar, the toolbar, the status bar and the Git panel (each keeps its own open or
+    /// closed state for when it ends) and shows the note's name above its text.
+    fn set_minimal(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.minimal.target_on() == on {
+            return;
+        }
+        self.minimal.set_target(on);
+        // the peek is part of minimal mode only; it starts over each time
+        self.peek.reset();
+        self.peek_close = None;
+        self.kick_animation(window, cx);
+        self.focus_editor_or_root(window, cx);
+        cx.notify();
+    }
+
+    fn toggle_minimal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_minimal(!self.minimal.target_on(), window, cx);
+    }
+
+    fn set_view(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        self.view = mode;
+        let live = mode == ViewMode::Live;
+        if let Some(editor) = &self.editor {
+            editor.update(cx, |e, cx| e.set_live(live, cx));
+        }
+        cx.notify();
+    }
+
+    fn toggle_view(&mut self, cx: &mut Context<Self>) {
+        let mode = match self.view {
+            ViewMode::Source => ViewMode::Live,
+            ViewMode::Live => ViewMode::Source,
+        };
+        self.set_view(mode, cx);
+    }
+
+    /// The mouse is at the top edge or over the peek: show it, and keep it.
+    fn open_peek(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.peek_close = None;
+        if self.minimal.target_on() && !self.peek.target_on() {
+            self.peek.set_target(true);
+            self.kick_animation(window, cx);
+        }
+    }
+
+    /// The mouse moved to `y` px below the top of the window. At the very top (while minimal
+    /// mode is fully on) it brings the peek in; once it is below the peek the peek is hidden
+    /// after a short wait. Going by the position keeps the peek steady where a hover would be
+    /// lost: over the draggable title and over the buttons.
+    fn on_pointer_move(&mut self, y: Pixels, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.minimal.target_on() || self.minimal.eased() < 1.0 {
+            return;
+        }
+        let y = f32::from(y);
+        if y <= PEEK_ZONE_HEIGHT {
+            self.open_peek(window, cx);
+        } else if self.peek.target_on() {
+            if y <= PEEK_HEIGHT + PEEK_SLACK {
+                self.peek_close = None;
+            } else if self.peek_close.is_none() {
+                self.schedule_peek_close(window, cx);
+            }
+        }
+    }
+
+    /// The mouse left the peek: hide it after a short wait, unless it comes back (or a menu or
+    /// dialog opened from it is still up).
+    fn schedule_peek_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.peek_close = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(PEEK_CLOSE_DELAY).await;
+            this.update_in(cx, |this, window, cx| {
+                this.peek_close = None;
+                if !this.overlay_open() {
+                    this.peek.set_target(false);
+                    this.kick_animation(window, cx);
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// Starts the frame loop that moves the transitions along (if it is not running).
+    fn kick_animation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.animating {
+            return;
+        }
+        self.animating = true;
+        // start with one frame's worth of time so the first step moves at once
+        self.animation_last = Instant::now() - Duration::from_millis(16);
+        self.tick_animation(window, cx);
+    }
+
+    /// One frame of the transitions, advanced by the real time since the last one.
+    fn tick_animation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let dt = now
+            .duration_since(self.animation_last)
+            .as_secs_f32()
+            .min(0.05);
+        self.animation_last = now;
+        if self.advance_animations(dt, cx) {
+            window.refresh();
+            let this = cx.entity();
+            window.on_next_frame(move |window, cx| {
+                this.update(cx, |this, cx| this.tick_animation(window, cx));
+            });
+        } else {
+            self.animating = false;
+        }
+    }
+
+    /// Moves the transitions on by `dt` seconds. Returns whether any is still going.
+    fn advance_animations(&mut self, dt: f32, cx: &mut Context<Self>) -> bool {
+        let before = self.lead_height(cx);
+        let moving_minimal = self.minimal.step(dt);
+        let moving_peek = self.peek.step(dt);
+        // a note scrolled down keeps what it shows while the space above its text changes
+        let shift = self.lead_height(cx) - before;
+        let mut offset = self.note_scroll.offset();
+        if shift != 0.0 && offset.y < Pixels::ZERO {
+            offset.y = (offset.y - px(shift)).min(Pixels::ZERO);
+            self.note_scroll.set_offset(offset);
+        }
+        cx.notify();
+        moving_minimal || moving_peek
+    }
+
+    /// The note's name is not shown above its text when its first line is a heading with the
+    /// same words.
+    fn title_duplicates(&self, cx: &App) -> bool {
+        let (Some(note), Some(editor)) = (&self.selected, &self.editor) else {
+            return false;
+        };
+        duplicates_title(editor.read(cx).doc().text(), &note.title)
+    }
+
+    /// Height of the title block at this point of the transition.
+    fn title_block_height(&self, cx: &App) -> f32 {
+        if self.selected.is_some() && !self.title_duplicates(cx) {
+            TITLE_BLOCK_HEIGHT * self.minimal.eased()
+        } else {
+            0.0
+        }
+    }
+
+    /// The space above the note's text: its top padding and the title block.
+    fn lead_height(&self, cx: &App) -> f32 {
+        note_top_padding(self.minimal.eased()) + self.title_block_height(cx)
+    }
+
+    // ---- the note pane -----------------------------------------------------------------
+
+    /// The title bar of the note pane: the sidebar and mode buttons around the note's name.
+    /// `peek` is the copy shown over the note in minimal mode, where the left button leaves
+    /// minimal mode instead of hiding the sidebar.
+    fn render_header(&self, peek: bool, cx: &Context<Self>) -> gpui::AnyElement {
         let title = self
             .selected
             .as_ref()
@@ -2632,22 +2848,8 @@ impl Workspace {
             .as_ref()
             .and_then(|n| self.note_icons.get(&n.path))
             .cloned();
-        let outline_col = (!heads.is_empty()).then(|| {
-            self.render_outline(
-                &heads,
-                active_heading,
-                if self.outline_open {
-                    OUTLINE_EXPANDED
-                } else {
-                    OUTLINE_COLLAPSED
-                },
-                cx,
-            )
-        });
-
         let subtitle = self.subtitle();
         let view = self.view;
-        let wheel = cx.entity();
         let t = cx.theme();
 
         let mode_button =
@@ -2657,98 +2859,248 @@ impl Workspace {
                     .xsmall()
                     .child(icon_with_label(icon, label))
                     .selected(view == mode)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.view = mode;
-                        let live = mode == ViewMode::Live;
-                        if let Some(editor) = &this.editor {
-                            editor.update(cx, |e, cx| e.set_live(live, cx));
-                        }
-                        cx.notify();
-                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_view(mode, cx)))
             };
+        // the button of minimal mode: in the peek it leaves it again
+        let left = if peek {
+            icon_button("toggle-minimal", IconName::Minimize2).tooltip("Leave minimal mode")
+        } else {
+            icon_button("toggle-minimal", IconName::Focus).tooltip("Minimal mode")
+        }
+        .on_click(cx.listener(|this, _, window, cx| this.toggle_minimal(window, cx)));
 
-        let bar = h_flex()
-            .flex_1()
-            .min_w(px(0.0))
-            .gap_1()
-            .pr_3()
+        let bar =
+            h_flex()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap_1()
+                .pr_3()
+                .items_center()
+                .child(div().occlude().child(left))
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .h_full()
+                        .gap_2()
+                        .items_center()
+                        .justify_center()
+                        .window_control_area(WindowControlArea::Drag)
+                        .when_some(title_icon, |d, emoji| d.child(emoji_icon(emoji, cx)))
+                        .child(div().text_sm().font_medium().truncate().child(title))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(t.muted_foreground)
+                                .truncate()
+                                .child(subtitle),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .occlude()
+                        .p_0p5()
+                        .gap_0p5()
+                        .rounded(t.radius)
+                        .border_1()
+                        .border_color(t.border)
+                        .child(mode_button(
+                            "view-source",
+                            "Source",
+                            IconName::Code,
+                            ViewMode::Source,
+                        ))
+                        .child(mode_button(
+                            "view-live",
+                            "Live",
+                            IconName::Eye,
+                            ViewMode::Live,
+                        )),
+                )
+                .child(
+                    div().occlude().child(
+                        icon_button("toggle-outline", IconName::List)
+                            .tooltip("Outline")
+                            .selected(self.outline_open)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.outline_open = !this.outline_open;
+                                cx.notify();
+                            })),
+                    ),
+                )
+                .when(!peek, |d| {
+                    d.child(
+                        div().occlude().child(
+                            icon_button("toggle-git", IconName::GitBranch)
+                                .tooltip("Git")
+                                .selected(self.git_open)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_git_panel(window, cx)
+                                })),
+                        ),
+                    )
+                });
+
+        let header = h_flex()
+            .h(px(HEADER_HEIGHT))
+            .flex_none()
+            .pl_3()
+            .bg(t.background)
             .items_center()
-            .child(
-                div().occlude().child(
-                    icon_button("toggle-sidebar", IconName::PanelLeft)
-                        .tooltip(if self.focus {
-                            "Show sidebar"
-                        } else {
-                            "Hide sidebar"
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.focus = !this.focus;
-                            this.sidebar_toggled = true;
-                            cx.notify();
-                        })),
-                ),
+            .child(bar);
+        if cfg!(target_os = "macos") {
+            header.into_any_element()
+        } else if peek {
+            header.pr(px(108.0)).into_any_element()
+        } else if self.git_toggled {
+            let closing = !self.git_open;
+            header
+                .with_animation(
+                    ("note-bar-pad", usize::from(closing)),
+                    Animation::new(SIDEBAR_SLIDE).with_easing(ease_in_out),
+                    move |h, delta| {
+                        let open = if closing { 1.0 - delta } else { delta };
+                        let pad = (108.0 - crate::git_panel::WIDTH * open).max(0.0);
+                        h.pr(px(pad))
+                    },
+                )
+                .into_any_element()
+        } else {
+            header
+                .pr(px(if self.git_open { 0.0 } else { 108.0 }))
+                .into_any_element()
+        }
+    }
+
+    /// The formatting toolbar.
+    fn render_toolbar(&self, cx: &Context<Self>) -> gpui::AnyElement {
+        let t = cx.theme();
+        h_flex()
+            .h(px(TOOLBAR_HEIGHT))
+            .flex_none()
+            .px_2()
+            .gap_0p5()
+            .items_center()
+            .border_b_1()
+            .border_color(t.border)
+            .children(
+                [
+                    ("fmt-bold", IconName::Bold, "Bold", Format::Bold),
+                    ("fmt-italic", IconName::Italic, "Italic", Format::Italic),
+                    (
+                        "fmt-strike",
+                        IconName::Strikethrough,
+                        "Strikethrough",
+                        Format::Strike,
+                    ),
+                    ("fmt-heading", IconName::Heading, "Heading", Format::Heading),
+                    ("fmt-list", IconName::List, "List", Format::List),
+                    ("fmt-task", IconName::ListChecks, "Task list", Format::Task),
+                    ("fmt-code", IconName::Code, "Code", Format::Code),
+                    ("fmt-link", IconName::Link, "Link", Format::Link),
+                ]
+                .map(|(id, icon, tip, format)| {
+                    icon_button(id, icon).tooltip(tip).on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            this.apply_format(format, window, cx)
+                        }),
+                    )
+                }),
             )
             .child(
+                icon_button("fmt-emoji", IconName::Sticker)
+                    .tooltip("Emoji")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_emoji_picker(PickerTarget::Insert, window, cx)
+                    })),
+            )
+            .child(div().flex_1())
+            .child(
+                icon_button("find-in-note", IconName::Search)
+                    .tooltip("Find in note")
+                    .selected(self.find_bar.is_some())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.find_bar.is_some() {
+                            this.close_find(window, cx);
+                        } else {
+                            this.open_find(window, cx);
+                        }
+                    })),
+            )
+            .into_any_element()
+    }
+
+    /// The bar under the note: the word count.
+    fn render_status_line(&self, words: Option<usize>, cx: &Context<Self>) -> gpui::AnyElement {
+        h_flex()
+            .h(px(STATUS_BAR_HEIGHT))
+            .flex_none()
+            .px_3()
+            .items_center()
+            .justify_end()
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .when_some(words, |d, n| d.child(format!("{n} words")))
+            .into_any_element()
+    }
+
+    /// The note's emoji and name, large, with a thin line under them: shown above the text in
+    /// minimal mode, where the title bar that normally carries them is hidden.
+    fn render_title_block(&self, cx: &Context<Self>) -> gpui::AnyElement {
+        let Some(note) = &self.selected else {
+            return div().into_any_element();
+        };
+        let icon = self.note_icons.get(&note.path).cloned();
+        v_flex()
+            .h(px(TITLE_BLOCK_HEIGHT))
+            .flex_none()
+            .child(
                 h_flex()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .h_full()
-                    .gap_2()
+                    .h(px(48.0))
                     .items_center()
-                    .justify_center()
-                    .window_control_area(WindowControlArea::Drag)
-                    .when_some(title_icon, |d, emoji| d.child(emoji_icon(emoji, cx)))
-                    .child(div().text_sm().font_medium().truncate().child(title))
+                    .gap_3()
+                    .when_some(icon, |d, emoji| d.child(emoji_icon_sized(emoji, 30.0, cx)))
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(t.muted_foreground)
+                            .min_w(px(0.0))
+                            .text_size(px(30.0))
+                            .font_bold()
                             .truncate()
-                            .child(subtitle),
+                            .child(note.title.clone()),
                     ),
             )
-            .child(
-                h_flex()
-                    .occlude()
-                    .p_0p5()
-                    .gap_0p5()
-                    .rounded(t.radius)
-                    .border_1()
-                    .border_color(t.border)
-                    .child(mode_button(
-                        "view-source",
-                        "Source",
-                        IconName::Code,
-                        ViewMode::Source,
-                    ))
-                    .child(mode_button(
-                        "view-live",
-                        "Live",
-                        IconName::Eye,
-                        ViewMode::Live,
-                    )),
+            .child(div().mt(px(8.0)).h(px(1.0)).w_full().bg(cx.theme().border))
+            .into_any_element()
+    }
+
+    fn render_note_pane(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (heads, words) = self.outline_and_words(cx);
+        // the heading the top of the view is under (or the first one before any)
+        let active_heading = active_heading(
+            &heads,
+            self.editor.as_ref().and_then(|e| e.read(cx).top_line()),
+        );
+        // how far into minimal mode the transition is: 0 normal, 1 minimal
+        let m = self.minimal.eased();
+        let rest = 1.0 - m;
+        let top_pad = note_top_padding(m);
+        let outline_col = (!heads.is_empty()).then(|| {
+            self.render_outline(
+                &heads,
+                active_heading,
+                if self.outline_open {
+                    OUTLINE_EXPANDED
+                } else {
+                    OUTLINE_COLLAPSED
+                },
+                top_pad,
+                cx,
             )
-            .child(
-                div().occlude().child(
-                    icon_button("toggle-outline", IconName::List)
-                        .tooltip("Outline")
-                        .selected(self.outline_open)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.outline_open = !this.outline_open;
-                            cx.notify();
-                        })),
-                ),
-            )
-            .child(
-                div().occlude().child(
-                    icon_button("toggle-git", IconName::GitBranch)
-                        .tooltip("Git")
-                        .selected(self.git_open)
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.toggle_git_panel(window, cx)),
-                        ),
-                ),
-            );
+        });
+        let show_title = m > 0.0 && self.selected.is_some() && !self.title_duplicates(cx);
+        let wheel = cx.entity();
+        let pointer = cx.entity();
+        let t = cx.theme();
 
         let body = div()
             .id("note-scroll")
@@ -2757,13 +3109,23 @@ impl Workspace {
             .min_w(px(0.0))
             .overflow_y_scroll()
             .px(px(28.0))
-            .pt(px(16.0))
+            .pt(px(top_pad))
             .pb(px(48.0))
             .child(
                 div()
                     .w_full()
                     .max_w(px(680.0))
                     .mx_auto()
+                    .when(show_title, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .overflow_hidden()
+                                .h(px(TITLE_BLOCK_HEIGHT * m))
+                                .opacity(m)
+                                .child(self.render_title_block(cx)),
+                        )
+                    })
                     .when_some(self.status.clone(), |d, status| {
                         d.child(div().mb_3().text_sm().text_color(t.danger).child(status))
                     })
@@ -2787,95 +3149,36 @@ impl Workspace {
                     }),
             );
 
-        let toolbar =
-            h_flex()
-                .h(px(40.0))
+        // the title bar and toolbar, folded away as minimal mode comes in
+        let chrome = (m < 1.0).then(|| {
+            v_flex()
                 .flex_none()
-                .px_2()
-                .gap_0p5()
-                .items_center()
+                .overflow_hidden()
+                .h(px((HEADER_HEIGHT + TOOLBAR_HEIGHT) * rest))
+                .opacity(rest)
+                .child(self.render_header(false, cx))
+                .child(self.render_toolbar(cx))
+        });
+        // the peek: the title bar and toolbar over the note, from the top edge (it is shown and
+        // hidden by `on_pointer_move`, from where the mouse is, not from hover: a hover is lost
+        // over the draggable title and over buttons, and the peek would flicker)
+        let minimal_on = self.minimal.target_on() && m >= 1.0;
+        let shown = self.peek.eased();
+        let peek = (minimal_on && shown > 0.0).then(|| {
+            div()
+                .id("peek")
+                .occlude()
+                .absolute()
+                .top(px(-PEEK_HEIGHT * (1.0 - shown)))
+                .left_0()
+                .right_0()
+                .h(px(PEEK_HEIGHT))
+                .opacity(shown)
+                .bg(t.background)
                 .border_b_1()
                 .border_color(t.border)
-                .children(
-                    [
-                        ("fmt-bold", IconName::Bold, "Bold", Format::Bold),
-                        ("fmt-italic", IconName::Italic, "Italic", Format::Italic),
-                        (
-                            "fmt-strike",
-                            IconName::Strikethrough,
-                            "Strikethrough",
-                            Format::Strike,
-                        ),
-                        ("fmt-heading", IconName::Heading, "Heading", Format::Heading),
-                        ("fmt-list", IconName::List, "List", Format::List),
-                        ("fmt-task", IconName::ListChecks, "Task list", Format::Task),
-                        ("fmt-code", IconName::Code, "Code", Format::Code),
-                        ("fmt-link", IconName::Link, "Link", Format::Link),
-                    ]
-                    .map(|(id, icon, tip, format)| {
-                        icon_button(id, icon).tooltip(tip).on_click(cx.listener(
-                            move |this, _, window, cx| this.apply_format(format, window, cx),
-                        ))
-                    }),
-                )
-                .child(
-                    icon_button("fmt-emoji", IconName::Sticker)
-                        .tooltip("Emoji")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_emoji_picker(PickerTarget::Insert, window, cx)
-                        })),
-                )
-                .child(div().flex_1())
-                .child(
-                    icon_button("find-in-note", IconName::Search)
-                        .tooltip("Find in note")
-                        .selected(self.find_bar.is_some())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if this.find_bar.is_some() {
-                                this.close_find(window, cx);
-                            } else {
-                                this.open_find(window, cx);
-                            }
-                        })),
-                );
-
-        let status_bar = h_flex()
-            .h(px(STATUS_BAR_HEIGHT))
-            .flex_none()
-            .px_3()
-            .items_center()
-            .justify_end()
-            .text_xs()
-            .text_color(t.muted_foreground)
-            .when_some(words, |d, n| d.child(format!("{n} words")));
-
-        let header = h_flex()
-            .h(px(34.0))
-            .flex_none()
-            .pl_3()
-            .bg(t.background)
-            .items_center()
-            .child(bar);
-        let top_bar = if cfg!(target_os = "macos") {
-            header.into_any_element()
-        } else if self.git_toggled {
-            let closing = !self.git_open;
-            header
-                .with_animation(
-                    ("note-bar-pad", usize::from(closing)),
-                    Animation::new(SIDEBAR_SLIDE).with_easing(ease_in_out),
-                    move |h, delta| {
-                        let open = if closing { 1.0 - delta } else { delta };
-                        let pad = (108.0 - crate::git_panel::WIDTH * open).max(0.0);
-                        h.pr(px(pad))
-                    },
-                )
-                .into_any_element()
-        } else {
-            header
-                .pr(px(if self.git_open { 0.0 } else { 108.0 }))
-                .into_any_element()
-        };
+                .child(self.render_header(true, cx))
+        });
 
         v_flex()
             .relative()
@@ -2883,8 +3186,7 @@ impl Workspace {
             .min_w(px(0.0))
             .h_full()
             .bg(t.background)
-            .child(top_bar)
-            .child(toolbar)
+            .children(chrome)
             .child(
                 h_flex()
                     .relative()
@@ -2903,7 +3205,8 @@ impl Workspace {
                                 d.child(
                                     div()
                                         .absolute()
-                                        .top_2()
+                                        // below the window buttons in minimal mode
+                                        .top(px(8.0 + 36.0 * m))
                                         .right_4()
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                             cx.stop_propagation()
@@ -2936,13 +3239,26 @@ impl Workspace {
                                         }
                                     },
                                 );
+                                // where the mouse is decides whether the peek shows (the
+                                // pane starts at the top of the window)
+                                window.on_mouse_event(
+                                    move |event: &MouseMoveEvent, phase, window, cx| {
+                                        if phase == DispatchPhase::Bubble {
+                                            pointer.update(cx, |this, cx| {
+                                                this.on_pointer_move(event.position.y, window, cx)
+                                            });
+                                        }
+                                    },
+                                );
                             },
                         )
                         .absolute()
                         .size_full(),
                     ),
             )
-            .child(status_bar)
+            // the word count stays at the bottom right in every mode
+            .child(self.render_status_line(words, cx))
+            .children(peek)
     }
 
     /// The outline column on the right of the note: short ticks when narrow, titles when wide.
@@ -2951,6 +3267,7 @@ impl Workspace {
         heads: &[Heading],
         active_heading: usize,
         width: f32,
+        top: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let t = cx.theme();
@@ -3000,7 +3317,7 @@ impl Workspace {
             .flex_none()
             .w(px(width))
             .mr_3()
-            .pt_4()
+            .pt(px(top))
             .overflow_y_scroll()
             .children(rows)
     }
@@ -3015,6 +3332,15 @@ impl Render for Workspace {
         if let Some(editor) = &self.editor {
             editor.update(cx, |e, cx| e.set_palette(palette, cx));
         }
+        // the window (and its taskbar entry) is named after the note, whatever is on screen
+        let window_title = self
+            .selected
+            .as_ref()
+            .map_or_else(|| "Diana".to_owned(), |n| format!("{} — Diana", n.title));
+        if window_title != self.window_title {
+            window.set_window_title(&window_title);
+            self.window_title = window_title;
+        }
         if self.pending_focus
             && let Some(editor) = &self.editor
         {
@@ -3025,27 +3351,15 @@ impl Render for Workspace {
             self.pending_emoji = false;
             self.open_emoji_picker(PickerTarget::Insert, window, cx);
         }
-        // The sidebar keeps its width and is squeezed out by its slot, which narrows to nothing.
-        let collapsing = self.focus;
-        let slot = div()
+        // The sidebar keeps its width and is squeezed out by its slot, which narrows to nothing as
+        // minimal mode comes in.
+        let kept = 1.0 - self.minimal.eased();
+        let sidebar = div()
             .h_full()
             .flex_none()
             .overflow_hidden()
+            .w(px(SIDEBAR_WIDTH * kept))
             .child(self.render_sidebar(cx));
-        let sidebar = if self.sidebar_toggled {
-            slot.with_animation(
-                ("sidebar-slide", usize::from(collapsing)),
-                Animation::new(SIDEBAR_SLIDE).with_easing(ease_in_out),
-                move |slot, delta| {
-                    let open = if collapsing { 1.0 - delta } else { delta };
-                    slot.w(px(SIDEBAR_WIDTH * open))
-                },
-            )
-            .into_any_element()
-        } else {
-            slot.w(px(if collapsing { 0.0 } else { SIDEBAR_WIDTH }))
-                .into_any_element()
-        };
         let note = self.render_note_pane(cx);
         let git_col = self.git_panel.as_ref().map(|gp| {
             let closing = !self.git_open;
@@ -3060,7 +3374,7 @@ impl Render for Workspace {
                     Animation::new(SIDEBAR_SLIDE).with_easing(ease_in_out),
                     move |slot, delta| {
                         let open = if closing { 1.0 - delta } else { delta };
-                        slot.w(px(crate::git_panel::WIDTH * open))
+                        slot.w(px(crate::git_panel::WIDTH * open * kept))
                     },
                 )
                 .into_any_element()
@@ -3068,7 +3382,7 @@ impl Render for Workspace {
                 slot.w(px(if closing {
                     0.0
                 } else {
-                    crate::git_panel::WIDTH
+                    crate::git_panel::WIDTH * kept
                 }))
                 .into_any_element()
             }
@@ -3088,6 +3402,10 @@ impl Render for Workspace {
                 cx.listener(|this, _: &FindInVault, window, cx| this.toggle_search(window, cx)),
             )
             .on_action(cx.listener(|this, _: &FindInNote, window, cx| this.open_find(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &ToggleMinimal, window, cx| this.toggle_minimal(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &ToggleView, _, cx| this.toggle_view(cx)))
             .bg(t.background)
             .text_color(t.foreground)
             .child(sidebar)
@@ -3392,6 +3710,161 @@ mod tests {
             assert_eq!(open.path, f.dir.path().join("Work").join("x.md"));
             assert!(w.status.as_ref().unwrap().contains("nope.md"));
         });
+    }
+
+    #[test]
+    fn a_heading_with_the_notes_name_makes_the_title_block_redundant() {
+        assert!(duplicates_title("# Reading\n\ntext", "Reading"));
+        assert!(duplicates_title("\n\n  # Reading #  \nx", "Reading"));
+        assert!(!duplicates_title("# Reading list", "Reading"));
+        assert!(!duplicates_title("text\n# Reading", "Reading"));
+        assert!(!duplicates_title("## Reading", "Reading"));
+        assert!(!duplicates_title("", "Reading"));
+        assert!(!duplicates_title("#Reading", "Reading"));
+    }
+
+    #[test]
+    fn the_space_above_the_note_grows_with_minimal_mode() {
+        assert_eq!(note_top_padding(0.0), NOTE_TOP);
+        assert_eq!(note_top_padding(1.0), NOTE_TOP_MINIMAL);
+        assert!(note_top_padding(0.5) > NOTE_TOP && note_top_padding(0.5) < NOTE_TOP_MINIMAL);
+    }
+
+    /// Switches minimal mode and lets the whole transition run.
+    fn minimal(f: &Fixture, on: bool, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| f.ws.update(cx, |w, cx| w.set_minimal(on, window, cx)));
+        f.ws.update(cx, |w, cx| w.advance_animations(10.0, cx));
+    }
+
+    #[gpui::test]
+    fn minimal_mode_shows_the_note_name_unless_the_text_has_it(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("a.md", b"text"), ("b.md", b"# b\ntext")], cx);
+        open_note(&f, "a.md", cx);
+        let height = |f: &Fixture, cx: &VisualTestContext| {
+            f.ws.read_with(cx, |w, cx| (w.title_block_height(cx), w.lead_height(cx)))
+        };
+        assert_eq!(height(&f, cx), (0.0, NOTE_TOP));
+        minimal(&f, true, cx);
+        assert_eq!(
+            height(&f, cx),
+            (TITLE_BLOCK_HEIGHT, NOTE_TOP_MINIMAL + TITLE_BLOCK_HEIGHT)
+        );
+        // a note that opens with its own name as a heading does not repeat it
+        open_note(&f, "b.md", cx);
+        assert_eq!(height(&f, cx).0, 0.0);
+        minimal(&f, false, cx);
+        assert_eq!(height(&f, cx), (0.0, NOTE_TOP));
+        f.ws.read_with(cx, |w, _| assert!(!w.minimal.target_on()));
+    }
+
+    #[gpui::test]
+    fn the_transition_keeps_a_scrolled_note_where_it_is(cx: &mut TestAppContext) {
+        // long enough to scroll, or the draw puts the offset back to 0
+        let long = "line\n".repeat(300);
+        let (f, cx) = open_vault(&[("a.md", long.as_bytes())], cx);
+        open_note(&f, "a.md", cx);
+        f.ws.update(cx, |w, _| {
+            w.note_scroll.set_offset(gpui::point(px(0.0), px(-200.0)));
+        });
+        minimal(&f, true, cx);
+        let offset = f.ws.read_with(cx, |w, _| w.note_scroll.offset().y);
+        // the name block and the wider top padding pushed the text down; the offset made up
+        let grown = TITLE_BLOCK_HEIGHT + NOTE_TOP_MINIMAL - NOTE_TOP;
+        assert_eq!(offset, px(-200.0 - grown));
+        minimal(&f, false, cx);
+        assert_eq!(
+            f.ws.read_with(cx, |w, _| w.note_scroll.offset().y),
+            px(-200.0)
+        );
+        // a note at the top stays at the top
+        f.ws.update(cx, |w, _| {
+            w.note_scroll.set_offset(gpui::point(px(0.0), px(0.0)))
+        });
+        minimal(&f, true, cx);
+        assert_eq!(f.ws.read_with(cx, |w, _| w.note_scroll.offset().y), px(0.0));
+    }
+
+    #[gpui::test]
+    fn the_peek_comes_and_goes_and_starts_over_with_minimal_mode(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("a.md", b"text")], cx);
+        open_note(&f, "a.md", cx);
+        // there is no peek outside minimal mode
+        cx.update(|window, cx| f.ws.update(cx, |w, cx| w.open_peek(window, cx)));
+        f.ws.read_with(cx, |w, _| assert!(!w.peek.target_on()));
+        minimal(&f, true, cx);
+        cx.update(|window, cx| f.ws.update(cx, |w, cx| w.open_peek(window, cx)));
+        f.ws.update(cx, |w, cx| w.advance_animations(10.0, cx));
+        f.ws.read_with(cx, |w, _| assert_eq!(w.peek.eased(), 1.0));
+        // the mouse leaves: it waits, then goes
+        cx.update(|window, cx| f.ws.update(cx, |w, cx| w.schedule_peek_close(window, cx)));
+        cx.executor().advance_clock(PEEK_CLOSE_DELAY * 2);
+        cx.run_until_parked();
+        f.ws.update(cx, |w, cx| w.advance_animations(10.0, cx));
+        f.ws.read_with(cx, |w, _| assert_eq!(w.peek.eased(), 0.0));
+        // leaving minimal mode drops an open peek at once
+        cx.update(|window, cx| f.ws.update(cx, |w, cx| w.open_peek(window, cx)));
+        f.ws.update(cx, |w, cx| w.advance_animations(10.0, cx));
+        minimal(&f, false, cx);
+        f.ws.read_with(cx, |w, _| {
+            assert!(!w.peek.target_on() && w.peek.eased() == 0.0)
+        });
+    }
+
+    /// The mouse moves to `y` px below the top of the window.
+    fn pointer(f: &Fixture, y: f32, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            f.ws.update(cx, |w, cx| w.on_pointer_move(px(y), window, cx))
+        });
+    }
+
+    #[gpui::test]
+    fn the_peek_follows_where_the_mouse_is(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("a.md", b"text")], cx);
+        open_note(&f, "a.md", cx);
+        let shown = |f: &Fixture, cx: &mut VisualTestContext| {
+            f.ws.update(cx, |w, cx| w.advance_animations(10.0, cx));
+            f.ws.read_with(cx, |w, _| w.peek.eased() == 1.0)
+        };
+        // not in normal mode, and not while the transition is still going
+        pointer(&f, 2.0, cx);
+        assert!(!shown(&f, cx));
+        minimal(&f, true, cx);
+        // away from the top edge: nothing
+        pointer(&f, 300.0, cx);
+        assert!(!shown(&f, cx));
+        // at the top edge: it comes in, and stays while the mouse is on it
+        pointer(&f, 2.0, cx);
+        assert!(shown(&f, cx));
+        pointer(&f, HEADER_HEIGHT, cx);
+        pointer(&f, PEEK_HEIGHT, cx);
+        f.ws.read_with(cx, |w, _| assert!(w.peek_close.is_none()));
+        // well below it: it goes after the wait
+        pointer(&f, 300.0, cx);
+        f.ws.read_with(cx, |w, _| assert!(w.peek_close.is_some()));
+        cx.executor().advance_clock(PEEK_CLOSE_DELAY * 2);
+        cx.run_until_parked();
+        assert!(!shown(&f, cx));
+        // back on it before the wait is over: it stays
+        pointer(&f, 2.0, cx);
+        assert!(shown(&f, cx));
+        pointer(&f, 300.0, cx);
+        pointer(&f, 20.0, cx);
+        cx.executor().advance_clock(PEEK_CLOSE_DELAY * 2);
+        cx.run_until_parked();
+        assert!(shown(&f, cx));
+    }
+
+    #[gpui::test]
+    fn the_view_shortcut_switches_between_live_and_source(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("a.md", b"text")], cx);
+        open_note(&f, "a.md", cx);
+        f.ws.read_with(cx, |w, _| assert!(w.view == ViewMode::Live));
+        cx.dispatch_action(ToggleView);
+        f.ws.read_with(cx, |w, _| {
+            assert!(w.view == ViewMode::Source);
+        });
+        cx.dispatch_action(ToggleView);
+        f.ws.read_with(cx, |w, _| assert!(w.view == ViewMode::Live));
     }
 
     fn pick(f: &Fixture, target: PickerTarget, event: PickerEvent, cx: &mut VisualTestContext) {

@@ -1,3 +1,4 @@
+mod anim;
 mod config;
 mod editor;
 mod emoji_packs;

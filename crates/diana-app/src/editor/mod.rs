@@ -19,7 +19,7 @@ use std::{
 };
 
 use diana_core::{
-    Document, Selection, markdown,
+    Document, Format, Selection, markdown,
     markdown::Span,
     motion, slash,
     slash::{SlashAction, SlashTrigger},
@@ -74,6 +74,11 @@ actions!(
         Paste,
         Undo,
         Redo,
+        FormatBold,
+        FormatItalic,
+        FormatStrike,
+        FormatCode,
+        FormatLink,
     ]
 );
 
@@ -154,6 +159,11 @@ pub fn init(cx: &mut App) {
         KeyBinding::new(command!("z"), Undo, c),
         KeyBinding::new(command!("y"), Redo, c),
         KeyBinding::new(command!("shift-z"), Redo, c),
+        KeyBinding::new(command!("b"), FormatBold, c),
+        KeyBinding::new(command!("i"), FormatItalic, c),
+        KeyBinding::new(command!("shift-x"), FormatStrike, c),
+        KeyBinding::new(command!("e"), FormatCode, c),
+        KeyBinding::new(command!("k"), FormatLink, c),
     ]);
 }
 
@@ -1194,6 +1204,11 @@ impl Render for Editor {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
+            .on_action(cx.listener(|t, _: &FormatBold, _, cx| t.apply_format(Format::Bold, cx)))
+            .on_action(cx.listener(|t, _: &FormatItalic, _, cx| t.apply_format(Format::Italic, cx)))
+            .on_action(cx.listener(|t, _: &FormatStrike, _, cx| t.apply_format(Format::Strike, cx)))
+            .on_action(cx.listener(|t, _: &FormatCode, _, cx| t.apply_format(Format::Code, cx)))
+            .on_action(cx.listener(|t, _: &FormatLink, _, cx| t.apply_format(Format::Link, cx)))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -1730,6 +1745,31 @@ body", cx,
             assert!(lines[2].height > lines[2].pad_top + lines[2].pad_bottom);
         });
         assert_eq!(shown(&editor, cx)[2], "```rust");
+    }
+
+    #[gpui::test]
+    fn format_shortcuts_wrap_the_selection(cx: &mut TestAppContext) {
+        for (action, expected) in [
+            (0, "**hello** world"),
+            (1, "*hello* world"),
+            (2, "~~hello~~ world"),
+            (3, "`hello` world"),
+            (4, "[hello](url) world"),
+        ] {
+            let (editor, cx) = setup("hello world", cx);
+            editor.update(cx, |e, cx| e.select_range(0..5, cx));
+            match action {
+                0 => cx.dispatch_action(FormatBold),
+                1 => cx.dispatch_action(FormatItalic),
+                2 => cx.dispatch_action(FormatStrike),
+                3 => cx.dispatch_action(FormatCode),
+                _ => cx.dispatch_action(FormatLink),
+            }
+            assert_eq!(text(&editor, cx), expected);
+            // one undo step
+            cx.dispatch_action(Undo);
+            assert_eq!(text(&editor, cx), "hello world");
+        }
     }
 
     #[gpui::test]
