@@ -2,7 +2,7 @@
 
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, Global, IntoElement, Render, Window,
-    WindowBounds, WindowOptions, div, prelude::*, px, size,
+    WindowBounds, WindowOptions, div, img, prelude::*, px, relative, size,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -16,6 +16,7 @@ use gpui_kit::component::{
 
 use crate::config::{self, Config};
 use crate::editor::CaretBlink;
+use crate::emoji_packs::{self, DownloadState};
 
 /// How far one mouse wheel step scrolls a note, relative to the usual (1.0).
 #[derive(Clone, Copy)]
@@ -66,14 +67,14 @@ pub fn open(cx: &mut App) {
     {
         return;
     }
-    let bounds = Bounds::centered(None, size(px(520.0), px(420.0)), cx);
+    let bounds = Bounds::centered(None, size(px(560.0), px(580.0)), cx);
     let opened = gpui_kit::open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             ..TitleBar::window_options()
         },
         cx,
-        |_, cx| cx.new(|_| SettingsView),
+        |_, cx| cx.new(|cx| SettingsView::new(cx)),
     );
     match opened {
         Ok((handle, _)) => cx.set_global(SettingsWindow(handle)),
@@ -95,9 +96,31 @@ pub fn only_settings_left(cx: &App) -> bool {
     }
 }
 
-struct SettingsView;
+struct SettingsView {
+    fluent_tab: &'static str,
+    google_tab: &'static str,
+}
 
 impl SettingsView {
+    fn new(cx: &App) -> Self {
+        let active = emoji_packs::active_id(cx);
+        let fluent_tab = match active {
+            Some("fluent-3d") => "fluent-3d",
+            Some("fluent-color") => "fluent-color",
+            Some("fluent-flat") => "fluent-flat",
+            _ => "fluent-3d",
+        };
+        let google_tab = match active {
+            Some("noto") => "noto",
+            Some("blobmoji") => "blobmoji",
+            _ => "noto",
+        };
+        Self {
+            fluent_tab,
+            google_tab,
+        }
+    }
+
     fn row(
         title: &'static str,
         hint: &'static str,
@@ -118,6 +141,241 @@ impl SettingsView {
                     .child(div().text_xs().text_color(t.muted_foreground).child(hint)),
             )
             .child(control)
+    }
+
+    fn emoji_preview_row(cx: &App) -> impl IntoElement {
+        let t = cx.theme();
+        let active = emoji_packs::active_id(cx);
+        let mut preview = h_flex().items_center().gap_1p5();
+        for sample in ["😀", "🚀", "📚", "🎉"] {
+            preview = preview.child(match emoji_packs::image_for(sample, cx) {
+                Some(image) => img(image).size(px(16.0)).into_any_element(),
+                None => div().text_sm().child(sample).into_any_element(),
+            });
+        }
+
+        let mut control = h_flex()
+            .flex_wrap()
+            .p_0p5()
+            .gap_0p5()
+            .rounded(t.radius)
+            .border_1()
+            .border_color(t.border)
+            .child(
+                Button::new("emoji-source-system")
+                    .ghost()
+                    .small()
+                    .label("System")
+                    .selected(active.is_none())
+                    .on_click(|_, _, cx| emoji_packs::select(None, cx)),
+            );
+
+        for pack in emoji_packs::PACKS {
+            if emoji_packs::is_installed(pack.id) {
+                let id = pack.id;
+                let short = match id {
+                    "fluent-3d" => "Fluent 3D",
+                    "fluent-color" => "Fluent Color",
+                    "fluent-flat" => "Fluent Flat",
+                    "noto" => "Noto",
+                    "blobmoji" => "Blob",
+                    "twemoji" => "Twemoji",
+                    _ => pack.name,
+                };
+                control = control.child(
+                    Button::new(format!("emoji-source-{id}"))
+                        .ghost()
+                        .small()
+                        .label(short)
+                        .selected(active == Some(id))
+                        .on_click(move |_, _, cx| emoji_packs::select(Some(id), cx)),
+                );
+            }
+        }
+
+        h_flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .py_3()
+            .border_b_1()
+            .border_color(t.border)
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(div().text_sm().font_medium().child("Active style"))
+                    .child(preview),
+            )
+            .child(control)
+    }
+
+    fn pack_info(id: &str) -> Option<&'static emoji_packs::PackInfo> {
+        emoji_packs::PACKS.iter().find(|p| p.id == id)
+    }
+
+    fn vendor_pack_row(
+        &self,
+        vendor: &'static str,
+        tabs: &[(&'static str, &'static str)],
+        selected_id: &'static str,
+        on_tab: impl Fn(&mut Self, &'static str) + 'static + Copy,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = cx.theme();
+        let Some(pack) = Self::pack_info(selected_id) else {
+            return div().into_any_element();
+        };
+        let active = emoji_packs::active_id(cx) == Some(selected_id);
+        let installed = emoji_packs::is_installed(selected_id);
+        let dl = emoji_packs::download_state(selected_id, cx);
+
+        let tab_bar = (!tabs.is_empty()).then(|| {
+            let mut bar = h_flex()
+                .p_0p5()
+                .gap_0p5()
+                .rounded(t.radius)
+                .border_1()
+                .border_color(t.border);
+            for &(tab_id, label) in tabs {
+                let is_sel = tab_id == selected_id;
+                let has_pack = emoji_packs::is_installed(tab_id);
+                let text = if has_pack {
+                    format!("{label} •")
+                } else {
+                    label.to_owned()
+                };
+                bar = bar.child(
+                    Button::new(format!("emoji-tab-{tab_id}"))
+                        .ghost()
+                        .small()
+                        .label(text)
+                        .selected(is_sel)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            on_tab(this, tab_id);
+                            cx.notify();
+                        })),
+                );
+            }
+            bar
+        });
+
+        let subtitle = match &dl {
+            Some(DownloadState::Downloading { done, total }) => {
+                let pct = (*done * 100).checked_div(*total).unwrap_or(0);
+                div()
+                    .text_xs()
+                    .text_color(t.muted_foreground)
+                    .child(format!("Downloading {pct}% ({done}/{total})…"))
+            }
+            Some(DownloadState::Failed(err)) => div()
+                .text_xs()
+                .text_color(t.danger)
+                .truncate()
+                .child(format!("Download failed: {err}")),
+            None if active => div()
+                .text_xs()
+                .text_color(t.primary)
+                .truncate()
+                .child(format!("{} · {} · Active", pack.description, pack.license)),
+            None if installed => div()
+                .text_xs()
+                .text_color(t.muted_foreground)
+                .truncate()
+                .child(format!(
+                    "{} · {} · Installed",
+                    pack.description, pack.license
+                )),
+            None => div()
+                .text_xs()
+                .text_color(t.muted_foreground)
+                .truncate()
+                .child(format!("{} · {}", pack.description, pack.license)),
+        };
+
+        let progress_bar = match &dl {
+            Some(DownloadState::Downloading { done, total }) => {
+                let pct = if *total > 0 {
+                    (*done as f32 / *total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                Some(
+                    div()
+                        .mt_2()
+                        .h(px(4.0))
+                        .w_full()
+                        .rounded_full()
+                        .bg(t.muted)
+                        .overflow_hidden()
+                        .child(div().h_full().w(relative(pct)).bg(t.primary)),
+                )
+            }
+            _ => None,
+        };
+
+        let actions = match dl {
+            Some(DownloadState::Downloading { .. }) => {
+                Button::new(format!("emoji-cancel-{selected_id}"))
+                    .ghost()
+                    .small()
+                    .label("Cancel")
+                    .on_click(move |_, _, cx| emoji_packs::cancel_download(selected_id, cx))
+                    .into_any_element()
+            }
+            _ if installed => h_flex()
+                .items_center()
+                .gap_1()
+                .when(!active, |row| {
+                    row.child(
+                        Button::new(format!("emoji-use-{selected_id}"))
+                            .ghost()
+                            .small()
+                            .label("Use")
+                            .on_click(move |_, _, cx| emoji_packs::select(Some(selected_id), cx)),
+                    )
+                })
+                .child(
+                    Button::new(format!("emoji-remove-{selected_id}"))
+                        .ghost()
+                        .small()
+                        .icon(IconName::Trash)
+                        .tooltip("Remove pack")
+                        .on_click(move |_, _, cx| emoji_packs::remove(selected_id, cx)),
+                )
+                .into_any_element(),
+            Some(DownloadState::Failed(_)) | None => {
+                Button::new(format!("emoji-download-{selected_id}"))
+                    .ghost()
+                    .small()
+                    .label(if dl.is_some() { "Retry" } else { "Download" })
+                    .on_click(move |_, _, cx| emoji_packs::start_download(selected_id, cx))
+                    .into_any_element()
+            }
+        };
+
+        v_flex()
+            .py_3()
+            .border_b_1()
+            .border_color(t.border)
+            .gap_1p5()
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(div().text_sm().font_medium().child(vendor))
+                    .children(tab_bar),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(div().flex_1().min_w(px(0.0)).child(subtitle))
+                    .child(actions),
+            )
+            .children(progress_bar)
+            .into_any_element()
     }
 }
 
@@ -190,8 +448,12 @@ impl Render for SettingsView {
             .child(TitleBar::new().child(div().text_sm().font_medium().child("Settings")))
             .child(
                 v_flex()
+                    .id("settings-body")
+                    .flex_1()
+                    .overflow_y_scroll()
                     .px_6()
                     .pt_4()
+                    .pb_6()
                     .child(
                         div()
                             .text_xs()
@@ -222,7 +484,34 @@ impl Render for SettingsView {
                         "How far one mouse wheel step scrolls a note.",
                         speed_control,
                         cx,
-                    )),
+                    ))
+                    .child(
+                        div()
+                            .pt_4()
+                            .text_xs()
+                            .text_color(t.muted_foreground)
+                            .child("Emoji"),
+                    )
+                    .child(Self::emoji_preview_row(cx))
+                    .child(self.vendor_pack_row(
+                        "Microsoft Fluent",
+                        &[
+                            ("fluent-3d", "3D"),
+                            ("fluent-color", "Color"),
+                            ("fluent-flat", "Flat"),
+                        ],
+                        self.fluent_tab,
+                        |this, id| this.fluent_tab = id,
+                        cx,
+                    ))
+                    .child(self.vendor_pack_row(
+                        "Google",
+                        &[("noto", "Noto"), ("blobmoji", "Blob")],
+                        self.google_tab,
+                        |this, id| this.google_tab = id,
+                        cx,
+                    ))
+                    .child(self.vendor_pack_row("Twitter Twemoji", &[], "twemoji", |_, _| {}, cx)),
             )
     }
 }

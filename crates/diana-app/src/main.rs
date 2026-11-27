@@ -1,5 +1,6 @@
 mod config;
 mod editor;
+mod emoji_packs;
 mod emoji_picker;
 mod save;
 mod search_panel;
@@ -50,6 +51,7 @@ fn main() {
             editor::init(cx);
             workspace::init(cx);
             settings::init(cx);
+            emoji_packs::init(cx);
             cx.on_window_closed(|cx, _| {
                 // the settings window alone does not keep the app running
                 if settings::only_settings_left(cx) {

@@ -20,6 +20,8 @@ pub struct Config {
     pub recent_emoji: Vec<String>,
     /// How far a mouse wheel step scrolls a note, 1.0 being the usual; `None` means 1.0.
     pub scroll_speed: Option<f32>,
+    /// Selected emoji pack ID (e.g. `"noto"`), or `None` for the system font.
+    pub emoji_pack: Option<String>,
 }
 
 /// How many recent emojis are kept.
@@ -78,6 +80,7 @@ mod tests {
             last_note: Some(PathBuf::from("/notes/a.md")),
             recent_emoji: vec!["😀".into()],
             scroll_speed: Some(0.75),
+            emoji_pack: Some("noto".into()),
         };
         config.save_to(&path).unwrap();
         assert_eq!(Config::load_from(&path), config);

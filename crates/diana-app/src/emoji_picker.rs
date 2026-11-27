@@ -1,15 +1,18 @@
 //! The emoji picker: a search box over a grid of emojis (recent ones first, then the Unicode
 //! groups). It only reports what was chosen; the code that opens it decides what to do.
 
-use std::{ops::Range, rc::Rc};
+use std::{collections::HashSet, ops::Range, rc::Rc, sync::OnceLock};
 
 use diana_core::emoji::{self, Emoji};
 use gpui::{
     Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, MouseButton,
-    MouseDownEvent, Render, SharedString, Subscription, Window, div, prelude::*, px, uniform_list,
+    MouseDownEvent, Render, ScrollStrategy, SharedString, Subscription, TextRun,
+    UniformListScrollHandle, Window, div, img, prelude::*, px, uniform_list,
 };
+
+use crate::emoji_packs;
 use gpui_kit::component::{
-    ActiveTheme, Sizable,
+    ActiveTheme, Selectable, Sizable,
     button::{Button, ButtonVariants},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -41,8 +44,63 @@ enum Row {
     Cells(Vec<&'static Emoji>),
 }
 
+fn has_glyph(window: &Window, text: &str) -> bool {
+    let run = TextRun {
+        len: text.len(),
+        font: window.text_style().font(),
+        color: gpui::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let layout = window
+        .text_system()
+        .layout_line(text, px(20.0), &[run], None);
+    !layout.runs.is_empty()
+        && layout
+            .runs
+            .iter()
+            .flat_map(|r| &r.glyphs)
+            .all(|g| g.id.0 != 0)
+}
+
+/// Returns the set of base emojis the system font can actually render (cached once per process),
+/// or `None` when the text system is a headless/mock stub.
+fn supported_emojis(window: &Window, cx: &gpui::App) -> Option<&'static HashSet<&'static str>> {
+    static SUPPORTED: OnceLock<Option<HashSet<&'static str>>> = OnceLock::new();
+    let system = SUPPORTED
+        .get_or_init(|| {
+            if !has_glyph(window, "😀") {
+                return None;
+            }
+            let mut set = HashSet::new();
+            for (_, list) in emoji::groups() {
+                for e in list {
+                    if has_glyph(window, e.as_str()) {
+                        set.insert(e.as_str());
+                    }
+                }
+            }
+            Some(set)
+        })
+        .as_ref();
+    if emoji_packs::active_id(cx).is_some() {
+        // When an emoji pack is active, let build_rows check pack_contains dynamically.
+        return system;
+    }
+    system
+}
+
 /// The rows for `query`: with no query the recent emojis, then every group; with one, the matches.
-fn build_rows(query: &str, recent: &[String]) -> Vec<Row> {
+fn build_rows(
+    query: &str,
+    recent: &[String],
+    supported: Option<&HashSet<&'static str>>,
+    pack_check: impl Fn(&str) -> bool,
+) -> Vec<Row> {
+    let keep = |e: &&'static Emoji| {
+        pack_check(e.as_str()) || supported.is_none_or(|set| set.contains(e.as_str()))
+    };
     let mut rows = Vec::new();
     let mut section = |title: &str, list: Vec<&'static Emoji>| {
         if list.is_empty() {
@@ -54,21 +112,68 @@ fn build_rows(query: &str, recent: &[String]) -> Vec<Row> {
     if query.trim().is_empty() {
         section(
             "Recent",
-            recent.iter().filter_map(|s| emoji::get(s)).collect(),
+            recent
+                .iter()
+                .filter_map(|s| emoji::get(s))
+                .filter(keep)
+                .collect(),
         );
         for (group, list) in emoji::groups() {
-            section(emoji::group_title(group), list);
+            let filtered: Vec<_> = list.into_iter().filter(keep).collect();
+            section(emoji::group_title(group), filtered);
         }
     } else {
-        section("Results", emoji::search(query));
+        let filtered: Vec<_> = emoji::search(query).into_iter().filter(keep).collect();
+        section("Results", filtered);
     }
     rows
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct SectionTab {
+    title: SharedString,
+    icon: &'static str,
+    row_index: usize,
+}
+
+fn section_icon(title: &str) -> &'static str {
+    match title {
+        "Recent" => "🕒",
+        "Smileys & Emotion" => "😀",
+        "People & Body" => "👋",
+        "Animals & Nature" => "🌿",
+        "Food & Drink" => "🍔",
+        "Travel & Places" => "✈️",
+        "Activities" => "⚽",
+        "Objects" => "💡",
+        "Symbols" => "❤️",
+        "Flags" => "🏳️",
+        _ => "•",
+    }
+}
+
+fn build_tabs(rows: &[Row]) -> Vec<SectionTab> {
+    rows.iter()
+        .enumerate()
+        .filter_map(|(i, r)| match r {
+            Row::Heading(title) if title.as_ref() != "Results" => Some(SectionTab {
+                title: title.clone(),
+                icon: section_icon(title.as_ref()),
+                row_index: i,
+            }),
+            _ => None,
+        })
+        .collect()
 }
 
 pub struct EmojiPicker {
     search: Entity<InputState>,
     recent: Vec<String>,
+    supported: Option<&'static HashSet<&'static str>>,
     rows: Rc<Vec<Row>>,
+    tabs: Vec<SectionTab>,
+    active_tab: usize,
+    scroll: UniformListScrollHandle,
     /// The emoji whose skin tone variants are being shown.
     variants_of: Option<&'static Emoji>,
     allow_remove: bool,
@@ -93,13 +198,24 @@ impl EmojiPicker {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let supported = supported_emojis(window, cx);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search emoji"));
         search.update(cx, |s, cx| s.focus(window, cx));
         let sub = cx.subscribe(&search, |this, state, event: &InputEvent, cx| match event {
             InputEvent::Change => {
                 let query = state.read(cx).value().to_string();
-                this.rows = Rc::new(build_rows(&query, &this.recent));
+                let rows = build_rows(&query, &this.recent, this.supported, |s| {
+                    emoji_packs::pack_contains(s, cx)
+                });
+                this.tabs = if query.trim().is_empty() {
+                    build_tabs(&rows)
+                } else {
+                    Vec::new()
+                };
+                this.active_tab = 0;
+                this.rows = Rc::new(rows);
                 this.variants_of = None;
+                this.scroll.scroll_to_item(0, ScrollStrategy::Top);
                 cx.notify();
             }
             InputEvent::PressEnter { .. } => {
@@ -114,10 +230,18 @@ impl EmojiPicker {
             }
             _ => {}
         });
+        let rows = build_rows("", &recent, supported, |s| {
+            emoji_packs::pack_contains(s, cx)
+        });
+        let tabs = build_tabs(&rows);
         Self {
-            rows: Rc::new(build_rows("", &recent)),
+            rows: Rc::new(rows),
+            tabs,
+            active_tab: 0,
+            scroll: UniformListScrollHandle::new(),
             search,
             recent,
+            supported,
             variants_of: None,
             allow_remove,
             focus: cx.focus_handle(),
@@ -132,13 +256,20 @@ impl EmojiPicker {
     fn cell(&self, emoji: &'static Emoji, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let id = SharedString::from(format!("emoji-{}", emoji.as_str()));
         let has_variants = emoji.skin_tones().is_some();
+        let content = match emoji_packs::image_for(emoji.as_str(), cx) {
+            Some(image) => img(image).size(px(20.0)).into_any_element(),
+            None => div()
+                .text_xl()
+                .child(emoji.as_str().to_owned())
+                .into_any_element(),
+        };
         Button::new(id)
             .ghost()
             .w(px(CELL))
             .h(px(CELL))
             .px_0()
             .tooltip(emoji.name().to_owned())
-            .child(div().text_xl().child(emoji.as_str().to_owned()))
+            .child(content)
             .on_click(cx.listener(move |this, _, _, cx| this.pick(emoji, cx)))
             // right-click: the skin tones of this emoji
             .on_mouse_down(
@@ -203,6 +334,38 @@ impl Render for EmojiPicker {
                 }
             }))
             .child(Input::new(&self.search).small())
+            .when(!self.tabs.is_empty(), |d| {
+                let border = cx.theme().border;
+                let tabs = self.tabs.iter().enumerate().map(|(idx, tab)| {
+                    let row_index = tab.row_index;
+                    let icon = match emoji_packs::image_for(tab.icon, cx) {
+                        Some(image) => img(image).size(px(14.0)).into_any_element(),
+                        None => div().text_sm().child(tab.icon).into_any_element(),
+                    };
+                    Button::new(format!("emoji-cat-{idx}"))
+                        .ghost()
+                        .w(px(24.0))
+                        .h(px(24.0))
+                        .px_0()
+                        .selected(self.active_tab == idx)
+                        .tooltip(tab.title.clone())
+                        .child(icon)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.active_tab = idx;
+                            this.scroll.scroll_to_item(row_index, ScrollStrategy::Top);
+                            cx.notify();
+                        }))
+                });
+                d.child(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(border)
+                        .children(tabs),
+                )
+            })
             .when(!variants.is_empty(), |d| {
                 d.child(
                     h_flex()
@@ -225,6 +388,7 @@ impl Render for EmojiPicker {
                             .collect::<Vec<_>>()
                     }),
                 )
+                .track_scroll(&self.scroll)
                 .flex_1()
                 .min_h(px(0.0)),
             )
@@ -255,7 +419,7 @@ mod tests {
 
     #[test]
     fn without_a_query_recent_come_first_then_every_group() {
-        let rows = build_rows("", &["🚀".into(), "not an emoji".into()]);
+        let rows = build_rows("", &["🚀".into(), "not an emoji".into()], None, |_| false);
         let heads = headings(&rows);
         assert_eq!(heads[0], "Recent");
         assert_eq!(heads.len(), 10);
@@ -272,17 +436,44 @@ mod tests {
 
     #[test]
     fn no_recent_means_no_recent_section() {
-        assert_eq!(headings(&build_rows("  ", &[]))[0], "Smileys & Emotion");
+        assert_eq!(
+            headings(&build_rows("  ", &[], None, |_| false))[0],
+            "Smileys & Emotion"
+        );
     }
 
     #[test]
     fn a_query_shows_only_the_matches() {
-        let rows = build_rows("rocket", &["😀".into()]);
+        let rows = build_rows("rocket", &["😀".into()], None, |_| false);
         assert_eq!(headings(&rows), ["Results"]);
         let Row::Cells(first) = &rows[1] else {
             panic!("cells after the heading")
         };
         assert_eq!(first[0].as_str(), "🚀");
-        assert!(build_rows("zzzzqq", &[]).is_empty());
+        assert!(build_rows("zzzzqq", &[], None, |_| false).is_empty());
+    }
+
+    #[test]
+    fn supported_filter_hides_missing_glyphs() {
+        let only_rocket = HashSet::from(["🚀"]);
+        let rows = build_rows("rocket", &[], Some(&only_rocket), |_| false);
+        assert_eq!(headings(&rows), ["Results"]);
+        let Row::Cells(cells) = &rows[1] else {
+            panic!("cells after the heading")
+        };
+        assert_eq!(cells.len(), 1);
+        assert_eq!(cells[0].as_str(), "🚀");
+        assert!(build_rows("smile", &[], Some(&only_rocket), |_| false).is_empty());
+    }
+
+    #[test]
+    fn section_tabs_point_to_their_heading_rows() {
+        let rows = build_rows("", &["🚀".into()], None, |_| false);
+        let tabs = build_tabs(&rows);
+        assert_eq!(tabs[0].title.as_ref(), "Recent");
+        assert_eq!(tabs[0].row_index, 0);
+        assert_eq!(tabs[1].title.as_ref(), "Smileys & Emotion");
+        assert_eq!(tabs[1].row_index, 2);
+        assert_eq!(tabs.len(), 10);
     }
 }

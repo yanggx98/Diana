@@ -16,7 +16,7 @@ use gpui::{
     Animation, AnimationExt, App, Context, DispatchPhase, ElementId, Entity, EntityId, FocusHandle,
     Focusable, IntoElement, KeyBinding, MouseButton, MouseDownEvent, PathPromptOptions, Pixels,
     Point, Render, ScrollEvent, ScrollHandle, SharedString, Subscription, Task, Window,
-    WindowControlArea, actions, canvas, div, ease_in_out, prelude::*, px, uniform_list,
+    WindowControlArea, actions, canvas, div, ease_in_out, img, prelude::*, px, uniform_list,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -1680,13 +1680,15 @@ impl Workspace {
                     )
                     .child(div().w(px(14.0)))
                     .child(match note_icon {
-                        // the emoji at the start of the file name is the note's icon
-                        Some(emoji) => div()
-                            .w(px(14.0))
-                            .flex_none()
-                            .text_size(px(13.0))
-                            .child(emoji)
-                            .into_any_element(),
+                        Some(emoji) => match crate::emoji_packs::image_for(&emoji, cx) {
+                            Some(image) => img(image).size(px(14.0)).flex_none().into_any_element(),
+                            None => div()
+                                .w(px(14.0))
+                                .flex_none()
+                                .text_size(px(13.0))
+                                .child(emoji)
+                                .into_any_element(),
+                        },
                         None => icon(IconName::FileText).into_any_element(),
                     })
                     .child(div().min_w(px(0.0)).truncate().child(label))
