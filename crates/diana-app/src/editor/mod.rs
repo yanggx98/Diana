@@ -105,6 +105,8 @@ const ALIGN_FRAMES: u8 = 12;
 
 /// How long the caret stays on, then off, while blinking.
 const BLINK_PERIOD: Duration = Duration::from_millis(530);
+/// How long a code block's copy button shows its tick.
+const COPIED_TICK: Duration = Duration::from_millis(1500);
 
 /// Registers the editor's key bindings and the default preferences.
 pub fn init(cx: &mut App) {
@@ -221,6 +223,10 @@ pub struct Editor {
     goal_x: Option<Pixels>,
     drag: Option<Drag>,
     last_mouse: Point<Pixels>,
+    /// The code block the mouse is over, by the index of its first line: its copy button shows.
+    pub(crate) hovered_code: Option<usize>,
+    /// The block whose code was just copied (first line) and when: its button shows a tick.
+    pub(crate) copied_code: Option<(usize, Instant)>,
     /// In-note search matches (sorted, non-overlapping byte ranges).
     search_matches: Vec<Range<usize>>,
     /// Index of the active in-note search match in `search_matches`.
@@ -377,6 +383,8 @@ impl Editor {
             goal_x: None,
             drag: None,
             last_mouse: point(Pixels::ZERO, Pixels::ZERO),
+            hovered_code: None,
+            copied_code: None,
             search_matches: Vec::new(),
             active_match: None,
             slash: None,
@@ -807,6 +815,9 @@ impl Editor {
     ) {
         window.focus(&self.focus, cx);
         self.unmark();
+        if self.press_copy_button(event.position, cx) {
+            return;
+        }
         let index = self.index_for_mouse(event.position);
         let press = self.press(
             index,
@@ -968,8 +979,72 @@ impl Editor {
         self.drag = None;
     }
 
+    /// A press at `position` (window coordinates) on a code block's copy button. Returns whether
+    /// it was one (the press is then used up: no caret is placed).
+    fn press_copy_button(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) -> bool {
+        let Some(bounds) = self.last_bounds else {
+            return false;
+        };
+        self.copy_code_at(position - bounds.origin, bounds.size.width, cx)
+    }
+
+    /// Copies the code of the block whose copy button is at `at` (editor coordinates) in an
+    /// editor `width` wide, and shows a tick on it for a moment.
+    pub(crate) fn copy_code_at(
+        &mut self,
+        at: Point<Pixels>,
+        width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(layout) = self.layout.as_ref() else {
+            return false;
+        };
+        let Some(code_box) = layout
+            .code_box_at(at, width)
+            .filter(|b| b.copy_button(width).contains(&at))
+        else {
+            return false;
+        };
+        let Some(code) = layout.code_text(self.doc.text(), code_box) else {
+            return false;
+        };
+        let first = code_box.first;
+        cx.write_to_clipboard(ClipboardItem::new_string(code));
+        let stamp = Instant::now();
+        self.copied_code = Some((first, stamp));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPIED_TICK).await;
+            this.update(cx, |editor, cx| {
+                // a later copy has its own timer
+                if editor.copied_code.is_some_and(|(_, at)| at == stamp) {
+                    editor.copied_code = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+        true
+    }
+
+    /// Tracks which code block the mouse is over, for its copy button.
+    fn update_hover(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let hovered = match (self.last_bounds, self.layout.as_ref()) {
+            (Some(bounds), Some(layout)) => layout
+                .code_box_at(position - bounds.origin, bounds.size.width)
+                .map(|b| b.first),
+            _ => None,
+        };
+        if hovered != self.hovered_code {
+            self.hovered_code = hovered;
+            cx.notify();
+        }
+    }
+
     pub(crate) fn on_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         let Some(drag) = self.drag else {
+            self.update_hover(event.position, cx);
             return;
         };
         if event.pressed_button != Some(MouseButton::Left) {
@@ -1628,6 +1703,100 @@ body", cx,
             assert!(lines[2].pad_top > Pixels::ZERO && lines[3].pad_top == Pixels::ZERO);
             assert!(lines[4].pad_bottom > Pixels::ZERO && lines[3].pad_bottom == Pixels::ZERO);
             assert!(lines[6].rule);
+        });
+    }
+
+    #[gpui::test]
+    fn fences_take_no_room_until_the_caret_enters_the_block(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("a\n\n```rust\nlet x = 1;\n```\n\nb", cx);
+        caret_to(&editor, 0, cx);
+        editor.read_with(cx, |e, _| {
+            let lines = &e.layout.as_ref().unwrap().lines;
+            for i in [2, 4] {
+                assert_eq!(lines[i].code, CodeLine::HiddenFence);
+                // only the block's padding is left of a hidden fence
+                assert_eq!(lines[i].height, lines[i].pad_top + lines[i].pad_bottom);
+            }
+            assert_eq!(lines[3].code, CodeLine::Content);
+            assert!(lines[3].height > Pixels::ZERO);
+            let label = lines[2].display.as_ref().unwrap().block.code_label.clone();
+            assert_eq!(label.as_deref(), Some("rust"));
+        });
+        // the caret in the code brings the fences back as source
+        caret_to(&editor, 14, cx);
+        editor.read_with(cx, |e, _| {
+            let lines = &e.layout.as_ref().unwrap().lines;
+            assert_eq!(lines[2].code, CodeLine::Fence);
+            assert!(lines[2].height > lines[2].pad_top + lines[2].pad_bottom);
+        });
+        assert_eq!(shown(&editor, cx)[2], "```rust");
+    }
+
+    #[gpui::test]
+    fn the_copy_button_copies_the_code_without_its_fences(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("a\n\n```rust\nlet x = 1;\n\n  y\n```\n\n~~~\n~~~\n\nb", cx);
+        caret_to(&editor, 0, cx);
+        let width = px(600.0);
+        let (button, boxes) = editor.read_with(cx, |e, _| {
+            let layout = e.layout.as_ref().unwrap();
+            // the empty block `~~~ ~~~` has a box too, but nothing to copy
+            (
+                layout.code_boxes[0].copy_button(width),
+                layout.code_boxes.len(),
+            )
+        });
+        assert_eq!(boxes, 2);
+        // a click beside the button, or outside any box, copies nothing
+        let outside = point(button.origin.x - px(40.0), button.origin.y + px(2.0));
+        assert!(!editor.update(cx, |e, cx| e.copy_code_at(outside, width, cx)));
+        assert!(!editor.update(cx, |e, cx| e.copy_code_at(
+            point(px(5.0), px(0.0)),
+            width,
+            cx
+        )));
+        assert!(cx.read_from_clipboard().is_none());
+        // on the button: the code lines only, as written
+        let inside = button.center();
+        assert!(editor.update(cx, |e, cx| e.copy_code_at(inside, width, cx)));
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some("let x = 1;\n\n  y")
+        );
+        // the tick shows, then goes by itself
+        editor.read_with(cx, |e, _| assert!(e.copied_code.is_some()));
+        cx.executor().advance_clock(COPIED_TICK * 2);
+        cx.run_until_parked();
+        editor.read_with(cx, |e, _| assert!(e.copied_code.is_none()));
+        // the empty block has nothing to copy
+        let empty = editor.read_with(cx, |e, _| {
+            e.layout.as_ref().unwrap().code_boxes[1].copy_button(width)
+        });
+        assert!(!editor.update(cx, |e, cx| e.copy_code_at(empty.center(), width, cx)));
+    }
+
+    #[gpui::test]
+    fn code_boxes_follow_the_blocks_and_their_margins(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("a\n\n```\nx\n```\n\nb", cx);
+        caret_to(&editor, 0, cx);
+        editor.read_with(cx, |e, _| {
+            let layout = e.layout.as_ref().unwrap();
+            assert_eq!(layout.code_boxes.len(), 1);
+            let b = &layout.code_boxes[0];
+            assert_eq!((b.first, b.last), (2, 4));
+            // the box is inset by the margin the block's first and last line carry
+            let (first, last) = (&layout.lines[2], &layout.lines[4]);
+            assert!(b.top > first.y && b.bottom < last.y + last.height);
+            assert_eq!(b.label, None);
+            assert!(
+                layout
+                    .code_box_at(point(px(10.0), b.top + px(1.0)), px(600.0))
+                    .is_some()
+            );
+            assert!(
+                layout
+                    .code_box_at(point(px(10.0), b.top - px(1.0)), px(600.0))
+                    .is_none()
+            );
         });
     }
 

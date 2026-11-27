@@ -2,12 +2,12 @@
 
 use std::{rc::Rc, sync::Arc};
 
-use diana_core::display::{CodeLine, reveal_signature};
+use diana_core::display::reveal_signature;
 use gpui::{
     AvailableSpace, BorderStyle, Bounds, ContentMask, Corners, DispatchPhase, Edges, Element,
     ElementId, ElementInputHandler, Entity, GlobalElementId, InspectorElementId, LayoutId,
-    MouseMoveEvent, PaintQuad, PathBuilder, Pixels, Point, Size, Style, TextAlign, Window, fill,
-    hsla, point, px, quad, relative, size,
+    MouseMoveEvent, PaintQuad, PathBuilder, Pixels, Point, SharedString, Size, Style, TextAlign,
+    TextRun, Window, fill, hsla, point, px, quad, relative, size,
 };
 use gpui::{ImageAssetLoader, Resource};
 
@@ -48,6 +48,53 @@ fn visible_range(editor: &Editor, top: Option<Pixels>) -> Visible {
 
 /// Draws a task checkbox in the `slot` (the width of its placeholder text) at `origin`: an outlined
 /// square, or a filled one with a tick when `checked`.
+/// A code block's copy button: a small rounded square with the usual two-sheets icon, or a
+/// tick for a moment after the code was copied.
+fn paint_copy_button(window: &mut Window, button: Bounds<Pixels>, copied: bool, palette: &Palette) {
+    let mut square = fill(button, palette.code_block_background);
+    square.corner_radii = Corners::all(px(6.0));
+    square.border_widths = Edges::all(px(1.0));
+    square.border_color = palette.code_block_border;
+    window.paint_quad(square);
+    let unit = button.size.width / 24.0;
+    // a point `x`, `y` units from the button's top left (the button is 24 units wide)
+    let at = |x: f32, y: f32| point(button.origin.x + unit * x, button.origin.y + unit * y);
+    if copied {
+        let mut tick = PathBuilder::stroke(px(1.8));
+        tick.move_to(at(6.5, 12.5));
+        tick.line_to(at(10.5, 16.5));
+        tick.line_to(at(17.5, 8.0));
+        if let Ok(path) = tick.build() {
+            window.paint_path(path, palette.checkbox);
+        }
+        return;
+    }
+    // Two sheets in the style of the Lucide "copy" icon, drawn on its 24-unit grid and centred
+    // in the button at 0.6 scale: a rounded square in front and, behind it, the top left corner
+    // of another one (only the edges the front one does not cover).
+    let stroke = px(1.3);
+    let icon = |x: f32, y: f32| at(4.8 + x * 0.6, 4.8 + y * 0.6);
+    let front = Bounds::new(icon(8.0, 8.0), size(unit * 8.4, unit * 8.4));
+    window.paint_quad(quad(
+        front,
+        px(1.6),
+        hsla(0.0, 0.0, 0.0, 0.0),
+        Edges::all(stroke),
+        palette.marker,
+        BorderStyle::Solid,
+    ));
+    let mut back = PathBuilder::stroke(stroke);
+    back.move_to(icon(4.0, 16.0));
+    back.curve_to(icon(2.0, 14.0), icon(2.0, 16.0));
+    back.line_to(icon(2.0, 4.0));
+    back.curve_to(icon(4.0, 2.0), icon(2.0, 2.0));
+    back.line_to(icon(14.0, 2.0));
+    back.curve_to(icon(16.0, 4.0), icon(16.0, 2.0));
+    if let Ok(path) = back.build() {
+        window.paint_path(path, palette.marker);
+    }
+}
+
 fn paint_checkbox(
     window: &mut Window,
     origin: Point<Pixels>,
@@ -402,24 +449,19 @@ impl Element for EditorElement {
             !(top + line.height < visible.top() || top > visible.bottom())
         };
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            // code block backgrounds: one rounded box per run of code lines
-            let mut run: Option<(Pixels, Pixels)> = None;
-            let mut boxes: Vec<(Pixels, Pixels)> = Vec::new();
-            for line in &prepaint.layout.lines {
-                if line.code != CodeLine::None {
-                    let (top, bottom) = (
-                        bounds.origin.y + line.y,
-                        bounds.origin.y + line.y + line.height,
-                    );
-                    run = Some(run.map_or((top, bottom), |(t, _)| (t, bottom)));
-                } else if let Some(r) = run.take() {
-                    boxes.push(r);
-                }
-            }
-            boxes.extend(run);
-            for (top, bottom) in boxes {
-                // the margin above and below the block is part of its lines' height
-                let (top, bottom) = (top + metrics.code_margin, bottom - metrics.code_margin);
+            // code blocks: one rounded box each, with the language and the copy button
+            let (hovered, copied) = {
+                let editor = self.editor.read(cx);
+                (
+                    editor.hovered_code,
+                    editor.copied_code.map(|(line, _)| line),
+                )
+            };
+            for code_box in &prepaint.layout.code_boxes {
+                let (top, bottom) = (
+                    bounds.origin.y + code_box.top,
+                    bounds.origin.y + code_box.bottom,
+                );
                 if bottom < visible.top() || top > visible.bottom() {
                     continue;
                 }
@@ -434,6 +476,39 @@ impl Element for EditorElement {
                 quad.border_widths = Edges::all(px(1.0));
                 quad.border_color = palette.code_block_border;
                 window.paint_quad(quad);
+                if let Some(label) = &code_box.label {
+                    // the language, small and quiet in the top left corner
+                    let style = window.text_style();
+                    let size = style.font_size.to_pixels(window.rem_size()) * 0.75;
+                    let run = TextRun {
+                        len: label.len(),
+                        font: style.font(),
+                        color: palette.marker,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let shaped = window.text_system().shape_line(
+                        SharedString::from(label.clone()),
+                        size,
+                        &[run],
+                        None,
+                    );
+                    // in line with the code's left edge; the top right is the copy button's
+                    let at = point(
+                        bounds.origin.x + metrics.code_padding_x,
+                        top + metrics.code_padding_y * 0.3,
+                    );
+                    shaped
+                        .paint(at, size * 1.3, TextAlign::Left, None, window, cx)
+                        .ok();
+                }
+                let shows_check = copied == Some(code_box.first);
+                if hovered == Some(code_box.first) || shows_check {
+                    let button = code_box.copy_button(bounds.size.width);
+                    let button = Bounds::new(bounds.origin + button.origin, button.size);
+                    paint_copy_button(window, button, shows_check, &palette);
+                }
             }
             // quote bars and rules
             for line in prepaint.layout.lines.iter().filter(|l| on_screen(l)) {

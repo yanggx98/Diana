@@ -42,8 +42,10 @@ pub struct StyledRun {
 pub enum CodeLine {
     #[default]
     None,
-    /// An opening or closing fence line.
+    /// An opening or closing fence line, shown as source.
     Fence,
+    /// A fence line of a block the selection is not in: it shows nothing and takes no room.
+    HiddenFence,
     Content,
 }
 
@@ -78,6 +80,9 @@ pub struct LineBlock {
     /// Quote depth, 0 when the line is not in a quote.
     pub quote: u8,
     pub code: CodeLine,
+    /// The language written after the opening fence, on that line when it is a
+    /// [`CodeLine::HiddenFence`] (the block's corner label).
+    pub code_label: Option<String>,
     /// A horizontal rule (the text is empty).
     pub rule: bool,
     pub table: Option<TableLine>,
@@ -90,6 +95,7 @@ impl LineBlock {
         self.gutter.hash(h);
         self.quote.hash(h);
         self.code.hash(h);
+        self.code_label.hash(h);
         self.rule.hash(h);
         self.image.hash(h);
         if let Some(t) = &self.table {
@@ -267,6 +273,12 @@ fn revealed_for(span: &Span, line: &str, line_start: usize, selection: &Range<us
     }
 }
 
+/// The language named on an opening fence line (`c++` in `` ```c++ ``), if any.
+fn fence_language(line: &str) -> Option<String> {
+    let info = line.trim_start().trim_start_matches(['`', '~']);
+    crate::highlight::language_of(info).map(str::to_owned)
+}
+
 /// What live rendering shows for the source line `line` (no newline) that starts at byte
 /// `line_start` of the text. `spans` may hold any spans; those that miss the line are ignored.
 pub fn display_line(
@@ -386,6 +398,23 @@ pub fn display_line_for(
                 } else {
                     CodeLine::Content
                 };
+                // a block the selection is not in shows its code only; the fences come back
+                // while it is edited. An empty block keeps them, or nothing would be left.
+                let has_code = match s.markers.as_slice() {
+                    [open, close] => close.range.start > open.range.end + 1,
+                    _ => false,
+                };
+                if fence && has_code && !is_revealed(s, selection) {
+                    block.code = CodeLine::HiddenFence;
+                    let opening = s
+                        .markers
+                        .first()
+                        .is_some_and(|m| m.range.start < line_end && m.range.end > line_start);
+                    if opening {
+                        block.code_label = fence_language(line);
+                    }
+                    return whole_line(block);
+                }
             }
             SpanKind::Rule if covers && !touched => {
                 block.rule = true;
@@ -851,25 +880,70 @@ mod block_tests {
     }
 
     #[test]
-    fn code_block_lines() {
-        for caret in [100, 5] {
-            let l = lines_of("```\n**x**\n```", caret..caret);
-            assert_eq!(l[0].block.code, CodeLine::Fence);
-            assert_eq!(l[0].text, "```");
-            assert!(
-                l[0].runs
-                    .iter()
-                    .all(|r| r.style.marker && r.style.block_code)
-            );
-            assert_eq!(l[1].block.code, CodeLine::Content);
-            assert_eq!(l[1].text, "**x**");
-            assert!(
-                l[1].runs
-                    .iter()
-                    .all(|r| r.style.block_code && !r.style.bold && !r.style.marker)
-            );
-            assert_eq!(l[2].block.code, CodeLine::Fence);
+    fn hidden_fences_come_back_while_the_block_is_edited() {
+        let text = "a\n```c++\nx\n```\nb";
+        // outside the block: both fences are hidden, the code stays, the label is on the first
+        let out = lines_of(text, 0..0);
+        for i in [1, 3] {
+            assert_eq!(out[i].block.code, CodeLine::HiddenFence);
+            assert_eq!(out[i].text, "");
         }
+        assert_eq!(out[1].block.code_label.as_deref(), Some("c++"));
+        assert_eq!(out[3].block.code_label, None);
+        assert_eq!(out[2].block.code, CodeLine::Content);
+        assert_eq!(out[2].text, "x");
+        // the caret anywhere in the block (a code line, a fence, its very ends) shows them
+        for caret in [4, 9, 11, 13] {
+            let l = lines_of(text, caret..caret);
+            assert_eq!(l[1].block.code, CodeLine::Fence, "caret {caret}");
+            assert_eq!(l[1].text, "```c++");
+            assert_eq!(l[3].block.code, CodeLine::Fence);
+            assert_eq!(l[1].block.code_label, None);
+        }
+        // the lines around the block are not touched
+        assert_eq!(lines_of(text, 0..0)[4].text, "b");
+        // no language, no label
+        assert_eq!(lines_of("```\nx\n```", 100..100)[0].block.code_label, None);
+        // an empty block keeps its fences, or it would vanish
+        let empty = lines_of("```\n```", 100..100);
+        assert_eq!(empty[0].block.code, CodeLine::Fence);
+        assert_eq!(empty[0].text, "```");
+        // a block with one blank line is not empty
+        assert_eq!(
+            lines_of("```\n\n```", 100..100)[0].block.code,
+            CodeLine::HiddenFence
+        );
+    }
+
+    #[test]
+    fn the_reveal_signature_follows_the_selection_in_and_out_of_a_block() {
+        let text = "a\n```\nx\n```\nb";
+        let spans = parse(text);
+        assert_ne!(
+            reveal_signature(&spans, &(0..0)),
+            reveal_signature(&spans, &(7..7))
+        );
+    }
+
+    #[test]
+    fn code_block_lines() {
+        // the caret is inside, so the fences show as source
+        let l = lines_of("```\n**x**\n```", 5..5);
+        assert_eq!(l[0].block.code, CodeLine::Fence);
+        assert_eq!(l[0].text, "```");
+        assert!(
+            l[0].runs
+                .iter()
+                .all(|r| r.style.marker && r.style.block_code)
+        );
+        assert_eq!(l[1].block.code, CodeLine::Content);
+        assert_eq!(l[1].text, "**x**");
+        assert!(
+            l[1].runs
+                .iter()
+                .all(|r| r.style.block_code && !r.style.bold && !r.style.marker)
+        );
+        assert_eq!(l[2].block.code, CodeLine::Fence);
     }
 
     #[test]

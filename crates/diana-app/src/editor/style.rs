@@ -174,6 +174,9 @@ pub struct BlockMetrics {
     pub code_padding_y: Pixels,
     /// Empty space outside a code block, above and below it.
     pub code_margin: Pixels,
+    /// Extra room at the top of a block that shows its language label, so the label sits above
+    /// the code instead of on it.
+    pub code_label_band: Pixels,
     pub code_radius: Pixels,
     /// Space above and below an image.
     pub image_padding: Pixels,
@@ -196,6 +199,7 @@ impl BlockMetrics {
             code_padding_x: font_size * 1.0,
             code_padding_y: font_size * 0.75,
             code_margin: font_size * 0.4,
+            code_label_band: font_size * 0.85,
             code_radius: px(8.0),
             image_padding: font_size * 0.25,
             rule_thickness: px(1.0),
@@ -351,6 +355,7 @@ mod tests {
         assert_eq!(b.code_padding_x, a.code_padding_x * 2.0);
         assert_eq!(b.code_padding_y, a.code_padding_y * 2.0);
         assert_eq!(b.code_margin, a.code_margin * 2.0);
+        assert_eq!(b.code_label_band, a.code_label_band * 2.0);
         assert_eq!(b.image_padding, a.image_padding * 2.0);
         assert_eq!(b.table_cell_padding, a.table_cell_padding * 2.0);
         assert_eq!(b.image_max_height, a.image_max_height * 2.0);

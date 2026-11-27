@@ -173,6 +173,38 @@ pub struct EditorLayout {
     /// Row height of body text.
     pub line_height: Pixels,
     pub total_height: Pixels,
+    /// The boxes behind the code blocks, top to bottom.
+    pub code_boxes: Vec<CodeBox>,
+}
+
+/// Side of a code block's copy button, and its distance from the box's top and right edges.
+pub const COPY_BUTTON_SIZE: f32 = 24.0;
+const COPY_BUTTON_INSET: f32 = 6.0;
+
+/// The rounded box behind one code block, in content space (the empty margin around the block
+/// is left out).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CodeBox {
+    pub top: Pixels,
+    pub bottom: Pixels,
+    /// The block's first and last line (indexes into [`EditorLayout::lines`]).
+    pub first: usize,
+    pub last: usize,
+    /// The language written on the opening fence, when its line is hidden.
+    pub label: Option<String>,
+}
+
+impl CodeBox {
+    /// The copy button of this box in an editor `width` wide, top right of the box.
+    pub fn copy_button(&self, width: Pixels) -> Bounds<Pixels> {
+        Bounds::new(
+            point(
+                width - px(COPY_BUTTON_INSET + COPY_BUTTON_SIZE),
+                self.top + px(COPY_BUTTON_INSET),
+            ),
+            size(px(COPY_BUTTON_SIZE), px(COPY_BUTTON_SIZE)),
+        )
+    }
 }
 
 /// A content-space vertical range: the part of the editor that is on screen.
@@ -355,6 +387,7 @@ impl LayoutCache {
             lines,
             line_height: setup.line_height,
             total_height: Pixels::ZERO,
+            code_boxes: Vec::new(),
         }
         .arranged(&metrics)
     }
@@ -562,6 +595,7 @@ impl LayoutCache {
                 lines,
                 line_height: setup.line_height,
                 total_height: Pixels::ZERO,
+                code_boxes: Vec::new(),
             }
             .arranged(&setup.block_metrics()),
         )
@@ -798,6 +832,8 @@ impl EditorLayout {
                     .iter()
                     .map(|c| c.shaped.size(line.line_height).height)
                     .fold(line.line_height, Pixels::max),
+                // a hidden fence only carries the block's padding
+                (None, None) if line.code == CodeLine::HiddenFence => Pixels::ZERO,
                 (None, None) => line
                     .shaped
                     .as_ref()
@@ -814,7 +850,17 @@ impl EditorLayout {
             } else if table.is_some() {
                 table_pad
             } else if codes[i] && (i == 0 || !codes[i - 1]) {
-                metrics.code_margin + metrics.code_padding_y
+                let label = line
+                    .display
+                    .as_ref()
+                    .is_some_and(|d| d.block.code_label.is_some());
+                metrics.code_margin
+                    + metrics.code_padding_y
+                    + if label {
+                        metrics.code_label_band
+                    } else {
+                        Pixels::ZERO
+                    }
             } else {
                 Pixels::ZERO
             };
@@ -832,7 +878,66 @@ impl EditorLayout {
             y += line.height;
         }
         self.total_height = y;
+        self.code_boxes = self.find_code_boxes(metrics);
         self
+    }
+
+    /// One box per run of code lines, inset by the block's outer margin.
+    fn find_code_boxes(&self, metrics: &BlockMetrics) -> Vec<CodeBox> {
+        let mut boxes: Vec<CodeBox> = Vec::new();
+        let mut open = false;
+        for (i, line) in self.lines.iter().enumerate() {
+            if line.code == CodeLine::None {
+                open = false;
+                continue;
+            }
+            let bottom = line.y + line.height - metrics.code_margin;
+            match boxes.last_mut().filter(|_| open) {
+                Some(b) => {
+                    b.bottom = bottom;
+                    b.last = i;
+                }
+                None => {
+                    open = true;
+                    boxes.push(CodeBox {
+                        top: line.y + metrics.code_margin,
+                        bottom,
+                        first: i,
+                        last: i,
+                        label: line
+                            .display
+                            .as_ref()
+                            .and_then(|d| d.block.code_label.clone()),
+                    });
+                }
+            }
+        }
+        boxes
+    }
+
+    /// The code box under `at` (content space) in an editor `width` wide.
+    pub fn code_box_at(&self, at: Point<Pixels>, width: Pixels) -> Option<&CodeBox> {
+        if at.x < Pixels::ZERO || at.x > width {
+            return None;
+        }
+        self.code_boxes
+            .iter()
+            .find(|b| b.top <= at.y && at.y <= b.bottom)
+    }
+
+    /// The code of a block as it would be copied: its code lines (not the fences) one per line.
+    /// `None` for a block without any (an empty one).
+    pub fn code_text(&self, text: &str, code_box: &CodeBox) -> Option<String> {
+        let lines: Vec<&str> = self.lines[code_box.first..=code_box.last]
+            .iter()
+            .filter(|l| {
+                l.display
+                    .as_ref()
+                    .is_some_and(|d| d.block.code == CodeLine::Content)
+            })
+            .map(|l| &text[l.start..l.start + l.len])
+            .collect();
+        (!lines.is_empty()).then(|| lines.join("\n"))
     }
 
     pub(crate) fn line_for_index(&self, index: usize) -> Option<usize> {
