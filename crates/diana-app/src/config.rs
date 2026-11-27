@@ -18,6 +18,8 @@ pub struct Config {
     pub last_note: Option<PathBuf>,
     /// Emojis picked lately, newest first.
     pub recent_emoji: Vec<String>,
+    /// How far a mouse wheel step scrolls a note, 1.0 being the usual; `None` means 1.0.
+    pub scroll_speed: Option<f32>,
 }
 
 /// How many recent emojis are kept.
@@ -75,6 +77,7 @@ mod tests {
             last_vault: Some(PathBuf::from("/notes")),
             last_note: Some(PathBuf::from("/notes/a.md")),
             recent_emoji: vec!["😀".into()],
+            scroll_speed: Some(0.75),
         };
         config.save_to(&path).unwrap();
         assert_eq!(Config::load_from(&path), config);

@@ -13,10 +13,10 @@ use diana_core::{
     filter_rows, headings, top_level_folders, visible_rows,
 };
 use gpui::{
-    Animation, AnimationExt, App, Context, DispatchPhase, ElementId, Entity, EntityId, Focusable,
-    IntoElement, KeyBinding, MouseButton, MouseDownEvent, PathPromptOptions, Pixels, Point, Render,
-    ScrollEvent, ScrollHandle, SharedString, Subscription, Task, Window, WindowControlArea,
-    actions, canvas, div, ease_in_out, prelude::*, px, uniform_list,
+    Animation, AnimationExt, App, Context, DispatchPhase, ElementId, Entity, EntityId, FocusHandle,
+    Focusable, IntoElement, KeyBinding, MouseButton, MouseDownEvent, PathPromptOptions, Pixels,
+    Point, Render, ScrollEvent, ScrollHandle, SharedString, Subscription, Task, Window,
+    WindowControlArea, actions, canvas, div, ease_in_out, prelude::*, px, uniform_list,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -67,7 +67,7 @@ pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(command!("s"), Save, None),
         KeyBinding::new(command!("shift-;"), OpenEmoji, None),
-        KeyBinding::new(command!("shift-f"), FindInVault, None),
+        KeyBinding::new("ctrl-space", FindInVault, None),
     ]);
 }
 
@@ -141,6 +141,14 @@ fn icon_with_label(name: IconName, label: &'static str) -> impl IntoElement {
         .items_center()
         .child(icon(name))
         .child(label)
+}
+
+/// The outline entry to highlight: the last heading at or above `top_line` (the line at the top
+/// of the view), or the first one while the view is above all of them.
+fn active_heading(headings: &[Heading], top_line: Option<usize>) -> usize {
+    top_line.map_or(0, |line| {
+        headings.iter().rposition(|h| h.line <= line).unwrap_or(0)
+    })
 }
 
 /// The folder a new note goes in: the selected note's folder, else the vault root.
@@ -251,6 +259,9 @@ pub struct Workspace {
     /// Focus the editor as soon as it exists (a note was just created).
     pending_focus: bool,
     _activation: Option<Subscription>,
+    /// Keeps the window's shortcuts working when nothing else has the focus: actions only reach
+    /// a view from the element that is focused (or one inside it).
+    root_focus: FocusHandle,
     /// The last error to show to the user.
     status: Option<SharedString>,
     /// Collapsed-sidebar mode: the sidebar is hidden and the note fills the window.
@@ -260,8 +271,6 @@ pub struct Workspace {
     sidebar_toggled: bool,
     view: ViewMode,
     outline_open: bool,
-    /// The outline entry that is highlighted.
-    outline_active: usize,
 }
 
 impl Workspace {
@@ -314,12 +323,12 @@ impl Workspace {
             close_warned: false,
             pending_focus: false,
             _activation: None,
+            root_focus: cx.focus_handle(),
             status: None,
             focus: false,
             sidebar_toggled: false,
             view: ViewMode::Live,
             outline_open: true,
-            outline_active: 0,
         };
         match vault {
             Some(Ok(vault)) => {
@@ -330,6 +339,7 @@ impl Workspace {
             None => {}
         }
         // save when the window loses focus; look for outside changes when it gets it back
+        window.focus(&this.root_focus, cx);
         this._activation = Some(cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.check_external(cx);
@@ -452,7 +462,6 @@ impl Workspace {
         self.save_timer = None;
         self.dialog = None;
         self.close_warned = false;
-        self.outline_active = 0;
         cx.notify();
         let Some(vault) = self.vault.clone() else {
             return;
@@ -626,6 +635,24 @@ impl Workspace {
 
     // ---- searching the vault -----------------------------------------------------------
 
+    /// Gives the focus back to the editor, or to the window itself when no note is open.
+    fn focus_editor_or_root(&self, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.editor {
+            Some(editor) => editor.read(cx).focus_handle(cx).focus(window, cx),
+            None => self.root_focus.focus(window, cx),
+        }
+    }
+
+    /// Opens the search panel, or closes it when it is already open (the shortcut toggles).
+    fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search_panel.take().is_some() {
+            self.focus_editor_or_root(window, cx);
+            cx.notify();
+        } else {
+            self.open_search(window, cx);
+        }
+    }
+
     fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(vault) = self.vault.clone() else {
             return;
@@ -649,11 +676,7 @@ impl Workspace {
         self.search_panel = None;
         match event {
             SearchEvent::Open { note, range } => self.jump_to(note.clone(), range.clone(), cx),
-            SearchEvent::Closed => {
-                if let Some(editor) = &self.editor {
-                    editor.read(cx).focus_handle(cx).focus(window, cx);
-                }
-            }
+            SearchEvent::Closed => self.focus_editor_or_root(window, cx),
         }
         cx.notify();
     }
@@ -1752,7 +1775,8 @@ impl Workspace {
     /// Adds a mouse wheel step to the smooth scroll. The step becomes speed, so several steps in
     /// a row add up, and friction then slows the note down to a stop.
     fn smooth_scroll(&mut self, delta: Pixels, window: &mut Window, cx: &mut Context<Self>) {
-        self.scroll_velocity = (self.scroll_velocity + f32::from(delta) * SCROLL_FRICTION)
+        let speed = crate::settings::scroll_speed(cx);
+        self.scroll_velocity = (self.scroll_velocity + f32::from(delta) * speed * SCROLL_FRICTION)
             .clamp(-SCROLL_MAX_SPEED, SCROLL_MAX_SPEED);
         if !self.scroll_animating {
             self.scroll_animating = true;
@@ -1781,6 +1805,7 @@ impl Workspace {
         }
         self.note_scroll.set_offset(offset);
         window.refresh();
+        cx.notify();
 
         if self.scroll_velocity.abs() < 8.0 {
             self.scroll_velocity = 0.0;
@@ -1818,8 +1843,22 @@ impl Workspace {
         })
     }
 
+    #[cfg(test)]
+    fn outline_and_words_for_test(&self) -> Vec<Heading> {
+        self.outline_cache
+            .borrow()
+            .as_ref()
+            .map(|c| c.headings.to_vec())
+            .unwrap_or_default()
+    }
+
     fn render_note_pane(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (heads, words) = self.outline_and_words(cx);
+        // the heading the top of the view is under (or the first one before any)
+        let active_heading = active_heading(
+            &heads,
+            self.editor.as_ref().and_then(|e| e.read(cx).top_line()),
+        );
         let title = self
             .selected
             .as_ref()
@@ -1827,6 +1866,7 @@ impl Workspace {
         let outline_col = (!heads.is_empty()).then(|| {
             self.render_outline(
                 &heads,
+                active_heading,
                 if self.outline_open {
                     OUTLINE_EXPANDED
                 } else {
@@ -2068,6 +2108,7 @@ impl Workspace {
     fn render_outline(
         &self,
         heads: &[Heading],
+        active_heading: usize,
         width: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -2075,7 +2116,7 @@ impl Workspace {
         let (primary, line, muted) = (t.primary, t.border, t.muted_foreground);
         let expanded = self.outline_open;
         let rows = heads.iter().enumerate().map(|(i, h)| {
-            let active = i == self.outline_active;
+            let active = i == active_heading;
             let level = usize::from(h.level);
             let heading_line = h.line;
             let row = div()
@@ -2085,7 +2126,6 @@ impl Workspace {
                 .h(px(26.0))
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.outline_active = i;
                     this.scroll_velocity = 0.0;
                     if let Some(editor) = &this.editor {
                         editor.update(cx, |e, cx| e.go_to_line(heading_line, cx));
@@ -2168,12 +2208,13 @@ impl Render for Workspace {
             .relative()
             .size_full()
             .items_stretch()
+            .track_focus(&self.root_focus)
             .on_action(cx.listener(|this, _: &Save, _, cx| this.flush_save(cx)))
             .on_action(cx.listener(|this, _: &OpenEmoji, window, cx| {
                 this.open_emoji_picker(PickerTarget::Insert, window, cx)
             }))
             .on_action(
-                cx.listener(|this, _: &FindInVault, window, cx| this.open_search(window, cx)),
+                cx.listener(|this, _: &FindInVault, window, cx| this.toggle_search(window, cx)),
             )
             .bg(t.background)
             .text_color(t.foreground)
@@ -2398,6 +2439,59 @@ mod tests {
     }
 
     #[gpui::test]
+    fn escape_closes_the_search_panel(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("a.md", b"one")], cx);
+        open_note(&f, "a.md", cx);
+        let _panel = search_panel(&f, cx);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(f.ws.read_with(cx, |w, _| w.search_panel.is_none()));
+    }
+
+    #[gpui::test]
+    fn the_search_shortcut_opens_and_closes_the_panel(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("a.md", b"one")], cx);
+        open_note(&f, "a.md", cx);
+        // the shortcut reaches the window from wherever the focus is; here, the editor
+        let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+        cx.update(|window, cx| editor.read(cx).focus_handle(cx).focus(window, cx));
+        cx.dispatch_action(FindInVault);
+        cx.run_until_parked();
+        assert!(f.ws.read_with(cx, |w, _| w.search_panel.is_some()));
+        cx.dispatch_action(FindInVault);
+        cx.run_until_parked();
+        assert!(f.ws.read_with(cx, |w, _| w.search_panel.is_none()));
+    }
+
+    #[gpui::test]
+    fn ctrl_space_opens_and_closes_the_search_panel(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("a.md", b"one")], cx);
+        cx.update(|_, cx| init(cx));
+        // no click, no focus: this is the app right after start
+        cx.simulate_keystrokes("ctrl-space");
+        cx.run_until_parked();
+        assert!(f.ws.read_with(cx, |w, _| w.search_panel.is_some()));
+        cx.simulate_keystrokes("ctrl-space");
+        cx.run_until_parked();
+        assert!(f.ws.read_with(cx, |w, _| w.search_panel.is_none()));
+    }
+
+    #[gpui::test]
+    fn a_click_outside_closes_the_search_panel(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("a.md", b"one")], cx);
+        open_note(&f, "a.md", cx);
+        let _panel = search_panel(&f, cx);
+        cx.run_until_parked();
+        cx.simulate_click(
+            gpui::point(gpui::px(300.0), gpui::px(900.0)),
+            gpui::Modifiers::default(),
+        );
+        cx.run_until_parked();
+        assert!(f.ws.read_with(cx, |w, _| w.search_panel.is_none()));
+    }
+
+    #[gpui::test]
     fn choosing_a_match_opens_the_note_and_selects_it(cx: &mut TestAppContext) {
         let (f, cx) = open_vault(&[("a.md", b"first"), ("b.md", b"say needle now")], cx);
         open_note(&f, "a.md", cx);
@@ -2539,6 +2633,54 @@ mod tests {
                 "without a search the normal list changes"
             );
         });
+    }
+
+    #[test]
+    fn the_active_heading_is_the_last_one_above_the_top_of_the_view() {
+        let heading = |line| Heading {
+            level: 1,
+            text: String::new(),
+            line,
+        };
+        let heads = [heading(0), heading(10), heading(20)];
+        assert_eq!(active_heading(&heads, None), 0);
+        assert_eq!(active_heading(&heads, Some(0)), 0);
+        assert_eq!(active_heading(&heads, Some(9)), 0);
+        assert_eq!(active_heading(&heads, Some(10)), 1);
+        assert_eq!(active_heading(&heads, Some(500)), 2);
+        assert_eq!(
+            active_heading(&[heading(5)], Some(2)),
+            0,
+            "above the first one"
+        );
+        assert_eq!(active_heading(&[], Some(2)), 0);
+    }
+
+    #[gpui::test]
+    fn jumping_to_a_heading_puts_it_at_the_top_of_the_view(cx: &mut TestAppContext) {
+        let mut text = String::from("# One\n\n");
+        for i in 0..300 {
+            text.push_str(&format!("paragraph {i}\n\n"));
+        }
+        text.push_str("# Two\n\n");
+        for i in 0..100 {
+            text.push_str(&format!("tail {i}\n\n"));
+        }
+        let (f, cx) = open_vault(&[("a.md", text.as_bytes())], cx);
+        open_note(&f, "a.md", cx);
+        let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+        let line = 2 + 300 * 2;
+        editor.update(cx, |e, cx| e.go_to_line(line, cx));
+        for _ in 0..12 {
+            cx.run_until_parked();
+        }
+        let top = editor.read_with(cx, |e, _| e.top_line()).unwrap();
+        assert!(
+            top.abs_diff(line) <= 1,
+            "top line {top}, wanted about {line}"
+        );
+        let heads = f.ws.read_with(cx, |w, _| w.outline_and_words_for_test());
+        assert_eq!(active_heading(&heads, Some(top)), 1);
     }
 
     #[gpui::test]

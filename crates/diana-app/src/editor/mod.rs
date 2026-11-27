@@ -93,6 +93,10 @@ pub struct CaretBlink(pub bool);
 
 impl Global for CaretBlink {}
 
+/// Paint frames a jump keeps correcting its scroll position for, while lines near the target
+/// are shaped and the estimated heights above it settle.
+const ALIGN_FRAMES: u8 = 12;
+
 /// How long the caret stays on, then off, while blinking.
 const BLINK_PERIOD: Duration = Duration::from_millis(530);
 
@@ -180,6 +184,10 @@ pub struct Editor {
     scroll: Option<ScrollHandle>,
     /// Scroll the caret into view on the next paint.
     reveal_caret: bool,
+    /// Paint frames left in which to keep the caret's line at the top of the view (after a jump).
+    align_top: Cell<u8>,
+    /// The scroll offset at the last paint, to tell how far the note has moved since.
+    last_scroll_y: Pixels,
     /// When the caret last moved or the text last changed; a blinking caret starts visible.
     blink_epoch: Instant,
     /// A repaint for the next blink phase is already scheduled.
@@ -324,6 +332,8 @@ impl Editor {
             marked_range: None,
             scroll: None,
             reveal_caret: false,
+            align_top: Cell::new(0),
+            last_scroll_y: Pixels::ZERO,
             blink_epoch: Instant::now(),
             blink_pending: Rc::default(),
             goal_x: None,
@@ -378,8 +388,9 @@ impl Editor {
         }
     }
 
-    /// Moves the caret to the start of `line` (zero-based; past the end means the last line) and
-    /// scrolls the note so that line sits near the top of the view.
+    /// Jumps to `line` (zero-based; past the end means the last line): the caret goes to its start
+    /// and the next few frames keep that line at the top of the view. The position is worked out
+    /// from the layout of each frame, so it is right even where line heights were only guessed.
     pub fn go_to_line(&mut self, line: usize, cx: &mut Context<Self>) {
         let text = self.doc.text();
         let mut offset = 0;
@@ -388,17 +399,21 @@ impl Editor {
         }
         let offset = offset.min(text.len());
         self.doc.set_selection(Selection::caret(offset));
+        self.align_top.set(ALIGN_FRAMES);
         self.moved(cx);
-        if let (Some(layout), Some(bounds), Some(scroll)) =
-            (&self.layout, self.last_bounds, &self.scroll)
-        {
-            let on_screen = bounds.origin.y + layout.position_for_index(offset).y;
-            let wanted = scroll.bounds().top() + px(12.0);
-            let mut at = scroll.offset();
-            at.y += wanted - on_screen;
-            at.y = at.y.min(Pixels::ZERO).max(-scroll.max_offset().y);
-            scroll.set_offset(at);
-        }
+    }
+
+    /// The line (zero-based) at the top of the visible part of the note, from the last paint.
+    /// `None` before the first paint or without a scroll container.
+    pub fn top_line(&self) -> Option<usize> {
+        let layout = self.layout.as_ref()?;
+        let bounds = self.last_bounds?;
+        let scroll = self.scroll.as_ref()?;
+        // where the editor's top is now: it moves with the scroll offset since the last paint
+        let top = bounds.origin.y + (scroll.offset().y - self.last_scroll_y);
+        let probe = (scroll.bounds().top() + px(24.0) - top).max(Pixels::ZERO);
+        let index = layout.lines.partition_point(|l| l.y + l.height <= probe);
+        Some(index.min(layout.lines.len().saturating_sub(1)))
     }
 
     /// A number that changes whenever the text changes (and for some display changes too), for

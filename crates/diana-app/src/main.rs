@@ -49,6 +49,7 @@ fn main() {
             gpui_kit::init(cx);
             editor::init(cx);
             workspace::init(cx);
+            settings::init(cx);
             cx.on_window_closed(|cx, _| {
                 // the settings window alone does not keep the app running
                 if settings::only_settings_left(cx) {

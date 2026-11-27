@@ -26,6 +26,8 @@ pub(crate) struct Prepaint {
     layout: Rc<EditorLayout>,
     selection: Vec<PaintQuad>,
     caret: Option<PaintQuad>,
+    /// The outer scroll offset this frame's bounds were laid out with.
+    scroll_y: Pixels,
     metrics: BlockMetrics,
     palette: Palette,
 }
@@ -226,6 +228,10 @@ impl Element for EditorElement {
         cx: &mut gpui::App,
     ) -> Self::PrepaintState {
         let editor = self.editor.read(cx);
+        let scroll_y = editor
+            .scroll
+            .as_ref()
+            .map_or(Pixels::ZERO, |s| s.offset().y);
         let palette = editor.palette;
         let setup = text_setup(window, editor);
         let selection = editor.doc.selection();
@@ -251,8 +257,24 @@ impl Element for EditorElement {
             .map(|i| i.source.clone())
             .collect();
 
+        // after a jump: bring the caret's line to the top of the view, once the layout agrees
+        if editor.align_top.get() > 0
+            && let Some(scroll) = &editor.scroll
+        {
+            let wanted = scroll.bounds().top() + px(12.0);
+            let off_by = wanted - (bounds.origin.y + head_at.y);
+            let mut offset = scroll.offset();
+            offset.y += off_by;
+            offset.y = offset.y.min(Pixels::ZERO).max(-scroll.max_offset().y);
+            if off_by.abs() < px(1.0) || offset == scroll.offset() {
+                editor.align_top.set(0);
+            } else {
+                editor.align_top.set(editor.align_top.get() - 1);
+                scroll.set_offset(offset);
+                window.refresh();
+            }
         // keep the caret inside the outer scroll container after it moved or text changed
-        if editor.reveal_caret
+        } else if editor.reveal_caret
             && let Some(scroll) = &editor.scroll
         {
             let view = scroll.bounds();
@@ -297,6 +319,7 @@ impl Element for EditorElement {
             layout,
             selection: selection_quads,
             caret,
+            scroll_y,
             metrics,
             palette,
         }
@@ -543,10 +566,12 @@ impl Element for EditorElement {
         });
 
         let layout = prepaint.layout.clone();
+        let scroll_y = prepaint.scroll_y;
         self.editor.update(cx, |editor, _| {
             editor.layout = Some(layout);
             editor.last_bounds = Some(bounds);
             editor.reveal_caret = false;
+            editor.last_scroll_y = scroll_y;
         });
     }
 }

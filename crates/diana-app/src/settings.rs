@@ -4,6 +4,7 @@ use gpui::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, Global, IntoElement, Render, Window,
     WindowBounds, WindowOptions, div, prelude::*, px, size,
 };
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Selectable, Sizable, StyledExt, Theme, TitleBar,
     button::{Button, ButtonVariants},
@@ -13,7 +14,43 @@ use gpui_kit::component::{
     v_flex,
 };
 
+use crate::config::{self, Config};
 use crate::editor::CaretBlink;
+
+/// How far one mouse wheel step scrolls a note, relative to the usual (1.0).
+#[derive(Clone, Copy)]
+pub struct ScrollSpeed(pub f32);
+
+impl Global for ScrollSpeed {}
+
+const SCROLL_SPEED_MIN: f32 = 0.25;
+const SCROLL_SPEED_MAX: f32 = 2.0;
+const SCROLL_SPEED_STEP: f32 = 0.25;
+
+/// The scroll speed in force.
+pub fn scroll_speed(cx: &App) -> f32 {
+    cx.try_global::<ScrollSpeed>().map_or(1.0, |s| s.0)
+}
+
+/// Loads the saved settings into their globals.
+pub fn init(cx: &mut App) {
+    let saved = Config::load().scroll_speed.unwrap_or(1.0);
+    cx.set_global(ScrollSpeed(saved.clamp(SCROLL_SPEED_MIN, SCROLL_SPEED_MAX)));
+}
+
+/// Applies a new scroll speed and remembers it.
+fn set_scroll_speed(speed: f32, cx: &mut App) {
+    let speed = speed.clamp(SCROLL_SPEED_MIN, SCROLL_SPEED_MAX);
+    cx.set_global(ScrollSpeed(speed));
+    if let Some(path) = config::default_path() {
+        let mut saved = Config::load_from(&path);
+        saved.scroll_speed = Some(speed);
+        if let Err(e) = saved.save_to(&path) {
+            eprintln!("cannot save the scroll speed: {e}");
+        }
+    }
+    cx.refresh_windows();
+}
 
 /// The open settings window, so a second click brings it forward instead of opening another.
 struct SettingsWindow(AnyWindowHandle);
@@ -29,7 +66,7 @@ pub fn open(cx: &mut App) {
     {
         return;
     }
-    let bounds = Bounds::centered(None, size(px(520.0), px(360.0)), cx);
+    let bounds = Bounds::centered(None, size(px(520.0), px(420.0)), cx);
     let opened = gpui_kit::open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -116,6 +153,35 @@ impl Render for SettingsView {
                 cx.refresh_windows();
             });
 
+        let speed = scroll_speed(cx);
+        let speed_button = |id: &'static str, icon: IconName, change: f32| {
+            Button::new(id)
+                .ghost()
+                .small()
+                .icon(icon)
+                .on_click(move |_, _, cx| set_scroll_speed(scroll_speed(cx) + change, cx))
+        };
+        let speed_control = h_flex()
+            .items_center()
+            .gap_1()
+            .child(speed_button(
+                "scroll-slower",
+                IconName::Minus,
+                -SCROLL_SPEED_STEP,
+            ))
+            .child(
+                div()
+                    .w(px(48.0))
+                    .text_sm()
+                    .text_center()
+                    .child(format!("{}%", (speed * 100.0).round())),
+            )
+            .child(speed_button(
+                "scroll-faster",
+                IconName::Plus,
+                SCROLL_SPEED_STEP,
+            ));
+
         let t = cx.theme();
         v_flex()
             .size_full()
@@ -149,6 +215,12 @@ impl Render for SettingsView {
                         "Blinking cursor",
                         "Blink the text cursor while editing.",
                         blink_control,
+                        cx,
+                    ))
+                    .child(Self::row(
+                        "Scroll speed",
+                        "How far one mouse wheel step scrolls a note.",
+                        speed_control,
                         cx,
                     )),
             )
