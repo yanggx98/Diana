@@ -2,6 +2,7 @@ mod config;
 mod editor;
 mod emoji_packs;
 mod emoji_picker;
+mod find_bar;
 mod save;
 mod search_panel;
 mod settings;

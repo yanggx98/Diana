@@ -196,6 +196,10 @@ pub struct Editor {
     goal_x: Option<Pixels>,
     drag: Option<Drag>,
     last_mouse: Point<Pixels>,
+    /// In-note search matches (sorted, non-overlapping byte ranges).
+    search_matches: Vec<Range<usize>>,
+    /// Index of the active in-note search match in `search_matches`.
+    active_match: Option<usize>,
 }
 
 impl EventEmitter<EditorEvent> for Editor {}
@@ -339,6 +343,8 @@ impl Editor {
             goal_x: None,
             drag: None,
             last_mouse: point(Pixels::ZERO, Pixels::ZERO),
+            search_matches: Vec::new(),
+            active_match: None,
         }
     }
 
@@ -762,6 +768,36 @@ impl Editor {
             head: end,
         });
         self.moved(cx);
+    }
+
+    /// Sets the in-note search matches to highlight and which one is active.
+    pub fn set_search_matches(
+        &mut self,
+        matches: Vec<Range<usize>>,
+        active: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_matches = matches;
+        self.active_match = active;
+        cx.notify();
+    }
+
+    /// Clears all in-note search match highlights.
+    pub fn clear_search_matches(&mut self, cx: &mut Context<Self>) {
+        if !self.search_matches.is_empty() || self.active_match.is_some() {
+            self.search_matches.clear();
+            self.active_match = None;
+            cx.notify();
+        }
+    }
+
+    /// The currently selected text, or `None` when the selection is empty.
+    pub fn selected_text(&self) -> Option<&str> {
+        let sel = self.doc.selection();
+        if sel.is_empty() {
+            return None;
+        }
+        self.doc.text().get(sel.range())
     }
 
     /// Inserts `text` over the selection as its own undo step (an emoji from the picker, say).

@@ -37,6 +37,22 @@ pub fn scroll_speed(cx: &App) -> f32 {
 pub fn init(cx: &mut App) {
     let saved = Config::load().scroll_speed.unwrap_or(1.0);
     cx.set_global(ScrollSpeed(saved.clamp(SCROLL_SPEED_MIN, SCROLL_SPEED_MAX)));
+    apply_foreground(cx);
+}
+
+/// Softens the theme's foreground colors so light mode isn't harsh black and dark mode isn't
+/// blinding white.
+pub fn apply_foreground(cx: &mut App) {
+    Theme::update(cx, |theme| {
+        let fg = if theme.is_dark() {
+            gpui::hsla(0.0, 0.0, 0.84, 1.0)
+        } else {
+            gpui::hsla(0.0, 0.0, 0.18, 1.0)
+        };
+        theme.colors.foreground = fg;
+        theme.colors.popover_foreground = fg;
+        theme.colors.sidebar_foreground = fg;
+    });
 }
 
 /// Applies a new scroll speed and remembers it.
@@ -391,7 +407,7 @@ impl Render for SettingsView {
                 .selected((mode == ThemeMode::Dark) == dark)
                 .on_click(move |_, window, cx| {
                     Theme::change(mode, Some(window), cx);
-                    cx.refresh_windows();
+                    apply_foreground(cx);
                 })
         };
 

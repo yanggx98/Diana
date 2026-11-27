@@ -19,6 +19,10 @@ pub struct Palette {
     pub caret: Hsla,
     /// The selection highlight (include its transparency).
     pub selection: Hsla,
+    /// In-note search match highlight (include its transparency).
+    pub search_match: Hsla,
+    /// Active in-note search match highlight (include its transparency).
+    pub search_active_match: Hsla,
     /// The vertical bar left of quoted text.
     pub quote_bar: Hsla,
     /// The background behind a code block (include its transparency).
@@ -51,6 +55,8 @@ impl Default for Palette {
             marker: hsla(0.0, 0.0, 0.5, 1.0),
             caret: hsla(0.6, 0.8, 0.45, 1.0),
             selection: hsla(0.6, 0.8, 0.45, 0.3),
+            search_match: hsla(0.13, 0.85, 0.55, 0.25),
+            search_active_match: hsla(0.08, 0.9, 0.55, 0.45),
             quote_bar: hsla(0.0, 0.0, 0.6, 1.0),
             code_block_background: hsla(0.0, 0.0, 0.5, 0.12),
             rule: hsla(0.0, 0.0, 0.6, 1.0),
@@ -72,14 +78,16 @@ impl Default for Palette {
 
 impl Palette {
     /// The colors as bits, for cache keys.
-    pub fn bits(&self) -> [u32; 80] {
-        let mut out = [0u32; 80];
+    pub fn bits(&self) -> [u32; 88] {
+        let mut out = [0u32; 88];
         let colors = [
             self.link,
             self.code_background,
             self.marker,
             self.caret,
             self.selection,
+            self.search_match,
+            self.search_active_match,
             self.quote_bar,
             self.code_block_background,
             self.rule,
@@ -237,12 +245,14 @@ mod tests {
     fn palette_bits_change_with_every_color() {
         let base = Palette::default();
         let other = hsla(0.123, 0.456, 0.789, 0.5);
-        let variants: [fn(&mut Palette, Hsla); 11] = [
+        let variants: [fn(&mut Palette, Hsla); 13] = [
             |p, c| p.link = c,
             |p, c| p.code_background = c,
             |p, c| p.marker = c,
             |p, c| p.caret = c,
             |p, c| p.selection = c,
+            |p, c| p.search_match = c,
+            |p, c| p.search_active_match = c,
             |p, c| p.quote_bar = c,
             |p, c| p.code_block_background = c,
             |p, c| p.rule = c,

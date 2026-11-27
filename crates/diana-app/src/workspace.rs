@@ -30,6 +30,7 @@ use gpui_kit::component::{
 use crate::config::{self, Config};
 use crate::editor::{Editor, EditorEvent, Palette};
 use crate::emoji_picker::{EmojiPicker, PickerEvent};
+use crate::find_bar::{FindBar, FindBarEvent};
 use crate::save::{AUTOSAVE_DELAY, ExternalAction, SaveState, external_action};
 use crate::search_panel::{SearchEvent, SearchPanel};
 
@@ -48,7 +49,7 @@ const SCROLL_MAX_SPEED: f32 = 15_000.0;
 const OUTLINE_COLLAPSED: f32 = 26.0;
 const OUTLINE_EXPANDED: f32 = 150.0;
 
-actions!(workspace, [Save, OpenEmoji, FindInVault]);
+actions!(workspace, [Save, OpenEmoji, FindInVault, FindInNote]);
 
 /// A key binding string for `keys` with the platform's command key in front (Cmd on macOS,
 /// Ctrl elsewhere); gpui 0.3 no longer has a `secondary` modifier in keystroke strings.
@@ -68,6 +69,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new(command!("s"), Save, None),
         KeyBinding::new(command!("shift-;"), OpenEmoji, None),
         KeyBinding::new("ctrl-space", FindInVault, None),
+        KeyBinding::new(command!("f"), FindInNote, None),
     ]);
 }
 
@@ -96,6 +98,8 @@ fn editor_palette(cx: &App) -> Palette {
         marker: t.muted_foreground,
         caret: t.primary,
         selection: t.selection,
+        search_match: t.yellow.opacity(0.28),
+        search_active_match: t.yellow.opacity(0.58),
         quote_bar: t.border,
         code_block_background: t.muted.opacity(0.6),
         rule: t.border,
@@ -116,6 +120,19 @@ fn editor_palette(cx: &App) -> Palette {
 
 /// Side of the square that holds an icon button.
 const ICON_BUTTON_SIZE: f32 = 24.0;
+
+/// An emoji icon from the active pack, or the system-font glyph when none is installed.
+fn emoji_icon(emoji: String, cx: &App) -> gpui::AnyElement {
+    match crate::emoji_packs::image_for(&emoji, cx) {
+        Some(image) => img(image).size(px(14.0)).flex_none().into_any_element(),
+        None => div()
+            .w(px(14.0))
+            .flex_none()
+            .text_size(px(13.0))
+            .child(emoji)
+            .into_any_element(),
+    }
+}
 
 /// Every icon in the app is drawn at this size (the `size_3p5` step, 14 px). A button's own icon
 /// slot follows the button's size step, so icons are put in as children to keep them at it.
@@ -196,6 +213,12 @@ struct OpenSearch {
     _sub: Subscription,
 }
 
+/// The open in-note find bar.
+struct OpenFind {
+    view: Entity<FindBar>,
+    _sub: Subscription,
+}
+
 /// What the user is told when a name was refused.
 fn rename_error(e: &VaultError) -> SharedString {
     match e {
@@ -213,6 +236,7 @@ pub struct Workspace {
     menu: Option<(Note, Point<Pixels>)>,
     emoji_picker: Option<OpenPicker>,
     search_panel: Option<OpenSearch>,
+    find_bar: Option<OpenFind>,
     /// A note to open and the text to select in it, once it has loaded (a search result).
     pending_jump: Option<(PathBuf, Range<usize>)>,
     rename: Option<Rename>,
@@ -298,6 +322,7 @@ impl Workspace {
             menu: None,
             emoji_picker: None,
             search_panel: None,
+            find_bar: None,
             pending_jump: None,
             rename: None,
             delete: None,
@@ -767,6 +792,43 @@ impl Workspace {
         )
     }
 
+    // ---- finding in the open note ------------------------------------------------------
+
+    fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.clone() else {
+            return;
+        };
+        if let Some(fb) = &self.find_bar {
+            fb.view.update(cx, |v, cx| v.focus_input(window, cx));
+            return;
+        }
+        let initial = editor
+            .read(cx)
+            .selected_text()
+            .filter(|s| !s.contains('\n'))
+            .map(str::to_owned);
+        let view = cx.new(|cx| FindBar::new(editor, initial.as_deref(), window, cx));
+        let sub = cx.subscribe_in(
+            &view,
+            window,
+            |this, _, event: &FindBarEvent, window, cx| match event {
+                FindBarEvent::Closed => this.close_find(window, cx),
+            },
+        );
+        self.find_bar = Some(OpenFind { view, _sub: sub });
+        cx.notify();
+    }
+
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find_bar.take().is_some() {
+            if let Some(editor) = &self.editor {
+                editor.update(cx, |e, cx| e.clear_search_matches(cx));
+            }
+            self.focus_editor_or_root(window, cx);
+            cx.notify();
+        }
+    }
+
     // ---- emoji -------------------------------------------------------------------------
 
     /// Opens the emoji picker for `target`.
@@ -998,6 +1060,9 @@ impl Workspace {
         {
             editor.update(cx, |e, cx| e.select_range(range, cx));
         }
+        if let Some(fb) = &self.find_bar {
+            fb.view.update(cx, |v, cx| v.set_editor(editor.clone(), cx));
+        }
         self.editor = Some(editor);
         self.remember(|c| c.last_note = Some(note.path.clone()));
         self.editor_note = Some(note);
@@ -1009,6 +1074,9 @@ impl Workspace {
     fn on_editor_changed(&mut self, cx: &mut Context<Self>) {
         self.save = self.save.after_change();
         self.close_warned = false;
+        if let Some(fb) = &self.find_bar {
+            fb.view.update(cx, |v, cx| v.refresh(false, cx));
+        }
         if self.save != SaveState::Conflict {
             self.schedule_save(cx);
         }
@@ -1323,6 +1391,7 @@ impl Workspace {
 
     fn close_note(&mut self, cx: &mut Context<Self>) {
         self.dialog = None;
+        self.find_bar = None;
         self.editor = None;
         self.editor_note = None;
         self.editor_sub = None;
@@ -1680,15 +1749,7 @@ impl Workspace {
                     )
                     .child(div().w(px(14.0)))
                     .child(match note_icon {
-                        Some(emoji) => match crate::emoji_packs::image_for(&emoji, cx) {
-                            Some(image) => img(image).size(px(14.0)).flex_none().into_any_element(),
-                            None => div()
-                                .w(px(14.0))
-                                .flex_none()
-                                .text_size(px(13.0))
-                                .child(emoji)
-                                .into_any_element(),
-                        },
+                        Some(emoji) => emoji_icon(emoji, cx),
                         None => icon(IconName::FileText).into_any_element(),
                     })
                     .child(div().min_w(px(0.0)).truncate().child(label))
@@ -1962,6 +2023,11 @@ impl Workspace {
             .selected
             .as_ref()
             .map_or_else(|| "Diana".to_owned(), |n| n.title.clone());
+        let title_icon = self
+            .selected
+            .as_ref()
+            .and_then(|n| self.note_icons.get(&n.path))
+            .cloned();
         let outline_col = (!heads.is_empty()).then(|| {
             self.render_outline(
                 &heads,
@@ -2027,6 +2093,7 @@ impl Workspace {
                     .items_center()
                     .justify_center()
                     .window_control_area(WindowControlArea::Drag)
+                    .when_some(title_icon, |d, emoji| d.child(emoji_icon(emoji, cx)))
                     .child(div().text_sm().font_medium().truncate().child(title))
                     .child(
                         div()
@@ -2143,6 +2210,19 @@ impl Workspace {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.open_emoji_picker(PickerTarget::Insert, window, cx)
                         })),
+                )
+                .child(div().flex_1())
+                .child(
+                    icon_button("find-in-note", IconName::Search)
+                        .tooltip("Find in note")
+                        .selected(self.find_bar.is_some())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if this.find_bar.is_some() {
+                                this.close_find(window, cx);
+                            } else {
+                                this.open_find(window, cx);
+                            }
+                        })),
                 );
 
         let status_bar = h_flex()
@@ -2169,7 +2249,27 @@ impl Workspace {
                     .flex_1()
                     .min_h(px(0.0))
                     .items_stretch()
-                    .child(body)
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .child(body)
+                            .when_some(self.find_bar.as_ref(), |d, fb| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .top_2()
+                                        .right_4()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .child(fb.view.clone()),
+                                )
+                            }),
+                    )
                     .children(outline_col)
                     // A mouse wheel moves the note in steps; catch those before the scroll area
                     // does and glide instead. Touchpads send pixels and keep the normal path.
@@ -2315,6 +2415,7 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &FindInVault, window, cx| this.toggle_search(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &FindInNote, window, cx| this.open_find(window, cx)))
             .bg(t.background)
             .text_color(t.foreground)
             .child(sidebar)
@@ -2977,5 +3078,67 @@ mod tests {
         );
         assert!(f.ws.read_with(cx, |w, _| w.dialog.is_none()));
         assert_eq!(save_state(&f, cx), SaveState::Saved);
+    }
+
+    #[gpui::test]
+    fn find_in_note_highlights_steps_and_closes(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("a.md", b"alpha beta\nAlpha gamma\ndelta")], cx);
+        open_note(&f, "a.md", cx);
+        let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+        cx.update(|window, cx| editor.read(cx).focus_handle(cx).focus(window, cx));
+        cx.dispatch_action(FindInNote);
+        cx.run_until_parked();
+        let fb =
+            f.ws.read_with(cx, |w, _| w.find_bar.as_ref().map(|b| b.view.clone()))
+                .expect("find bar opened");
+
+        let input = fb.read_with(cx, |b, _| b.input.clone());
+        cx.update(|window, cx| {
+            input.update(cx, |s, cx| s.set_value("alpha", window, cx));
+        });
+        fb.update(cx, |b, cx| b.refresh(true, cx));
+        cx.run_until_parked();
+        fb.read_with(cx, |b, _| {
+            assert_eq!(b.matches, vec![0..5, 11..16]);
+            assert_eq!(b.current, Some(0));
+        });
+        assert_eq!(selection_text(&f, cx), "alpha");
+
+        fb.update(cx, |b, cx| b.next(cx));
+        cx.run_until_parked();
+        fb.read_with(cx, |b, _| assert_eq!(b.current, Some(1)));
+        assert_eq!(selection_text(&f, cx), "Alpha");
+
+        fb.update(cx, |b, cx| b.next(cx));
+        cx.run_until_parked();
+        fb.read_with(cx, |b, _| assert_eq!(b.current, Some(0)));
+
+        fb.update(cx, |b, cx| b.prev(cx));
+        cx.run_until_parked();
+        fb.read_with(cx, |b, _| assert_eq!(b.current, Some(1)));
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(f.ws.read_with(cx, |w, _| w.find_bar.is_none()));
+    }
+
+    #[gpui::test]
+    fn opening_find_in_note_prefills_selection(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("a.md", b"hello world hello")], cx);
+        open_note(&f, "a.md", cx);
+        let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+        editor.update(cx, |e, cx| e.select_range(0..5, cx));
+        cx.update(|window, cx| editor.read(cx).focus_handle(cx).focus(window, cx));
+        cx.run_until_parked();
+
+        cx.dispatch_action(FindInNote);
+        cx.run_until_parked();
+        let fb =
+            f.ws.read_with(cx, |w, _| w.find_bar.as_ref().map(|b| b.view.clone()))
+                .expect("find bar opened");
+        fb.read_with(cx, |b, cx| {
+            assert_eq!(b.input.read(cx).value(), "hello");
+            assert_eq!(b.matches, vec![0..5, 12..17]);
+        });
     }
 }

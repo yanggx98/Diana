@@ -24,6 +24,7 @@ pub(crate) struct EditorElement {
 
 pub(crate) struct Prepaint {
     layout: Rc<EditorLayout>,
+    search_matches: Vec<PaintQuad>,
     selection: Vec<PaintQuad>,
     caret: Option<PaintQuad>,
     /// The outer scroll offset this frame's bounds were laid out with.
@@ -295,13 +296,49 @@ impl Element for EditorElement {
         }
 
         let origin = bounds.origin;
+        let clip = window.content_mask().bounds;
+        let mut match_quads = Vec::new();
+        if !editor.search_matches.is_empty() && !layout.lines.is_empty() {
+            let first_vis = layout
+                .lines
+                .iter()
+                .position(|l| l.y + l.height >= visible.0)
+                .unwrap_or(0);
+            let last_vis = layout
+                .lines
+                .iter()
+                .rposition(|l| l.y <= visible.1)
+                .unwrap_or(layout.lines.len() - 1);
+            if first_vis <= last_vis {
+                let vis_start = layout.lines[first_vis].start;
+                let vis_end = layout.lines[last_vis].start + layout.lines[last_vis].len;
+                let lo = editor
+                    .search_matches
+                    .partition_point(|r| r.end <= vis_start);
+                for (idx, r) in editor.search_matches.iter().enumerate().skip(lo) {
+                    if r.start > vis_end {
+                        break;
+                    }
+                    let color = if editor.active_match == Some(idx) {
+                        palette.search_active_match
+                    } else {
+                        palette.search_match
+                    };
+                    for b in layout.selection_rects(r.start, r.end, bounds.size.width) {
+                        let b = Bounds::new(origin + b.origin, b.size);
+                        if b.bottom() >= clip.top() && b.top() <= clip.bottom() {
+                            match_quads.push(fill(b, color));
+                        }
+                    }
+                }
+            }
+        }
         let range = selection.range();
         let rects = layout.selection_rects(range.start, range.end, bounds.size.width);
-        let visible = window.content_mask().bounds;
         let selection_quads = rects
             .into_iter()
             .map(|b| Bounds::new(origin + b.origin, b.size))
-            .filter(|b| b.bottom() >= visible.top() && b.top() <= visible.bottom())
+            .filter(|b| b.bottom() >= clip.top() && b.top() <= clip.bottom())
             .map(|b| fill(b, palette.selection))
             .collect();
         let caret = selection.is_empty().then(|| {
@@ -317,6 +354,7 @@ impl Element for EditorElement {
         }
         Prepaint {
             layout,
+            search_matches: match_quads,
             selection: selection_quads,
             caret,
             scroll_y,
@@ -473,6 +511,9 @@ impl Element for EditorElement {
                         )
                         .ok();
                 }
+            }
+            for quad in prepaint.search_matches.drain(..) {
+                window.paint_quad(quad);
             }
             for quad in prepaint.selection.drain(..) {
                 window.paint_quad(quad);

@@ -79,6 +79,36 @@ pub fn search_text(text: &str, query: &str) -> Vec<Match> {
     out
 }
 
+/// Byte ranges of every non-overlapping occurrence of `query` in `text` (in editor coordinates:
+/// LF line ends, no BOM). An empty query matches nothing.
+pub fn find_in_text(text: &str, query: &str, case_sensitive: bool) -> Vec<Range<usize>> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    if case_sensitive {
+        return text
+            .match_indices(query)
+            .map(|(i, s)| i..i + s.len())
+            .collect();
+    }
+    let folded: Vec<char> = query.chars().map(fold).collect();
+    if query.contains('\n') {
+        return find_in_line(text, &folded);
+    }
+    let first = folded[0];
+    let mut out = Vec::new();
+    let mut line_start = 0;
+    for line in text.split('\n') {
+        if line.chars().any(|c| fold(c) == first) {
+            for r in find_in_line(line, &folded) {
+                out.push(line_start + r.start..line_start + r.end);
+            }
+        }
+        line_start += line.len() + 1;
+    }
+    out
+}
+
 /// Byte ranges (in `line`) of the non-overlapping occurrences of `query` (already folded).
 fn find_in_line(line: &str, query: &[char]) -> Vec<Range<usize>> {
     let chars: Vec<(usize, char)> = line.char_indices().map(|(i, c)| (i, fold(c))).collect();
@@ -342,5 +372,17 @@ mod tests {
         let cancel = AtomicBool::new(true);
         let r = search_vault(&vault, "needle", &cancel).unwrap();
         assert!(r.notes.is_empty());
+    }
+
+    #[test]
+    fn find_in_text_respects_case_and_spaces() {
+        let text = "Hello hello\nHELLO world";
+        assert!(find_in_text(text, "", false).is_empty());
+        assert_eq!(
+            find_in_text(text, "hello", false),
+            vec![0..5, 6..11, 12..17]
+        );
+        assert_eq!(find_in_text(text, "hello", true), vec![6..11]);
+        assert_eq!(find_in_text(text, "o ", false), vec![4..6, 16..18]);
     }
 }
