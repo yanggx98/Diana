@@ -1,11 +1,13 @@
-//! App settings kept between runs, in a JSON file in the platform's config directory.
+//! App settings kept between runs, in a TOML file in the platform's config directory.
 
 use std::{
-    fs, io,
+    fs,
+    io::{self, Write as _},
     path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
 
 /// What the app remembers. Unknown fields in the file are ignored and missing ones take their
 /// default, so older and newer versions can share the file.
@@ -33,9 +35,9 @@ pub struct Config {
 /// How many recent emojis are kept.
 pub const RECENT_EMOJI_LIMIT: usize = 24;
 
-/// Where the settings file lives: `<config dir>/Diana/config.json`.
+/// Where the settings file lives: `<config dir>/Diana/config.toml`.
 pub fn default_path() -> Option<PathBuf> {
-    dirs::config_dir().map(|dir| dir.join("Diana").join("config.json"))
+    dirs::config_dir().map(|dir| dir.join("Diana").join("config.toml"))
 }
 
 impl Config {
@@ -53,23 +55,47 @@ impl Config {
         self.recent_emoji.truncate(RECENT_EMOJI_LIMIT);
     }
 
-    /// Reads `path`; a missing or unreadable file gives the defaults.
+    /// Reads TOML, importing the legacy JSON once when the TOML file is missing.
     pub fn load_from(path: &Path) -> Self {
-        fs::read_to_string(path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+        match fs::read_to_string(path) {
+            Ok(text) => toml::from_str(&text).unwrap_or_default(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                Self::import_legacy(path).unwrap_or_default()
+            }
+            Err(_) => Self::default(),
+        }
     }
 
     /// Writes `path` through a temporary file and a rename, so a crash never leaves half a file.
     pub fn save_to(&self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+        self.stage_toml(path)?.persist(path)?;
+        Ok(())
+    }
+
+    fn import_legacy(path: &Path) -> Option<Self> {
+        let text = fs::read_to_string(path.with_extension("json")).ok()?;
+        let config: Self = serde_json::from_str(&text).ok()?;
+        let result = config
+            .stage_toml(path)
+            .and_then(|temp| temp.persist_noclobber(path).map_err(io::Error::from));
+        if result.is_err_and(|e| e.kind() == io::ErrorKind::AlreadyExists) {
+            // Another instance created the new file while we were reading the old one.
+            return toml::from_str(&fs::read_to_string(path).ok()?).ok();
         }
-        let text = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
-        let temp = path.with_extension("json.tmp");
-        fs::write(&temp, text)?;
-        fs::rename(&temp, path)
+        // The legacy file still provides usable settings if the directory is read-only.
+        Some(config)
+    }
+
+    fn stage_toml(&self, path: &Path) -> io::Result<NamedTempFile> {
+        let text = toml::to_string_pretty(self).map_err(io::Error::other)?;
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let mut temp = NamedTempFile::new_in(parent)?;
+        temp.write_all(text.as_bytes())?;
+        Ok(temp)
     }
 }
 
@@ -80,7 +106,7 @@ mod tests {
     #[test]
     fn settings_survive_a_save_and_a_load() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sub").join("config.json");
+        let path = dir.path().join("sub").join("config.toml");
         let config = Config {
             last_vault: Some(PathBuf::from("/notes")),
             last_note: Some(PathBuf::from("/notes/a.md")),
@@ -93,15 +119,17 @@ mod tests {
         };
         config.save_to(&path).unwrap();
         assert_eq!(Config::load_from(&path), config);
-        assert!(!path.with_extension("json.tmp").exists());
+        Config::default().save_to(&path).unwrap();
+        assert_eq!(Config::load_from(&path), Config::default());
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
     }
 
     #[test]
     fn a_missing_or_broken_file_gives_the_defaults() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
+        let path = dir.path().join("config.toml");
         assert_eq!(Config::load_from(&path), Config::default());
-        fs::write(&path, "{ not json").unwrap();
+        fs::write(&path, "not valid TOML").unwrap();
         assert_eq!(Config::load_from(&path), Config::default());
     }
 
@@ -120,18 +148,32 @@ mod tests {
     }
 
     #[test]
-    fn an_old_file_without_recent_emoji_still_loads() {
+    fn legacy_json_is_imported_once_and_kept_as_a_backup() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        fs::write(&path, r#"{"last_vault": "/a"}"#).unwrap();
-        assert!(Config::load_from(&path).recent_emoji.is_empty());
+        let path = dir.path().join("config.toml");
+        let legacy = path.with_extension("json");
+        let old = r#"{"last_vault": "/a", "auto_check_updates": false}"#;
+        fs::write(&legacy, old).unwrap();
+
+        let config = Config::load_from(&path);
+        assert_eq!(config.last_vault, Some(PathBuf::from("/a")));
+        assert_eq!(config.auto_check_updates, Some(false));
+        assert!(config.recent_emoji.is_empty());
+        assert_eq!(fs::read_to_string(&legacy).unwrap(), old);
+        assert_eq!(
+            toml::from_str::<Config>(&fs::read_to_string(&path).unwrap()).unwrap(),
+            config
+        );
+
+        fs::write(&legacy, r#"{"last_vault": "/different"}"#).unwrap();
+        assert_eq!(Config::load_from(&path), config);
     }
 
     #[test]
     fn unknown_fields_are_ignored() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        fs::write(&path, r#"{"last_vault": "/a", "from_the_future": 1}"#).unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "last_vault = \"/a\"\nfrom_the_future = 1\n").unwrap();
         assert_eq!(
             Config::load_from(&path).last_vault,
             Some(PathBuf::from("/a"))

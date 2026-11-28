@@ -7,6 +7,16 @@ may change behaviour).
 
 ## [Unreleased]
 
+### Changed
+
+- App settings use `config.toml`. Diana imports settings from an existing `config.json` on first load and keeps it as a backup.
+
+## [0.1.2] - 2026-11-28
+
+### Fixed
+
+- Opening the Windows release executable no longer opens a console window.
+
 ## [0.1.1] - 2026-11-28
 
 ### Added
@@ -59,6 +69,7 @@ built on gpui and gpui-kit.
 - Two fenced code blocks with nothing between them are drawn as two boxes.
 - The border and shadow of a picture as wide as the editor are no longer clipped at its edges.
 
-[Unreleased]: https://github.com/yanggx98/Diana/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/yanggx98/Diana/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/yanggx98/Diana/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/yanggx98/Diana/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/yanggx98/Diana/releases/tag/v0.1.0

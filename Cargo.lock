@@ -1390,7 +1390,7 @@ dependencies = [
 
 [[package]]
 name = "diana-app"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "diana-core",
@@ -1400,13 +1400,14 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "toml 1.2.2+spec-1.1.0",
  "ureq",
  "winresource",
 ]
 
 [[package]]
 name = "diana-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "emojis",
