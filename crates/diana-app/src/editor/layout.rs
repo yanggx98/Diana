@@ -168,6 +168,14 @@ pub struct TableGeom {
 
 /// The whole text, laid out at one width.
 #[derive(Clone, Default)]
+pub struct BlockBox {
+    pub index: usize,
+    pub top: Pixels,
+    pub bottom: Pixels,
+    pub first: usize,
+    pub last: usize,
+}
+
 pub struct EditorLayout {
     pub lines: Vec<LineLayout>,
     /// Row height of body text.
@@ -175,6 +183,7 @@ pub struct EditorLayout {
     pub total_height: Pixels,
     /// The boxes behind the code blocks, top to bottom.
     pub code_boxes: Vec<CodeBox>,
+    pub block_boxes: Vec<BlockBox>,
 }
 
 /// Side of a code block's copy button, and its distance from the box's top and right edges.
@@ -221,6 +230,7 @@ pub struct LayoutInput<'a> {
     pub version: u64,
     /// The note's spans in Live mode, `None` in Source mode.
     pub spans: Option<&'a [Span]>,
+    pub blocks: &'a [diana_core::block_edit::Block],
     pub selection: Range<usize>,
     /// `reveal_signature` of the spans and selection (0 in Source mode).
     pub reveal: u64,
@@ -388,8 +398,9 @@ impl LayoutCache {
             line_height: setup.line_height,
             total_height: Pixels::ZERO,
             code_boxes: Vec::new(),
+            block_boxes: Vec::new(),
         }
-        .arranged(&metrics)
+        .arranged(&metrics, input.blocks)
     }
 
     /// Lays out every run of table rows: shapes their cells and sizes the columns. A table
@@ -596,8 +607,9 @@ impl LayoutCache {
                 line_height: setup.line_height,
                 total_height: Pixels::ZERO,
                 code_boxes: Vec::new(),
+                block_boxes: Vec::new(),
             }
-            .arranged(&setup.block_metrics()),
+            .arranged(&setup.block_metrics(), input.blocks),
         )
     }
 
@@ -813,7 +825,11 @@ fn shape(
 impl EditorLayout {
     /// Sets each line's padding (the first and last line of a code block) and heights, and
     /// stacks the lines from the top.
-    fn arranged(mut self, metrics: &BlockMetrics) -> EditorLayout {
+    fn arranged(
+        mut self,
+        metrics: &BlockMetrics,
+        blocks: &[diana_core::block_edit::Block],
+    ) -> EditorLayout {
         let codes: Vec<bool> = self
             .lines
             .iter()
@@ -879,7 +895,36 @@ impl EditorLayout {
         }
         self.total_height = y;
         self.code_boxes = self.find_code_boxes(metrics);
+        self.block_boxes = blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(index, block)| {
+                let first = self.line_for_index(block.range.start)?;
+                let last = self.line_for_index(block.range.end - 1)?;
+                Some(BlockBox {
+                    index,
+                    top: self.lines[first].y,
+                    bottom: self.lines[last].y + self.lines[last].height,
+                    first,
+                    last,
+                })
+            })
+            .collect();
         self
+    }
+
+    pub fn block_at(&self, y: Pixels) -> Option<&BlockBox> {
+        let index = self.block_boxes.partition_point(|block| block.bottom <= y);
+        self.block_boxes.get(index).filter(|block| block.top <= y)
+    }
+
+    pub fn handle_height(&self, block: &BlockBox) -> Pixels {
+        self.lines[block.first..=block.last]
+            .iter()
+            .find(|line| line.height > Pixels::ZERO)
+            .map_or(self.line_height, |line| {
+                line.height.min(self.line_height).max(px(12.0))
+            })
     }
 
     /// One box per run of code lines, inset by the block's outer margin.

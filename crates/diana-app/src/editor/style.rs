@@ -17,6 +17,8 @@ pub struct Palette {
     /// Revealed markers and frontmatter.
     pub marker: Hsla,
     pub caret: Hsla,
+    pub handle: Hsla,
+    pub handle_hover: Hsla,
     /// The selection highlight (include its transparency).
     pub selection: Hsla,
     /// In-note search match highlight (include its transparency).
@@ -69,6 +71,8 @@ impl Default for Palette {
             search_active_match: hsla(0.08, 0.9, 0.55, 0.45),
             quote_bar: hsla(0.0, 0.0, 0.6, 1.0),
             code_block_background: hsla(0.0, 0.0, 0.5, 0.12),
+            handle: hsla(0.0, 0.0, 0.5, 1.0),
+            handle_hover: hsla(0.0, 0.0, 0.15, 1.0),
             code_block_border: hsla(0.0, 0.0, 0.5, 0.3),
             tag: hsla(0.58, 0.7, 0.42, 1.0),
             tag_background: hsla(0.58, 0.7, 0.5, 0.12),
@@ -200,6 +204,7 @@ pub struct BlockMetrics {
 pub const CODE_SCALE: f32 = 0.9;
 
 impl BlockMetrics {
+    pub const HANDLE_WIDTH: f32 = 20.0;
     pub fn new(font_size: Pixels) -> Self {
         Self {
             indent_per_level: font_size * 1.6,

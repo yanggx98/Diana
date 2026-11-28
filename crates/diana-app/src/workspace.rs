@@ -181,6 +181,8 @@ fn editor_palette(cx: &App) -> Palette {
         code_background: t.muted,
         marker: t.muted_foreground,
         caret: t.primary,
+        handle: t.muted_foreground,
+        handle_hover: t.foreground,
         selection: t.selection,
         search_match: t.yellow.opacity(0.28),
         search_active_match: t.yellow.opacity(0.58),
@@ -364,6 +366,7 @@ pub struct Workspace {
     folder_menu: Option<(PathBuf, Point<Pixels>)>,
     /// Where the table menu is open (the caret is in the cell that was right-clicked).
     table_menu: Option<Point<Pixels>>,
+    block_menu: Option<(usize, Point<Pixels>)>,
     /// The folder the user is asked to confirm moving to the trash.
     delete_folder: Option<PathBuf>,
     vault: Option<Vault>,
@@ -487,6 +490,7 @@ impl Workspace {
             delete: None,
             folder_menu: None,
             table_menu: None,
+            block_menu: None,
             delete_folder: None,
             vault: None,
             db: None,
@@ -862,6 +866,7 @@ impl Workspace {
         self.menu.is_some()
             || self.folder_menu.is_some()
             || self.table_menu.is_some()
+            || self.block_menu.is_some()
             || self.emoji_picker.is_some()
             || self.search_panel.is_some()
             || self.rename.is_some()
@@ -1518,6 +1523,7 @@ impl Workspace {
     }
 
     fn open_editor(&mut self, note: Note, doc: Document, cx: &mut Context<Self>) {
+        self.block_menu = None;
         let handle = self.note_scroll.clone();
         let live = self.view == ViewMode::Live;
         let palette = editor_palette(cx);
@@ -1542,6 +1548,13 @@ impl Workspace {
                 EditorEvent::Images => this.on_images(cx),
                 EditorEvent::ImageClick => this.on_image_click(cx),
                 EditorEvent::TableMenu => this.on_table_menu(cx),
+                EditorEvent::BlockMenu => {
+                    this.block_menu = this
+                        .editor
+                        .as_ref()
+                        .and_then(|editor| editor.update(cx, |e, _| e.take_block_menu()));
+                    cx.notify();
+                }
             },
         ));
         // a search result was chosen: show the match
@@ -1661,6 +1674,7 @@ impl Workspace {
     // ---- saving ------------------------------------------------------------------------
 
     fn on_editor_changed(&mut self, cx: &mut Context<Self>) {
+        self.block_menu = None;
         self.save = self.save.after_change();
         self.close_warned = false;
         if let Some(fb) = &self.find_bar {
@@ -2280,6 +2294,7 @@ impl Workspace {
     }
 
     fn close_note(&mut self, cx: &mut Context<Self>) {
+        self.block_menu = None;
         self.lightbox = None;
         self.dialog = None;
         self.find_bar = None;
@@ -2538,6 +2553,84 @@ impl Workspace {
     }
 
     /// The right-click menu of a table: rows, columns, alignment, the whole table.
+    fn render_block_menu(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let (index, at) = self.block_menu?;
+        let (up, down) = self.editor.as_ref()?.read(cx).block_moves(index);
+        let t = cx.theme();
+        let (hover, radius) = (t.list_hover, t.radius);
+        let entries = [
+            ("block-up", IconName::ArrowUp, "Move up", up),
+            ("block-down", IconName::ArrowDown, "Move down", down),
+            ("block-copy", IconName::Copy, "Duplicate block", true),
+            ("block-delete", IconName::Trash, "Delete block", true),
+        ];
+        let items = entries
+            .into_iter()
+            .filter(|entry| entry.3)
+            .map(|(id, icon_name, label, _)| {
+                h_flex()
+                    .id(id)
+                    .h(px(28.0))
+                    .px_2()
+                    .gap_2()
+                    .items_center()
+                    .rounded(radius)
+                    .cursor_pointer()
+                    .text_sm()
+                    .hover(move |d| d.bg(hover))
+                    .child(icon(icon_name))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.block_menu = None;
+                        if let Some(editor) = this.editor.clone() {
+                            editor.update(cx, |e, cx| match id {
+                                "block-up" => e.move_block(index, index.saturating_sub(1), cx),
+                                "block-down" => e.move_block(index, index + 2, cx),
+                                "block-copy" => e.duplicate_block(index, cx),
+                                _ => e.delete_block(index, cx),
+                            });
+                        }
+                        this.focus_editor_or_root(window, cx);
+                        cx.notify();
+                    }))
+            });
+        let width = px(200.0);
+        let height = px(122.0);
+        let view = window.viewport_size();
+        let menu = v_flex()
+            .absolute()
+            .left(at.x.min((view.width - width).max(px(0.0))))
+            .top(at.y.min((view.height - height).max(px(0.0))))
+            .w(width)
+            .p_1()
+            .rounded(radius)
+            .border_1()
+            .border_color(t.border)
+            .bg(t.popover)
+            .text_color(t.popover_foreground)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .children(items);
+        let close =
+            |this: &mut Self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
+                this.block_menu = None;
+                cx.notify();
+            };
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, cx.listener(close))
+                .on_mouse_down(MouseButton::Right, cx.listener(close))
+                .child(menu),
+        )
+    }
+
     fn render_table_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let at = self.table_menu?;
         let t = cx.theme();
@@ -3540,6 +3633,7 @@ impl Workspace {
     }
 
     fn toggle_view(&mut self, cx: &mut Context<Self>) {
+        self.block_menu = None;
         let mode = match self.view {
             ViewMode::Source => ViewMode::Live,
             ViewMode::Live => ViewMode::Source,
@@ -4245,6 +4339,12 @@ impl Render for Workspace {
             .size_full()
             .items_stretch()
             .track_focus(&self.root_focus)
+            .capture_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, cx| {
+                if e.keystroke.key == "escape" && this.block_menu.take().is_some() {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .on_action(cx.listener(|this, _: &Save, _, cx| this.flush_save(cx)))
             .on_action(cx.listener(|this, _: &OpenEmoji, window, cx| {
                 this.open_emoji_picker(PickerTarget::Insert, window, cx)
@@ -4283,6 +4383,7 @@ impl Render for Workspace {
             .children(self.render_menu(cx))
             .children(self.render_folder_menu(cx))
             .children(self.render_table_menu(cx))
+            .children(self.render_block_menu(window, cx))
             .children(self.render_rename(cx))
             .children(self.render_delete_folder(cx))
             .children(self.render_emoji_picker(cx))

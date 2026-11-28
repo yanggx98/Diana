@@ -36,6 +36,8 @@ use gpui::{
 
 use self::element::EditorElement;
 use self::layout::{EditorLayout, LayoutCache};
+use self::style::BlockMetrics;
+use diana_core::block_edit::{self, Block, BlockKind};
 
 actions!(
     diana_editor,
@@ -78,6 +80,8 @@ actions!(
         Paste,
         Undo,
         Redo,
+        MoveBlockUp,
+        MoveBlockDown,
         FormatBold,
         FormatItalic,
         FormatStrike,
@@ -157,6 +161,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("tab", Tab, c),
         KeyBinding::new("shift-tab", OutdentLine, c),
         KeyBinding::new("escape", Escape, c),
+        KeyBinding::new("alt-up", MoveBlockUp, c),
+        KeyBinding::new("alt-down", MoveBlockDown, c),
         KeyBinding::new(command!("c"), Copy, c),
         KeyBinding::new(command!("x"), Cut, c),
         KeyBinding::new(command!("v"), Paste, c),
@@ -192,6 +198,8 @@ pub enum EditorEvent {
     /// A table cell was right-clicked: read where with [`Editor::take_table_menu`] to show the
     /// table menu there. The caret is in that cell.
     TableMenu,
+    /// A block handle requested its menu.
+    BlockMenu,
 }
 
 /// A key pressed while the slash menu is open.
@@ -225,6 +233,7 @@ pub struct Editor {
     /// The images of the note (loaded from local files, never from the network).
     images: Rc<RefCell<image::ImageStore>>,
     /// The note's spans for the text `version` they were parsed from.
+    blocks_cache: RefCell<Option<(u64, Rc<Vec<Block>>)>>,
     spans_cache: RefCell<Option<(u64, Rc<Vec<Span>>)>>,
     /// The layout and bounds from the last paint, for hit testing.
     layout: Option<Rc<EditorLayout>>,
@@ -248,6 +257,9 @@ pub struct Editor {
     drag: Option<Drag>,
     last_mouse: Point<Pixels>,
     /// The code block the mouse is over, by the index of its first line: its copy button shows.
+    hovered_block: Option<(usize, bool)>,
+    block_menu_at: Option<(usize, Point<Pixels>)>,
+    block_press: Option<usize>,
     pub(crate) hovered_code: Option<usize>,
     /// The block whose code was just copied (first line) and when: its button shows a tick.
     pub(crate) copied_code: Option<(usize, Instant)>,
@@ -406,6 +418,7 @@ impl Editor {
             live: false,
             palette: Palette::default(),
             images: Rc::default(),
+            blocks_cache: RefCell::new(None),
             spans_cache: RefCell::new(None),
             layout: None,
             last_bounds: None,
@@ -419,6 +432,9 @@ impl Editor {
             goal_x: None,
             drag: None,
             last_mouse: point(Pixels::ZERO, Pixels::ZERO),
+            hovered_block: None,
+            block_menu_at: None,
+            block_press: None,
             hovered_code: None,
             copied_code: None,
             search_matches: Vec::new(),
@@ -538,6 +554,114 @@ impl Editor {
         }
     }
 
+    fn blocks(&self) -> Option<Rc<Vec<Block>>> {
+        let mut cache = self.blocks_cache.borrow_mut();
+        let spans = self.spans()?;
+        if let Some((version, blocks)) = cache.as_ref()
+            && *version == self.version
+        {
+            return Some(blocks.clone());
+        }
+        let blocks = Rc::new(block_edit::blocks(self.doc.text(), &spans));
+        *cache = Some((self.version, blocks.clone()));
+        Some(blocks)
+    }
+
+    fn handles_visible(&self) -> bool {
+        self.live && self.marked_range.is_none() && self.drag.is_none()
+    }
+
+    fn block_under_pointer(&self, position: Point<Pixels>) -> Option<(usize, bool)> {
+        if !self.handles_visible() {
+            return None;
+        }
+        let bounds = self.last_bounds?;
+        if self
+            .scroll
+            .as_ref()
+            .is_some_and(|scroll| !scroll.bounds().contains(&position))
+        {
+            return None;
+        }
+        let local = position - bounds.origin;
+        if local.x < -px(BlockMetrics::HANDLE_WIDTH) || local.x >= bounds.size.width {
+            return None;
+        }
+        let layout = self.layout.as_ref()?;
+        let block = layout.block_at(local.y)?;
+        if self.blocks()?.get(block.index)?.kind == BlockKind::FrontMatter {
+            return None;
+        }
+        let on_handle = local.x < Pixels::ZERO && local.y < block.top + layout.handle_height(block);
+        (local.x >= Pixels::ZERO || on_handle).then_some((block.index, on_handle))
+    }
+
+    /// Takes the block index and window position of a handle click.
+    pub fn take_block_menu(&mut self) -> Option<(usize, Point<Pixels>)> {
+        self.block_menu_at.take()
+    }
+
+    /// Which directions a block can move from its current position.
+    pub fn block_moves(&self, index: usize) -> (bool, bool) {
+        let Some(blocks) = self.blocks() else {
+            return (false, false);
+        };
+        if blocks
+            .get(index)
+            .is_none_or(|block| block.kind == BlockKind::FrontMatter)
+        {
+            return (false, false);
+        }
+        let up = index
+            .checked_sub(1)
+            .is_some_and(|i| blocks[i].kind != BlockKind::FrontMatter);
+        (up, index + 1 < blocks.len())
+    }
+
+    /// Moves a block before the given destination as one undo step.
+    pub fn move_block(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        self.edit_block(cx, |text, spans| {
+            block_edit::move_block(text, spans, from, to)
+        });
+    }
+
+    /// Duplicates a block as one undo step.
+    pub fn duplicate_block(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.edit_block(cx, |text, spans| {
+            block_edit::duplicate_block(text, spans, index)
+        });
+    }
+
+    /// Deletes a block as one undo step.
+    pub fn delete_block(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.edit_block(cx, |text, spans| {
+            block_edit::delete_block(text, spans, index)
+        });
+    }
+
+    fn move_block_by(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let caret = self.doc.selection().head;
+        let operation = if delta < 0 {
+            block_edit::move_block_up
+        } else {
+            block_edit::move_block_down
+        };
+        self.edit_block(cx, |text, spans| operation(text, spans, caret));
+    }
+
+    fn edit_block(
+        &mut self,
+        cx: &mut Context<Self>,
+        operation: impl FnOnce(&str, &[Span]) -> Option<diana_core::FormatEdit>,
+    ) {
+        if self.marked_range.is_none()
+            && let Some(spans) = self.spans()
+            && let Some(edit) = operation(self.doc.text(), &spans)
+        {
+            self.edit(cx, |d, now| d.apply_edit(edit, now));
+        }
+    }
+
     /// Sets the folder relative image addresses are resolved against (the note's folder).
     pub fn set_base_dir(&mut self, dir: Option<std::path::PathBuf>, cx: &mut Context<Self>) {
         {
@@ -654,6 +778,8 @@ impl Editor {
     }
 
     fn changed(&mut self, cx: &mut Context<Self>) {
+        self.block_press = None;
+        self.hovered_block = None;
         self.version += 1;
         self.reveal_caret = true;
         self.blink_epoch = Instant::now();
@@ -1124,6 +1250,10 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus, cx);
+        if let Some((index, true)) = self.block_under_pointer(event.position) {
+            self.block_press = Some(index);
+            return;
+        }
         self.unmark();
         if self.press_copy_button(event.position, cx) {
             return;
@@ -1311,8 +1441,15 @@ impl Editor {
         true
     }
 
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+    fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.block_press.take()
+            && self.block_under_pointer(event.position) == Some((index, true))
+        {
+            self.block_menu_at = Some((index, event.position));
+            cx.emit(EditorEvent::BlockMenu);
+        }
         self.drag = None;
+        cx.notify();
     }
 
     /// A press at `position` (window coordinates) on a code block's copy button. Returns whether
@@ -1372,6 +1509,11 @@ impl Editor {
                 .map(|b| b.first),
             _ => None,
         };
+        let block = self.block_under_pointer(position);
+        if block != self.hovered_block {
+            self.hovered_block = block;
+            cx.notify();
+        }
         if hovered != self.hovered_code {
             self.hovered_code = hovered;
             cx.notify();
@@ -1453,6 +1595,13 @@ impl Render for Editor {
             .cursor(CursorStyle::IBeam)
             .w_full()
             .min_h(px(240.0))
+            .pl(px(if self.live {
+                BlockMetrics::HANDLE_WIDTH
+            } else {
+                0.0
+            }))
+            .on_action(cx.listener(|t, _: &MoveBlockUp, _, cx| t.move_block_by(-1, cx)))
+            .on_action(cx.listener(|t, _: &MoveBlockDown, _, cx| t.move_block_by(1, cx)))
             .on_action(cx.listener(|t, _: &Backspace, _, cx| {
                 if !t.delete_picture(cx) {
                     t.edit(cx, |d, n| d.backspace(n));
@@ -1769,6 +1918,41 @@ mod gpui_tests {
     fn redraw(cx: &mut VisualTestContext) {
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn live_block_actions_and_handle_click(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("# First\n\n# Second\n", cx);
+        cx.simulate_keystrokes("alt-down");
+        assert_eq!(text(&editor, cx), "# Second\n\n# First\n");
+        cx.simulate_keystrokes("alt-up");
+        assert_eq!(text(&editor, cx), "# First\n\n# Second\n");
+        editor.update(cx, |e, cx| e.duplicate_block(1, cx));
+        assert_eq!(text(&editor, cx), "# First\n\n# Second\n\n# Second\n");
+        editor.update(cx, |e, cx| e.delete_block(2, cx));
+        assert_eq!(text(&editor, cx), "# First\n\n# Second\n");
+        redraw(cx);
+        let position = editor.read_with(cx, |e, _| {
+            e.last_bounds.unwrap().origin + point(px(-10.0), px(5.0))
+        });
+        let head = editor.read_with(cx, |e, _| e.doc.selection().head);
+        let clicked = Rc::new(Cell::new(false));
+        let seen = clicked.clone();
+        let _subscription = cx.update(|_, cx| {
+            cx.subscribe(&editor, move |_, event, _| {
+                if matches!(event, EditorEvent::BlockMenu) {
+                    seen.set(true);
+                }
+            })
+        });
+        cx.simulate_mouse_down(position, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_up(position, MouseButton::Left, gpui::Modifiers::none());
+        assert!(clicked.get());
+        assert_eq!(
+            editor.update(cx, |e, _| e.take_block_menu()),
+            Some((0, position))
+        );
+        assert_eq!(editor.read_with(cx, |e, _| e.doc.selection().head), head);
     }
 
     fn setup_live<'a>(

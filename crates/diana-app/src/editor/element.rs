@@ -52,6 +52,30 @@ fn visible_range(editor: &Editor, top: Option<Pixels>) -> Visible {
 /// square, or a filled one with a tick when `checked`.
 /// A code block's copy button: a small rounded square with the usual two-sheets icon, or a
 /// tick for a moment after the code was copied.
+fn paint_handle(
+    window: &mut Window,
+    center: Point<Pixels>,
+    columns: u8,
+    rows: u8,
+    color: gpui::Hsla,
+) {
+    for row in 0..rows {
+        for column in 0..columns {
+            let offset =
+                |index, count| px(4.0 * (f32::from(index) - (f32::from(count) - 1.0) / 2.0) - 1.0);
+            let mut dot = fill(
+                Bounds::new(
+                    center + point(offset(column, columns), offset(row, rows)),
+                    size(px(2.0), px(2.0)),
+                ),
+                color,
+            );
+            dot.corner_radii = Corners::all(px(1.0));
+            window.paint_quad(dot);
+        }
+    }
+}
+
 fn paint_copy_button(window: &mut Window, button: Bounds<Pixels>, copied: bool, palette: &Palette) {
     let mut square = fill(button, palette.code_block_background);
     square.corner_radii = Corners::all(px(6.0));
@@ -207,6 +231,7 @@ fn layout_for(
     window: &mut Window,
 ) -> Rc<EditorLayout> {
     let spans = editor.spans();
+    let blocks = editor.blocks();
     let selection = editor.doc.selection().range();
     let reveal = spans
         .as_ref()
@@ -219,6 +244,7 @@ fn layout_for(
         marked: editor.marked_range.as_ref(),
         version: editor.version,
         spans: spans.as_deref().map(Vec::as_slice),
+        blocks: blocks.as_deref().map_or(&[], Vec::as_slice),
         selection,
         reveal,
         images: Some(&images),
@@ -456,6 +482,27 @@ impl Element for EditorElement {
             let top = bounds.origin.y + line.y;
             !(top + line.height < visible.top() || top > visible.bottom())
         };
+        let editor = self.editor.read(cx);
+        if editor.handles_visible()
+            && let Some((index, hover)) = editor.hovered_block
+            && let Some(block) = prepaint.layout.block_boxes.get(index)
+        {
+            let center = point(
+                bounds.origin.x - px(BlockMetrics::HANDLE_WIDTH / 2.0),
+                bounds.origin.y + block.top + prepaint.layout.handle_height(block) / 2.0,
+            );
+            paint_handle(
+                window,
+                center,
+                2,
+                3,
+                if hover {
+                    palette.handle_hover
+                } else {
+                    palette.handle
+                },
+            );
+        }
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             // code blocks: one rounded box each, with the language and the copy button
             let (hovered, copied) = {
