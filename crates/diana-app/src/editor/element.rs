@@ -736,11 +736,57 @@ impl Element for EditorElement {
 
         if let Some(preview) = &preview {
             let geometry = preview.geometry.bounds;
-            let card = Bounds::new(
+            let mut inner = Bounds::new(
                 bounds.origin + geometry.origin + preview.offset,
                 geometry.size,
-            )
-            .dilate(px(4.0));
+            );
+            // the handle being dragged travels with the card, so the card reaches over it
+            let handle_width = px(BlockMetrics::HANDLE_WIDTH);
+            let mut handle: Option<(Point<Pixels>, u8, u8)> = None;
+            match preview.source {
+                Handle::Block(from) => {
+                    if let Some(block) = prepaint.layout.block_boxes.get(from) {
+                        handle = Some((
+                            point(
+                                bounds.origin.x - handle_width / 2.0,
+                                inner.origin.y + prepaint.layout.handle_height(block) / 2.0,
+                            ),
+                            2,
+                            3,
+                        ));
+                    }
+                    inner.origin.x -= handle_width;
+                    inner.size.width += handle_width;
+                }
+                Handle::Table(_, TableHandle::Row(_)) => {
+                    handle = Some((
+                        point(
+                            bounds.origin.x - handle_width / 2.0,
+                            inner.origin.y + inner.size.height / 2.0,
+                        ),
+                        1,
+                        3,
+                    ));
+                    inner.origin.x -= handle_width;
+                    inner.size.width += handle_width;
+                }
+                Handle::Table(start, TableHandle::Column(_)) => {
+                    if let Some(table) = prepaint.layout.table_starting_at(start) {
+                        let band = table.top() - table.band_top;
+                        handle = Some((
+                            point(
+                                inner.origin.x + inner.size.width / 2.0,
+                                inner.origin.y - band / 2.0,
+                            ),
+                            3,
+                            1,
+                        ));
+                        inner.origin.y -= band;
+                        inner.size.height += band;
+                    }
+                }
+            }
+            let card = inner.dilate(px(4.0));
             window.paint_layer(|window| {
                 let radii = Corners::all(px(7.0));
                 window.paint_drop_shadows(
@@ -755,6 +801,9 @@ impl Element for EditorElement {
                     }],
                 );
                 window.paint_quad(fill(card, palette.drag_background).corner_radii(radii));
+                if let Some((center, columns, rows)) = handle {
+                    paint_handle(window, center, columns, rows, palette.handle_hover);
+                }
                 prepaint.paint_document(
                     bounds,
                     PaintPass {
