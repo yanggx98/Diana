@@ -9,6 +9,7 @@ mod save;
 mod search_panel;
 mod settings;
 mod slash_menu;
+mod update;
 mod workspace;
 
 use std::path::PathBuf;
@@ -55,6 +56,7 @@ fn main() {
             editor::init(cx);
             workspace::init(cx);
             settings::init(cx);
+            update::init(cx);
             emoji_packs::init(cx);
             cx.on_window_closed(|cx, _| {
                 // the settings window alone does not keep the app running

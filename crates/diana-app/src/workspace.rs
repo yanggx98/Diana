@@ -4022,15 +4022,27 @@ impl Workspace {
 
     /// The bar under the note: the word count.
     fn render_status_line(&self, words: Option<usize>, cx: &Context<Self>) -> gpui::AnyElement {
+        let t = cx.theme();
+        // a newer release is mentioned quietly; a click opens the settings, which say more
+        let notice = crate::update::pending(cx).map(|release| {
+            div()
+                .id("update-notice")
+                .cursor_pointer()
+                .text_color(t.primary)
+                .hover(|d| d.underline())
+                .child(format!("Update {} available", release.version))
+                .on_click(|_, _, cx| crate::settings::open(cx))
+        });
         h_flex()
             .h(px(STATUS_BAR_HEIGHT))
             .flex_none()
             .px_3()
             .items_center()
-            .justify_end()
+            .justify_between()
             .text_xs()
-            .text_color(cx.theme().muted_foreground)
-            .when_some(words, |d, n| d.child(format!("{n} words")))
+            .text_color(t.muted_foreground)
+            .child(div().children(notice))
+            .child(div().children(words.map(|n| format!("{n} words"))))
             .into_any_element()
     }
 

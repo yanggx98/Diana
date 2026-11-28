@@ -7,6 +7,16 @@ may change behaviour).
 
 ## [Unreleased]
 
+### Added
+
+- Update check: Diana looks for a newer stable release on GitHub once a day in the background
+  (and from Settings > About), shows "Update x.y.z available" in the status bar, and lets you
+  open the release page or skip that version. It can be turned off in Settings. Nothing is
+  downloaded or installed by the app yet.
+- Settings > About shows the version of the running build.
+- GitHub Actions: CI (format, clippy, tests) on pushes and pull requests, and a release workflow
+  that builds the Windows app for a `v*` tag and publishes the zip, its SHA-256 and the notes.
+
 ## [0.1.0] - 2026-11-28
 
 First tagged version of Diana: a local-first Markdown notes app (plain `.md` files in a folder)

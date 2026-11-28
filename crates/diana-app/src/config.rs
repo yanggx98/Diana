@@ -22,6 +22,12 @@ pub struct Config {
     pub scroll_speed: Option<f32>,
     /// Selected emoji pack ID (e.g. `"noto"`), or `None` for the system font.
     pub emoji_pack: Option<String>,
+    /// Whether to look for a newer release in the background; `None` means yes.
+    pub auto_check_updates: Option<bool>,
+    /// When the last successful update check ran (seconds since the Unix epoch).
+    pub last_update_check: Option<u64>,
+    /// A release the user chose not to be told about again (`0.2.0`).
+    pub skipped_update: Option<String>,
 }
 
 /// How many recent emojis are kept.
@@ -81,6 +87,9 @@ mod tests {
             recent_emoji: vec!["😀".into()],
             scroll_speed: Some(0.75),
             emoji_pack: Some("noto".into()),
+            auto_check_updates: Some(false),
+            last_update_check: Some(1_700_000_000),
+            skipped_update: Some("0.2.0".into()),
         };
         config.save_to(&path).unwrap();
         assert_eq!(Config::load_from(&path), config);

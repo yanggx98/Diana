@@ -6,7 +6,7 @@ use gpui::{
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Selectable, Sizable, StyledExt, Theme, TitleBar,
+    ActiveTheme, Disableable, Selectable, Sizable, StyledExt, Theme, TitleBar,
     button::{Button, ButtonVariants},
     h_flex,
     switch::Switch,
@@ -17,6 +17,7 @@ use gpui_kit::component::{
 use crate::config::{self, Config};
 use crate::editor::CaretBlink;
 use crate::emoji_packs::{self, DownloadState};
+use crate::update::{self, UpdateState};
 
 /// How far one mouse wheel step scrolls a note, relative to the usual (1.0).
 #[derive(Clone, Copy)]
@@ -223,6 +224,68 @@ impl SettingsView {
                     .child(preview),
             )
             .child(control)
+    }
+
+    /// The version of this build, what the update check found, and the buttons for it.
+    fn version_row(cx: &App) -> impl IntoElement {
+        let t = cx.theme();
+        let version = diana_core::update::Version::current();
+        let state = update::state(cx);
+        let status = match &state {
+            UpdateState::Idle => format!("Diana {version}"),
+            UpdateState::Checking => format!("Diana {version} · checking for updates…"),
+            UpdateState::UpToDate => format!("Diana {version} · you are up to date"),
+            UpdateState::Available(release) => {
+                format!("Diana {version} · version {} is available", release.version)
+            }
+            UpdateState::Failed(error) => format!("Diana {version} · could not check: {error}"),
+        };
+        let status_color = match &state {
+            UpdateState::Available(_) => t.primary,
+            UpdateState::Failed(_) => t.danger,
+            _ => t.muted_foreground,
+        };
+        let mut buttons = h_flex().items_center().gap_1().flex_none();
+        if let UpdateState::Available(release) = &state {
+            let (page, skipped) = (release.url.clone(), release.clone());
+            buttons = buttons
+                .child(
+                    Button::new("update-view")
+                        .ghost()
+                        .small()
+                        .label("View release")
+                        .on_click(move |_, _, cx| cx.open_url(&page)),
+                )
+                .child(
+                    Button::new("update-skip")
+                        .ghost()
+                        .small()
+                        .label("Skip this version")
+                        .on_click(move |_, _, cx| update::skip(&skipped, cx)),
+                );
+        }
+        buttons = buttons.child(
+            Button::new("update-check")
+                .ghost()
+                .small()
+                .label("Check for updates")
+                .disabled(state == UpdateState::Checking)
+                .on_click(|_, _, cx| update::check_now(cx)),
+        );
+        h_flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .py_3()
+            .border_b_1()
+            .border_color(t.border)
+            .child(
+                v_flex()
+                    .min_w(px(0.0))
+                    .child(div().text_sm().font_medium().child("Version"))
+                    .child(div().text_xs().text_color(status_color).child(status)),
+            )
+            .child(buttons)
     }
 
     fn pack_info(id: &str) -> Option<&'static emoji_packs::PackInfo> {
@@ -456,6 +519,12 @@ impl Render for SettingsView {
                 SCROLL_SPEED_STEP,
             ));
 
+        let auto_control = Switch::new("update-auto")
+            .checked(update::auto_enabled(cx))
+            .accessibility_label("Check for updates automatically")
+            .on_click(|checked, _, cx| update::set_auto(*checked, cx));
+
+        let muted = cx.theme().muted_foreground;
         let t = cx.theme();
         v_flex()
             .size_full()
@@ -527,7 +596,15 @@ impl Render for SettingsView {
                         |this, id| this.google_tab = id,
                         cx,
                     ))
-                    .child(self.vendor_pack_row("Twitter Twemoji", &[], "twemoji", |_, _| {}, cx)),
+                    .child(self.vendor_pack_row("Twitter Twemoji", &[], "twemoji", |_, _| {}, cx))
+                    .child(div().pt_4().text_xs().text_color(muted).child("About"))
+                    .child(Self::version_row(cx))
+                    .child(Self::row(
+                        "Check automatically",
+                        "Look for a new version once a day while Diana runs.",
+                        auto_control,
+                        cx,
+                    )),
             )
     }
 }
