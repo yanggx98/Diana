@@ -1,6 +1,6 @@
 //! The element that measures, paints and registers input for an [`Editor`].
 
-use std::{rc::Rc, sync::Arc};
+use std::{rc::Rc, sync::Arc, time::Instant};
 
 use diana_core::display::reveal_signature;
 use gpui::{
@@ -13,8 +13,9 @@ use gpui::{ImageAssetLoader, Resource};
 
 use super::{
     Editor, Handle, TableHandle,
+    drag::{DragMotion, card_offset},
     image::{self, ImageState, ImageStore},
-    layout::{EditorLayout, LayoutInput, LineLayout, TextSetup, Visible},
+    layout::{DragGeometry, EditorLayout, LayoutInput, TextSetup, Visible},
     style::{BlockMetrics, Palette},
 };
 
@@ -33,6 +34,129 @@ pub(crate) struct Prepaint {
     scroll_y: Pixels,
     metrics: BlockMetrics,
     palette: Palette,
+}
+
+/// A snapshot of the drag's transforms. The layout remains the hit-test geometry.
+struct DragPreview<'a> {
+    layout: &'a EditorLayout,
+    motion: Rc<DragMotion>,
+    source: Handle,
+    geometry: DragGeometry,
+    offset: Point<Pixels>,
+    now: Instant,
+}
+
+impl<'a> DragPreview<'a> {
+    fn new(editor: &Editor, layout: &'a EditorLayout, bounds: Bounds<Pixels>) -> Option<Self> {
+        let drag = editor.block_drag.filter(|drag| drag.active)?;
+        let geometry = layout.drag_geometry(drag.source, bounds.size.width)?;
+        let source = bounds.origin + geometry.bounds.origin;
+        let offset = if matches!(drag.source, Handle::Table(_, TableHandle::Column(_))) {
+            point(
+                card_offset(editor.last_mouse.x, drag.grab.x, source.x),
+                Pixels::ZERO,
+            )
+        } else {
+            point(
+                Pixels::ZERO,
+                card_offset(editor.last_mouse.y, drag.grab.y, source.y),
+            )
+        };
+        Some(Self {
+            layout,
+            motion: editor.drag_motion.clone(),
+            source: drag.source,
+            geometry,
+            offset,
+            now: Instant::now(),
+        })
+    }
+
+    fn source_line(&self, index: usize) -> bool {
+        (self.geometry.first..=self.geometry.last).contains(&index)
+    }
+
+    fn line_shift(&self, line: usize, floating: bool) -> Option<Pixels> {
+        if let Handle::Table(_, TableHandle::Column(_)) = self.source {
+            return (!floating || self.source_line(line)).then_some(Pixels::ZERO);
+        }
+        if self.source_line(line) {
+            return floating.then_some(self.offset.y);
+        }
+        if floating {
+            return None;
+        }
+        let item = match self.source {
+            Handle::Block(_) => {
+                let index = self
+                    .layout
+                    .block_boxes
+                    .partition_point(|block| block.last < line);
+                self.layout
+                    .block_boxes
+                    .get(index)
+                    .filter(|block| block.first <= line)
+                    .map(|block| block.index)
+            }
+            Handle::Table(start, TableHandle::Row(_)) => {
+                let header = self.layout.line_for_index(start)?;
+                let row = line.checked_sub(header + 1);
+                row.filter(|&row| row < self.geometry.count)
+            }
+            Handle::Table(_, TableHandle::Column(_)) => None,
+        };
+        Some(item.map_or(Pixels::ZERO, |index| self.motion.offset(index, self.now)))
+    }
+
+    fn column_shift(&self, line: usize, column: usize, floating: bool) -> Option<Pixels> {
+        if self.source_line(line)
+            && let Handle::Table(_, TableHandle::Column(from)) = self.source
+        {
+            return if column == from {
+                floating.then_some(self.offset.x)
+            } else {
+                (!floating).then(|| self.motion.offset(column, self.now))
+            };
+        }
+        Some(Pixels::ZERO)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PaintPass<'a> {
+    preview: Option<&'a DragPreview<'a>>,
+    floating: bool,
+}
+
+impl PaintPass<'_> {
+    fn dy(self, line: usize) -> Option<Pixels> {
+        self.preview.map_or(Some(Pixels::ZERO), |preview| {
+            preview.line_shift(line, self.floating)
+        })
+    }
+
+    fn dx(self, line: usize, column: usize) -> Option<Pixels> {
+        self.preview.map_or(Some(Pixels::ZERO), |preview| {
+            preview.column_shift(line, column, self.floating)
+        })
+    }
+
+    fn highlight(self, quad: &PaintQuad, origin: Point<Pixels>) -> Option<PaintQuad> {
+        let Some(preview) = self.preview else {
+            return Some(quad.clone());
+        };
+        let local = quad.bounds.origin - origin;
+        let line = preview.layout.line_for_y(local.y)?;
+        let y = self.dy(line)?;
+        let x = if let Some(table) = &preview.layout.lines[line].table {
+            self.dx(line, super::table::column_at(&table.columns, local.x))?
+        } else {
+            Pixels::ZERO
+        };
+        let mut quad = quad.clone();
+        quad.bounds.origin += point(x, y);
+        Some(quad)
+    }
 }
 
 /// The part of the editor that is on screen, in the editor's own coordinates. `top` is where
@@ -312,14 +436,32 @@ impl Element for EditorElement {
         let setup = text_setup(window, editor);
         let selection = editor.doc.selection();
         let visible = visible_range(editor, Some(bounds.origin.y));
-        let layout = layout_for(
-            editor,
-            bounds.size.width,
-            &setup,
-            visible,
-            &[selection.head, selection.anchor],
-            window,
-        );
+        let mut force = vec![selection.head, selection.anchor];
+        let mut layout = layout_for(editor, bounds.size.width, &setup, visible, &force, window);
+        if let Some(preview) = DragPreview::new(editor, &layout, bounds) {
+            // A lifted block can still be visible after its source has scrolled off screen.
+            for (index, line) in layout
+                .lines
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| line.shaped.is_none())
+            {
+                let Some(dy) = preview
+                    .line_shift(index, false)
+                    .or_else(|| preview.line_shift(index, true))
+                else {
+                    continue;
+                };
+                let top = line.y + dy;
+                if top + line.height >= visible.0 && top <= visible.1 {
+                    force.push(line.start);
+                }
+            }
+            if force.len() > 2 {
+                layout = layout_for(editor, bounds.size.width, &setup, visible, &force, window);
+            }
+        }
+        let preview = DragPreview::new(editor, &layout, bounds);
         let head_at = layout.position_for_index(selection.head);
         let caret_height = layout.line_height_at(selection.head);
         let images = editor.images.clone();
@@ -328,8 +470,20 @@ impl Element for EditorElement {
         let wanted: Vec<String> = layout
             .lines
             .iter()
-            .filter(|l| l.y + l.height >= visible.0 - near && l.y <= visible.1 + near)
-            .filter_map(|l| l.display.as_deref()?.block.image.as_ref())
+            .enumerate()
+            .filter(|(i, l)| {
+                let dy = preview
+                    .as_ref()
+                    .and_then(|preview| {
+                        preview
+                            .line_shift(*i, false)
+                            .or_else(|| preview.line_shift(*i, true))
+                    })
+                    .unwrap_or_default();
+                let top = l.y + dy;
+                top + l.height >= visible.0 - near && top <= visible.1 + near
+            })
+            .filter_map(|(_, l)| l.display.as_deref()?.block.image.as_ref())
             .map(|i| i.source.clone())
             .collect();
 
@@ -385,8 +539,14 @@ impl Element for EditorElement {
                 .rposition(|l| l.y <= visible.1)
                 .unwrap_or(layout.lines.len() - 1);
             if first_vis <= last_vis {
-                let vis_start = layout.lines[first_vis].start;
-                let vis_end = layout.lines[last_vis].start + layout.lines[last_vis].len;
+                let (vis_start, vis_end) = if preview.is_some() {
+                    (0, editor.doc.text().len())
+                } else {
+                    (
+                        layout.lines[first_vis].start,
+                        layout.lines[last_vis].start + layout.lines[last_vis].len,
+                    )
+                };
                 let lo = editor
                     .search_matches
                     .partition_point(|r| r.end <= vis_start);
@@ -401,7 +561,9 @@ impl Element for EditorElement {
                     };
                     for b in layout.selection_rects(r.start, r.end, bounds.size.width) {
                         let b = Bounds::new(origin + b.origin, b.size);
-                        if b.bottom() >= clip.top() && b.top() <= clip.bottom() {
+                        if preview.is_some()
+                            || (b.bottom() >= clip.top() && b.top() <= clip.bottom())
+                        {
                             match_quads.push(fill(b, color));
                         }
                     }
@@ -413,7 +575,7 @@ impl Element for EditorElement {
         let selection_quads = rects
             .into_iter()
             .map(|b| Bounds::new(origin + b.origin, b.size))
-            .filter(|b| b.bottom() >= clip.top() && b.top() <= clip.bottom())
+            .filter(|b| preview.is_some() || (b.bottom() >= clip.top() && b.top() <= clip.bottom()))
             .map(|b| fill(b, palette.selection))
             .collect();
         // a picture on its own line is selected as a whole, with a ring, not by a caret
@@ -476,14 +638,11 @@ impl Element for EditorElement {
         });
 
         let focused = focus.is_focused(window);
-        let visible = window.content_mask().bounds;
-        let (metrics, palette) = (prepaint.metrics, prepaint.palette);
-        let on_screen = |line: &LineLayout| {
-            let top = bounds.origin.y + line.y;
-            !(top + line.height < visible.top() || top > visible.bottom())
-        };
+        let palette = prepaint.palette;
         let editor = self.editor.read(cx);
-        if editor.handles_visible()
+        let preview = DragPreview::new(editor, &prepaint.layout, bounds);
+        if preview.is_none()
+            && editor.handles_visible()
             && let Some((index, hover)) = editor.hovered_block
             && let Some(block) = prepaint.layout.block_boxes.get(index)
         {
@@ -507,7 +666,8 @@ impl Element for EditorElement {
             Handle::Table(start, handle) => Some((start, Some(handle))),
             Handle::Block(_) => None,
         });
-        if editor.handles_visible()
+        if preview.is_none()
+            && editor.handles_visible()
             && let Some((start, hovered)) = table_drag.or(editor.hovered_table)
             && let Some(table) = prepaint.layout.table_starting_at(start)
         {
@@ -532,297 +692,28 @@ impl Element for EditorElement {
                 paint_handle(window, at, 3, 1, color);
             }
         }
+        let code_state = (
+            editor.hovered_code,
+            editor.copied_code.map(|(line, _)| line),
+        );
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            // code blocks: one rounded box each, with the language and the copy button
-            let (hovered, copied) = {
-                let editor = self.editor.read(cx);
-                (
-                    editor.hovered_code,
-                    editor.copied_code.map(|(line, _)| line),
-                )
-            };
-            for code_box in &prepaint.layout.code_boxes {
-                let (top, bottom) = (
-                    bounds.origin.y + code_box.top,
-                    bounds.origin.y + code_box.bottom,
-                );
-                if bottom < visible.top() || top > visible.bottom() {
-                    continue;
-                }
-                let mut quad = fill(
-                    Bounds::new(
-                        point(bounds.origin.x, top),
-                        size(bounds.size.width, bottom - top),
-                    ),
-                    palette.code_block_background,
-                );
-                quad.corner_radii = Corners::all(metrics.code_radius);
-                quad.border_widths = Edges::all(px(1.0));
-                quad.border_color = palette.code_block_border;
-                window.paint_quad(quad);
-                if let Some(label) = &code_box.label {
-                    // the language, small and quiet in the top left corner
-                    let style = window.text_style();
-                    let size = style.font_size.to_pixels(window.rem_size()) * 0.75;
-                    let run = TextRun {
-                        len: label.len(),
-                        font: style.font(),
-                        color: palette.marker,
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    };
-                    let shaped = window.text_system().shape_line(
-                        SharedString::from(label.clone()),
-                        size,
-                        &[run],
-                        None,
-                    );
-                    // in line with the code's left edge; the top right is the copy button's
-                    let at = point(
-                        bounds.origin.x + metrics.code_padding_x,
-                        top + metrics.code_padding_y * 0.3,
-                    );
-                    shaped
-                        .paint(at, size * 1.3, TextAlign::Left, None, window, cx)
-                        .ok();
-                }
-                let shows_check = copied == Some(code_box.first);
-                if hovered == Some(code_box.first) || shows_check {
-                    let button = code_box.copy_button(bounds.size.width);
-                    let button = Bounds::new(bounds.origin + button.origin, button.size);
-                    paint_copy_button(window, button, shows_check, &palette);
-                }
-            }
-            // quote bars and rules
-            for line in prepaint.layout.lines.iter().filter(|l| on_screen(l)) {
-                let top = bounds.origin.y + line.y;
-                for depth in 0..line.quote {
-                    let x = bounds.origin.x
-                        + metrics.quote_indent * f32::from(depth)
-                        + metrics.quote_indent * 0.25;
-                    window.paint_quad(fill(
-                        Bounds::new(point(x, top), size(metrics.quote_bar_width, line.height)),
-                        palette.quote_bar,
-                    ));
-                }
-                if line.rule {
-                    let y = top + (line.height - metrics.rule_thickness) * 0.5;
-                    window.paint_quad(fill(
-                        Bounds::new(
-                            point(bounds.origin.x, y),
-                            size(bounds.size.width, metrics.rule_thickness),
-                        ),
-                        palette.rule,
-                    ));
-                }
-            }
-            // tables: header shading, borders and the cells
-            for (i, line) in prepaint.layout.lines.iter().enumerate() {
-                let Some(table) = &line.table else { continue };
-                if table.delimiter || !on_screen(line) {
-                    continue;
-                }
-                let top = bounds.origin.y + line.y + line.table_handle_band;
-                let row_height = line.height - line.table_handle_band;
-                let total = table.columns.iter().fold(Pixels::ZERO, |a, w| a + *w);
-                if table.header {
-                    window.paint_quad(fill(
-                        Bounds::new(point(bounds.origin.x, top), size(total, row_height)),
-                        palette.table_header_background,
-                    ));
-                }
-                let border = |window: &mut Window, b: Bounds<Pixels>| {
-                    window.paint_quad(fill(b, palette.table_border));
-                };
-                let first_row =
-                    table.header || i == 0 || prepaint.layout.lines[i - 1].table.is_none();
-                if first_row {
-                    border(
-                        window,
-                        Bounds::new(point(bounds.origin.x, top), size(total, px(1.0))),
-                    );
-                }
-                border(
-                    window,
-                    Bounds::new(
-                        point(bounds.origin.x, top + row_height - px(1.0)),
-                        size(total, px(1.0)),
-                    ),
-                );
-                let mut x = bounds.origin.x;
-                for width in std::iter::once(&Pixels::ZERO).chain(table.columns.iter()) {
-                    x += *width;
-                    // the last line is drawn inside the table, not on the edge the editor clips
-                    let at = if x >= bounds.origin.x + total - px(0.5) {
-                        x - px(1.0)
-                    } else {
-                        x
-                    };
-                    border(
-                        window,
-                        Bounds::new(point(at, top), size(px(1.0), row_height)),
-                    );
-                }
-                for cell in &line.cells {
-                    cell.shaped
-                        .paint(
-                            point(
-                                bounds.origin.x + cell.x,
-                                bounds.origin.y + line.y + line.pad_top,
-                            ),
-                            line.line_height,
-                            TextAlign::Left,
-                            None,
-                            window,
-                            cx,
-                        )
-                        .ok();
-                }
-            }
-            for quad in prepaint.search_matches.drain(..) {
-                window.paint_quad(quad);
-            }
-            for quad in prepaint.selection.drain(..) {
-                window.paint_quad(quad);
-            }
-            // pictures
-            for (index, line) in prepaint.layout.lines.iter().enumerate() {
-                if !on_screen(line) {
-                    continue;
-                }
-                if let Some(slot) = &line.image {
-                    let top = bounds.origin.y + line.y + line.pad_top;
-                    let image_bounds = Bounds::new(
-                        point(bounds.origin.x + line.x, top),
-                        size(slot.width, slot.height),
-                    );
-                    let radii = Corners::all(px(4.0));
-                    // a soft shadow under the picture, the picture, then a thin line over its
-                    // edge (a picture with a white background would otherwise melt into the page)
-                    window.paint_drop_shadows(
-                        image_bounds,
-                        radii,
-                        &[BoxShadow {
-                            color: hsla(0.0, 0.0, 0.0, 0.16),
-                            offset: point(px(0.0), px(1.0)),
-                            blur_radius: px(4.0),
-                            spread_radius: px(0.0),
-                            inset: false,
-                        }],
-                    );
-                    window
-                        .paint_image(
-                            image_bounds,
-                            image_bounds,
-                            radii,
-                            slot.data.clone(),
-                            0,
-                            false,
-                        )
-                        .ok();
-                    window.paint_quad(quad(
-                        image_bounds,
-                        radii,
-                        hsla(0.0, 0.0, 0.0, 0.0),
-                        Edges::all(px(1.0)),
-                        prepaint.palette.image_border,
-                        BorderStyle::Solid,
-                    ));
-                    // the caret is on this picture: a ring around it says it is selected
-                    if prepaint.picture == Some(index) {
-                        window.paint_quad(quad(
-                            Bounds::new(
-                                image_bounds.origin - point(px(3.0), px(3.0)),
-                                image_bounds.size + size(px(6.0), px(6.0)),
-                            ),
-                            px(7.0),
-                            hsla(0.0, 0.0, 0.0, 0.0),
-                            Edges::all(px(2.0)),
-                            prepaint.palette.caret,
-                            BorderStyle::Solid,
-                        ));
-                    }
-                }
-            }
-            // text and list gutters
-            for line in prepaint.layout.lines.iter().filter(|l| on_screen(l)) {
-                let top = bounds.origin.y + line.y + line.pad_top;
-                if let Some(shaped) = &line.shaped {
-                    let at = point(bounds.origin.x + line.x, top);
-                    shaped
-                        .paint(at, line.line_height, TextAlign::Left, None, window, cx)
-                        .ok();
-                }
-                if let Some(gutter) = &line.gutter {
-                    let x = bounds.origin.x + line.x - gutter.width() - metrics.gutter_width * 0.2;
-                    gutter
-                        .paint(
-                            point(x, top),
-                            line.line_height,
-                            TextAlign::Left,
-                            None,
-                            window,
-                            cx,
-                        )
-                        .ok();
-                }
-                if let (Some(shaped), Some(display)) = (&line.shaped, &line.display) {
-                    for run in display.runs.iter().filter(|r| r.style.checkbox.is_some()) {
-                        let (Some(a), Some(b)) = (
-                            shaped.position_for_index(run.range.start, line.line_height),
-                            shaped.position_for_index(run.range.end, line.line_height),
-                        ) else {
-                            continue;
-                        };
-                        paint_checkbox(
-                            window,
-                            point(bounds.origin.x + line.x + a.x, top + a.y),
-                            b.x - a.x,
-                            line.line_height,
-                            run.style.checkbox == Some(true),
-                            &prepaint.palette,
-                        );
-                    }
-                }
-            }
-            if let Some(drag) = self.editor.read(cx).block_drag.filter(|drag| drag.active) {
-                if let Handle::Block(from) = drag.source {
-                    if let Some(block) = prepaint.layout.block_boxes.get(from) {
-                        window.paint_quad(fill(
-                            Bounds::new(
-                                bounds.origin + point(Pixels::ZERO, block.top),
-                                size(bounds.size.width, block.bottom - block.top),
-                            ),
-                            palette.drag_veil,
-                        ));
-                    }
-                    if let Some(y) = prepaint.layout.drop_y(drag.slot) {
-                        window.paint_quad(fill(
-                            Bounds::new(
-                                bounds.origin + point(Pixels::ZERO, y - px(1.0)),
-                                size(bounds.size.width, px(2.0)),
-                            ),
-                            palette.caret,
-                        ));
-                    }
-                } else if let Handle::Table(start, handle) = drag.source
-                    && let Some(table) = prepaint.layout.table_starting_at(start)
-                {
-                    let line = table.drop_bounds(handle, drag.slot);
-                    window.paint_quad(fill(
-                        Bounds::new(bounds.origin + line.origin, line.size),
-                        palette.caret,
-                    ));
-                }
-            }
-            if focused {
+            prepaint.paint_document(
+                bounds,
+                PaintPass {
+                    preview: preview.as_ref(),
+                    floating: false,
+                },
+                code_state,
+                window,
+                cx,
+            );
+            if focused && preview.is_none() {
                 let (visible, blinking, pending) = {
                     let editor = self.editor.read(cx);
                     let (visible, blinking) = editor.caret_phase(cx);
                     (visible, blinking, editor.blink_pending.clone())
                 };
-                if let Some(caret) = prepaint.caret.take()
+                if let Some(caret) = prepaint.caret.clone()
                     && visible
                 {
                     window.paint_quad(caret);
@@ -843,6 +734,40 @@ impl Element for EditorElement {
             }
         });
 
+        if let Some(preview) = &preview {
+            let geometry = preview.geometry.bounds;
+            let card = Bounds::new(
+                bounds.origin + geometry.origin + preview.offset,
+                geometry.size,
+            )
+            .dilate(px(4.0));
+            window.paint_layer(|window| {
+                let radii = Corners::all(px(7.0));
+                window.paint_drop_shadows(
+                    card,
+                    radii,
+                    &[BoxShadow {
+                        color: palette.drag_shadow,
+                        offset: point(Pixels::ZERO, px(3.0)),
+                        blur_radius: px(10.0),
+                        spread_radius: Pixels::ZERO,
+                        inset: false,
+                    }],
+                );
+                window.paint_quad(fill(card, palette.drag_background).corner_radii(radii));
+                prepaint.paint_document(
+                    bounds,
+                    PaintPass {
+                        preview: Some(preview),
+                        floating: true,
+                    },
+                    (None, None),
+                    window,
+                    cx,
+                );
+            });
+        }
+
         let layout = prepaint.layout.clone();
         let scroll_y = prepaint.scroll_y;
         self.editor.update(cx, |editor, _| {
@@ -851,5 +776,268 @@ impl Element for EditorElement {
             editor.reveal_caret = false;
             editor.last_scroll_y = scroll_y;
         });
+    }
+}
+
+impl Prepaint {
+    fn paint_document(
+        &self,
+        bounds: Bounds<Pixels>,
+        pass: PaintPass<'_>,
+        (hovered, copied): (Option<usize>, Option<usize>),
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        let visible = window.content_mask().bounds;
+        let (metrics, palette) = (self.metrics, self.palette);
+        let (first, end) = if let Some(preview) = pass.preview.filter(|_| pass.floating) {
+            (preview.geometry.first, preview.geometry.last + 1)
+        } else {
+            (0, self.layout.lines.len())
+        };
+        let visible_lines = (first..end).filter_map(|index| {
+            let line = &self.layout.lines[index];
+            let top = bounds.origin.y + line.y + pass.dy(index)?;
+            (top + line.height >= visible.top() && top <= visible.bottom())
+                .then_some((index, line, top))
+        });
+        for code_box in &self.layout.code_boxes {
+            let Some(dy) = pass.dy(code_box.first) else {
+                continue;
+            };
+            let (top, bottom) = (
+                bounds.origin.y + code_box.top + dy,
+                bounds.origin.y + code_box.bottom + dy,
+            );
+            if bottom < visible.top() || top > visible.bottom() {
+                continue;
+            }
+            let mut quad = fill(
+                Bounds::new(
+                    point(bounds.origin.x, top),
+                    size(bounds.size.width, bottom - top),
+                ),
+                palette.code_block_background,
+            );
+            quad.corner_radii = Corners::all(metrics.code_radius);
+            quad.border_widths = Edges::all(px(1.0));
+            quad.border_color = palette.code_block_border;
+            window.paint_quad(quad);
+            if let Some(label) = &code_box.label {
+                // the language, small and quiet in the top left corner
+                let style = window.text_style();
+                let size = style.font_size.to_pixels(window.rem_size()) * 0.75;
+                let run = TextRun {
+                    len: label.len(),
+                    font: style.font(),
+                    color: palette.marker,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped = window.text_system().shape_line(
+                    SharedString::from(label.clone()),
+                    size,
+                    &[run],
+                    None,
+                );
+                // in line with the code's left edge; the top right is the copy button's
+                let at = point(
+                    bounds.origin.x + metrics.code_padding_x,
+                    top + metrics.code_padding_y * 0.3,
+                );
+                shaped
+                    .paint(at, size * 1.3, TextAlign::Left, None, window, cx)
+                    .ok();
+            }
+            let shows_check = copied == Some(code_box.first);
+            if pass.preview.is_none() && (hovered == Some(code_box.first) || shows_check) {
+                let button = code_box.copy_button(bounds.size.width);
+                let button = Bounds::new(bounds.origin + button.origin, button.size);
+                paint_copy_button(window, button, shows_check, &palette);
+            }
+        }
+        // quote bars and rules
+        for (line, top) in visible_lines.clone().map(|(_, line, top)| (line, top)) {
+            for depth in 0..line.quote {
+                let x = bounds.origin.x
+                    + metrics.quote_indent * f32::from(depth)
+                    + metrics.quote_indent * 0.25;
+                window.paint_quad(fill(
+                    Bounds::new(point(x, top), size(metrics.quote_bar_width, line.height)),
+                    palette.quote_bar,
+                ));
+            }
+            if line.rule {
+                let y = top + (line.height - metrics.rule_thickness) * 0.5;
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(bounds.origin.x, y),
+                        size(bounds.size.width, metrics.rule_thickness),
+                    ),
+                    palette.rule,
+                ));
+            }
+        }
+        // Paint each visible cell at its column's translated position.
+        for (index, line, top) in visible_lines.clone() {
+            let Some(table) = &line.table else { continue };
+            if table.delimiter {
+                continue;
+            }
+            let top = top + line.table_handle_band;
+            let row_height = line.height - line.table_handle_band;
+            let first_row =
+                table.header || index == 0 || self.layout.lines[index - 1].table.is_none();
+            let mut left = bounds.origin.x;
+            for (column, &width) in table.columns.iter().enumerate() {
+                let x = left;
+                left += width;
+                let Some(dx) = pass.dx(index, column) else {
+                    continue;
+                };
+                let x = x + dx;
+                if table.header {
+                    window.paint_quad(fill(
+                        Bounds::new(point(x, top), size(width, row_height)),
+                        palette.table_header_background,
+                    ));
+                }
+                let border = |window: &mut Window, x, y, width, height| {
+                    window.paint_quad(fill(
+                        Bounds::new(point(x, y), size(width, height)),
+                        palette.table_border,
+                    ));
+                };
+                if first_row || pass.floating {
+                    border(window, x, top, width, px(1.0));
+                }
+                border(window, x, top + row_height - px(1.0), width, px(1.0));
+                border(window, x, top, px(1.0), row_height);
+                if column + 1 == table.columns.len() || pass.floating {
+                    border(window, x + width - px(1.0), top, px(1.0), row_height);
+                }
+                if let Some(cell) = line.cells.get(column) {
+                    cell.shaped
+                        .paint(
+                            point(
+                                bounds.origin.x + cell.x + dx,
+                                top + line.pad_top - line.table_handle_band,
+                            ),
+                            line.line_height,
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        )
+                        .ok();
+                }
+            }
+        }
+        for quad in self.search_matches.iter().chain(&self.selection) {
+            if let Some(quad) = pass.highlight(quad, bounds.origin)
+                && quad.bounds.bottom() >= visible.top()
+                && quad.bounds.top() <= visible.bottom()
+            {
+                window.paint_quad(quad);
+            }
+        }
+        // pictures
+        for (index, line, top) in visible_lines.clone() {
+            if let Some(slot) = &line.image {
+                let top = top + line.pad_top;
+                let image_bounds = Bounds::new(
+                    point(bounds.origin.x + line.x, top),
+                    size(slot.width, slot.height),
+                );
+                let radii = Corners::all(px(4.0));
+                // a soft shadow under the picture, the picture, then a thin line over its
+                // edge (a picture with a white background would otherwise melt into the page)
+                window.paint_drop_shadows(
+                    image_bounds,
+                    radii,
+                    &[BoxShadow {
+                        color: hsla(0.0, 0.0, 0.0, 0.16),
+                        offset: point(px(0.0), px(1.0)),
+                        blur_radius: px(4.0),
+                        spread_radius: px(0.0),
+                        inset: false,
+                    }],
+                );
+                window
+                    .paint_image(
+                        image_bounds,
+                        image_bounds,
+                        radii,
+                        slot.data.clone(),
+                        0,
+                        false,
+                    )
+                    .ok();
+                window.paint_quad(quad(
+                    image_bounds,
+                    radii,
+                    hsla(0.0, 0.0, 0.0, 0.0),
+                    Edges::all(px(1.0)),
+                    self.palette.image_border,
+                    BorderStyle::Solid,
+                ));
+                // the caret is on this picture: a ring around it says it is selected
+                if self.picture == Some(index) {
+                    window.paint_quad(quad(
+                        Bounds::new(
+                            image_bounds.origin - point(px(3.0), px(3.0)),
+                            image_bounds.size + size(px(6.0), px(6.0)),
+                        ),
+                        px(7.0),
+                        hsla(0.0, 0.0, 0.0, 0.0),
+                        Edges::all(px(2.0)),
+                        self.palette.caret,
+                        BorderStyle::Solid,
+                    ));
+                }
+            }
+        }
+        // text and list gutters
+        for (_, line, top) in visible_lines {
+            let top = top + line.pad_top;
+            if let Some(shaped) = &line.shaped {
+                let at = point(bounds.origin.x + line.x, top);
+                shaped
+                    .paint(at, line.line_height, TextAlign::Left, None, window, cx)
+                    .ok();
+            }
+            if let Some(gutter) = &line.gutter {
+                let x = bounds.origin.x + line.x - gutter.width() - metrics.gutter_width * 0.2;
+                gutter
+                    .paint(
+                        point(x, top),
+                        line.line_height,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    )
+                    .ok();
+            }
+            if let (Some(shaped), Some(display)) = (&line.shaped, &line.display) {
+                for run in display.runs.iter().filter(|r| r.style.checkbox.is_some()) {
+                    let (Some(a), Some(b)) = (
+                        shaped.position_for_index(run.range.start, line.line_height),
+                        shaped.position_for_index(run.range.end, line.line_height),
+                    ) else {
+                        continue;
+                    };
+                    paint_checkbox(
+                        window,
+                        point(bounds.origin.x + line.x + a.x, top + a.y),
+                        b.x - a.x,
+                        line.line_height,
+                        run.style.checkbox == Some(true),
+                        &self.palette,
+                    );
+                }
+            }
+        }
     }
 }

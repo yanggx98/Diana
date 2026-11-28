@@ -1,6 +1,7 @@
 //! The note editor: an `Editor` entity owning a core `Document`, and a custom element that
 //! shapes, paints and hit-tests the text. Editing logic itself lives in `diana-core`.
 
+mod drag;
 mod element;
 mod image;
 pub use image::Enlarged;
@@ -265,7 +266,8 @@ pub struct Editor {
     block_menu_at: Option<(usize, Point<Pixels>)>,
     block_drag: Option<BlockDrag>,
     block_drag_focus: Option<gpui::Subscription>,
-    block_scroll_pending: bool,
+    block_drag_frame_pending: bool,
+    drag_motion: Rc<drag::DragMotion>,
     pub(crate) hovered_code: Option<usize>,
     /// The block whose code was just copied (first line) and when: its button shows a tick.
     pub(crate) copied_code: Option<(usize, Instant)>,
@@ -444,7 +446,8 @@ impl Editor {
             block_menu_at: None,
             block_drag: None,
             block_drag_focus: None,
-            block_scroll_pending: false,
+            block_drag_frame_pending: false,
+            drag_motion: Rc::default(),
             hovered_code: None,
             copied_code: None,
             search_matches: Vec::new(),
@@ -1312,11 +1315,19 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus, cx);
-        if let Some(source) = self.handle_under_pointer(event.position) {
+        if let Some(source) = self.handle_under_pointer(event.position)
+            && let Some(bounds) = self.last_bounds
+            && let Some(geometry) = self
+                .layout
+                .as_ref()
+                .and_then(|layout| layout.drag_geometry(source, bounds.size.width))
+        {
+            let grab = event.position - bounds.origin - geometry.bounds.origin;
             self.block_drag = Some(BlockDrag {
                 source,
                 slot: 0,
                 start: event.position,
+                grab,
                 active: false,
             });
             let focus = self.focus.clone();
@@ -1522,6 +1533,7 @@ impl Editor {
     pub fn cancel_block_drag(&mut self, cx: &mut Context<Self>) -> bool {
         self.block_drag_focus = None;
         let cancelled = self.block_drag.take().is_some();
+        Rc::make_mut(&mut self.drag_motion).clear();
         if cancelled {
             cx.notify();
         }
@@ -1529,7 +1541,8 @@ impl Editor {
     }
 
     fn finish_block_drag(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
-        self.update_block_slot(position);
+        self.update_block_slot(position, cx);
+        Rc::make_mut(&mut self.drag_motion).clear();
         let Some(drag) = self.block_drag.take() else {
             return;
         };
@@ -1574,7 +1587,7 @@ impl Editor {
         cx.notify();
     }
 
-    fn update_block_slot(&mut self, position: Point<Pixels>) {
+    fn update_block_slot(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         let (Some(mut drag), Some(layout), Some(bounds)) =
             (self.block_drag, self.layout.as_ref(), self.last_bounds)
         else {
@@ -1599,12 +1612,23 @@ impl Editor {
                 }
                 Handle::Table(start, handle) => {
                     let Some(table) = layout.table_starting_at(start) else {
-                        self.block_drag = None;
+                        self.cancel_block_drag(cx);
                         return;
                     };
                     table.drop_slot(handle, local)
                 }
             };
+        }
+        if drag.active
+            && let Some(geometry) = layout.drag_geometry(drag.source, bounds.size.width)
+        {
+            Rc::make_mut(&mut self.drag_motion).retarget(
+                geometry.count,
+                geometry.from,
+                drag.slot,
+                geometry.extent,
+                Instant::now(),
+            );
         }
         self.block_drag = Some(drag);
     }
@@ -1631,28 +1655,32 @@ impl Editor {
         (offset != scroll.offset()).then_some(offset)
     }
 
-    fn scroll_block_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.block_scroll_pending || self.block_scroll_target().is_none() {
+    fn animate_block_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.block_drag_frame_pending
+            || (!self.drag_motion.moving(Instant::now()) && self.block_scroll_target().is_none())
+        {
             return;
         }
-        self.block_scroll_pending = true;
+        self.block_drag_frame_pending = true;
         let editor = cx.weak_entity();
         window.on_next_frame(move |window, cx| {
             editor
                 .update(cx, |this, cx| {
-                    this.block_scroll_pending = false;
+                    this.block_drag_frame_pending = false;
+                    if this.block_drag.is_none() {
+                        return;
+                    }
                     if !this.focus.is_focused(window) || !window.is_window_active() {
                         this.cancel_block_drag(cx);
                         return;
                     }
-                    let (Some(scroll), Some(offset)) = (&this.scroll, this.block_scroll_target())
-                    else {
-                        return;
-                    };
-                    scroll.set_offset(offset);
-                    this.update_block_slot(this.last_mouse);
+                    if let (Some(scroll), Some(offset)) = (&this.scroll, this.block_scroll_target())
+                    {
+                        scroll.set_offset(offset);
+                    }
+                    this.update_block_slot(this.last_mouse, cx);
                     cx.notify();
-                    this.scroll_block_drag(window, cx);
+                    this.animate_block_drag(window, cx);
                 })
                 .ok();
         });
@@ -1742,8 +1770,8 @@ impl Editor {
                 self.cancel_block_drag(cx);
             } else {
                 self.last_mouse = event.position;
-                self.update_block_slot(event.position);
-                self.scroll_block_drag(window, cx);
+                self.update_block_slot(event.position, cx);
+                self.animate_block_drag(window, cx);
                 cx.notify();
             }
             return;
@@ -1832,6 +1860,7 @@ struct BlockDrag {
     source: Handle,
     slot: usize,
     start: Point<Pixels>,
+    grab: Point<Pixels>,
     active: bool,
 }
 
@@ -1995,6 +2024,7 @@ mod tests {
         for (name, source) in [
             ("mod.rs", include_str!("mod.rs")),
             ("element.rs", include_str!("element.rs")),
+            ("drag.rs", include_str!("drag.rs")),
             ("input.rs", include_str!("input.rs")),
             ("layout.rs", include_str!("layout.rs")),
             ("style.rs", include_str!("style.rs")),
@@ -2215,25 +2245,36 @@ mod gpui_tests {
                 bounds.origin + point(px(30.0), layout.total_height),
             )
         });
-        editor.update(cx, |e, _| {
+        let settled = || Instant::now() + Duration::from_secs(1);
+        editor.update(cx, |e, cx| {
             e.block_drag = Some(BlockDrag {
                 source: Handle::Block(0),
                 slot: 0,
                 start,
+                grab: Point::default(),
                 active: false,
             });
+            e.update_block_slot(end, cx);
+            assert!(e.drag_motion.offset(1, settled()) < Pixels::ZERO);
         });
         cx.simulate_keystrokes("escape");
-        assert!(editor.read_with(cx, |e, _| e.block_drag.is_none()));
+        editor.read_with(cx, |e, _| {
+            assert!(e.block_drag.is_none());
+            assert_eq!(e.drag_motion.offset(1, settled()), Pixels::ZERO);
+        });
         editor.update(cx, |e, cx| {
             e.block_drag = Some(BlockDrag {
                 source: Handle::Block(0),
                 slot: 3,
                 start,
+                grab: Point::default(),
                 active: true,
             });
+            e.update_block_slot(end, cx);
+            assert!(e.drag_motion.offset(1, settled()) < Pixels::ZERO);
             e.set_document(Document::from_bytes(original.as_bytes()).unwrap(), cx);
             assert!(e.block_drag.is_none());
+            assert_eq!(e.drag_motion.offset(1, settled()), Pixels::ZERO);
         });
         redraw(cx);
         editor.update(cx, |e, cx| {
@@ -2241,9 +2282,14 @@ mod gpui_tests {
                 source: Handle::Block(0),
                 slot: 0,
                 start,
+                grab: Point::default(),
                 active: false,
             });
+            e.update_block_slot(end, cx);
+            assert!(e.drag_motion.offset(1, settled()) < Pixels::ZERO);
             e.finish_block_drag(end, cx);
+            assert!(e.block_drag.is_none());
+            assert_eq!(e.drag_motion.offset(1, settled()), Pixels::ZERO);
         });
         assert_eq!(text(&editor, cx), "# Second\n\n# Third\n\n# First\n");
         cx.dispatch_action(Undo);

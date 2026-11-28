@@ -234,28 +234,16 @@ impl TableBox {
                 .partition_point(|&(a, b)| (a + b) / 2.0 < point.x),
         }
     }
+}
 
-    pub fn drop_bounds(&self, handle: super::TableHandle, slot: usize) -> Bounds<Pixels> {
-        match handle {
-            super::TableHandle::Row(_) => {
-                let y = self.rows.get(slot).map_or(self.bottom(), |row| row.0);
-                Bounds::new(
-                    point(Pixels::ZERO, y - px(1.0)),
-                    size(self.right(), px(2.0)),
-                )
-            }
-            super::TableHandle::Column(_) => {
-                let x = self
-                    .columns
-                    .get(slot)
-                    .map_or(self.right(), |column| column.0);
-                Bounds::new(
-                    point(x - px(1.0), self.top()),
-                    size(px(2.0), self.bottom() - self.top()),
-                )
-            }
-        }
-    }
+/// Geometry shared by the gesture and its paint-only preview.
+pub(super) struct DragGeometry {
+    pub from: usize,
+    pub count: usize,
+    pub extent: Pixels,
+    pub bounds: Bounds<Pixels>,
+    pub first: usize,
+    pub last: usize,
 }
 
 pub struct EditorLayout {
@@ -1071,15 +1059,74 @@ impl EditorLayout {
             .partition_point(|block| (block.top + block.bottom) / 2.0 < y)
     }
 
-    pub fn drop_y(&self, slot: usize) -> Option<Pixels> {
-        match (
-            slot.checked_sub(1).and_then(|i| self.block_boxes.get(i)),
-            self.block_boxes.get(slot),
-        ) {
-            (Some(before), Some(after)) => Some((before.bottom + after.top) / 2.0),
-            (Some(before), None) => Some(before.bottom),
-            (None, Some(after)) => Some(after.top),
-            (None, None) => None,
+    pub(super) fn drag_geometry(
+        &self,
+        source: super::Handle,
+        width: Pixels,
+    ) -> Option<DragGeometry> {
+        use super::{Handle, TableHandle};
+        match source {
+            Handle::Block(from) => {
+                let block = self.block_boxes.get(from)?;
+                let height = block.bottom - block.top;
+                let gap = self.block_boxes.get(from + 1).map_or_else(
+                    || {
+                        from.checked_sub(1)
+                            .map_or(Pixels::ZERO, |i| block.top - self.block_boxes[i].bottom)
+                    },
+                    |next| next.top - block.bottom,
+                );
+                Some(DragGeometry {
+                    from,
+                    count: self.block_boxes.len(),
+                    extent: height + gap.max(Pixels::ZERO),
+                    bounds: Bounds::new(point(Pixels::ZERO, block.top), size(width, height)),
+                    first: block.first,
+                    last: block.last,
+                })
+            }
+            Handle::Table(start, handle) => {
+                let table = self.table_starting_at(start)?;
+                let header = self.line_for_index(start)?;
+                let (from, count, extent, bounds, first, last) = match handle {
+                    TableHandle::Row(row) => {
+                        let &(top, bottom) = table.rows.get(row)?;
+                        let height = bottom - top;
+                        let line = header + row + 1; // skip the delimiter
+                        (
+                            row,
+                            table.rows.len(),
+                            height,
+                            Bounds::new(point(Pixels::ZERO, top), size(table.right(), height)),
+                            line,
+                            line,
+                        )
+                    }
+                    TableHandle::Column(column) => {
+                        let &(left, right) = table.columns.get(column)?;
+                        let width = right - left;
+                        (
+                            column,
+                            table.columns.len(),
+                            width,
+                            Bounds::new(
+                                point(left, table.top()),
+                                size(width, table.bottom() - table.top()),
+                            ),
+                            header,
+                            header + table.rows.len(),
+                        )
+                    }
+                };
+                Some(DragGeometry {
+                    from,
+                    count,
+                    extent,
+                    bounds,
+                    first,
+                    last,
+                })
+            }
         }
     }
 
@@ -1402,7 +1449,7 @@ impl EditorLayout {
         }
     }
 
-    fn line_for_y(&self, y: Pixels) -> Option<usize> {
+    pub(super) fn line_for_y(&self, y: Pixels) -> Option<usize> {
         if self.lines.is_empty() {
             return None;
         }
