@@ -19,11 +19,11 @@ use diana_core::{
     watch::{Changes, VaultWatcher},
 };
 use gpui::{
-    Animation, AnimationExt, App, Context, DispatchPhase, ElementId, Entity, EntityId, FocusHandle,
-    Focusable, IntoElement, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent,
-    PathPromptOptions, Pixels, Point, Render, ScrollEvent, ScrollHandle, SharedString,
-    Subscription, Task, Window, WindowControlArea, actions, canvas, div, ease_in_out, img,
-    prelude::*, px, uniform_list,
+    Animation, AnimationExt, App, Context, DispatchPhase, ElementId, Entity, EntityId,
+    ExternalPaths, FocusHandle, Focusable, IntoElement, KeyBinding, MouseButton, MouseDownEvent,
+    MouseMoveEvent, PathPromptOptions, Pixels, Point, Render, ScrollEvent, ScrollHandle,
+    SharedString, Subscription, Task, Window, WindowControlArea, actions, canvas, div, ease_in_out,
+    img, prelude::*, px, uniform_list,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -1964,6 +1964,32 @@ impl Workspace {
         .detach();
     }
 
+    /// Files were dropped on the note area. The image files are added to the open note, at the
+    /// place they were let go; anything else is refused with a message (silence would look like a
+    /// drop that did not work).
+    fn on_files_dropped(
+        &mut self,
+        files: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let images = files
+            .paths()
+            .iter()
+            .filter(|p| attachment::image_extension(p).is_some())
+            .count();
+        let Some(editor) = self.editor.clone().filter(|_| images > 0) else {
+            self.status = Some(if self.editor.is_none() {
+                "Open a note first, then drop the pictures on it.".into()
+            } else {
+                "Only png, jpg, gif, webp, svg and bmp pictures can be dropped on a note.".into()
+            });
+            cx.notify();
+            return;
+        };
+        editor.update(cx, |e, cx| e.drop_files(files, window, cx));
+    }
+
     /// A picture was clicked in the open note: it is shown large over the window.
     fn on_image_click(&mut self, cx: &mut Context<Self>) {
         let Some(editor) = self.editor.clone() else {
@@ -3755,6 +3781,10 @@ impl Workspace {
         let body = div()
             .id("note-scroll")
             .track_scroll(&self.note_scroll)
+            // pictures can be dropped anywhere on the note, not just on its text
+            .on_drop(cx.listener(|this, files: &ExternalPaths, window, cx| {
+                this.on_files_dropped(files, window, cx)
+            }))
             .flex_1()
             .min_w(px(0.0))
             .overflow_y_scroll()
@@ -4649,6 +4679,46 @@ mod tests {
         f.ws.read_with(cx, |w, _| assert!(w.lightbox.is_some()));
         f.ws.update(cx, |w, cx| w.close_note(cx));
         f.ws.read_with(cx, |w, _| assert!(w.lightbox.is_none()));
+    }
+
+    #[gpui::test]
+    fn files_dropped_on_the_note_are_added_or_refused_with_a_message(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("n.md", b"text")], cx);
+        let outside = tempfile::tempdir().unwrap();
+        let picture = outside.path().join("p.png");
+        fs::write(&picture, b"png").unwrap();
+        let other = outside.path().join("a.pdf");
+        fs::write(&other, b"pdf").unwrap();
+        let drop = |f: &Fixture, paths: &[&std::path::Path], cx: &mut VisualTestContext| {
+            let files = ExternalPaths(paths.iter().map(|p| p.to_path_buf()).collect());
+            cx.update(|window, cx| {
+                f.ws.update(cx, |w, cx| w.on_files_dropped(&files, window, cx))
+            });
+            for _ in 0..50 {
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let status = |f: &Fixture, cx: &VisualTestContext| {
+            f.ws.read_with(cx, |w, _| w.status.as_ref().map(|s| s.to_string()))
+        };
+        // no note open: say so
+        drop(&f, &[&picture], cx);
+        assert!(status(&f, cx).unwrap().contains("Open a note first"));
+        // a file that is not a picture is refused, with the kinds that are fine
+        open_note(&f, "n.md", cx);
+        f.ws.update(cx, |w, _| w.status = None);
+        drop(&f, &[&other], cx);
+        assert!(status(&f, cx).unwrap().contains("png, jpg"));
+        assert!(!f.dir.path().join("assets").exists());
+        // a picture is stored next to the note and linked in it
+        f.ws.update(cx, |w, _| w.status = None);
+        drop(&f, &[&picture, &other], cx);
+        assert!(f.dir.path().join("assets").join("p.png").exists());
+        let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+        let text = editor.read_with(cx, |e, _| e.doc().text().to_owned());
+        assert!(text.contains("![p](assets/p.png)"), "{text}");
+        assert_eq!(status(&f, cx), None);
     }
 
     #[gpui::test]

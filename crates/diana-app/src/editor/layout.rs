@@ -915,6 +915,14 @@ impl EditorLayout {
         boxes
     }
 
+    /// The line holding source offset `index` when that line is a picture (shown as one, never
+    /// as Markdown), else `None`.
+    pub fn picture_line_index(&self, index: usize) -> Option<usize> {
+        let i = self.line_for_index(index)?;
+        self.lines[i].display.as_ref()?.block.image.as_ref()?;
+        Some(i)
+    }
+
     /// The line whose picture is under `at` (editor coordinates), if it is drawn there.
     pub fn image_at(&self, at: Point<Pixels>) -> Option<usize> {
         self.lines.iter().position(|line| {

@@ -665,6 +665,8 @@ impl Editor {
 
     /// Runs an edit on the document.
     pub(crate) fn edit(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Document, Instant)) {
+        // whatever is done to the text from a picture happens on a new line below it
+        self.open_line_below_picture();
         self.marked_range = None;
         f(&mut self.doc, Instant::now());
         self.changed(cx);
@@ -711,6 +713,17 @@ impl Editor {
     /// One step left or right. Inside a table the caret jumps over the pipes and spaces
     /// between cells instead of stopping on each of them.
     fn step(&mut self, right: bool, extend: bool, cx: &mut Context<Self>) {
+        // from a picture the caret goes to the neighbouring line, not through its hidden Markdown
+        if !extend && let Some(line) = self.picture_line() {
+            let to = if right {
+                (line.end + 1).min(self.doc.text().len())
+            } else {
+                line.start.saturating_sub(1)
+            };
+            self.doc.set_selection(Selection::caret(to));
+            self.moved(cx);
+            return;
+        }
         if right {
             self.doc.move_right(extend);
         } else {
@@ -825,8 +838,25 @@ impl Editor {
         }
     }
 
-    /// A press at `position` (window coordinates) on a drawn picture: asks the owner to show it
-    /// larger. Returns whether there was one.
+    /// The picture drawn at `at` (editor coordinates), as it would be shown larger.
+    pub(crate) fn picture_at_local(&self, at: Point<Pixels>) -> Option<Enlarged> {
+        let layout = self.layout.as_ref()?;
+        let line = &layout.lines[layout.image_at(at)?];
+        let image = line.display.as_ref()?.block.image.as_ref()?;
+        let image::ImageState::Ready { data, size } =
+            self.images.borrow().get(&image.source).cloned()?
+        else {
+            return None;
+        };
+        Some(Enlarged {
+            data,
+            size,
+            alt: image.alt.clone(),
+        })
+    }
+
+    /// A double click at `position` (window coordinates) on a drawn picture: asks the owner to
+    /// show it larger. Returns whether there was one.
     fn enlarge_picture_at(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) -> bool {
         let Some(bounds) = self.last_bounds else {
             return false;
@@ -840,26 +870,70 @@ impl Editor {
         at: Point<Pixels>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(layout) = self.layout.as_ref() else {
+        let Some(picture) = self.picture_at_local(at) else {
             return false;
         };
-        let Some(line) = layout.image_at(at).map(|i| &layout.lines[i]) else {
-            return false;
-        };
-        let Some(image) = line.display.as_ref().and_then(|d| d.block.image.as_ref()) else {
-            return false;
-        };
-        let Some(image::ImageState::Ready { data, size }) =
-            self.images.borrow().get(&image.source).cloned()
-        else {
-            return false;
-        };
-        self.enlarged = Some(Enlarged {
-            data,
-            size,
-            alt: image.alt.clone(),
-        });
+        self.enlarged = Some(picture);
         cx.emit(EditorEvent::ImageClick);
+        true
+    }
+
+    // ---- a picture on its own line -----------------------------------------------------
+    //
+    // Such a line is shown as the picture, never as Markdown, so the caret cannot be seen on it:
+    // it stands for "the picture is selected" (drawn with a ring). The keys then act on the
+    // picture as a whole, and text typed there starts on a new line below it.
+
+    /// The line of the picture the caret is on (Live mode, no selection).
+    fn picture_line(&self) -> Option<Range<usize>> {
+        let selection = self.doc.selection();
+        if !self.live || !selection.is_empty() {
+            return None;
+        }
+        let layout = self.layout.as_ref()?;
+        let line = &layout.lines[layout.picture_line_index(selection.head)?];
+        Some(line.start..line.start + line.len)
+    }
+
+    /// Puts the caret at the start of the picture's line when it is on one (a click can land
+    /// anywhere in the hidden Markdown).
+    fn snap_to_picture(&mut self) {
+        if let Some(line) = self.picture_line() {
+            self.doc.set_selection(Selection::caret(line.start));
+        }
+    }
+
+    /// Backspace or Delete on a picture: the whole picture goes, the (empty) line stays.
+    fn delete_picture(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(line) = self.picture_line() else {
+            return false;
+        };
+        self.marked_range = None;
+        self.doc.replace(
+            line.clone(),
+            "",
+            diana_core::EditKind::Other,
+            Instant::now(),
+        );
+        self.doc.set_selection(Selection::caret(line.start));
+        self.changed(cx);
+        true
+    }
+
+    /// Opens a new line below the picture the caret is on and moves the caret there (so that
+    /// what is typed or pasted does not land in the hidden Markdown). Returns whether it did.
+    pub(crate) fn open_line_below_picture(&mut self) -> bool {
+        let Some(line) = self.picture_line() else {
+            return false;
+        };
+        self.marked_range = None;
+        self.doc.replace(
+            line.end..line.end,
+            "\n",
+            diana_core::EditKind::Other,
+            Instant::now(),
+        );
+        self.doc.set_selection(Selection::caret(line.end + 1));
         true
     }
 
@@ -897,9 +971,15 @@ impl Editor {
         std::mem::take(&mut self.incoming_images)
     }
 
-    /// Image files were dropped on the note: the caret goes where they were let go, and the
+    /// Image files were dropped on the note (the owner receives the drop over the whole note
+    /// area, see `Workspace::on_files_dropped`): the caret goes where they were let go, and the
     /// owner is asked to store them. Other files are left alone.
-    fn drop_files(&mut self, files: &ExternalPaths, window: &Window, cx: &mut Context<Self>) {
+    pub(crate) fn drop_files(
+        &mut self,
+        files: &ExternalPaths,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let images: Vec<_> = files
             .paths()
             .iter()
@@ -949,11 +1029,10 @@ impl Editor {
         if self.press_copy_button(event.position, cx) {
             return;
         }
-        // a plain click on a picture shows it larger; Ctrl/Cmd+click puts the caret there as
-        // before (which shows the picture's Markdown)
-        if event.click_count == 1
+        // a double click on a picture shows it larger (a single click selects it, see
+        // `picture_line`)
+        if event.click_count == 2
             && !event.modifiers.shift
-            && !event.modifiers.secondary(cx)
             && self.enlarge_picture_at(event.position, cx)
         {
             return;
@@ -968,6 +1047,8 @@ impl Editor {
         );
         match press {
             Press::Placed => {
+                // a click on a picture selects it: the caret stands at its line's start
+                self.snap_to_picture();
                 self.drag = Some(Drag {
                     origin: self.doc.selection(),
                     click_count: event.click_count,
@@ -1273,11 +1354,16 @@ impl Render for Editor {
             .cursor(CursorStyle::IBeam)
             .w_full()
             .min_h(px(240.0))
-            .on_drop(
-                cx.listener(|t, files: &ExternalPaths, window, cx| t.drop_files(files, window, cx)),
-            )
-            .on_action(cx.listener(|t, _: &Backspace, _, cx| t.edit(cx, |d, n| d.backspace(n))))
-            .on_action(cx.listener(|t, _: &Delete, _, cx| t.edit(cx, |d, n| d.delete_forward(n))))
+            .on_action(cx.listener(|t, _: &Backspace, _, cx| {
+                if !t.delete_picture(cx) {
+                    t.edit(cx, |d, n| d.backspace(n));
+                }
+            }))
+            .on_action(cx.listener(|t, _: &Delete, _, cx| {
+                if !t.delete_picture(cx) {
+                    t.edit(cx, |d, n| d.delete_forward(n));
+                }
+            }))
             .on_action(cx.listener(|t, _: &DeleteWordBackward, _, cx| {
                 t.edit(cx, |d, n| d.delete_word_backward(n))
             }))
@@ -1285,7 +1371,13 @@ impl Render for Editor {
                 t.edit(cx, |d, n| d.delete_word_forward(n))
             }))
             .on_action(cx.listener(|t, _: &Enter, _, cx| {
-                if !t.slash_key(SlashKey::Accept, cx) {
+                if t.slash_key(SlashKey::Accept, cx) {
+                    return;
+                }
+                // Enter on a picture opens the next line (and that is all)
+                if t.open_line_below_picture() {
+                    t.changed(cx);
+                } else {
                     t.edit(cx, |d, n| d.enter(n));
                 }
             }))
@@ -2468,7 +2560,7 @@ body", cx,
     }
 
     #[gpui::test]
-    fn a_click_on_a_drawn_picture_asks_to_show_it_larger(cx: &mut TestAppContext) {
+    fn a_double_click_on_a_drawn_picture_asks_to_show_it_larger(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("p.png"), PNG).unwrap();
         let (editor, cx) = setup_live("![a picture](p.png)\n\nbelow", cx);
@@ -2495,6 +2587,12 @@ body", cx,
             );
             middle
         });
+        // the caret on the picture's line does not turn it back into Markdown
+        caret_to(&editor, 3, cx);
+        settle(cx);
+        assert!(editor.read_with(cx, |e, _| {
+            e.layout.as_ref().unwrap().lines[0].image.is_some()
+        }));
         assert!(editor.update(cx, |e, cx| e.enlarge_picture_at_local(inside, cx)));
         let shown = editor
             .update(cx, |e, _| e.take_enlarged())
@@ -2503,12 +2601,49 @@ body", cx,
         assert!(shown.size.0 > 0.0 && shown.size.0 == shown.size.1);
         assert_eq!(shown.alt, "a picture");
         assert!(editor.update(cx, |e, _| e.take_enlarged()).is_none());
-        // the caret did not move: a click on a picture does not reveal its Markdown
-        assert_eq!(editor.read_with(cx, |e, _| e.doc().selection().head), 22);
-        // the line with the caret shows its source, and there is no picture to click
-        caret_to(&editor, 3, cx);
-        settle(cx);
-        assert!(!editor.update(cx, |e, cx| e.enlarge_picture_at_local(inside, cx)));
+        // nowhere near a picture: nothing to show
+        assert!(!editor.update(cx, |e, cx| {
+            e.enlarge_picture_at_local(point(px(500.0), px(500.0)), cx)
+        }));
+    }
+
+    #[gpui::test]
+    fn a_picture_stays_a_picture_when_selected_and_the_keys_act_on_it_whole(
+        cx: &mut TestAppContext,
+    ) {
+        let (editor, cx) = setup_live("![p](p.png)\n\nbelow", cx);
+        // a click can land anywhere in the hidden Markdown: the caret stands at the line's start
+        caret_to(&editor, 5, cx);
+        editor.update(cx, |e, _| e.snap_to_picture());
+        assert_eq!(selection_of(&editor, cx).head, 0);
+        assert_eq!(shown(&editor, cx)[0], "");
+        assert!(editor.read_with(cx, |e, _| e.picture_line()).is_some());
+        // Right goes to the next line, and Left comes back to the end of the one before
+        cx.dispatch_action(Right);
+        assert_eq!(selection_of(&editor, cx).head, 12);
+        assert!(editor.read_with(cx, |e, _| e.picture_line()).is_none());
+        // Enter opens the next line and nothing else
+        caret_to(&editor, 0, cx);
+        cx.dispatch_action(Enter);
+        assert_eq!(text(&editor, cx), "![p](p.png)\n\n\nbelow");
+        assert_eq!(selection_of(&editor, cx).head, 12);
+        cx.dispatch_action(Undo);
+        assert_eq!(text(&editor, cx), "![p](p.png)\n\nbelow");
+        // typing starts on a new line below the picture
+        caret_to(&editor, 0, cx);
+        cx.simulate_input("x");
+        assert_eq!(text(&editor, cx), "![p](p.png)\nx\n\nbelow");
+        // Backspace removes the whole picture and keeps the (empty) line
+        caret_to(&editor, 0, cx);
+        cx.dispatch_action(Backspace);
+        assert_eq!(text(&editor, cx), "\nx\n\nbelow");
+        assert_eq!(selection_of(&editor, cx).head, 0);
+        cx.dispatch_action(Undo);
+        assert_eq!(text(&editor, cx), "![p](p.png)\nx\n\nbelow");
+        // Delete does the same, and with a selection nothing special happens
+        caret_to(&editor, 0, cx);
+        cx.dispatch_action(Delete);
+        assert_eq!(text(&editor, cx), "\nx\n\nbelow");
     }
 
     #[gpui::test]
@@ -2523,12 +2658,31 @@ body", cx,
     }
 
     #[gpui::test]
-    fn the_image_line_with_the_caret_shows_its_source(cx: &mut TestAppContext) {
+    fn the_image_line_with_the_caret_stays_a_picture_and_no_caret_is_drawn(
+        cx: &mut TestAppContext,
+    ) {
         let (editor, cx) = setup_live("![a](b.png)\n\nx", cx);
         caret_to(&editor, 3, cx);
-        assert_eq!(shown(&editor, cx)[0], "![a](b.png)");
+        // no Markdown: the line shows nothing as text (the picture, or its alt text while it
+        // is not there, is drawn by the layout), and the picture is the selected thing
+        assert_eq!(shown(&editor, cx)[0], "");
         editor.read_with(cx, |e, _| {
-            assert!(e.layout.as_ref().unwrap().lines[0].image.is_none());
+            let layout = e.layout.as_ref().unwrap();
+            assert_eq!(layout.picture_line_index(3), Some(0));
+            assert!(
+                layout.lines[0]
+                    .display
+                    .as_ref()
+                    .unwrap()
+                    .block
+                    .image
+                    .is_some()
+            );
+        });
+        // the line below is not a picture
+        caret_to(&editor, 14, cx);
+        editor.read_with(cx, |e, _| {
+            assert_eq!(e.layout.as_ref().unwrap().picture_line_index(14), None);
         });
     }
 

@@ -71,6 +71,8 @@ impl EntityInputHandler for Editor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // typing from a picture starts on a new line below it
+        self.open_line_below_picture();
         let range = self.target_range(range_utf16.as_ref());
         let composing = self.marked_range.is_some();
         let now = Instant::now();
@@ -95,6 +97,8 @@ impl EntityInputHandler for Editor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // typing from a picture starts on a new line below it
+        self.open_line_below_picture();
         let range = self.target_range(range_utf16.as_ref());
         let first = self.marked_range.is_none();
         let start = range.start;

@@ -27,6 +27,8 @@ pub(crate) struct Prepaint {
     search_matches: Vec<PaintQuad>,
     selection: Vec<PaintQuad>,
     caret: Option<PaintQuad>,
+    /// The line of the picture the caret is on (the picture is shown selected).
+    picture: Option<usize>,
     /// The outer scroll offset this frame's bounds were laid out with.
     scroll_y: Pixels,
     metrics: BlockMetrics,
@@ -388,7 +390,12 @@ impl Element for EditorElement {
             .filter(|b| b.bottom() >= clip.top() && b.top() <= clip.bottom())
             .map(|b| fill(b, palette.selection))
             .collect();
-        let caret = selection.is_empty().then(|| {
+        // a picture on its own line is selected as a whole, with a ring, not by a caret
+        let picture = selection
+            .is_empty()
+            .then(|| layout.picture_line_index(selection.head))
+            .flatten();
+        let caret = (selection.is_empty() && picture.is_none()).then(|| {
             fill(
                 Bounds::new(origin + head_at, size(px(2.0), caret_height)),
                 palette.caret,
@@ -404,6 +411,7 @@ impl Element for EditorElement {
             search_matches: match_quads,
             selection: selection_quads,
             caret,
+            picture,
             scroll_y,
             metrics,
             palette,
@@ -598,7 +606,10 @@ impl Element for EditorElement {
                 window.paint_quad(quad);
             }
             // pictures
-            for line in prepaint.layout.lines.iter().filter(|l| on_screen(l)) {
+            for (index, line) in prepaint.layout.lines.iter().enumerate() {
+                if !on_screen(line) {
+                    continue;
+                }
                 if let Some(slot) = &line.image {
                     let top = bounds.origin.y + line.y + line.pad_top;
                     let image_bounds = Bounds::new(
@@ -637,6 +648,20 @@ impl Element for EditorElement {
                         prepaint.palette.image_border,
                         BorderStyle::Solid,
                     ));
+                    // the caret is on this picture: a ring around it says it is selected
+                    if prepaint.picture == Some(index) {
+                        window.paint_quad(quad(
+                            Bounds::new(
+                                image_bounds.origin - point(px(3.0), px(3.0)),
+                                image_bounds.size + size(px(6.0), px(6.0)),
+                            ),
+                            px(7.0),
+                            hsla(0.0, 0.0, 0.0, 0.0),
+                            Edges::all(px(2.0)),
+                            prepaint.palette.caret,
+                            BorderStyle::Solid,
+                        ));
+                    }
                 }
             }
             // text and list gutters

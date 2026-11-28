@@ -468,7 +468,8 @@ pub fn display_line_for(
                 });
                 return whole_line(block);
             }
-            SpanKind::Image if !touched && alone_on_line(s, line, line_start) => {
+            // a picture on its own line is never shown as Markdown, the caret on it or not
+            SpanKind::Image if alone_on_line(s, line, line_start) => {
                 let r = clip(&s.range, line_start, len);
                 let src = &line[r];
                 if let (Some(source), Some(at)) = (image_destination(src), src.rfind("](")) {
@@ -981,9 +982,13 @@ mod block_tests {
             ("alt", "a.png")
         );
         assert_eq!(l[0].text, "");
+        // with the caret on it the picture stays a picture (it is not turned back into Markdown)
         let on = lines_of("![alt](a.png)", 3..3);
-        assert_eq!(on[0].text, "![alt](a.png)");
-        assert!(on[0].block.image.is_none());
+        assert_eq!(on[0].text, "");
+        assert_eq!(on[0].block.image, l[0].block.image);
+        // one that cannot be read as a picture is text, and shows its Markdown to edit
+        let broken = lines_of("![alt](", 3..3);
+        assert!(broken[0].block.image.is_none());
         let inline = lines_of("see ![alt](a.png)", 100..100);
         assert_eq!(inline[0].text, "see alt");
         assert!(inline[0].block.image.is_none());
