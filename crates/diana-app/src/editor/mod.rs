@@ -685,6 +685,23 @@ impl Editor {
         });
     }
 
+    /// Puts a block's Markdown on the clipboard (without its trailing line break).
+    pub fn copy_block(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        let Some(range) = self
+            .blocks()
+            .and_then(|blocks| blocks.get(index).map(|block| block.range.clone()))
+        else {
+            return false;
+        };
+        let Some(text) = self.doc.text().get(range) else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(
+            text.trim_end_matches('\n').to_owned(),
+        ));
+        true
+    }
+
     /// Duplicates a block as one undo step.
     pub fn duplicate_block(&mut self, index: usize, cx: &mut Context<Self>) {
         self.edit_block(cx, |text, spans| {
@@ -1207,7 +1224,7 @@ impl Editor {
         layout.lines.iter().find_map(|line| {
             let slot = line.image.as_ref()?;
             Some(point(
-                line.x + slot.width * 0.5,
+                line.x + px(image::INSET) + slot.width * 0.5,
                 line.y + line.pad_top + slot.height * 0.5,
             ))
         })
@@ -2296,6 +2313,25 @@ mod gpui_tests {
         assert_eq!(text(&editor, cx), original);
     }
 
+    #[gpui::test]
+    fn copy_block_puts_the_blocks_markdown_on_the_clipboard(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("# Title\n\nfirst line\nsecond line\n\n- a\n- b\n", cx);
+        settle(cx);
+        assert!(editor.update(cx, |e, cx| e.copy_block(1, cx)));
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some("first line\nsecond line")
+        );
+        assert!(editor.update(cx, |e, cx| e.copy_block(2, cx)));
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some("- a\n- b")
+        );
+        assert!(!editor.update(cx, |e, cx| e.copy_block(9, cx)));
+        // the note itself is untouched
+        assert!(editor.read_with(cx, |e, _| !e.doc.is_modified()));
+    }
+
     fn setup_live<'a>(
         text: &str,
         cx: &'a mut TestAppContext,
@@ -3358,11 +3394,16 @@ body", cx,
             let line = &layout.lines[0];
             let slot = line.image.as_ref().expect("the picture is drawn");
             let top = line.y + line.pad_top;
-            let middle = point(line.x + slot.width * 0.5, top + slot.height * 0.5);
+            let middle = point(
+                line.x + px(image::INSET) + slot.width * 0.5,
+                top + slot.height * 0.5,
+            );
             assert_eq!(layout.image_at(middle), Some(0));
+            // the inset is empty space, not the picture
+            assert_eq!(layout.image_at(point(line.x, top)), None);
             // beside it, or below it, is not the picture
             assert_eq!(
-                layout.image_at(point(line.x + slot.width + px(5.0), top)),
+                layout.image_at(point(line.x + px(image::INSET) + slot.width + px(5.0), top)),
                 None
             );
             assert_eq!(

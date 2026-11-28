@@ -92,6 +92,10 @@ pub fn resolve(base: &Path, source: &str) -> Option<PathBuf> {
     })
 }
 
+/// Space kept on each side of a picture so its border, shadow and selection ring are not
+/// clipped at the editor's edge.
+pub const INSET: f32 = 5.0;
+
 /// The size an image of `natural` size is drawn at: scaled down to fit both limits, never
 /// scaled up, aspect ratio kept.
 pub fn fit(natural: (f32, f32), max_width: Pixels, max_height: Pixels) -> (Pixels, Pixels) {

@@ -406,7 +406,11 @@ impl LayoutCache {
             if let Some(img) = block.and_then(|b| b.image.as_ref()) {
                 match input.images.and_then(|s| s.get(&img.source)) {
                     Some(ImageState::Ready { data, size }) => {
-                        let (w, h) = fit(*size, input.width, metrics.image_max_height);
+                        let (w, h) = fit(
+                            *size,
+                            input.width - px(2.0 * super::image::INSET),
+                            metrics.image_max_height,
+                        );
                         image = Some(ImageSlot {
                             data: data.clone(),
                             width: w,
@@ -1184,7 +1188,7 @@ impl EditorLayout {
     pub fn image_at(&self, at: Point<Pixels>) -> Option<usize> {
         self.lines.iter().position(|line| {
             line.image.as_ref().is_some_and(|slot| {
-                let (left, top) = (line.x, line.y + line.pad_top);
+                let (left, top) = (line.x + px(super::image::INSET), line.y + line.pad_top);
                 at.x >= left
                     && at.x <= left + slot.width
                     && at.y >= top

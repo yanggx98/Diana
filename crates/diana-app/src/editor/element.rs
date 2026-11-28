@@ -947,7 +947,7 @@ impl Prepaint {
             if let Some(slot) = &line.image {
                 let top = top + line.pad_top;
                 let image_bounds = Bounds::new(
-                    point(bounds.origin.x + line.x, top),
+                    point(bounds.origin.x + line.x + px(super::image::INSET), top),
                     size(slot.width, slot.height),
                 );
                 let radii = Corners::all(px(4.0));
