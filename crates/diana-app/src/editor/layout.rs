@@ -915,6 +915,19 @@ impl EditorLayout {
         boxes
     }
 
+    /// The line whose picture is under `at` (editor coordinates), if it is drawn there.
+    pub fn image_at(&self, at: Point<Pixels>) -> Option<usize> {
+        self.lines.iter().position(|line| {
+            line.image.as_ref().is_some_and(|slot| {
+                let (left, top) = (line.x, line.y + line.pad_top);
+                at.x >= left
+                    && at.x <= left + slot.width
+                    && at.y >= top
+                    && at.y <= top + slot.height
+            })
+        })
+    }
+
     /// The code box under `at` (content space) in an editor `width` wide.
     pub fn code_box_at(&self, at: Point<Pixels>, width: Pixels) -> Option<&CodeBox> {
         if at.x < Pixels::ZERO || at.x > width {

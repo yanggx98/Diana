@@ -36,7 +36,7 @@ use gpui_kit::component::{
 
 use crate::anim::Anim;
 use crate::config::{self, Config};
-use crate::editor::{Editor, EditorEvent, Palette, SlashKey};
+use crate::editor::{Editor, EditorEvent, Enlarged, Palette, SlashKey};
 use crate::emoji_picker::{EmojiPicker, PickerEvent};
 use crate::find_bar::{FindBar, FindBarEvent};
 use crate::git_panel::{GitPanel, GitPanelEvent};
@@ -147,6 +147,12 @@ enum SidebarTab {
     Tags,
 }
 
+/// A picture of the note shown large over it. It takes the focus, so Escape closes it.
+struct Lightbox {
+    image: Enlarged,
+    focus: FocusHandle,
+}
+
 /// One row of the Tags tab.
 #[derive(Clone)]
 enum SideRow {
@@ -186,6 +192,7 @@ fn editor_palette(cx: &App) -> Palette {
         rule: t.border,
         table_border: t.border,
         table_header_background: t.muted,
+        image_border: t.border,
         image_placeholder: t.muted_foreground,
         checkbox: t.primary,
         checkbox_check: t.primary_foreground,
@@ -421,6 +428,10 @@ pub struct Workspace {
     selected_tag: Option<String>,
     /// A tag was clicked in the text; the sidebar shows it on the next frame (it needs the window).
     pending_tag: Option<String>,
+    /// A picture shown large over the note (clicked in the text), and whether it still has to
+    /// take the focus (that needs the window, so it is done at the next frame).
+    lightbox: Option<Lightbox>,
+    pending_lightbox_focus: bool,
     /// Minimal mode: 1 is on. The title bar, toolbar, status bar, sidebar and Git panel fold away
     /// with it (see `set_minimal`).
     minimal: Anim,
@@ -512,6 +523,8 @@ impl Workspace {
             sidebar_tab: SidebarTab::Notes,
             selected_tag: None,
             pending_tag: None,
+            lightbox: None,
+            pending_lightbox_focus: false,
             minimal: Anim::new(MINIMAL_SECONDS),
             peek: Anim::new(PEEK_SECONDS),
             peek_close: None,
@@ -849,6 +862,7 @@ impl Workspace {
             || self.rename.is_some()
             || self.delete.is_some()
             || self.delete_folder.is_some()
+            || self.lightbox.is_some()
             || self.dialog.is_some()
     }
 
@@ -1521,6 +1535,7 @@ impl Workspace {
                 EditorEvent::NoteLink => this.open_note_link(cx),
                 EditorEvent::TagClick => this.on_tag_click(cx),
                 EditorEvent::Images => this.on_images(cx),
+                EditorEvent::ImageClick => this.on_image_click(cx),
             },
         ));
         // a search result was chosen: show the match
@@ -1949,6 +1964,80 @@ impl Workspace {
         .detach();
     }
 
+    /// A picture was clicked in the open note: it is shown large over the window.
+    fn on_image_click(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.clone() else {
+            return;
+        };
+        if let Some(image) = editor.update(cx, |e, _| e.take_enlarged()) {
+            self.lightbox = Some(Lightbox {
+                image,
+                focus: cx.focus_handle(),
+            });
+            self.pending_lightbox_focus = true;
+            cx.notify();
+        }
+    }
+
+    fn close_lightbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.lightbox.take().is_some() {
+            self.focus_editor_or_root(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// The picture, as large as fits in the window (never bigger than it really is), over a dimmed
+    /// backdrop. A click anywhere or Escape closes it.
+    fn render_lightbox(&self, window: &Window, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let lightbox = self.lightbox.as_ref()?;
+        let view = window.viewport_size();
+        let (w, h) = lightbox.image.size;
+        let room = (f32::from(view.width) * 0.92, f32::from(view.height) * 0.86);
+        let scale = if w > 0.0 && h > 0.0 {
+            (room.0 / w).min(room.1 / h).min(1.0)
+        } else {
+            1.0
+        };
+        let alt = lightbox.image.alt.clone();
+        Some(
+            div()
+                .id("lightbox")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .track_focus(&lightbox.focus)
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .bg(gpui::black().opacity(0.82))
+                .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
+                    if e.keystroke.key == "escape" {
+                        this.close_lightbox(window, cx);
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| this.close_lightbox(window, cx)),
+                )
+                .child(
+                    img(lightbox.image.data.clone())
+                        .w(px(w * scale))
+                        .h(px(h * scale))
+                        .rounded(px(6.0)),
+                )
+                .when(!alt.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_sm()
+                            .text_color(gpui::white().opacity(0.8))
+                            .child(alt),
+                    )
+                }),
+        )
+    }
+
     /// A tag was clicked in the open note: the sidebar shows its notes (on the next frame).
     fn on_tag_click(&mut self, cx: &mut Context<Self>) {
         let Some(editor) = self.editor.clone() else {
@@ -2159,6 +2248,7 @@ impl Workspace {
     }
 
     fn close_note(&mut self, cx: &mut Context<Self>) {
+        self.lightbox = None;
         self.dialog = None;
         self.find_bar = None;
         self.editor = None;
@@ -3895,6 +3985,12 @@ impl Render for Workspace {
         if let Some(editor) = &self.editor {
             editor.update(cx, |e, cx| e.set_palette(palette, cx));
         }
+        if self.pending_lightbox_focus {
+            self.pending_lightbox_focus = false;
+            if let Some(lightbox) = &self.lightbox {
+                window.focus(&lightbox.focus, cx);
+            }
+        }
         if let Some(tag) = self.pending_tag.take() {
             self.sidebar_tab = SidebarTab::Tags;
             self.selected_tag = Some(tag);
@@ -3999,6 +4095,7 @@ impl Render for Workspace {
                 )
             })
             .children(self.render_dialog(cx))
+            .children(self.render_lightbox(window, cx))
             .children(self.render_menu(cx))
             .children(self.render_folder_menu(cx))
             .children(self.render_rename(cx))
@@ -4510,6 +4607,48 @@ mod tests {
                 .as_ref()
                 .is_some_and(|s| s.contains("not an image file"))
         }));
+    }
+
+    #[gpui::test]
+    fn a_clicked_picture_opens_in_a_lightbox_that_escape_closes(cx: &mut TestAppContext) {
+        /// A 1x1 PNG.
+        const PNG: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0xDA, 0x63, 0x64, 0x60, 0xF8, 0x5F, 0x0F, 0x00, 0x02, 0x87, 0x01, 0x80, 0xEB, 0x47,
+            0xBA, 0x92, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let (f, cx) = open_vault(&[("n.md", b"![pic](p.png)\n\nbelow"), ("p.png", PNG)], cx);
+        open_note(&f, "n.md", cx);
+        let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+        // the caret is below the picture, so it is drawn; let it load
+        editor.update(cx, |e, cx| e.select_range(15..15, cx));
+        for _ in 0..5 {
+            cx.run_until_parked();
+            cx.update(|window, _| window.refresh());
+        }
+        let middle = editor.read_with(cx, |e, _| e.picture_middle_for_test());
+        let middle = middle.expect("the picture was loaded and drawn");
+        assert!(editor.update(cx, |e, cx| e.enlarge_picture_at_local(middle, cx)));
+        cx.run_until_parked();
+        f.ws.read_with(cx, |w, _| {
+            assert!(w.lightbox.is_some());
+            assert!(
+                w.overlay_open(),
+                "the wheel and the menus see it as an overlay"
+            );
+            assert_eq!(w.lightbox.as_ref().unwrap().image.alt, "pic");
+        });
+        // Escape closes it
+        cx.simulate_keystrokes("escape");
+        f.ws.read_with(cx, |w, _| assert!(w.lightbox.is_none()));
+        // and so does opening another note while it is up
+        assert!(editor.update(cx, |e, cx| e.enlarge_picture_at_local(middle, cx)));
+        cx.run_until_parked();
+        f.ws.read_with(cx, |w, _| assert!(w.lightbox.is_some()));
+        f.ws.update(cx, |w, cx| w.close_note(cx));
+        f.ws.read_with(cx, |w, _| assert!(w.lightbox.is_none()));
     }
 
     #[gpui::test]

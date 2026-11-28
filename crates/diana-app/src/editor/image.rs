@@ -26,6 +26,15 @@ pub enum ImageState {
     Failed,
 }
 
+/// A picture that was clicked, to be shown larger: the decoded image, its natural size in
+/// logical pixels and its alt text.
+#[derive(Clone)]
+pub struct Enlarged {
+    pub data: Arc<RenderImage>,
+    pub size: (f32, f32),
+    pub alt: String,
+}
+
 /// The images of the open note, by the address written in the note.
 #[derive(Default)]
 pub struct ImageStore {

@@ -3,6 +3,7 @@
 
 mod element;
 mod image;
+pub use image::Enlarged;
 mod input;
 mod layout;
 mod style;
@@ -184,6 +185,8 @@ pub enum EditorEvent {
     /// Images were pasted or dropped on the note; read them with [`Editor::take_images`]. The
     /// caret is where they should go.
     Images,
+    /// A picture was clicked: read it with [`Editor::take_enlarged`] to show it larger.
+    ImageClick,
 }
 
 /// A key pressed while the slash menu is open.
@@ -257,6 +260,8 @@ pub struct Editor {
     tag_click: Option<String>,
     /// Images pasted or dropped, until the owner has taken them.
     incoming_images: Vec<diana_core::attachment::ImageSource>,
+    /// The picture that was clicked, until the owner has taken it.
+    enlarged: Option<Enlarged>,
 }
 
 impl EventEmitter<EditorEvent> for Editor {}
@@ -416,6 +421,7 @@ impl Editor {
             note_link: None,
             tag_click: None,
             incoming_images: Vec::new(),
+            enlarged: None,
         }
     }
 
@@ -819,6 +825,63 @@ impl Editor {
         }
     }
 
+    /// A press at `position` (window coordinates) on a drawn picture: asks the owner to show it
+    /// larger. Returns whether there was one.
+    fn enlarge_picture_at(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) -> bool {
+        let Some(bounds) = self.last_bounds else {
+            return false;
+        };
+        self.enlarge_picture_at_local(position - bounds.origin, cx)
+    }
+
+    /// [`Editor::enlarge_picture_at`] for a point in editor coordinates.
+    pub(crate) fn enlarge_picture_at_local(
+        &mut self,
+        at: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(layout) = self.layout.as_ref() else {
+            return false;
+        };
+        let Some(line) = layout.image_at(at).map(|i| &layout.lines[i]) else {
+            return false;
+        };
+        let Some(image) = line.display.as_ref().and_then(|d| d.block.image.as_ref()) else {
+            return false;
+        };
+        let Some(image::ImageState::Ready { data, size }) =
+            self.images.borrow().get(&image.source).cloned()
+        else {
+            return false;
+        };
+        self.enlarged = Some(Enlarged {
+            data,
+            size,
+            alt: image.alt.clone(),
+        });
+        cx.emit(EditorEvent::ImageClick);
+        true
+    }
+
+    /// The middle of the first picture that is drawn, in editor coordinates (for tests of
+    /// whoever hosts the editor).
+    #[cfg(test)]
+    pub(crate) fn picture_middle_for_test(&self) -> Option<Point<Pixels>> {
+        let layout = self.layout.as_ref()?;
+        layout.lines.iter().find_map(|line| {
+            let slot = line.image.as_ref()?;
+            Some(point(
+                line.x + slot.width * 0.5,
+                line.y + line.pad_top + slot.height * 0.5,
+            ))
+        })
+    }
+
+    /// The picture that was just clicked (see [`EditorEvent::ImageClick`]).
+    pub fn take_enlarged(&mut self) -> Option<Enlarged> {
+        self.enlarged.take()
+    }
+
     /// Tells the owner that `images` came in (see [`EditorEvent::Images`]).
     pub(crate) fn request_images(
         &mut self,
@@ -884,6 +947,15 @@ impl Editor {
         window.focus(&self.focus, cx);
         self.unmark();
         if self.press_copy_button(event.position, cx) {
+            return;
+        }
+        // a plain click on a picture shows it larger; Ctrl/Cmd+click puts the caret there as
+        // before (which shows the picture's Markdown)
+        if event.click_count == 1
+            && !event.modifiers.shift
+            && !event.modifiers.secondary(cx)
+            && self.enlarge_picture_at(event.position, cx)
+        {
             return;
         }
         let index = self.index_for_mouse(event.position);
@@ -2393,6 +2465,50 @@ body", cx,
             assert!(slot.width > Pixels::ZERO && slot.height > Pixels::ZERO);
             assert!(slot.height <= line.height);
         });
+    }
+
+    #[gpui::test]
+    fn a_click_on_a_drawn_picture_asks_to_show_it_larger(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("p.png"), PNG).unwrap();
+        let (editor, cx) = setup_live("![a picture](p.png)\n\nbelow", cx);
+        editor.update(cx, |e, cx| {
+            e.set_base_dir(Some(dir.path().to_path_buf()), cx)
+        });
+        caret_to(&editor, 22, cx);
+        settle(cx);
+        let inside = editor.read_with(cx, |e, _| {
+            let layout = e.layout.as_ref().unwrap();
+            let line = &layout.lines[0];
+            let slot = line.image.as_ref().expect("the picture is drawn");
+            let top = line.y + line.pad_top;
+            let middle = point(line.x + slot.width * 0.5, top + slot.height * 0.5);
+            assert_eq!(layout.image_at(middle), Some(0));
+            // beside it, or below it, is not the picture
+            assert_eq!(
+                layout.image_at(point(line.x + slot.width + px(5.0), top)),
+                None
+            );
+            assert_eq!(
+                layout.image_at(point(line.x, top + slot.height + px(5.0))),
+                None
+            );
+            middle
+        });
+        assert!(editor.update(cx, |e, cx| e.enlarge_picture_at_local(inside, cx)));
+        let shown = editor
+            .update(cx, |e, _| e.take_enlarged())
+            .expect("a picture to show");
+        // its natural size in logical pixels (the test window scales), and its alt text
+        assert!(shown.size.0 > 0.0 && shown.size.0 == shown.size.1);
+        assert_eq!(shown.alt, "a picture");
+        assert!(editor.update(cx, |e, _| e.take_enlarged()).is_none());
+        // the caret did not move: a click on a picture does not reveal its Markdown
+        assert_eq!(editor.read_with(cx, |e, _| e.doc().selection().head), 22);
+        // the line with the caret shows its source, and there is no picture to click
+        caret_to(&editor, 3, cx);
+        settle(cx);
+        assert!(!editor.update(cx, |e, cx| e.enlarge_picture_at_local(inside, cx)));
     }
 
     #[gpui::test]

@@ -36,6 +36,8 @@ pub struct Palette {
     pub rule: Hsla,
     pub table_border: Hsla,
     pub table_header_background: Hsla,
+    /// The thin line around a picture (a soft shadow is drawn with it).
+    pub image_border: Hsla,
     /// The alt text shown while an image is missing or loading.
     pub image_placeholder: Hsla,
     /// A checked task box.
@@ -73,6 +75,7 @@ impl Default for Palette {
             rule: hsla(0.0, 0.0, 0.6, 1.0),
             table_border: hsla(0.0, 0.0, 0.6, 1.0),
             table_header_background: hsla(0.0, 0.0, 0.5, 0.12),
+            image_border: hsla(0.0, 0.0, 0.5, 0.3),
             image_placeholder: hsla(0.0, 0.0, 0.5, 1.0),
             checkbox: hsla(0.6, 0.8, 0.45, 1.0),
             checkbox_check: hsla(0.0, 0.0, 1.0, 1.0),
@@ -124,8 +127,8 @@ impl Palette {
     }
 
     /// The colors as bits, for cache keys.
-    pub fn bits(&self) -> [u32; 108] {
-        let mut out = [0u32; 108];
+    pub fn bits(&self) -> [u32; 112] {
+        let mut out = [0u32; 112];
         let colors = [
             self.link,
             self.code_background,
@@ -142,6 +145,7 @@ impl Palette {
             self.rule,
             self.table_border,
             self.table_header_background,
+            self.image_border,
             self.image_placeholder,
             self.checkbox,
             self.checkbox_check,
@@ -323,7 +327,7 @@ mod tests {
     fn palette_bits_change_with_every_color() {
         let base = Palette::default();
         let other = hsla(0.123, 0.456, 0.789, 0.5);
-        let variants: [fn(&mut Palette, Hsla); 27] = [
+        let variants: [fn(&mut Palette, Hsla); 28] = [
             |p, c| p.link = c,
             |p, c| p.code_background = c,
             |p, c| p.marker = c,
@@ -336,6 +340,7 @@ mod tests {
             |p, c| p.rule = c,
             |p, c| p.table_border = c,
             |p, c| p.table_header_background = c,
+            |p, c| p.image_border = c,
             |p, c| p.image_placeholder = c,
             |p, c| p.checkbox = c,
             |p, c| p.checkbox_check = c,

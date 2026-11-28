@@ -4,8 +4,8 @@ use std::{rc::Rc, sync::Arc};
 
 use diana_core::display::reveal_signature;
 use gpui::{
-    AvailableSpace, BorderStyle, Bounds, ContentMask, Corners, DispatchPhase, Edges, Element,
-    ElementId, ElementInputHandler, Entity, GlobalElementId, InspectorElementId, LayoutId,
+    AvailableSpace, BorderStyle, Bounds, BoxShadow, ContentMask, Corners, DispatchPhase, Edges,
+    Element, ElementId, ElementInputHandler, Entity, GlobalElementId, InspectorElementId, LayoutId,
     MouseMoveEvent, PaintQuad, PathBuilder, Pixels, Point, SharedString, Size, Style, TextAlign,
     TextRun, Window, fill, hsla, point, px, quad, relative, size,
 };
@@ -605,16 +605,38 @@ impl Element for EditorElement {
                         point(bounds.origin.x + line.x, top),
                         size(slot.width, slot.height),
                     );
+                    let radii = Corners::all(px(4.0));
+                    // a soft shadow under the picture, the picture, then a thin line over its
+                    // edge (a picture with a white background would otherwise melt into the page)
+                    window.paint_drop_shadows(
+                        image_bounds,
+                        radii,
+                        &[BoxShadow {
+                            color: hsla(0.0, 0.0, 0.0, 0.16),
+                            offset: point(px(0.0), px(1.0)),
+                            blur_radius: px(4.0),
+                            spread_radius: px(0.0),
+                            inset: false,
+                        }],
+                    );
                     window
                         .paint_image(
                             image_bounds,
                             image_bounds,
-                            Corners::all(px(4.0)),
+                            radii,
                             slot.data.clone(),
                             0,
                             false,
                         )
                         .ok();
+                    window.paint_quad(quad(
+                        image_bounds,
+                        radii,
+                        hsla(0.0, 0.0, 0.0, 0.0),
+                        Edges::all(px(1.0)),
+                        prepaint.palette.image_border,
+                        BorderStyle::Solid,
+                    ));
                 }
             }
             // text and list gutters
