@@ -5,7 +5,7 @@ use std::{
     collections::HashMap,
     fs,
     ops::Range,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -314,10 +314,16 @@ pub fn search_vault_with(
 
 /// The note's text as the editor would hold it, or `None` when it is too big or not UTF-8.
 fn read_text(note: &Note) -> Option<String> {
-    if fs::metadata(&note.path).ok()?.len() > MAX_FILE_BYTES {
+    read_note_text(&note.path)
+}
+
+/// The text of the note file at `path` as the editor would hold it (no BOM, LF line ends), or
+/// `None` when it cannot be read, is too big to be searched or indexed, or is not UTF-8.
+pub(crate) fn read_note_text(path: &Path) -> Option<String> {
+    if fs::metadata(path).ok()?.len() > MAX_FILE_BYTES {
         return None;
     }
-    let bytes = fs::read(&note.path).ok()?;
+    let bytes = fs::read(path).ok()?;
     let body = bytes
         .strip_prefix(&[0xEF, 0xBB, 0xBF][..])
         .unwrap_or(&bytes);

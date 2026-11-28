@@ -1409,6 +1409,7 @@ name = "diana-core"
 version = "0.1.0"
 dependencies = [
  "emojis",
+ "notify",
  "pulldown-cmark",
  "regex",
  "rusqlite",

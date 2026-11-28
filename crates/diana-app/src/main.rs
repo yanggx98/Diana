@@ -77,6 +77,7 @@ fn main() {
                     cx.new(|cx| {
                         let mut workspace = Workspace::new(start.vault, window, cx);
                         workspace.remember_in_config(start.note);
+                        workspace.enable_watching(cx);
                         workspace
                     })
                 },

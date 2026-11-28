@@ -11,7 +11,12 @@ use std::{
 use diana_core::slash::SlashAction;
 use diana_core::{
     Document, Folder, Format, Heading, Note, TreeRow, TreeRowKind, Vault, VaultDb, VaultError,
-    filter_rows, headings, top_level_folders, visible_rows,
+    filter_rows,
+    frontmatter::{self, FrontMatter, Value},
+    headings,
+    tags::{TagCount, TagIndex},
+    top_level_folders, visible_rows,
+    watch::{Changes, VaultWatcher},
 };
 use gpui::{
     Animation, AnimationExt, App, Context, DispatchPhase, ElementId, Entity, EntityId, FocusHandle,
@@ -64,6 +69,8 @@ const PEEK_SLACK: f32 = 8.0;
 const PEEK_ZONE_HEIGHT: f32 = 6.0;
 /// How long the peek waits after the mouse left it before it goes away.
 const PEEK_CLOSE_DELAY: Duration = Duration::from_millis(300);
+/// How often the changes the watcher collected are looked at: a burst (a Git pull) is one batch.
+const WATCH_TICK: Duration = Duration::from_millis(400);
 /// Seconds the transition into or out of minimal mode takes, and the one of the peek.
 const MINIMAL_SECONDS: f32 = 0.22;
 const PEEK_SECONDS: f32 = 0.16;
@@ -133,6 +140,23 @@ enum ConflictDialog {
     Removed,
 }
 
+/// What the sidebar lists.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SidebarTab {
+    Notes,
+    Tags,
+}
+
+/// One row of the Tags tab.
+#[derive(Clone)]
+enum SideRow {
+    Tag(TagCount),
+    /// The way back from a tag's notes, with the tag and how many notes carry it.
+    Back(String, usize),
+    /// A note that carries the chosen tag, and the folder it is in.
+    Note(Note, String),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ViewMode {
     Source,
@@ -156,6 +180,9 @@ fn editor_palette(cx: &App) -> Palette {
         quote_bar: t.border,
         code_block_background: t.foreground.opacity(veil),
         code_block_border: t.border,
+        // the theme's link color is its (near black) primary, which would not set a tag apart
+        tag: t.blue,
+        tag_background: t.blue.opacity(0.12),
         rule: t.border,
         table_border: t.border,
         table_header_background: t.muted,
@@ -236,6 +263,8 @@ struct OutlineCache {
     version: u64,
     headings: Rc<Vec<Heading>>,
     words: usize,
+    /// The note's front matter, when it has any keys.
+    front: Option<Rc<FrontMatter>>,
 }
 
 /// What the name dialog is for.
@@ -378,6 +407,20 @@ pub struct Workspace {
     status: Option<SharedString>,
     view: ViewMode,
     outline_open: bool,
+    /// The properties block above the note is open (it shows a row of tags when closed).
+    props_open: bool,
+    /// The tags of every note, kept up to date (see `refresh_tag_index`).
+    tag_index: TagIndex,
+    /// What the tag index still has to read (see `queue_tags`), and the task doing it.
+    tag_sync: bool,
+    tag_files: std::collections::BTreeSet<PathBuf>,
+    tag_task: Option<Task<()>>,
+    /// What the sidebar lists: the notes of the vault, or its tags.
+    sidebar_tab: SidebarTab,
+    /// The tag whose notes the Tags tab lists.
+    selected_tag: Option<String>,
+    /// A tag was clicked in the text; the sidebar shows it on the next frame (it needs the window).
+    pending_tag: Option<String>,
     /// Minimal mode: 1 is on. The title bar, toolbar, status bar, sidebar and Git panel fold away
     /// with it (see `set_minimal`).
     minimal: Anim,
@@ -390,6 +433,11 @@ pub struct Workspace {
     animation_last: Instant,
     /// The window title last set (the open note's name).
     window_title: String,
+    /// Watching the vault folder for outside changes (off in tests, see `enable_watching`).
+    watching: bool,
+    watcher: Option<VaultWatcher>,
+    /// Collects what the watcher saw every `WATCH_TICK` and acts on it.
+    watch_task: Option<Task<()>>,
 }
 
 impl Workspace {
@@ -456,12 +504,23 @@ impl Workspace {
             status: None,
             view: ViewMode::Live,
             outline_open: true,
+            props_open: false,
+            tag_index: TagIndex::default(),
+            tag_sync: false,
+            tag_files: Default::default(),
+            tag_task: None,
+            sidebar_tab: SidebarTab::Notes,
+            selected_tag: None,
+            pending_tag: None,
             minimal: Anim::new(MINIMAL_SECONDS),
             peek: Anim::new(PEEK_SECONDS),
             peek_close: None,
             animating: false,
             animation_last: Instant::now(),
             window_title: String::new(),
+            watching: false,
+            watcher: None,
+            watch_task: None,
         };
         match vault {
             Some(Ok(vault)) => {
@@ -592,6 +651,7 @@ impl Workspace {
                         this.db = Some(db);
                         this.note_icons = icons;
                         this.status = None;
+                        this.refresh_tag_index(cx);
                         if let Some(path) = this.restore.take() {
                             this.restore_note(&path, cx);
                         }
@@ -1459,6 +1519,7 @@ impl Workspace {
                 EditorEvent::Slash => this.on_slash_changed(cx),
                 EditorEvent::SlashKey(key) => this.on_slash_key(key, cx),
                 EditorEvent::NoteLink => this.open_note_link(cx),
+                EditorEvent::TagClick => this.on_tag_click(cx),
             },
         ));
         // a search result was chosen: show the match
@@ -1651,6 +1712,7 @@ impl Workspace {
         let current = self.editor.as_ref() == Some(&editor);
         match result {
             Ok(hash) => {
+                self.refresh_tags_of(vec![note.path.clone()], cx);
                 editor.update(cx, |e, _| e.doc_mut().mark_saved(text, &bytes, hash));
                 self.close_warned = false;
                 if current {
@@ -1738,6 +1800,145 @@ impl Workspace {
     // ---- changes made outside Diana ----------------------------------------------------
 
     /// Compares the file on disk with what the editor was loaded from.
+    /// Starts reacting to changes made outside the app (from now on, and for every vault opened
+    /// later). Tests leave it off: there is no point in a real file watcher there.
+    pub fn enable_watching(&mut self, cx: &mut Context<Self>) {
+        self.watching = true;
+        self.start_watching(cx);
+    }
+
+    /// Watches the vault's folder (replacing a watch on the previous one).
+    fn start_watching(&mut self, cx: &mut Context<Self>) {
+        self.watch_task = None;
+        self.watcher = None;
+        let Some(vault) = &self.vault else {
+            return;
+        };
+        match VaultWatcher::start(vault.root()) {
+            Ok(watcher) => self.watcher = Some(watcher),
+            Err(e) => {
+                self.status = Some(format!("Outside changes will not show up: {e}").into());
+                return;
+            }
+        }
+        self.watch_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(WATCH_TICK).await;
+                let alive = this.update(cx, |this, cx| {
+                    if let Some(changes) = this.watcher.as_ref().and_then(VaultWatcher::take) {
+                        this.apply_changes(changes, cx);
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    // ---- tags --------------------------------------------------------------------------
+
+    /// Brings the tag index in line with the notes in the tree: the notes it has not read yet are
+    /// read (off the UI thread), the ones that are gone are forgotten.
+    fn refresh_tag_index(&mut self, cx: &mut Context<Self>) {
+        self.queue_tags(true, Vec::new(), cx);
+    }
+
+    /// Reads the notes at `paths` again for the tag index (they were saved or changed outside).
+    fn refresh_tags_of(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.queue_tags(false, paths, cx);
+    }
+
+    /// Asks for the tag index to be brought up to date: `sync` lists the tree's notes again,
+    /// `files` are read again. One background task does the work, in batches, so two requests
+    /// never overwrite each other's result.
+    fn queue_tags(&mut self, sync: bool, files: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.tag_sync |= sync;
+        self.tag_files.extend(files);
+        if self.tag_task.is_some() {
+            return;
+        }
+        self.tag_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let work = this.update(cx, |this, _| {
+                    let sync = std::mem::take(&mut this.tag_sync);
+                    let files = std::mem::take(&mut this.tag_files);
+                    if !sync && files.is_empty() {
+                        this.tag_task = None;
+                        return None;
+                    }
+                    let notes = sync
+                        .then(|| this.tree.as_ref().map(Folder::all_notes))
+                        .flatten();
+                    Some((this.tag_index.clone(), notes, files))
+                });
+                let Ok(Some((mut index, notes, files))) = work else {
+                    break;
+                };
+                let index = cx
+                    .background_executor()
+                    .spawn(async move {
+                        if let Some(notes) = notes {
+                            index.sync(&notes);
+                        }
+                        for file in &files {
+                            index.refresh_file(file);
+                        }
+                        index
+                    })
+                    .await;
+                let applied = this.update(cx, |this, cx| {
+                    this.tag_index = index;
+                    cx.notify();
+                });
+                if applied.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// A tag was clicked in the open note: the sidebar shows its notes (on the next frame).
+    fn on_tag_click(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.clone() else {
+            return;
+        };
+        if let Some(name) = editor.update(cx, |e, _| e.take_tag()) {
+            self.pending_tag = Some(name);
+            cx.notify();
+        }
+    }
+
+    /// Reacts to changes made outside the app: the open note is checked against the disk (the
+    /// same rules as when the window gets the focus back: reloaded when it has no unsaved edits,
+    /// the conflict dialog otherwise) and the tree is scanned again when a note or folder came,
+    /// went or moved.
+    fn apply_changes(&mut self, changes: Changes, cx: &mut Context<Self>) {
+        if self
+            .editor_note
+            .as_ref()
+            .is_some_and(|n| changes.touches(&n.path))
+        {
+            self.check_external(cx);
+        }
+        if self
+            .tree
+            .as_ref()
+            .is_some_and(|tree| changes.tree_is_stale(tree))
+        {
+            self.reload(cx);
+        }
+        // notes edited elsewhere may have other tags now (a removed one is forgotten)
+        let edited = changes
+            .changed
+            .iter()
+            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("md")))
+            .take(200)
+            .cloned()
+            .collect();
+        self.refresh_tags_of(edited, cx);
+    }
+
     fn check_external(&mut self, cx: &mut Context<Self>) {
         let (Some(editor), Some(note), Some(vault)) = (
             self.editor.clone(),
@@ -1884,8 +2085,14 @@ impl Workspace {
                 self.folder_menu = None;
                 self.delete_folder = None;
                 self.vault = Some(vault);
+                if self.watching {
+                    self.start_watching(cx);
+                }
                 self.db = None;
                 self.note_icons.clear();
+                self.tag_index = TagIndex::default();
+                self.sidebar_tab = SidebarTab::Notes;
+                self.selected_tag = None;
                 self.tree = None;
                 self.expanded.clear();
                 self.search_collapsed.clear();
@@ -2411,6 +2618,183 @@ impl Workspace {
         }
     }
 
+    /// One of the two tabs above the sidebar's list.
+    fn sidebar_tab_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        tab: SidebarTab,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        Button::new(id)
+            .ghost()
+            .xsmall()
+            .label(label)
+            .selected(self.sidebar_tab == tab)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.sidebar_tab = tab;
+                cx.notify();
+            }))
+    }
+
+    /// What the Tags tab lists: the tags (filtered by the sidebar's search box), or, once one is
+    /// chosen, a way back and the notes that carry it.
+    fn side_rows(&self) -> Vec<SideRow> {
+        if let Some(tag) = &self.selected_tag {
+            let notes = self.tag_index.notes_with(tag);
+            let mut rows = vec![SideRow::Back(tag.clone(), notes.len())];
+            for path in notes {
+                let note = self
+                    .tree
+                    .as_ref()
+                    .and_then(|t| t.find_note(&path))
+                    .cloned()
+                    .unwrap_or_else(|| Note {
+                        title: path
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                        path: path.clone(),
+                    });
+                let folder = self
+                    .vault
+                    .as_ref()
+                    .and_then(|v| path.strip_prefix(v.root()).ok())
+                    .and_then(Path::parent)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                rows.push(SideRow::Note(note, folder));
+            }
+            return rows;
+        }
+        let query = self.query.trim().to_lowercase();
+        self.tag_index
+            .tags()
+            .into_iter()
+            .filter(|t| query.is_empty() || t.name.to_lowercase().contains(&query))
+            .map(SideRow::Tag)
+            .collect()
+    }
+
+    fn render_tag_list(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let rows = Rc::new(self.side_rows());
+        let count = rows.len();
+        let t = cx.theme();
+        let empty = (self.selected_tag.is_none() && count == 0).then(|| {
+            div()
+                .px_2()
+                .py_2()
+                .text_sm()
+                .text_color(t.muted_foreground)
+                .child("No tags yet. Write #tag in a note, or tags: in its front matter.")
+        });
+        v_flex()
+            .flex_1()
+            .min_h(px(0.0))
+            .child(
+                uniform_list(
+                    "tag-list",
+                    count,
+                    cx.processor(move |this, range: Range<usize>, _, cx| {
+                        range
+                            .filter_map(|i| rows.get(i).cloned())
+                            .map(|row| this.side_row(row, cx))
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .flex_1()
+                .min_h(px(0.0)),
+            )
+            .children(empty)
+            .into_any_element()
+    }
+
+    fn side_row(&self, row: SideRow, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let t = cx.theme();
+        let (hover, selected_bg, muted) = (t.list_hover, t.sidebar_accent, t.muted_foreground);
+        let base = |id: SharedString| {
+            h_flex()
+                .id(id)
+                .h(px(28.0))
+                .w_full()
+                .px_2()
+                .gap_2()
+                .items_center()
+                .rounded(t.radius)
+                .cursor_pointer()
+                .text_sm()
+                .text_color(t.sidebar_foreground)
+                .hover(move |d| d.bg(hover))
+        };
+        match row {
+            SideRow::Tag(tag) => {
+                let name = tag.name.clone();
+                base(SharedString::from(format!("tag-{}", tag.name)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.selected_tag = Some(name.clone());
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .min_w(px(0.0))
+                            .flex_1()
+                            .truncate()
+                            .child(format!("#{}", tag.name)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(tag.notes.to_string()),
+                    )
+                    .into_any_element()
+            }
+            SideRow::Back(tag, count) => base(SharedString::from("tag-back"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.selected_tag = None;
+                    cx.notify();
+                }))
+                .child(icon(IconName::ChevronLeft))
+                .child(
+                    div()
+                        .min_w(px(0.0))
+                        .flex_1()
+                        .truncate()
+                        .font_medium()
+                        .child(format!("#{tag}")),
+                )
+                .child(div().text_xs().text_color(muted).child(count.to_string()))
+                .into_any_element(),
+            SideRow::Note(note, folder) => {
+                let selected = self.selected.as_ref().is_some_and(|n| n.path == note.path);
+                let path = note.path.clone();
+                let note_icon = self.note_icons.get(&note.path).cloned();
+                base(SharedString::from(format!(
+                    "tag-note-{}",
+                    note.path.to_string_lossy()
+                )))
+                .when(selected, |d| d.bg(selected_bg))
+                .on_click(cx.listener(move |this, _, _, cx| this.restore_note(&path, cx)))
+                .child(match note_icon {
+                    Some(emoji) => emoji_icon(emoji, cx),
+                    None => icon(IconName::FileText).into_any_element(),
+                })
+                .child(div().min_w(px(0.0)).truncate().child(note.title))
+                .when(!folder.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(folder),
+                    )
+                })
+                .into_any_element()
+            }
+        }
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let searching = !self.query.trim().is_empty();
         let rows = match &self.tree {
@@ -2514,10 +2898,20 @@ impl Workspace {
                             .pl_2()
                             .pt_1()
                             .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(t.muted_foreground)
-                                    .child("Notes"),
+                                h_flex()
+                                    .gap_0p5()
+                                    .child(self.sidebar_tab_button(
+                                        "tab-notes",
+                                        "Notes",
+                                        SidebarTab::Notes,
+                                        cx,
+                                    ))
+                                    .child(self.sidebar_tab_button(
+                                        "tab-tags",
+                                        "Tags",
+                                        SidebarTab::Tags,
+                                        cx,
+                                    )),
                             )
                             .child(
                                 h_flex()
@@ -2552,7 +2946,9 @@ impl Workspace {
                                     ),
                             ),
                     )
-                    .child(
+                    .child(if self.sidebar_tab == SidebarTab::Tags {
+                        self.render_tag_list(cx)
+                    } else {
                         v_flex()
                             .flex_1()
                             .min_h(px(0.0))
@@ -2572,8 +2968,9 @@ impl Workspace {
                                 .min_h(px(0.0)),
                             )
                             .when(empty, |d| d.child(hint(empty_text)))
-                            .when(loading, |d| d.child(hint("Loading…"))),
-                    ),
+                            .when(loading, |d| d.child(hint("Loading…")))
+                            .into_any_element()
+                    }),
             )
             // the same height as the status bar beside it, so the two line up
             .child(
@@ -2664,11 +3061,121 @@ impl Workspace {
                 version,
                 headings: Rc::new(headings(text)),
                 words: text.split_whitespace().count(),
+                front: frontmatter::read(text)
+                    .filter(|f| !f.is_empty())
+                    .map(Rc::new),
             });
         }
         cache.as_ref().map_or((Rc::default(), None), |c| {
             (c.headings.clone(), Some(c.words))
         })
+    }
+
+    /// The open note's front matter (as of the last `outline_and_words`), when it has keys.
+    fn front_matter(&self) -> Option<Rc<FrontMatter>> {
+        self.outline_cache
+            .borrow()
+            .as_ref()
+            .and_then(|c| c.front.clone())
+    }
+
+    /// The properties block to show above the text: the front matter in Live mode. Source mode
+    /// has the front matter itself in front of it, to edit, and shows no second copy.
+    fn visible_properties(&self) -> Option<Rc<FrontMatter>> {
+        self.front_matter().filter(|_| self.view == ViewMode::Live)
+    }
+
+    /// The note's front matter above its text, read-only: closed it is one line (the tags),
+    /// open every key with its value. The text itself, front matter included, is untouched.
+    fn render_properties(&self, front: &FrontMatter, cx: &Context<Self>) -> gpui::AnyElement {
+        let t = cx.theme();
+        let (muted, chip_bg, border) = (t.muted_foreground, t.muted, t.border);
+        let chip = move |text: String| {
+            div()
+                .px_2()
+                .py_0p5()
+                .rounded_full()
+                .bg(chip_bg)
+                .text_xs()
+                .text_color(muted)
+                .child(text)
+        };
+        let open = self.props_open;
+        let tags = front.tags();
+        let header = h_flex()
+            .id("properties-toggle")
+            .h(px(28.0))
+            .gap_2()
+            .items_center()
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.props_open = !this.props_open;
+                cx.notify();
+            }))
+            .child(icon(if open {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            }))
+            .child(div().text_xs().text_color(muted).child("Properties"))
+            .when(!open, |d| {
+                d.children(tags.iter().take(8).map(|tag| chip(format!("#{tag}"))))
+            });
+        let rows = open.then(|| {
+            v_flex()
+                .pl_6()
+                .pb_1()
+                .gap_1()
+                .children(front.entries.iter().map(|(key, value)| {
+                    // tags are always small tags, whether written as a list or as text
+                    let is_tags =
+                        key.eq_ignore_ascii_case("tags") || key.eq_ignore_ascii_case("tag");
+                    let chips = |items: Vec<String>, tags: bool| {
+                        h_flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .children(items.into_iter().map(|item| {
+                                chip(if tags {
+                                    format!("#{}", item.trim_start_matches('#'))
+                                } else {
+                                    item
+                                })
+                            }))
+                            .into_any_element()
+                    };
+                    let shown = match value {
+                        Value::Text(text) if text.is_empty() => div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("—")
+                            .into_any_element(),
+                        _ if is_tags => chips(front.tags(), true),
+                        Value::Text(text) => h_flex().child(chip(text.clone())).into_any_element(),
+                        Value::List(items) => chips(items.clone(), false),
+                    };
+                    h_flex()
+                        .gap_3()
+                        .items_center()
+                        .child(
+                            div()
+                                .w(px(96.0))
+                                .flex_none()
+                                .text_xs()
+                                .text_color(muted)
+                                .truncate()
+                                .child(key.clone()),
+                        )
+                        .child(div().flex_1().min_w(px(0.0)).child(shown))
+                }))
+        });
+        v_flex()
+            .mt_3()
+            .pb_1()
+            .border_b_1()
+            .border_color(border)
+            .child(header)
+            .children(rows)
+            .into_any_element()
     }
 
     #[cfg(test)]
@@ -2682,8 +3189,8 @@ impl Workspace {
 
     // ---- minimal mode ------------------------------------------------------------------
 
-    /// Turns minimal mode (the sidebar folded away) on or off, with the transition. It hides the sidebar, the
-    /// title bar, the toolbar, the status bar and the Git panel (each keeps its own open or
+    /// Turns minimal mode (the sidebar folded away) on or off, with the transition. It hides the
+    /// sidebar, the title bar, the toolbar and the Git panel (each keeps its own open or
     /// closed state for when it ends) and shows the note's name above its text.
     fn set_minimal(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.minimal.target_on() == on {
@@ -3098,6 +3605,8 @@ impl Workspace {
             )
         });
         let show_title = m > 0.0 && self.selected.is_some() && !self.title_duplicates(cx);
+        // the front matter was read with the outline just above; Source mode shows it as text
+        let front = self.visible_properties();
         let wheel = cx.entity();
         let pointer = cx.entity();
         let t = cx.theme();
@@ -3131,6 +3640,9 @@ impl Workspace {
                     })
                     .when(self.selected.is_none(), |d| {
                         d.child(div().text_color(t.muted_foreground).child("Select a note"))
+                    })
+                    .when_some(front, |d, front| {
+                        d.child(self.render_properties(&front, cx))
                     })
                     .when_some(self.editor.clone(), |d, editor| {
                         d.child(
@@ -3331,6 +3843,14 @@ impl Render for Workspace {
         let palette = editor_palette(cx);
         if let Some(editor) = &self.editor {
             editor.update(cx, |e, cx| e.set_palette(palette, cx));
+        }
+        if let Some(tag) = self.pending_tag.take() {
+            self.sidebar_tab = SidebarTab::Tags;
+            self.selected_tag = Some(tag);
+            // the sidebar is folded away in minimal mode: bring it back to show the tag
+            if self.minimal.target_on() {
+                self.set_minimal(false, window, cx);
+            }
         }
         // the window (and its taskbar entry) is named after the note, whatever is on screen
         let window_title = self
@@ -3734,6 +4254,147 @@ mod tests {
     fn minimal(f: &Fixture, on: bool, cx: &mut VisualTestContext) {
         cx.update(|window, cx| f.ws.update(cx, |w, cx| w.set_minimal(on, window, cx)));
         f.ws.update(cx, |w, cx| w.advance_animations(10.0, cx));
+    }
+
+    #[gpui::test]
+    fn a_notes_properties_are_read_from_its_front_matter_and_follow_edits(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(
+            &[
+                ("a.md", b"---\ntags: [x, y]\nauthor: Ann\n---\ntext"),
+                ("b.md", b"no front matter"),
+            ],
+            cx,
+        );
+        open_note(&f, "a.md", cx);
+        let front =
+            |f: &Fixture, cx: &VisualTestContext| f.ws.read_with(cx, |w, _| w.front_matter());
+        let fm = front(&f, cx).expect("front matter");
+        assert_eq!(fm.tags(), ["x", "y"]);
+        assert_eq!(fm.get("author"), Some(&Value::Text("Ann".into())));
+        // closed it is a row, and the toggle only changes how it shows
+        f.ws.update(cx, |w, cx| {
+            w.props_open = true;
+            cx.notify()
+        });
+        cx.run_until_parked();
+        // the block follows the text: the key typed in the note shows up
+        let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+        editor.update(cx, |e, cx| e.select_range(4..4, cx));
+        type_text(&f, "tags: [z]\n", cx);
+        cx.run_until_parked();
+        assert!(front(&f, cx).unwrap().tags().contains(&"z".to_owned()));
+        // Source mode shows the front matter as text, not a second copy of it
+        assert!(f.ws.read_with(cx, |w, _| w.visible_properties().is_some()));
+        cx.dispatch_action(ToggleView);
+        assert!(f.ws.read_with(cx, |w, _| w.visible_properties().is_none()));
+        cx.dispatch_action(ToggleView);
+        assert!(f.ws.read_with(cx, |w, _| w.visible_properties().is_some()));
+        // a note without any has no block
+        open_note(&f, "b.md", cx);
+        assert!(front(&f, cx).is_none());
+    }
+
+    #[gpui::test]
+    fn the_tag_index_follows_the_vault_and_saves(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(
+            &[
+                ("a.md", b"#rust and #idea"),
+                ("Work/b.md", b"---\ntags: [rust]\n---\ntext"),
+                ("c.md", b"nothing"),
+            ],
+            cx,
+        );
+        let names = |f: &Fixture, cx: &VisualTestContext| {
+            f.ws.read_with(cx, |w, _| {
+                w.tag_index
+                    .tags()
+                    .into_iter()
+                    .map(|t| (t.name, t.notes))
+                    .collect::<Vec<_>>()
+            })
+        };
+        // read in the background once the tree is there
+        assert_eq!(
+            names(&f, cx),
+            [("rust".to_owned(), 2), ("idea".to_owned(), 1)]
+        );
+        // a save brings the new tags of the note
+        open_note(&f, "c.md", cx);
+        type_text(&f, "#fresh ", cx);
+        f.ws.update(cx, |w, cx| w.flush_save(cx));
+        cx.run_until_parked();
+        assert!(names(&f, cx).contains(&("fresh".to_owned(), 1)));
+        // a note changed outside is read again, a deleted one is forgotten
+        fs::write(f.dir.path().join("a.md"), b"#other").unwrap();
+        fs::remove_file(f.dir.path().join("Work").join("b.md")).unwrap();
+        f.ws.update(cx, |w, cx| {
+            w.apply_changes(
+                watched(
+                    &[
+                        f.dir.path().join("a.md"),
+                        f.dir.path().join("Work").join("b.md"),
+                    ],
+                    true,
+                ),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let now = names(&f, cx);
+        assert!(now.contains(&("other".to_owned(), 1)) && now.contains(&("fresh".to_owned(), 1)));
+        assert!(
+            !now.iter().any(|(n, _)| n == "rust" || n == "idea"),
+            "{now:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn clicking_a_tag_shows_its_notes_in_the_sidebar(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(
+            &[
+                ("a.md", b"text #rust here"),
+                ("Work/b.md", b"#rust"),
+                ("c.md", b"#other"),
+            ],
+            cx,
+        );
+        open_note(&f, "a.md", cx);
+        minimal(&f, true, cx);
+        let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+        editor.update(cx, |e, cx| e.request_tag("rust".to_owned(), cx));
+        cx.run_until_parked();
+        f.ws.read_with(cx, |w, _| {
+            assert!(w.sidebar_tab == SidebarTab::Tags);
+            assert_eq!(w.selected_tag.as_deref(), Some("rust"));
+            // the sidebar was folded away: it comes back to show them
+            assert!(!w.minimal.target_on());
+            let rows = w.side_rows();
+            assert!(matches!(&rows[0], SideRow::Back(t, 2) if t == "rust"));
+            let titles: Vec<_> = rows[1..]
+                .iter()
+                .map(|r| match r {
+                    SideRow::Note(n, folder) => (n.title.clone(), folder.clone()),
+                    _ => panic!("only notes after the way back"),
+                })
+                .collect();
+            assert_eq!(
+                titles,
+                [
+                    ("a".to_owned(), String::new()),
+                    ("b".to_owned(), "Work".to_owned())
+                ]
+            );
+        });
+        // with no tag chosen the rows are the tags, narrowed by the search box
+        f.ws.update(cx, |w, _| {
+            w.selected_tag = None;
+            w.query = "oth".to_owned();
+        });
+        f.ws.read_with(cx, |w, _| {
+            let rows = w.side_rows();
+            assert_eq!(rows.len(), 1);
+            assert!(matches!(&rows[0], SideRow::Tag(t) if t.name == "other"));
+        });
     }
 
     #[gpui::test]
@@ -4382,6 +5043,84 @@ mod tests {
         assert_eq!(fs::read(f.dir.path().join("n.md")).unwrap(), b"theirs\n");
         assert_eq!(save_state(&f, cx), SaveState::Conflict);
         let _ = &f.vault;
+    }
+
+    /// What the watcher would report for these paths (all of them created or renamed).
+    fn watched(paths: &[PathBuf], structural: bool) -> Changes {
+        let set: std::collections::BTreeSet<PathBuf> = paths.iter().cloned().collect();
+        Changes {
+            changed: set.clone(),
+            structural: if structural { set } else { Default::default() },
+        }
+    }
+
+    #[gpui::test]
+    fn watched_changes_reload_the_open_note_or_raise_the_conflict(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("n.md", b"old\n"), ("other.md", b"o\n")], cx);
+        open_note(&f, "n.md", cx);
+        let path = f.dir.path().join("n.md");
+        let text = |f: &Fixture, cx: &VisualTestContext| {
+            let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+            editor.read_with(cx, |e, _| e.doc().text().to_owned())
+        };
+        // another editor saved it, and we have no edits: it just shows the new text
+        fs::write(&path, b"new\n").unwrap();
+        f.ws.update(cx, |w, cx| {
+            w.apply_changes(watched(std::slice::from_ref(&path), false), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(text(&f, cx), "new\n");
+        assert!(f.ws.read_with(cx, |w, _| w.dialog.is_none()));
+        // a change to another note does not touch the open one
+        fs::write(f.dir.path().join("other.md"), b"changed\n").unwrap();
+        f.ws.update(cx, |w, cx| {
+            w.apply_changes(watched(&[f.dir.path().join("other.md")], false), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(text(&f, cx), "new\n");
+        // with unsaved edits the same change is a conflict, and nothing is overwritten
+        type_text(&f, "X", cx);
+        fs::write(&path, b"theirs\n").unwrap();
+        f.ws.update(cx, |w, cx| {
+            w.apply_changes(watched(std::slice::from_ref(&path), false), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(save_state(&f, cx), SaveState::Conflict);
+        assert!(f.ws.read_with(cx, |w, _| w.dialog.is_some()));
+        assert_eq!(fs::read(&path).unwrap(), b"theirs\n");
+    }
+
+    #[gpui::test]
+    fn watched_new_and_removed_notes_update_the_tree(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("a.md", b"a\n")], cx);
+        let count = |f: &Fixture, cx: &VisualTestContext| {
+            f.ws.read_with(cx, |w, _| w.tree.as_ref().unwrap().note_count())
+        };
+        assert_eq!(count(&f, cx), 1);
+        // our own save of a listed note is not a reason to scan again
+        let a = f.dir.path().join("a.md");
+        f.ws.update(cx, |w, cx| {
+            w.tree = None;
+            w.apply_changes(watched(std::slice::from_ref(&a), true), cx)
+        });
+        cx.run_until_parked();
+        assert!(f.ws.read_with(cx, |w, _| w.tree.is_none()));
+        f.ws.update(cx, |w, cx| w.reload(cx));
+        cx.run_until_parked();
+        // a note made by something else shows up, one deleted by something else goes
+        let b = f.dir.path().join("b.md");
+        fs::write(&b, b"b\n").unwrap();
+        f.ws.update(cx, |w, cx| {
+            w.apply_changes(watched(std::slice::from_ref(&b), true), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(count(&f, cx), 2);
+        fs::remove_file(&a).unwrap();
+        f.ws.update(cx, |w, cx| {
+            w.apply_changes(watched(std::slice::from_ref(&a), true), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(count(&f, cx), 1);
     }
 
     #[gpui::test]

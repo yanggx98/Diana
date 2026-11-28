@@ -38,6 +38,8 @@ pub enum SpanKind {
     /// The `|---|:-:|` row under the header.
     TableDelimiter,
     Image,
+    /// An inline `#tag` (see the `tags` module), `#` included.
+    Tag,
 }
 
 /// Horizontal alignment of a table column.
@@ -238,6 +240,15 @@ pub fn parse(text: &str) -> Vec<Span> {
         );
         spans = parse_once(&next);
         masked = Some(next);
+    }
+    // `#tag`s are found from the other spans (not in code, links or the front matter)
+    let tags = crate::tags::inline_tag_ranges(text, &spans);
+    if !tags.is_empty() {
+        spans.extend(
+            tags.into_iter()
+                .map(|range| Span::new(SpanKind::Tag, range, Vec::new())),
+        );
+        spans.sort_by_key(|s| (s.range.start, Reverse(s.range.end)));
     }
     spans
 }
@@ -718,7 +729,8 @@ mod tests {
         assert_eq!(kinds(&spans), [SpanKind::Heading(2)]);
         assert_eq!(spans[0].range, 0..11);
         assert_eq!(markers(&spans[0]), [0..3, 8..11]);
-        assert!(parse("#tag").is_empty());
+        // no space after the hashes: not a heading (it is a tag)
+        assert_eq!(kinds(&parse("#tag")), [SpanKind::Tag]);
         assert!(parse("####### x").is_empty());
         let plain = parse("# Hi\nnext");
         assert_eq!(plain[0].range, 0..4);

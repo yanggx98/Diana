@@ -60,6 +60,15 @@ impl Folder {
         self.folders.iter().find_map(|f| f.find_folder(path))
     }
 
+    /// Every note in this folder and all folders below it.
+    pub fn all_notes(&self) -> Vec<Note> {
+        let mut out = self.notes.clone();
+        for folder in &self.folders {
+            out.extend(folder.all_notes());
+        }
+        out
+    }
+
     /// Notes in this folder and all folders below it.
     pub fn note_count(&self) -> usize {
         self.notes.len() + self.folders.iter().map(Folder::note_count).sum::<usize>()

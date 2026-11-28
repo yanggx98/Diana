@@ -19,6 +19,8 @@ pub struct RunStyle {
     pub strike: bool,
     pub code: bool,
     pub link: bool,
+    /// An inline `#tag`.
+    pub tag: bool,
     pub block_code: bool,
     pub front_matter: bool,
     /// A marker that is shown because the caret is in its element (drawn dimmed).
@@ -232,6 +234,7 @@ fn apply(style: &mut RunStyle, kind: SpanKind) {
         SpanKind::Code => style.code = true,
         SpanKind::Link | SpanKind::Image => style.link = true,
         SpanKind::CodeBlock => style.block_code = true,
+        SpanKind::Tag => style.tag = true,
         SpanKind::FrontMatter => style.front_matter = true,
         SpanKind::Task { .. }
         | SpanKind::ListItem { .. }

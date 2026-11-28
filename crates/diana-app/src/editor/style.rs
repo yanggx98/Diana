@@ -27,6 +27,9 @@ pub struct Palette {
     pub quote_bar: Hsla,
     /// The background behind a code block (include its transparency).
     pub code_block_background: Hsla,
+    /// An inline `#tag`: its text and the faint background behind it (include the transparency).
+    pub tag: Hsla,
+    pub tag_background: Hsla,
     /// The 1 px outline of a code block.
     pub code_block_border: Hsla,
     /// Horizontal rules.
@@ -65,6 +68,8 @@ impl Default for Palette {
             quote_bar: hsla(0.0, 0.0, 0.6, 1.0),
             code_block_background: hsla(0.0, 0.0, 0.5, 0.12),
             code_block_border: hsla(0.0, 0.0, 0.5, 0.3),
+            tag: hsla(0.58, 0.7, 0.42, 1.0),
+            tag_background: hsla(0.58, 0.7, 0.5, 0.12),
             rule: hsla(0.0, 0.0, 0.6, 1.0),
             table_border: hsla(0.0, 0.0, 0.6, 1.0),
             table_header_background: hsla(0.0, 0.0, 0.5, 0.12),
@@ -119,8 +124,8 @@ impl Palette {
     }
 
     /// The colors as bits, for cache keys.
-    pub fn bits(&self) -> [u32; 100] {
-        let mut out = [0u32; 100];
+    pub fn bits(&self) -> [u32; 108] {
+        let mut out = [0u32; 108];
         let colors = [
             self.link,
             self.code_background,
@@ -132,6 +137,8 @@ impl Palette {
             self.quote_bar,
             self.code_block_background,
             self.code_block_border,
+            self.tag,
+            self.tag_background,
             self.rule,
             self.table_border,
             self.table_header_background,
@@ -243,6 +250,9 @@ pub fn run_for(
     if style.link {
         color = palette.link;
     }
+    if style.tag {
+        color = palette.tag;
+    }
     if let Some(token) = style.token {
         color = match token {
             Token::Keyword => palette.syntax_keyword,
@@ -267,7 +277,11 @@ pub fn run_for(
         len,
         font,
         color,
-        background_color: (style.code && !style.marker).then_some(palette.code_background),
+        background_color: if style.code && !style.marker {
+            Some(palette.code_background)
+        } else {
+            style.tag.then_some(palette.tag_background)
+        },
         underline: style.link.then_some(UnderlineStyle {
             color: Some(color),
             thickness: px(1.0),
@@ -309,7 +323,7 @@ mod tests {
     fn palette_bits_change_with_every_color() {
         let base = Palette::default();
         let other = hsla(0.123, 0.456, 0.789, 0.5);
-        let variants: [fn(&mut Palette, Hsla); 25] = [
+        let variants: [fn(&mut Palette, Hsla); 27] = [
             |p, c| p.link = c,
             |p, c| p.code_background = c,
             |p, c| p.marker = c,
@@ -326,6 +340,8 @@ mod tests {
             |p, c| p.checkbox = c,
             |p, c| p.checkbox_check = c,
             |p, c| p.code_block_border = c,
+            |p, c| p.tag = c,
+            |p, c| p.tag_background = c,
             |p, c| p.syntax_keyword = c,
             |p, c| p.syntax_string = c,
             |p, c| p.syntax_comment = c,
@@ -417,6 +433,24 @@ mod tests {
         });
         assert_eq!(r.color, palette().link);
         assert!(r.underline.is_some());
+    }
+
+    #[test]
+    fn a_tag_has_its_own_color_and_a_faint_background_but_no_underline() {
+        let r = run(RunStyle {
+            tag: true,
+            ..RunStyle::default()
+        });
+        assert_eq!(r.color, palette().tag);
+        assert_eq!(r.background_color, Some(palette().tag_background));
+        assert!(r.underline.is_none());
+        // a link keeps its own color
+        let link = run(RunStyle {
+            link: true,
+            ..RunStyle::default()
+        });
+        assert_eq!(link.color, palette().link);
+        assert_eq!(link.background_color, None);
     }
 
     #[test]

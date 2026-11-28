@@ -178,6 +178,8 @@ pub enum EditorEvent {
     SlashKey(SlashKey),
     /// A link to a note was Ctrl/Cmd-clicked; read its address with [`Editor::take_note_link`].
     NoteLink,
+    /// A `#tag` was Ctrl/Cmd-clicked; read its name with [`Editor::take_tag`].
+    TagClick,
 }
 
 /// A key pressed while the slash menu is open.
@@ -247,6 +249,8 @@ pub struct Editor {
     slash_dismissed: Option<usize>,
     /// The address of a clicked note link, until the owner has taken it.
     note_link: Option<String>,
+    /// The name of a clicked tag, until the owner has taken it.
+    tag_click: Option<String>,
 }
 
 impl EventEmitter<EditorEvent> for Editor {}
@@ -269,6 +273,8 @@ pub(crate) enum Press {
     /// A link to a local file (a note) was clicked with Ctrl/Cmd; this is its address as
     /// written in the note.
     NoteLink(String),
+    /// A `#tag` was clicked with Ctrl/Cmd; this is its name without the `#`.
+    Tag(String),
 }
 
 /// The task checkbox or link at source offset `index` (a checkbox includes its far edge, a
@@ -278,7 +284,9 @@ pub(crate) fn hit_span(spans: &[Span], index: usize) -> Option<&Span> {
         .iter()
         .filter(|s| match s.kind {
             markdown::SpanKind::Task { .. } => s.range.start <= index && index <= s.range.end,
-            markdown::SpanKind::Link => s.range.start <= index && index < s.range.end,
+            markdown::SpanKind::Link | markdown::SpanKind::Tag => {
+                s.range.start <= index && index < s.range.end
+            }
             _ => false,
         })
         .min_by_key(|s| s.range.len())
@@ -400,6 +408,7 @@ impl Editor {
             slash: None,
             slash_dismissed: None,
             note_link: None,
+            tag_click: None,
         }
     }
 
@@ -848,6 +857,7 @@ impl Editor {
             Press::Toggled => {}
             Press::Link(url) => cx.open_url(&url),
             Press::NoteLink(address) => self.request_note_link(address, cx),
+            Press::Tag(name) => self.request_tag(name, cx),
         }
     }
 
@@ -860,6 +870,17 @@ impl Editor {
     /// The address of the note link that was just clicked (see [`EditorEvent::NoteLink`]).
     pub fn take_note_link(&mut self) -> Option<String> {
         self.note_link.take()
+    }
+
+    /// Tells the owner that the tag `name` (no `#`) was clicked (see [`EditorEvent::TagClick`]).
+    pub(crate) fn request_tag(&mut self, name: String, cx: &mut Context<Self>) {
+        self.tag_click = Some(name);
+        cx.emit(EditorEvent::TagClick);
+    }
+
+    /// The name of the tag that was just clicked (see [`EditorEvent::TagClick`]).
+    pub fn take_tag(&mut self) -> Option<String> {
+        self.tag_click.take()
     }
 
     /// A mouse press at source offset `index`. In Live mode a plain click on a task checkbox
@@ -891,6 +912,10 @@ impl Editor {
                     // the caret did not move: do not scroll back to it
                     self.reveal_caret = false;
                     return Press::Toggled;
+                }
+                markdown::SpanKind::Tag if link_click => {
+                    let name = self.doc.text()[span.range.start + 1..span.range.end].to_owned();
+                    return Press::Tag(name);
                 }
                 markdown::SpanKind::Link if link_click => {
                     if let Some(url) = link_destination(self.doc.text(), span) {
@@ -1670,6 +1695,20 @@ body", cx,
         let (editor, cx) = setup_live("[a](mailto:x@y.z)", cx);
         let mail = editor.update(cx, |e, cx| e.press(1, 1, false, true, cx));
         assert_eq!(mail, Press::Placed);
+    }
+
+    #[gpui::test]
+    fn ctrl_click_on_a_tag_returns_its_name(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("text #rust/async more `#code`", cx);
+        let plain = editor.update(cx, |e, cx| e.press(8, 1, false, false, cx));
+        assert_eq!(plain, Press::Placed);
+        let ctrl = editor.update(cx, |e, cx| e.press(8, 1, false, true, cx));
+        assert_eq!(ctrl, Press::Tag("rust/async".to_owned()));
+        // the end of the tag is not part of it, and a `#` in code is no tag
+        let after = editor.update(cx, |e, cx| e.press(16, 1, false, true, cx));
+        assert_eq!(after, Press::Placed);
+        let code = editor.update(cx, |e, cx| e.press(26, 1, false, true, cx));
+        assert_eq!(code, Press::Placed);
     }
 
     #[gpui::test]

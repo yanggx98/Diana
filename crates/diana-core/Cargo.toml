@@ -14,7 +14,9 @@ syntect = { version = "5.3.0", default-features = false, features = ["parsing", 
 two-face = { version = "0.5.2", default-features = false, features = ["syntect-fancy"] }
 # regular-expression search over notes (already in the build through other crates)
 regex = "1"
-rusqlite ={ version = "0.32", features = ["bundled"] }
+# watching the vault folder for changes made outside the app (already in the build)
+notify = "8"
+rusqlite = { version = "0.32", features = ["bundled"] }
 
 [dev-dependencies]
 tempfile.workspace = true

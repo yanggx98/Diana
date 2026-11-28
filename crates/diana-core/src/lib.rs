@@ -7,6 +7,7 @@ mod document;
 pub mod emoji;
 pub mod emoji_pack;
 mod format;
+pub mod frontmatter;
 pub mod git;
 pub mod highlight;
 mod history;
@@ -17,8 +18,10 @@ pub mod motion;
 mod outline;
 pub mod search;
 pub mod slash;
+pub mod tags;
 mod tree;
 mod vault;
+pub mod watch;
 
 pub use buffer::{Buffer, Edit, Selection};
 pub use db::{DbError, VaultDb};
