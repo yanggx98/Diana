@@ -131,6 +131,7 @@ pub struct LineLayout {
     /// The cells of an unrevealed table row (empty for the delimiter row and other lines).
     pub cells: Vec<CellLayout>,
     pub table: Option<TableGeom>,
+    pub table_handle_band: Pixels,
     /// The picture of a line that is one image, once it is loaded.
     pub image: Option<ImageSlot>,
 }
@@ -176,6 +177,87 @@ pub struct BlockBox {
     pub last: usize,
 }
 
+/// Source identity and geometry of the handles of one rendered top-level table.
+pub struct TableBox {
+    pub start: usize,
+    pub band_top: Pixels,
+    pub rows: Vec<(Pixels, Pixels)>,
+    pub columns: Vec<(Pixels, Pixels)>,
+}
+
+impl TableBox {
+    pub fn top(&self) -> Pixels {
+        self.rows[0].0
+    }
+
+    pub fn bottom(&self) -> Pixels {
+        self.rows.last().map_or(self.top(), |row| row.1)
+    }
+
+    pub fn right(&self) -> Pixels {
+        self.columns.last().map_or(Pixels::ZERO, |column| column.1)
+    }
+
+    pub fn contains(&self, point: Point<Pixels>) -> bool {
+        point.x >= -px(BlockMetrics::HANDLE_WIDTH)
+            && point.x < self.right()
+            && point.y >= self.band_top
+            && point.y < self.bottom()
+    }
+
+    pub fn handle_at(&self, point: Point<Pixels>) -> Option<super::TableHandle> {
+        if point.x < Pixels::ZERO {
+            self.rows
+                .iter()
+                .enumerate()
+                .skip(1)
+                .find(|(_, (top, bottom))| point.y >= *top && point.y < *bottom)
+                .map(|(row, _)| super::TableHandle::Row(row))
+        } else if point.y < self.top() {
+            self.columns
+                .iter()
+                .position(|&(_, right)| point.x < right)
+                .map(super::TableHandle::Column)
+        } else {
+            None
+        }
+    }
+
+    pub fn drop_slot(&self, handle: super::TableHandle, point: Point<Pixels>) -> usize {
+        match handle {
+            super::TableHandle::Row(_) => self
+                .rows
+                .partition_point(|&(a, b)| (a + b) / 2.0 < point.y)
+                .max(1),
+            super::TableHandle::Column(_) => self
+                .columns
+                .partition_point(|&(a, b)| (a + b) / 2.0 < point.x),
+        }
+    }
+
+    pub fn drop_bounds(&self, handle: super::TableHandle, slot: usize) -> Bounds<Pixels> {
+        match handle {
+            super::TableHandle::Row(_) => {
+                let y = self.rows.get(slot).map_or(self.bottom(), |row| row.0);
+                Bounds::new(
+                    point(Pixels::ZERO, y - px(1.0)),
+                    size(self.right(), px(2.0)),
+                )
+            }
+            super::TableHandle::Column(_) => {
+                let x = self
+                    .columns
+                    .get(slot)
+                    .map_or(self.right(), |column| column.0);
+                Bounds::new(
+                    point(x - px(1.0), self.top()),
+                    size(px(2.0), self.bottom() - self.top()),
+                )
+            }
+        }
+    }
+}
+
 pub struct EditorLayout {
     pub lines: Vec<LineLayout>,
     /// Row height of body text.
@@ -184,6 +266,7 @@ pub struct EditorLayout {
     /// The boxes behind the code blocks, top to bottom.
     pub code_boxes: Vec<CodeBox>,
     pub block_boxes: Vec<BlockBox>,
+    pub table_boxes: Vec<TableBox>,
 }
 
 /// Side of a code block's copy button, and its distance from the box's top and right edges.
@@ -387,6 +470,7 @@ impl LayoutCache {
                 rule: block.is_some_and(|b| b.rule),
                 cells: Vec::new(),
                 table: None,
+                table_handle_band: Pixels::ZERO,
                 image,
                 display,
             });
@@ -399,6 +483,7 @@ impl LayoutCache {
             total_height: Pixels::ZERO,
             code_boxes: Vec::new(),
             block_boxes: Vec::new(),
+            table_boxes: Vec::new(),
         }
         .arranged(&metrics, input.blocks)
     }
@@ -608,6 +693,7 @@ impl LayoutCache {
                 total_height: Pixels::ZERO,
                 code_boxes: Vec::new(),
                 block_boxes: Vec::new(),
+                table_boxes: Vec::new(),
             }
             .arranged(&setup.block_metrics(), input.blocks),
         )
@@ -889,6 +975,17 @@ impl EditorLayout {
             } else {
                 Pixels::ZERO
             };
+            line.table_handle_band = if line.table.as_ref().is_some_and(|table| table.header)
+                && blocks
+                    .binary_search_by_key(&line.start, |block| block.range.start)
+                    .is_ok_and(|index| {
+                        blocks[index].kind == diana_core::block_edit::BlockKind::Table
+                    }) {
+                px(BlockMetrics::TABLE_HANDLE_BAND)
+            } else {
+                Pixels::ZERO
+            };
+            line.pad_top += line.table_handle_band;
             line.height = rows_height + line.pad_top + line.pad_bottom;
             line.y = y;
             y += line.height;
@@ -910,7 +1007,57 @@ impl EditorLayout {
                 })
             })
             .collect();
+        self.table_boxes = self
+            .block_boxes
+            .iter()
+            .filter_map(|block| {
+                let first = &self.lines[block.first];
+                if first.table_handle_band == Pixels::ZERO {
+                    return None;
+                }
+                let mut left = Pixels::ZERO;
+                let columns = first
+                    .table
+                    .as_ref()?
+                    .columns
+                    .iter()
+                    .map(|&width| {
+                        let range = (left, left + width);
+                        left += width;
+                        range
+                    })
+                    .collect();
+                let rows = self.lines[block.first..=block.last]
+                    .iter()
+                    .filter(|line| line.table.as_ref().is_some_and(|table| !table.delimiter))
+                    .map(|line| (line.y + line.table_handle_band, line.y + line.height))
+                    .collect();
+                Some(TableBox {
+                    start: first.start,
+                    band_top: first.y,
+                    rows,
+                    columns,
+                })
+            })
+            .collect();
         self
+    }
+
+    pub fn table_at(&self, point: Point<Pixels>) -> Option<&TableBox> {
+        let index = self
+            .table_boxes
+            .partition_point(|table| table.bottom() <= point.y);
+        self.table_boxes
+            .get(index)
+            .filter(|table| table.contains(point))
+    }
+
+    pub fn table_starting_at(&self, start: usize) -> Option<&TableBox> {
+        let index = self
+            .table_boxes
+            .binary_search_by_key(&start, |table| table.start)
+            .ok()?;
+        self.table_boxes.get(index)
     }
 
     pub fn block_at(&self, y: Pixels) -> Option<&BlockBox> {

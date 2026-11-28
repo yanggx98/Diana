@@ -207,6 +207,7 @@ pub const CODE_SCALE: f32 = 0.9;
 
 impl BlockMetrics {
     pub const HANDLE_WIDTH: f32 = 20.0;
+    pub const TABLE_HANDLE_BAND: f32 = 16.0;
     pub fn new(font_size: Pixels) -> Self {
         Self {
             indent_per_level: font_size * 1.6,

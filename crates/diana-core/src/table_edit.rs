@@ -38,6 +38,16 @@ pub enum TableOp {
     DeleteColumn,
     Align(ColumnAlign),
     DeleteTable,
+    /// Move a body row before another row using indexes that include the fixed header at 0.
+    MoveRow {
+        from: usize,
+        to: usize,
+    },
+    /// Move a column before another column, moving its alignment with it.
+    MoveColumn {
+        from: usize,
+        to: usize,
+    },
 }
 
 /// A table read from the text.
@@ -63,16 +73,71 @@ struct Cell {
 /// header, the last column, ...). `spans` are the text's parsed spans.
 pub fn apply(text: &str, spans: &[Span], caret: usize, op: TableOp) -> Option<FormatEdit> {
     let (lines, caret_line) = table_lines(text, spans, caret)?;
+    apply_to_table(text, &lines, caret_line, caret, None, op)
+}
+
+/// Applies an operation to the table beginning at the given source line offset.
+pub fn apply_at(text: &str, spans: &[Span], table_start: usize, op: TableOp) -> Option<FormatEdit> {
+    apply_at_target(text, spans, table_start, None, op)
+}
+
+/// Applies a menu operation to an explicit row and column, with the header at row zero.
+pub fn apply_at_cell(
+    text: &str,
+    spans: &[Span],
+    table_start: usize,
+    row: usize,
+    column: usize,
+    op: TableOp,
+) -> Option<FormatEdit> {
+    apply_at_target(
+        text,
+        spans,
+        table_start,
+        Some(Cell {
+            row: row.checked_sub(1),
+            column,
+        }),
+        op,
+    )
+}
+
+fn apply_at_target(
+    text: &str,
+    spans: &[Span],
+    table_start: usize,
+    cell: Option<Cell>,
+    op: TableOp,
+) -> Option<FormatEdit> {
+    let (lines, caret_line) = table_lines(text, spans, table_start)?;
+    if lines.first()?.start != table_start {
+        return None;
+    }
+    apply_to_table(text, &lines, caret_line, table_start, cell, op)
+}
+
+fn apply_to_table(
+    text: &str,
+    lines: &[Range<usize>],
+    caret_line: usize,
+    caret: usize,
+    cell: Option<Cell>,
+    op: TableOp,
+) -> Option<FormatEdit> {
     let first = lines.first()?.start;
     let last = lines.last()?.end;
     let range = first..last;
-    let mut table = read_table(text, &lines)?;
+    let mut table = read_table(text, lines)?;
     let columns = table.columns();
     let line = lines[caret_line.min(lines.len() - 1)].clone();
-    let column = column_at(&text[line.clone()], caret.saturating_sub(line.start)).min(columns - 1);
-    // line 0 is the header, line 1 the delimiter row, the rest the body
-    let row = caret_line.checked_sub(2);
-    let here = Cell { row, column };
+    let here = cell.unwrap_or_else(|| Cell {
+        row: caret_line.checked_sub(2),
+        column: column_at(&text[line.clone()], caret.saturating_sub(line.start)).min(columns - 1),
+    });
+    let Cell { row, column } = here;
+    if column >= columns || row.is_some_and(|row| row >= table.body.len()) {
+        return None;
+    }
 
     let target = match op {
         TableOp::InsertRowAbove => {
@@ -113,6 +178,7 @@ pub fn apply(text: &str, spans: &[Span], caret: usize, op: TableOp) -> Option<Fo
             }
         }
         TableOp::InsertColumnLeft | TableOp::InsertColumnRight => {
+            table.pad_columns(columns);
             let at = if op == TableOp::InsertColumnLeft {
                 column
             } else {
@@ -129,6 +195,7 @@ pub fn apply(text: &str, spans: &[Span], caret: usize, op: TableOp) -> Option<Fo
             if columns < 2 {
                 return None;
             }
+            table.pad_columns(columns);
             table.header.remove(column);
             table.aligns.remove(column);
             for body in &mut table.body {
@@ -140,8 +207,32 @@ pub fn apply(text: &str, spans: &[Span], caret: usize, op: TableOp) -> Option<Fo
             }
         }
         TableOp::Align(align) => {
+            table.aligns.resize(columns, ColumnAlign::None);
             table.aligns[column] = align;
             here
+        }
+        TableOp::MoveRow { from, to } => {
+            let from = from.checked_sub(1)?;
+            let to = to.checked_sub(1)?;
+            let destination = move_destination(from, to, table.body.len())?;
+            move_entry(&mut table.body, from, destination);
+            Cell {
+                row: Some(destination),
+                column,
+            }
+        }
+        TableOp::MoveColumn { from, to } => {
+            let destination = move_destination(from, to, columns)?;
+            table.pad_columns(columns);
+            move_entry(&mut table.header, from, destination);
+            move_entry(&mut table.aligns, from, destination);
+            for cells in &mut table.body {
+                move_entry(cells, from, destination);
+            }
+            Cell {
+                row,
+                column: destination,
+            }
         }
         TableOp::DeleteTable => {
             return Some(FormatEdit {
@@ -157,6 +248,16 @@ pub fn apply(text: &str, spans: &[Span], caret: usize, op: TableOp) -> Option<Fo
         range,
         replacement,
     })
+}
+
+fn move_destination(from: usize, to: usize, len: usize) -> Option<usize> {
+    (from < len && to <= len && from != to && from + 1 != to)
+        .then(|| if from < to { to - 1 } else { to })
+}
+
+fn move_entry<T>(entries: &mut Vec<T>, from: usize, to: usize) {
+    let entry = entries.remove(from);
+    entries.insert(to, entry);
 }
 
 /// Where the caret goes for "the cell below" (Enter): the start of the text of the cell in the
@@ -201,6 +302,14 @@ fn cell_start(line: &str, column: usize) -> usize {
 }
 
 impl Table {
+    fn pad_columns(&mut self, columns: usize) {
+        self.header.resize(columns, String::new());
+        self.aligns.resize(columns, ColumnAlign::None);
+        for cells in &mut self.body {
+            cells.resize(columns, String::new());
+        }
+    }
+
     fn columns(&self) -> usize {
         self.header
             .len()
@@ -595,6 +704,36 @@ mod tests {
         );
         assert_eq!(below("| a |\n|---|\n| ‸1 |"), None);
         assert_eq!(below("no ‸table"), None);
+    }
+
+    #[test]
+    fn moves_rows_and_keeps_the_header_fixed() {
+        assert_eq!(
+            run(T, TableOp::MoveRow { from: 1, to: 3 }).unwrap(),
+            "| a | b |\n| --- | :---: |\n| 3 | 4 |\n| 1 | ‸2 |"
+        );
+        assert_eq!(
+            run(T, TableOp::MoveRow { from: 2, to: 1 }).unwrap(),
+            "| a | b |\n| --- | :---: |\n| 3 | ‸4 |\n| 1 | 2 |"
+        );
+        for (from, to) in [(0, 2), (2, 0), (1, 2), (2, 2), (3, 1), (1, 4)] {
+            assert_eq!(run(T, TableOp::MoveRow { from, to }), None);
+        }
+    }
+
+    #[test]
+    fn moves_columns_and_their_alignment_in_the_addressed_table() {
+        let text = "| x |\n|---|\n\n| a | b |\n|:--|--:|\n| 1 |";
+        let spans = parse(text);
+        let start = text.find("| a").unwrap();
+        let op = TableOp::MoveColumn { from: 0, to: 2 };
+        let edit = apply_at(text, &spans, start, op).unwrap();
+        assert_eq!(edit.range, start..text.len());
+        assert_eq!(edit.replacement, "| b | a |\n| ---: | :--- |\n|  | 1 |");
+        assert!(apply_at(text, &spans, start + 1, op).is_none());
+        for (from, to) in [(0, 1), (1, 1), (2, 0), (0, 3)] {
+            assert!(apply_at(text, &spans, start, TableOp::MoveColumn { from, to }).is_none());
+        }
     }
 
     #[test]

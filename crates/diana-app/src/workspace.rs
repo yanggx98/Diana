@@ -37,7 +37,7 @@ use gpui_kit::component::{
 
 use crate::anim::Anim;
 use crate::config::{self, Config};
-use crate::editor::{Editor, EditorEvent, Enlarged, Palette, SlashKey};
+use crate::editor::{Editor, EditorEvent, Enlarged, Palette, SlashKey, TableHandle};
 use crate::emoji_picker::{EmojiPicker, PickerEvent};
 use crate::find_bar::{FindBar, FindBarEvent};
 use crate::git_panel::{GitPanel, GitPanelEvent};
@@ -368,6 +368,7 @@ pub struct Workspace {
     /// Where the table menu is open (the caret is in the cell that was right-clicked).
     table_menu: Option<Point<Pixels>>,
     block_menu: Option<(usize, Point<Pixels>)>,
+    table_handle_menu: Option<(usize, TableHandle, Point<Pixels>)>,
     /// The folder the user is asked to confirm moving to the trash.
     delete_folder: Option<PathBuf>,
     vault: Option<Vault>,
@@ -492,6 +493,7 @@ impl Workspace {
             folder_menu: None,
             table_menu: None,
             block_menu: None,
+            table_handle_menu: None,
             delete_folder: None,
             vault: None,
             db: None,
@@ -871,6 +873,7 @@ impl Workspace {
             || self.folder_menu.is_some()
             || self.table_menu.is_some()
             || self.block_menu.is_some()
+            || self.table_handle_menu.is_some()
             || self.emoji_picker.is_some()
             || self.search_panel.is_some()
             || self.rename.is_some()
@@ -1528,6 +1531,7 @@ impl Workspace {
 
     fn open_editor(&mut self, note: Note, doc: Document, cx: &mut Context<Self>) {
         self.block_menu = None;
+        self.table_handle_menu = None;
         let handle = self.note_scroll.clone();
         let live = self.view == ViewMode::Live;
         let palette = editor_palette(cx);
@@ -1541,26 +1545,32 @@ impl Workspace {
             editor
         });
         self.slash_menu = None;
-        self.editor_sub = Some(cx.subscribe(
-            &editor,
-            |this, _, event: &EditorEvent, cx| match *event {
-                EditorEvent::Changed => this.on_editor_changed(cx),
-                EditorEvent::Slash => this.on_slash_changed(cx),
-                EditorEvent::SlashKey(key) => this.on_slash_key(key, cx),
-                EditorEvent::NoteLink => this.open_note_link(cx),
-                EditorEvent::TagClick => this.on_tag_click(cx),
-                EditorEvent::Images => this.on_images(cx),
-                EditorEvent::ImageClick => this.on_image_click(cx),
-                EditorEvent::TableMenu => this.on_table_menu(cx),
-                EditorEvent::BlockMenu => {
-                    this.block_menu = this
-                        .editor
-                        .as_ref()
-                        .and_then(|editor| editor.update(cx, |e, _| e.take_block_menu()));
-                    cx.notify();
-                }
-            },
-        ));
+        self.editor_sub =
+            Some(
+                cx.subscribe(&editor, |this, _, event: &EditorEvent, cx| match *event {
+                    EditorEvent::Changed => this.on_editor_changed(cx),
+                    EditorEvent::Slash => this.on_slash_changed(cx),
+                    EditorEvent::SlashKey(key) => this.on_slash_key(key, cx),
+                    EditorEvent::NoteLink => this.open_note_link(cx),
+                    EditorEvent::TagClick => this.on_tag_click(cx),
+                    EditorEvent::Images => this.on_images(cx),
+                    EditorEvent::ImageClick => this.on_image_click(cx),
+                    EditorEvent::TableMenu => this.on_table_menu(cx),
+                    EditorEvent::TableHandleMenu => {
+                        this.table_handle_menu = this.editor.as_ref().and_then(|editor| {
+                            editor.update(cx, |e, _| e.take_table_handle_menu())
+                        });
+                        cx.notify();
+                    }
+                    EditorEvent::BlockMenu => {
+                        this.block_menu = this
+                            .editor
+                            .as_ref()
+                            .and_then(|editor| editor.update(cx, |e, _| e.take_block_menu()));
+                        cx.notify();
+                    }
+                }),
+            );
         // a search result was chosen: show the match
         if let Some((path, range)) = self.pending_jump.take()
             && path == note.path
@@ -1679,6 +1689,7 @@ impl Workspace {
 
     fn on_editor_changed(&mut self, cx: &mut Context<Self>) {
         self.block_menu = None;
+        self.table_handle_menu = None;
         self.save = self.save.after_change();
         self.close_warned = false;
         if let Some(fb) = &self.find_bar {
@@ -2185,6 +2196,8 @@ impl Workspace {
 
     /// Replaces the editor's contents with what is on disk, discarding unsaved edits.
     fn reload_from_disk(&mut self, cx: &mut Context<Self>) {
+        self.block_menu = None;
+        self.table_handle_menu = None;
         self.dialog = None;
         let (Some(editor), Some(note), Some(vault)) = (
             self.editor.clone(),
@@ -2299,6 +2312,7 @@ impl Workspace {
 
     fn close_note(&mut self, cx: &mut Context<Self>) {
         self.block_menu = None;
+        self.table_handle_menu = None;
         self.lightbox = None;
         self.dialog = None;
         self.find_bar = None;
@@ -2636,7 +2650,31 @@ impl Workspace {
     }
 
     fn render_table_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let at = self.table_menu?;
+        self.render_table_menu_at(self.table_menu?, None, cx)
+    }
+
+    fn render_table_handle_menu(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let (start, handle, mut at) = self.table_handle_menu?;
+        let view = window.viewport_size();
+        let height = match handle {
+            TableHandle::Row(_) => px(104.0),
+            TableHandle::Column(_) => px(224.0),
+        };
+        at.x = at.x.min((view.width - px(200.0)).max(px(0.0)));
+        at.y = at.y.min((view.height - height).max(px(0.0)));
+        self.render_table_menu_at(at, Some((start, handle)), cx)
+    }
+
+    fn render_table_menu_at(
+        &self,
+        at: Point<Pixels>,
+        target: Option<(usize, TableHandle)>,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
         let t = cx.theme();
         let (hover, border) = (t.list_hover, t.border);
         let entries: [(&'static str, IconName, &'static str, TableOp); 11] = [
@@ -2712,6 +2750,20 @@ impl Workspace {
         let items = entries
             .into_iter()
             .enumerate()
+            .filter(|(_, (_, _, _, op))| match target {
+                None => true,
+                Some((_, TableHandle::Row(_))) => matches!(
+                    op,
+                    TableOp::InsertRowAbove | TableOp::InsertRowBelow | TableOp::DeleteRow
+                ),
+                Some((_, TableHandle::Column(_))) => matches!(
+                    op,
+                    TableOp::InsertColumnLeft
+                        | TableOp::InsertColumnRight
+                        | TableOp::DeleteColumn
+                        | TableOp::Align(_)
+                ),
+            })
             .map(|(index, (id, icon_name, label, op))| {
                 v_flex()
                     .when(separated(index), |d| {
@@ -2732,8 +2784,15 @@ impl Workspace {
                             .child(label)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.table_menu = None;
+                                this.table_handle_menu = None;
                                 if let Some(editor) = this.editor.clone() {
-                                    editor.update(cx, |e, cx| e.table_op(op, cx));
+                                    editor.update(cx, |e, cx| {
+                                        if let Some((start, handle)) = target {
+                                            e.table_handle_op(start, handle, op, cx);
+                                        } else {
+                                            e.table_op(op, cx);
+                                        }
+                                    });
                                 }
                                 this.focus_editor_or_root(window, cx);
                                 cx.notify();
@@ -2743,6 +2802,7 @@ impl Workspace {
         let close =
             |this: &mut Self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
                 this.table_menu = None;
+                this.table_handle_menu = None;
                 cx.notify();
             };
         Some(
@@ -3638,6 +3698,7 @@ impl Workspace {
 
     fn toggle_view(&mut self, cx: &mut Context<Self>) {
         self.block_menu = None;
+        self.table_handle_menu = None;
         let mode = match self.view {
             ViewMode::Source => ViewMode::Live,
             ViewMode::Live => ViewMode::Source,
@@ -4344,7 +4405,9 @@ impl Render for Workspace {
             .items_stretch()
             .track_focus(&self.root_focus)
             .capture_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, cx| {
-                if e.keystroke.key == "escape" && this.block_menu.take().is_some() {
+                if e.keystroke.key == "escape"
+                    && (this.block_menu.take().is_some() || this.table_handle_menu.take().is_some())
+                {
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -4388,6 +4451,7 @@ impl Render for Workspace {
             .children(self.render_folder_menu(cx))
             .children(self.render_table_menu(cx))
             .children(self.render_block_menu(window, cx))
+            .children(self.render_table_handle_menu(window, cx))
             .children(self.render_rename(cx))
             .children(self.render_delete_folder(cx))
             .children(self.render_emoji_picker(cx))

@@ -12,7 +12,7 @@ use gpui::{
 use gpui::{ImageAssetLoader, Resource};
 
 use super::{
-    Editor,
+    Editor, Handle, TableHandle,
     image::{self, ImageState, ImageStore},
     layout::{EditorLayout, LayoutInput, LineLayout, TextSetup, Visible},
     style::{BlockMetrics, Palette},
@@ -503,6 +503,35 @@ impl Element for EditorElement {
                 },
             );
         }
+        let table_drag = editor.block_drag.and_then(|drag| match drag.source {
+            Handle::Table(start, handle) => Some((start, Some(handle))),
+            Handle::Block(_) => None,
+        });
+        if editor.handles_visible()
+            && let Some((start, hovered)) = table_drag.or(editor.hovered_table)
+            && let Some(table) = prepaint.layout.table_starting_at(start)
+        {
+            for (row, &(top, bottom)) in table.rows.iter().enumerate().skip(1) {
+                let at = bounds.origin
+                    + point(px(-BlockMetrics::HANDLE_WIDTH / 2.0), (top + bottom) / 2.0);
+                let color = if hovered == Some(TableHandle::Row(row)) {
+                    palette.handle_hover
+                } else {
+                    palette.handle
+                };
+                paint_handle(window, at, 1, 3, color);
+            }
+            for (column, &(left, right)) in table.columns.iter().enumerate() {
+                let at = bounds.origin
+                    + point((left + right) / 2.0, (table.band_top + table.top()) / 2.0);
+                let color = if hovered == Some(TableHandle::Column(column)) {
+                    palette.handle_hover
+                } else {
+                    palette.handle
+                };
+                paint_handle(window, at, 3, 1, color);
+            }
+        }
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             // code blocks: one rounded box each, with the language and the copy button
             let (hovered, copied) = {
@@ -594,18 +623,20 @@ impl Element for EditorElement {
                 if table.delimiter || !on_screen(line) {
                     continue;
                 }
-                let top = bounds.origin.y + line.y;
+                let top = bounds.origin.y + line.y + line.table_handle_band;
+                let row_height = line.height - line.table_handle_band;
                 let total = table.columns.iter().fold(Pixels::ZERO, |a, w| a + *w);
                 if table.header {
                     window.paint_quad(fill(
-                        Bounds::new(point(bounds.origin.x, top), size(total, line.height)),
+                        Bounds::new(point(bounds.origin.x, top), size(total, row_height)),
                         palette.table_header_background,
                     ));
                 }
                 let border = |window: &mut Window, b: Bounds<Pixels>| {
                     window.paint_quad(fill(b, palette.table_border));
                 };
-                let first_row = i == 0 || prepaint.layout.lines[i - 1].table.is_none();
+                let first_row =
+                    table.header || i == 0 || prepaint.layout.lines[i - 1].table.is_none();
                 if first_row {
                     border(
                         window,
@@ -615,7 +646,7 @@ impl Element for EditorElement {
                 border(
                     window,
                     Bounds::new(
-                        point(bounds.origin.x, top + line.height - px(1.0)),
+                        point(bounds.origin.x, top + row_height - px(1.0)),
                         size(total, px(1.0)),
                     ),
                 );
@@ -630,13 +661,16 @@ impl Element for EditorElement {
                     };
                     border(
                         window,
-                        Bounds::new(point(at, top), size(px(1.0), line.height)),
+                        Bounds::new(point(at, top), size(px(1.0), row_height)),
                     );
                 }
                 for cell in &line.cells {
                     cell.shaped
                         .paint(
-                            point(bounds.origin.x + cell.x, top + line.pad_top),
+                            point(
+                                bounds.origin.x + cell.x,
+                                bounds.origin.y + line.y + line.pad_top,
+                            ),
                             line.line_height,
                             TextAlign::Left,
                             None,
@@ -753,21 +787,31 @@ impl Element for EditorElement {
                 }
             }
             if let Some(drag) = self.editor.read(cx).block_drag.filter(|drag| drag.active) {
-                if let Some(block) = prepaint.layout.block_boxes.get(drag.from) {
+                if let Handle::Block(from) = drag.source {
+                    if let Some(block) = prepaint.layout.block_boxes.get(from) {
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                bounds.origin + point(Pixels::ZERO, block.top),
+                                size(bounds.size.width, block.bottom - block.top),
+                            ),
+                            palette.drag_veil,
+                        ));
+                    }
+                    if let Some(y) = prepaint.layout.drop_y(drag.slot) {
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                bounds.origin + point(Pixels::ZERO, y - px(1.0)),
+                                size(bounds.size.width, px(2.0)),
+                            ),
+                            palette.caret,
+                        ));
+                    }
+                } else if let Handle::Table(start, handle) = drag.source
+                    && let Some(table) = prepaint.layout.table_starting_at(start)
+                {
+                    let line = table.drop_bounds(handle, drag.slot);
                     window.paint_quad(fill(
-                        Bounds::new(
-                            bounds.origin + point(Pixels::ZERO, block.top),
-                            size(bounds.size.width, block.bottom - block.top),
-                        ),
-                        palette.drag_veil,
-                    ));
-                }
-                if let Some(y) = prepaint.layout.drop_y(drag.slot) {
-                    window.paint_quad(fill(
-                        Bounds::new(
-                            bounds.origin + point(Pixels::ZERO, y - px(1.0)),
-                            size(bounds.size.width, px(2.0)),
-                        ),
+                        Bounds::new(bounds.origin + line.origin, line.size),
                         palette.caret,
                     ));
                 }

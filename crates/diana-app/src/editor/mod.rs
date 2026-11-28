@@ -200,6 +200,8 @@ pub enum EditorEvent {
     TableMenu,
     /// A block handle requested its menu.
     BlockMenu,
+    /// A table row or column handle requested its menu.
+    TableHandleMenu,
 }
 
 /// A key pressed while the slash menu is open.
@@ -258,6 +260,8 @@ pub struct Editor {
     last_mouse: Point<Pixels>,
     /// The code block the mouse is over, by the index of its first line: its copy button shows.
     hovered_block: Option<(usize, bool)>,
+    hovered_table: Option<(usize, Option<TableHandle>)>,
+    table_handle_menu_at: Option<(usize, TableHandle, Point<Pixels>)>,
     block_menu_at: Option<(usize, Point<Pixels>)>,
     block_drag: Option<BlockDrag>,
     block_drag_focus: Option<gpui::Subscription>,
@@ -435,6 +439,8 @@ impl Editor {
             drag: None,
             last_mouse: point(Pixels::ZERO, Pixels::ZERO),
             hovered_block: None,
+            hovered_table: None,
+            table_handle_menu_at: None,
             block_menu_at: None,
             block_drag: None,
             block_drag_focus: None,
@@ -573,6 +579,53 @@ impl Editor {
 
     fn handles_visible(&self) -> bool {
         self.live && self.marked_range.is_none() && self.drag.is_none()
+    }
+
+    fn table_under_pointer(&self, position: Point<Pixels>) -> Option<(usize, Option<TableHandle>)> {
+        if !self.handles_visible() {
+            return None;
+        }
+        let bounds = self.last_bounds?;
+        if self
+            .scroll
+            .as_ref()
+            .is_some_and(|scroll| !scroll.bounds().contains(&position))
+        {
+            return None;
+        }
+        let local = position - bounds.origin;
+        let table = self.layout.as_ref()?.table_at(local)?;
+        Some((table.start, table.handle_at(local)))
+    }
+
+    fn handle_under_pointer(&self, position: Point<Pixels>) -> Option<Handle> {
+        if let Some((start, Some(handle))) = self.table_under_pointer(position) {
+            return Some(Handle::Table(start, handle));
+        }
+        self.block_under_pointer(position)
+            .and_then(|(index, on_handle)| on_handle.then_some(Handle::Block(index)))
+    }
+
+    /// Takes the table start, selected row or column, and window position of a handle click.
+    pub fn take_table_handle_menu(&mut self) -> Option<(usize, TableHandle, Point<Pixels>)> {
+        self.table_handle_menu_at.take()
+    }
+
+    /// Applies a table operation to the handle's row or column without moving the caret first.
+    pub fn table_handle_op(
+        &mut self,
+        start: usize,
+        handle: TableHandle,
+        op: TableOp,
+        cx: &mut Context<Self>,
+    ) {
+        let (row, column) = match handle {
+            TableHandle::Row(row) => (row, 0),
+            TableHandle::Column(column) => (0, column),
+        };
+        self.edit_block(cx, |text, spans| {
+            table_edit::apply_at_cell(text, spans, start, row, column, op)
+        });
     }
 
     fn block_under_pointer(&self, position: Point<Pixels>) -> Option<(usize, bool)> {
@@ -759,6 +812,7 @@ impl Editor {
         let caret = self.doc.selection().head;
         self.cancel_block_drag(cx);
         self.hovered_block = None;
+        self.hovered_table = None;
         self.doc = doc;
         let len = self.doc.text().len();
         let mut at = caret.min(len);
@@ -787,6 +841,7 @@ impl Editor {
     fn changed(&mut self, cx: &mut Context<Self>) {
         self.cancel_block_drag(cx);
         self.hovered_block = None;
+        self.hovered_table = None;
         self.version += 1;
         self.reveal_caret = true;
         self.blink_epoch = Instant::now();
@@ -1257,10 +1312,10 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus, cx);
-        if let Some((index, true)) = self.block_under_pointer(event.position) {
+        if let Some(source) = self.handle_under_pointer(event.position) {
             self.block_drag = Some(BlockDrag {
-                from: index,
-                slot: index,
+                source,
+                slot: 0,
                 start: event.position,
                 active: false,
             });
@@ -1485,11 +1540,36 @@ impl Editor {
                 .as_ref()
                 .is_none_or(|scroll| scroll.bounds().contains(&position))
             {
-                self.move_block(drag.from, drag.slot, cx);
+                match drag.source {
+                    Handle::Block(from) => self.move_block(from, drag.slot, cx),
+                    Handle::Table(start, handle) => {
+                        let op = match handle {
+                            TableHandle::Row(from) => TableOp::MoveRow {
+                                from,
+                                to: drag.slot,
+                            },
+                            TableHandle::Column(from) => TableOp::MoveColumn {
+                                from,
+                                to: drag.slot,
+                            },
+                        };
+                        self.edit_block(cx, |text, spans| {
+                            table_edit::apply_at(text, spans, start, op)
+                        });
+                    }
+                }
             }
-        } else if self.block_under_pointer(position) == Some((drag.from, true)) {
-            self.block_menu_at = Some((drag.from, position));
-            cx.emit(EditorEvent::BlockMenu);
+        } else if self.handle_under_pointer(position) == Some(drag.source) {
+            match drag.source {
+                Handle::Block(index) => {
+                    self.block_menu_at = Some((index, position));
+                    cx.emit(EditorEvent::BlockMenu);
+                }
+                Handle::Table(start, handle) => {
+                    self.table_handle_menu_at = Some((start, handle, position));
+                    cx.emit(EditorEvent::TableHandleMenu);
+                }
+            }
         }
         cx.notify();
     }
@@ -1507,21 +1587,33 @@ impl Editor {
                 .scroll
                 .as_ref()
                 .map_or(Pixels::ZERO, |s| s.offset().y - self.last_scroll_y);
-            let protect_front = self.blocks().is_some_and(|blocks| {
-                blocks
-                    .first()
-                    .is_some_and(|block| block.kind == BlockKind::FrontMatter)
-            });
-            drag.slot = layout
-                .drop_slot_at(position.y - bounds.origin.y - scroll_delta)
-                .max(usize::from(protect_front));
+            let local = position - bounds.origin - point(Pixels::ZERO, scroll_delta);
+            drag.slot = match drag.source {
+                Handle::Block(_) => {
+                    let protect_front = self.blocks().is_some_and(|blocks| {
+                        blocks
+                            .first()
+                            .is_some_and(|block| block.kind == BlockKind::FrontMatter)
+                    });
+                    layout.drop_slot_at(local.y).max(usize::from(protect_front))
+                }
+                Handle::Table(start, handle) => {
+                    let Some(table) = layout.table_starting_at(start) else {
+                        self.block_drag = None;
+                        return;
+                    };
+                    table.drop_slot(handle, local)
+                }
+            };
         }
         self.block_drag = Some(drag);
     }
 
     fn block_scroll_target(&self) -> Option<Point<Pixels>> {
         let scroll = self.scroll.as_ref()?;
-        self.block_drag.filter(|drag| drag.active)?;
+        self.block_drag.filter(|drag| {
+            drag.active && !matches!(drag.source, Handle::Table(_, TableHandle::Column(_)))
+        })?;
         let view = scroll.bounds();
         let y = self.last_mouse.y;
         let edge = px(24.0);
@@ -1623,6 +1715,11 @@ impl Editor {
                 .map(|b| b.first),
             _ => None,
         };
+        let table = self.table_under_pointer(position);
+        if table != self.hovered_table {
+            self.hovered_table = table;
+            cx.notify();
+        }
         let block = self.block_under_pointer(position);
         if block != self.hovered_block {
             self.hovered_block = block;
@@ -1717,9 +1814,22 @@ impl Editor {
     }
 }
 
+/// A table row (header is zero) or column (leftmost is zero).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableHandle {
+    Row(usize),
+    Column(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Handle {
+    Block(usize),
+    Table(usize, TableHandle),
+}
+
 #[derive(Clone, Copy)]
 struct BlockDrag {
-    from: usize,
+    source: Handle,
     slot: usize,
     start: Point<Pixels>,
     active: bool,
@@ -2107,7 +2217,7 @@ mod gpui_tests {
         });
         editor.update(cx, |e, _| {
             e.block_drag = Some(BlockDrag {
-                from: 0,
+                source: Handle::Block(0),
                 slot: 0,
                 start,
                 active: false,
@@ -2117,7 +2227,7 @@ mod gpui_tests {
         assert!(editor.read_with(cx, |e, _| e.block_drag.is_none()));
         editor.update(cx, |e, cx| {
             e.block_drag = Some(BlockDrag {
-                from: 0,
+                source: Handle::Block(0),
                 slot: 3,
                 start,
                 active: true,
@@ -2128,7 +2238,7 @@ mod gpui_tests {
         redraw(cx);
         editor.update(cx, |e, cx| {
             e.block_drag = Some(BlockDrag {
-                from: 0,
+                source: Handle::Block(0),
                 slot: 0,
                 start,
                 active: false,
@@ -2791,6 +2901,58 @@ body", cx,
             assert_eq!(lines[3].height, gpui::px(0.0));
             assert_eq!(lines[3].y, lines[4].y);
         });
+    }
+
+    #[gpui::test]
+    fn table_handles_drag_and_target_their_own_table(cx: &mut TestAppContext) {
+        let original = "Intro\n\n| A | B |\n| --- | ---: |\n| 1 | 2 |\n| 3 | 4 |";
+        let (editor, cx) = setup_live(original, cx);
+        let (row, row_end, column, column_end) = editor.read_with(cx, |e, _| {
+            let bounds = e.last_bounds.unwrap();
+            let table = &e.layout.as_ref().unwrap().table_boxes[0];
+            let (top, bottom) = table.rows[1];
+            assert_eq!(
+                table.handle_at(point(px(-10.0), table.top() + px(1.0))),
+                None
+            );
+            (
+                bounds.origin + point(px(-10.0), (top + bottom) / 2.0),
+                bounds.origin + point(px(-10.0), table.bottom() - px(1.0)),
+                bounds.origin + point(table.columns[0].1 / 2.0, table.band_top + px(5.0)),
+                bounds.origin + point(table.right() - px(1.0), table.band_top + px(5.0)),
+            )
+        });
+        let modifiers = gpui::Modifiers::none();
+        cx.simulate_mouse_down(row, MouseButton::Left, modifiers);
+        cx.simulate_mouse_move(row_end, MouseButton::Left, modifiers);
+        cx.simulate_mouse_up(row_end, MouseButton::Left, modifiers);
+        assert_eq!(
+            text(&editor, cx),
+            "Intro\n\n| A | B |\n| --- | ---: |\n| 3 | 4 |\n| 1 | 2 |"
+        );
+        cx.dispatch_action(Undo);
+        redraw(cx);
+        cx.simulate_mouse_down(column, MouseButton::Left, modifiers);
+        cx.simulate_mouse_move(column_end, MouseButton::Left, modifiers);
+        cx.simulate_mouse_up(column_end, MouseButton::Left, modifiers);
+        assert_eq!(
+            text(&editor, cx),
+            "Intro\n\n| B | A |\n| ---: | --- |\n| 2 | 1 |\n| 4 | 3 |"
+        );
+        cx.dispatch_action(Undo);
+        redraw(cx);
+        cx.simulate_click(column, modifiers);
+        let (start, handle, at) = editor
+            .update(cx, |e, _| e.take_table_handle_menu())
+            .unwrap();
+        assert_eq!((start, handle, at), (7, TableHandle::Column(0), column));
+        assert_eq!(editor.read_with(cx, |e, _| e.doc.selection().head), 0);
+        editor.update(cx, |e, cx| {
+            e.table_handle_op(start, handle, TableOp::DeleteColumn, cx)
+        });
+        assert_eq!(text(&editor, cx), "Intro\n\n| B |\n| ---: |\n| 2 |\n| 4 |");
+        cx.dispatch_action(Undo);
+        assert_eq!(text(&editor, cx), original);
     }
 
     #[gpui::test]
