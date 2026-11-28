@@ -918,6 +918,24 @@ impl EditorLayout {
         self.block_boxes.get(index).filter(|block| block.top <= y)
     }
 
+    /// Drop boundaries advance when the pointer crosses a block's midpoint.
+    pub fn drop_slot_at(&self, y: Pixels) -> usize {
+        self.block_boxes
+            .partition_point(|block| (block.top + block.bottom) / 2.0 < y)
+    }
+
+    pub fn drop_y(&self, slot: usize) -> Option<Pixels> {
+        match (
+            slot.checked_sub(1).and_then(|i| self.block_boxes.get(i)),
+            self.block_boxes.get(slot),
+        ) {
+            (Some(before), Some(after)) => Some((before.bottom + after.top) / 2.0),
+            (Some(before), None) => Some(before.bottom),
+            (None, Some(after)) => Some(after.top),
+            (None, None) => None,
+        }
+    }
+
     pub fn handle_height(&self, block: &BlockBox) -> Pixels {
         self.lines[block.first..=block.last]
             .iter()

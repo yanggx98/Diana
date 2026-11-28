@@ -18,6 +18,7 @@ pub struct Palette {
     pub marker: Hsla,
     pub caret: Hsla,
     pub handle: Hsla,
+    pub drag_veil: Hsla,
     pub handle_hover: Hsla,
     /// The selection highlight (include its transparency).
     pub selection: Hsla,
@@ -71,6 +72,7 @@ impl Default for Palette {
             search_active_match: hsla(0.08, 0.9, 0.55, 0.45),
             quote_bar: hsla(0.0, 0.0, 0.6, 1.0),
             code_block_background: hsla(0.0, 0.0, 0.5, 0.12),
+            drag_veil: hsla(0.0, 0.0, 1.0, 0.5),
             handle: hsla(0.0, 0.0, 0.5, 1.0),
             handle_hover: hsla(0.0, 0.0, 0.15, 1.0),
             code_block_border: hsla(0.0, 0.0, 0.5, 0.3),

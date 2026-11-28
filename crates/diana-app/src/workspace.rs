@@ -182,6 +182,7 @@ fn editor_palette(cx: &App) -> Palette {
         marker: t.muted_foreground,
         caret: t.primary,
         handle: t.muted_foreground,
+        drag_veil: t.background.opacity(0.5),
         handle_hover: t.foreground,
         selection: t.selection,
         search_match: t.yellow.opacity(0.28),
@@ -559,7 +560,10 @@ impl Workspace {
             } else {
                 // a menu left open would still be there, floating, when the user comes back
                 if let Some(editor) = this.editor.clone() {
-                    editor.update(cx, |e, cx| e.close_slash(cx));
+                    editor.update(cx, |e, cx| {
+                        e.close_slash(cx);
+                        e.cancel_block_drag(cx);
+                    });
                 }
                 this.flush_save(cx);
             }

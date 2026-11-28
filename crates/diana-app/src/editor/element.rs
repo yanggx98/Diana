@@ -463,9 +463,9 @@ impl Element for EditorElement {
 
         // mouse moves and releases anywhere in the window drive a drag that began here
         let editor = self.editor.clone();
-        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble {
-                editor.update(cx, |e, cx| e.on_mouse_move(event, cx));
+                editor.update(cx, |e, cx| e.on_mouse_move(event, window, cx));
             }
         });
         let editor = self.editor.clone();
@@ -750,6 +750,26 @@ impl Element for EditorElement {
                             &prepaint.palette,
                         );
                     }
+                }
+            }
+            if let Some(drag) = self.editor.read(cx).block_drag.filter(|drag| drag.active) {
+                if let Some(block) = prepaint.layout.block_boxes.get(drag.from) {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            bounds.origin + point(Pixels::ZERO, block.top),
+                            size(bounds.size.width, block.bottom - block.top),
+                        ),
+                        palette.drag_veil,
+                    ));
+                }
+                if let Some(y) = prepaint.layout.drop_y(drag.slot) {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            bounds.origin + point(Pixels::ZERO, y - px(1.0)),
+                            size(bounds.size.width, px(2.0)),
+                        ),
+                        palette.caret,
+                    ));
                 }
             }
             if focused {

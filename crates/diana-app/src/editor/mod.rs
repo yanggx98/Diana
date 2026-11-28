@@ -259,7 +259,9 @@ pub struct Editor {
     /// The code block the mouse is over, by the index of its first line: its copy button shows.
     hovered_block: Option<(usize, bool)>,
     block_menu_at: Option<(usize, Point<Pixels>)>,
-    block_press: Option<usize>,
+    block_drag: Option<BlockDrag>,
+    block_drag_focus: Option<gpui::Subscription>,
+    block_scroll_pending: bool,
     pub(crate) hovered_code: Option<usize>,
     /// The block whose code was just copied (first line) and when: its button shows a tick.
     pub(crate) copied_code: Option<(usize, Instant)>,
@@ -434,7 +436,9 @@ impl Editor {
             last_mouse: point(Pixels::ZERO, Pixels::ZERO),
             hovered_block: None,
             block_menu_at: None,
-            block_press: None,
+            block_drag: None,
+            block_drag_focus: None,
+            block_scroll_pending: false,
             hovered_code: None,
             copied_code: None,
             search_matches: Vec::new(),
@@ -685,6 +689,7 @@ impl Editor {
     /// Switches between Live rendering and Source mode. The text is never touched.
     pub fn set_live(&mut self, live: bool, cx: &mut Context<Self>) {
         if self.live != live {
+            self.cancel_block_drag(cx);
             self.live = live;
             self.version += 1;
             self.refresh_slash(cx);
@@ -752,6 +757,8 @@ impl Editor {
     /// Replaces the document (for example after the file was reloaded from disk).
     pub fn set_document(&mut self, doc: Document, cx: &mut Context<Self>) {
         let caret = self.doc.selection().head;
+        self.cancel_block_drag(cx);
+        self.hovered_block = None;
         self.doc = doc;
         let len = self.doc.text().len();
         let mut at = caret.min(len);
@@ -778,7 +785,7 @@ impl Editor {
     }
 
     fn changed(&mut self, cx: &mut Context<Self>) {
-        self.block_press = None;
+        self.cancel_block_drag(cx);
         self.hovered_block = None;
         self.version += 1;
         self.reveal_caret = true;
@@ -1251,7 +1258,16 @@ impl Editor {
     ) {
         window.focus(&self.focus, cx);
         if let Some((index, true)) = self.block_under_pointer(event.position) {
-            self.block_press = Some(index);
+            self.block_drag = Some(BlockDrag {
+                from: index,
+                slot: index,
+                start: event.position,
+                active: false,
+            });
+            let focus = self.focus.clone();
+            self.block_drag_focus = Some(cx.on_focus_out(&focus, window, |this, _, _, cx| {
+                this.cancel_block_drag(cx);
+            }));
             return;
         }
         self.unmark();
@@ -1442,14 +1458,112 @@ impl Editor {
     }
 
     fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(index) = self.block_press.take()
-            && self.block_under_pointer(event.position) == Some((index, true))
-        {
-            self.block_menu_at = Some((index, event.position));
-            cx.emit(EditorEvent::BlockMenu);
-        }
+        self.finish_block_drag(event.position, cx);
         self.drag = None;
         cx.notify();
+    }
+
+    /// Cancels a handle gesture when its editor loses focus or its document changes.
+    pub fn cancel_block_drag(&mut self, cx: &mut Context<Self>) -> bool {
+        self.block_drag_focus = None;
+        let cancelled = self.block_drag.take().is_some();
+        if cancelled {
+            cx.notify();
+        }
+        cancelled
+    }
+
+    fn finish_block_drag(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.update_block_slot(position);
+        let Some(drag) = self.block_drag.take() else {
+            return;
+        };
+        self.block_drag_focus = None;
+        if drag.active {
+            if self
+                .scroll
+                .as_ref()
+                .is_none_or(|scroll| scroll.bounds().contains(&position))
+            {
+                self.move_block(drag.from, drag.slot, cx);
+            }
+        } else if self.block_under_pointer(position) == Some((drag.from, true)) {
+            self.block_menu_at = Some((drag.from, position));
+            cx.emit(EditorEvent::BlockMenu);
+        }
+        cx.notify();
+    }
+
+    fn update_block_slot(&mut self, position: Point<Pixels>) {
+        let (Some(mut drag), Some(layout), Some(bounds)) =
+            (self.block_drag, self.layout.as_ref(), self.last_bounds)
+        else {
+            return;
+        };
+        let movement = position - drag.start;
+        drag.active |= movement.x.abs().max(movement.y.abs()) > px(4.0);
+        if drag.active {
+            let scroll_delta = self
+                .scroll
+                .as_ref()
+                .map_or(Pixels::ZERO, |s| s.offset().y - self.last_scroll_y);
+            let protect_front = self.blocks().is_some_and(|blocks| {
+                blocks
+                    .first()
+                    .is_some_and(|block| block.kind == BlockKind::FrontMatter)
+            });
+            drag.slot = layout
+                .drop_slot_at(position.y - bounds.origin.y - scroll_delta)
+                .max(usize::from(protect_front));
+        }
+        self.block_drag = Some(drag);
+    }
+
+    fn block_scroll_target(&self) -> Option<Point<Pixels>> {
+        let scroll = self.scroll.as_ref()?;
+        self.block_drag.filter(|drag| drag.active)?;
+        let view = scroll.bounds();
+        let y = self.last_mouse.y;
+        let edge = px(24.0);
+        let speed = if y < view.top() + edge {
+            (view.top() + edge - y).min(edge) * 0.5
+        } else if y > view.bottom() - edge {
+            -(y - view.bottom() + edge).min(edge) * 0.5
+        } else {
+            return None;
+        };
+        let mut offset = scroll.offset();
+        offset.y = (offset.y + speed)
+            .min(Pixels::ZERO)
+            .max(-scroll.max_offset().y);
+        (offset != scroll.offset()).then_some(offset)
+    }
+
+    fn scroll_block_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.block_scroll_pending || self.block_scroll_target().is_none() {
+            return;
+        }
+        self.block_scroll_pending = true;
+        let editor = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            editor
+                .update(cx, |this, cx| {
+                    this.block_scroll_pending = false;
+                    if !this.focus.is_focused(window) || !window.is_window_active() {
+                        this.cancel_block_drag(cx);
+                        return;
+                    }
+                    let (Some(scroll), Some(offset)) = (&this.scroll, this.block_scroll_target())
+                    else {
+                        return;
+                    };
+                    scroll.set_offset(offset);
+                    this.update_block_slot(this.last_mouse);
+                    cx.notify();
+                    this.scroll_block_drag(window, cx);
+                })
+                .ok();
+        });
     }
 
     /// A press at `position` (window coordinates) on a code block's copy button. Returns whether
@@ -1520,7 +1634,23 @@ impl Editor {
         }
     }
 
-    pub(crate) fn on_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+    pub(crate) fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.block_drag.is_some() {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.cancel_block_drag(cx);
+            } else {
+                self.last_mouse = event.position;
+                self.update_block_slot(event.position);
+                self.scroll_block_drag(window, cx);
+                cx.notify();
+            }
+            return;
+        }
         let Some(drag) = self.drag else {
             self.update_hover(event.position, cx);
             return;
@@ -1587,6 +1717,14 @@ impl Editor {
     }
 }
 
+#[derive(Clone, Copy)]
+struct BlockDrag {
+    from: usize,
+    slot: usize,
+    start: Point<Pixels>,
+    active: bool,
+}
+
 impl Render for Editor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
@@ -1631,7 +1769,7 @@ impl Render for Editor {
             }))
             .on_action(cx.listener(|t, _: &Escape, _, cx| {
                 // without a menu Escape is not ours: let the window handle it
-                if !t.slash_key(SlashKey::Close, cx) {
+                if !t.cancel_block_drag(cx) && !t.slash_key(SlashKey::Close, cx) {
                     cx.propagate();
                 }
             }))
@@ -1953,6 +2091,53 @@ mod gpui_tests {
             Some((0, position))
         );
         assert_eq!(editor.read_with(cx, |e, _| e.doc.selection().head), head);
+    }
+
+    #[gpui::test]
+    fn block_drag_commits_once_and_escape_and_reload_cancel(cx: &mut TestAppContext) {
+        let original = "# First\n\n# Second\n\n# Third\n";
+        let (editor, cx) = setup_live(original, cx);
+        let (start, end) = editor.read_with(cx, |e, _| {
+            let bounds = e.last_bounds.unwrap();
+            let layout = e.layout.as_ref().unwrap();
+            (
+                bounds.origin + point(px(-10.0), px(5.0)),
+                bounds.origin + point(px(30.0), layout.total_height),
+            )
+        });
+        editor.update(cx, |e, _| {
+            e.block_drag = Some(BlockDrag {
+                from: 0,
+                slot: 0,
+                start,
+                active: false,
+            });
+        });
+        cx.simulate_keystrokes("escape");
+        assert!(editor.read_with(cx, |e, _| e.block_drag.is_none()));
+        editor.update(cx, |e, cx| {
+            e.block_drag = Some(BlockDrag {
+                from: 0,
+                slot: 3,
+                start,
+                active: true,
+            });
+            e.set_document(Document::from_bytes(original.as_bytes()).unwrap(), cx);
+            assert!(e.block_drag.is_none());
+        });
+        redraw(cx);
+        editor.update(cx, |e, cx| {
+            e.block_drag = Some(BlockDrag {
+                from: 0,
+                slot: 0,
+                start,
+                active: false,
+            });
+            e.finish_block_drag(end, cx);
+        });
+        assert_eq!(text(&editor, cx), "# Second\n\n# Third\n\n# First\n");
+        cx.dispatch_action(Undo);
+        assert_eq!(text(&editor, cx), original);
     }
 
     fn setup_live<'a>(
