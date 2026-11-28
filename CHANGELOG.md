@@ -7,6 +7,10 @@ may change behaviour).
 
 ## [Unreleased]
 
+### Fixed
+
+- Validate file watching on macOS using vault changes instead of platform-specific event flags.
+
 ## [0.2.0] - 2026-11-28
 
 ### Added
