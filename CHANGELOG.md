@@ -1,0 +1,46 @@
+# Changelog
+
+All notable changes to Diana are listed here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the versions follow
+[Semantic Versioning](https://semver.org/) (while the major version is 0, a new minor version
+may change behaviour).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-11-28
+
+First tagged version of Diana: a local-first Markdown notes app (plain `.md` files in a folder)
+built on gpui and gpui-kit.
+
+### Added
+
+- **Editor**: Source and Live modes (Ctrl/Cmd+Shift+L), headless editing model with undo and
+  redo, IME support, autosave and conflict-safe saving (a note changed on disk is never
+  overwritten). Live mode renders headings, emphasis, links, task lists, lists, quotes, rules,
+  tables, code blocks and images while keeping the file plain CommonMark + GFM.
+- **Formatting**: toolbar and shortcuts for bold, italic, link, inline code and strikethrough;
+  a slash menu for inserting blocks.
+- **Code blocks**: syntax highlighting, a bordered box with language label, a copy button, and
+  fences hidden while the caret is outside the block.
+- **Tables**: edited in place (Tab/Enter between cells), with a right-click menu for rows,
+  columns and alignment.
+- **Images**: local images in notes, paste and drop of pictures into an `assets` folder, a large
+  view on double click, borders and shadows.
+- **Block handles**: a handle beside every block to drag it to a new place (the block lifts
+  onto a card while its neighbours ease aside), plus a menu with Move up, Move down, Copy block
+  and Delete block, and Alt+Up / Alt+Down. Table rows and columns have handles too.
+- **Vault**: open any folder and remember it, folder tree with rename, move to trash and
+  create, outline with jump to headings, note icons from emoji (with downloadable emoji packs),
+  note links, tags with a tag browser, front matter shown read-only.
+- **Search**: full-text search over the vault (substring or regex) and a find bar in the open
+  note.
+- **App**: minimal mode, a settings window, a Git sync panel, watching the vault for changes
+  made outside Diana, light and dark themes, the app icon in the Windows executable.
+
+### Fixed
+
+- Two fenced code blocks with nothing between them are drawn as two boxes.
+- The border and shadow of a picture as wide as the editor are no longer clipped at its edges.
+
+[Unreleased]: https://github.com/yanggx98/Diana/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/yanggx98/Diana/releases/tag/v0.1.0

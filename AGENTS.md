@@ -64,6 +64,14 @@ Before declaring work done: `cargo fmt --all`, clippy clean, tests pass. If you 
 
 `cargo clippy --workspace --all-targets -- -D warnings` is clean on this branch.
 
+## Versions and releases
+
+- **Branches**: `main` is the stable branch and always builds with clippy and tests clean. Work happens on `feat/<topic>` or `fix/<topic>` branches that are merged into `main` (a pull request, or a fast-forward when it is a solo change). Do not keep a long-lived feature branch.
+- **Version numbers**: Semantic Versioning, `0.MINOR.PATCH` until 1.0 (a new feature raises MINOR, only fixes raise PATCH; while the major version is 0 a MINOR may change behaviour). The version lives in one place, `[workspace.package] version` in the root `Cargo.toml`; both crates inherit it. Commit `Cargo.lock` with it.
+- **Changelog**: `CHANGELOG.md` (Keep a Changelog). Every user-visible change adds a line under `## [Unreleased]` (Added / Changed / Fixed / Removed) in the same commit or pull request.
+- **Release steps**: 1) on `main`, with a clean tree, `cargo fmt --all`, clippy and tests pass; 2) raise the version in the root `Cargo.toml` and run `cargo check` so `Cargo.lock` follows; 3) rename `[Unreleased]` in `CHANGELOG.md` to `[X.Y.Z] - date`, add a fresh empty `[Unreleased]` and fix the compare links at the bottom; 4) commit as `Release vX.Y.Z`; 5) tag it `git tag -a vX.Y.Z -m "Diana X.Y.Z"`; 6) `git push origin main vX.Y.Z`. Never move or delete a published tag; fix forward with a new PATCH version.
+- **Commit messages**: a short imperative summary line (what changed for the user, not which file), a body when the why is not obvious.
+
 ## Architecture guidelines
 
 - **gpui model**: state lives in `Entity<T>` (models/views); update via `cx.update`/`entity.update(cx, ...)` and call `cx.notify()` after mutating state that affects rendering. Views implement `Render`; keep `render` cheap and side-effect free.
