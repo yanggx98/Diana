@@ -23,6 +23,7 @@ pub mod slash;
 pub mod table_edit;
 pub mod tags;
 mod tree;
+pub mod update;
 mod vault;
 pub mod watch;
 

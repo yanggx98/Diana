@@ -1,0 +1,20 @@
+name: Native dependencies
+description: Install the system libraries and tools required by GPUI
+runs:
+  using: composite
+  steps:
+    - name: Install Linux libraries
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libfontconfig1-dev libfreetype-dev libssl-dev \
+          libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev           libvulkan1
+    - name: Ensure the Metal compiler is available
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        if ! xcrun --sdk macosx metal --version; then
+          xcodebuild -downloadComponent MetalToolchain
+        fi
+        xcrun --sdk macosx metal --version

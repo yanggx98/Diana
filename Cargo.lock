@@ -1414,6 +1414,8 @@ dependencies = [
  "pulldown-cmark",
  "regex",
  "rusqlite",
+ "serde",
+ "serde_json",
  "syntect",
  "tempfile",
  "thiserror 2.0.21",

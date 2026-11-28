@@ -7,6 +7,21 @@ may change behaviour).
 
 ## [Unreleased]
 
+### Added
+
+- Update check: Diana looks for a newer stable release on GitHub once a day in the background
+  (and from Settings > About), shows "Update x.y.z available" in the status bar, and lets you
+  open the release page or skip that version. It can be turned off in Settings. Nothing is
+  downloaded or installed by the app yet.
+- Settings > About shows the version of the running build.
+- GitHub Actions: CI checks formatting, Clippy and tests on Windows, Linux and macOS. Pushing a
+  release tag publishes Windows x64, Linux x64, and macOS Intel and Apple Silicon archives with
+  SHA-256 checksums and release notes.
+
+### Fixed
+
+- Moving notes and folders to the Trash on macOS works without Finder automation permission.
+
 ## [0.1.0] - 2026-11-28
 
 First tagged version of Diana: a local-first Markdown notes app (plain `.md` files in a folder)
