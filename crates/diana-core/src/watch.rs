@@ -165,19 +165,25 @@ mod tests {
     fn a_new_edited_and_removed_note_are_reported() {
         let dir = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
+        let vault = Vault::open(&root).unwrap();
+        let empty_tree = vault.tree().unwrap();
         let watcher = VaultWatcher::start(&root).unwrap();
         let note = root.join("a.md");
         fs::write(&note, "one").unwrap();
-        wait_until(&watcher, "a new note", |c| c.structural.contains(&note));
-        // a plain edit touches the note but is not structural: let the creation's late events
-        // go by first
-        std::thread::sleep(Duration::from_millis(500));
-        let _ = watcher.take();
+        wait_until(&watcher, "a new note", |c| c.tree_is_stale(&empty_tree));
+        let tree = vault.tree().unwrap();
+        // Use a fresh watch so queued creation events cannot satisfy the edit check.
+        drop(watcher);
+        let watcher = VaultWatcher::start(&root).unwrap();
         fs::write(&note, "two").unwrap();
         let edited = wait_until(&watcher, "an edit", |c| c.touches(&note));
-        assert!(!edited.structural.contains(&note));
+        // macOS can report create flags again for an existing file. The tree is
+        // still current as long as the note at this path is already listed.
+        assert!(!edited.tree_is_stale(&tree));
+        drop(watcher);
+        let watcher = VaultWatcher::start(&root).unwrap();
         fs::remove_file(&note).unwrap();
-        wait_until(&watcher, "a removed note", |c| c.structural.contains(&note));
+        wait_until(&watcher, "a removed note", |c| c.tree_is_stale(&tree));
     }
 
     #[test]
