@@ -24,6 +24,8 @@ use diana_core::{
     markdown::Span,
     motion, slash,
     slash::{SlashAction, SlashTrigger},
+    table_edit,
+    table_edit::TableOp,
 };
 use gpui::{
     App, ClipboardEntry, ClipboardItem, Context, CursorStyle, EventEmitter, ExternalPaths,
@@ -187,6 +189,9 @@ pub enum EditorEvent {
     Images,
     /// A picture was clicked: read it with [`Editor::take_enlarged`] to show it larger.
     ImageClick,
+    /// A table cell was right-clicked: read where with [`Editor::take_table_menu`] to show the
+    /// table menu there. The caret is in that cell.
+    TableMenu,
 }
 
 /// A key pressed while the slash menu is open.
@@ -262,6 +267,8 @@ pub struct Editor {
     incoming_images: Vec<diana_core::attachment::ImageSource>,
     /// The picture that was clicked, until the owner has taken it.
     enlarged: Option<Enlarged>,
+    /// Where the table menu was asked for (window coordinates), until the owner has taken it.
+    table_menu_at: Option<Point<Pixels>>,
 }
 
 impl EventEmitter<EditorEvent> for Editor {}
@@ -422,6 +429,7 @@ impl Editor {
             tag_click: None,
             incoming_images: Vec::new(),
             enlarged: None,
+            table_menu_at: None,
         }
     }
 
@@ -679,9 +687,58 @@ impl Editor {
         let Some(layout) = self.layout.as_ref().filter(|l| l.on_table(head)) else {
             return false;
         };
-        if let Some(to) = layout.table_tab(head, back) {
-            self.doc.set_selection(Selection::caret(to));
-            self.moved(cx);
+        match layout.table_tab(head, back) {
+            Some(to) => {
+                self.doc.set_selection(Selection::caret(to));
+                self.moved(cx);
+            }
+            // Tab in the last cell of the last row adds a row
+            None if !back => {
+                self.table_op(TableOp::AppendRow, cx);
+            }
+            None => {}
+        }
+        true
+    }
+
+    /// Whether the caret is in a cell of a rendered table.
+    pub(crate) fn in_table_cell(&self) -> bool {
+        let head = self.doc.selection().head;
+        self.layout.as_ref().is_some_and(|l| l.on_table_cell(head))
+    }
+
+    /// Applies a structural edit (rows, columns, alignment) to the table the caret is in, as
+    /// one undo step. Returns whether there was a table and the edit made sense there.
+    pub fn table_op(&mut self, op: TableOp, cx: &mut Context<Self>) -> bool {
+        let Some(spans) = self.spans() else {
+            return false;
+        };
+        let Some(edit) = table_edit::apply(self.doc.text(), &spans, self.doc.selection().head, op)
+        else {
+            return false;
+        };
+        self.edit(cx, |d, now| d.apply_edit(edit, now));
+        true
+    }
+
+    /// Enter in a table cell: the caret goes to the same column of the next row, and a row is
+    /// added when it was the last one. Returns whether the caret was in a table.
+    fn table_enter(&mut self, cx: &mut Context<Self>) -> bool {
+        let head = self.doc.selection().head;
+        if !self.layout.as_ref().is_some_and(|l| l.on_table_cell(head)) {
+            return false;
+        }
+        let Some(spans) = self.spans() else {
+            return false;
+        };
+        match table_edit::cell_below(self.doc.text(), &spans, head) {
+            Some(to) => {
+                self.doc.set_selection(Selection::caret(to));
+                self.moved(cx);
+            }
+            None => {
+                self.table_op(TableOp::InsertRowBelow, cx);
+            }
         }
         true
     }
@@ -937,6 +994,20 @@ impl Editor {
         true
     }
 
+    /// A point (window coordinates) inside the first cell of the first table body row, for
+    /// tests of whoever hosts the editor.
+    #[cfg(test)]
+    pub(crate) fn table_cell_position_for_test(&self) -> Option<Point<Pixels>> {
+        let layout = self.layout.as_ref()?;
+        let origin = self.last_bounds?.origin;
+        layout.lines.iter().find_map(|line| {
+            let table = line.table.as_ref()?;
+            (!line.cells.is_empty() && !table.header).then(|| {
+                origin + point(table.columns[0] + px(1.0), line.y + line.pad_top + px(1.0))
+            })
+        })
+    }
+
     /// The middle of the first picture that is drawn, in editor coordinates (for tests of
     /// whoever hosts the editor).
     #[cfg(test)]
@@ -1016,6 +1087,34 @@ impl Editor {
             return 0;
         };
         layout.index_for_position(position - bounds.origin)
+    }
+
+    /// A right click in a table cell puts the caret there and asks the owner for the table menu.
+    /// Elsewhere it does nothing.
+    pub(crate) fn on_right_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let index = self.index_for_mouse(event.position);
+        if !self.layout.as_ref().is_some_and(|l| l.on_table_cell(index)) {
+            return;
+        }
+        window.focus(&self.focus, cx);
+        self.unmark();
+        // a selection that holds the click stays, as in any menu
+        if !self.doc.selection().range().contains(&index) || self.doc.selection().is_empty() {
+            self.doc.set_selection(Selection::caret(index));
+        }
+        self.moved(cx);
+        self.table_menu_at = Some(event.position);
+        cx.emit(EditorEvent::TableMenu);
+    }
+
+    /// Where the table menu was asked for (see [`EditorEvent::TableMenu`]).
+    pub fn take_table_menu(&mut self) -> Option<Point<Pixels>> {
+        self.table_menu_at.take()
     }
 
     fn on_mouse_down(
@@ -1377,7 +1476,7 @@ impl Render for Editor {
                 // Enter on a picture opens the next line (and that is all)
                 if t.open_line_below_picture() {
                     t.changed(cx);
-                } else {
+                } else if !t.table_enter(cx) {
                     t.edit(cx, |d, n| d.enter(n));
                 }
             }))
@@ -1451,6 +1550,7 @@ impl Render for Editor {
             .on_action(cx.listener(|t, _: &FormatCode, _, cx| t.apply_format(Format::Code, cx)))
             .on_action(cx.listener(|t, _: &FormatLink, _, cx| t.apply_format(Format::Link, cx)))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .child(EditorElement {
@@ -2376,17 +2476,26 @@ body", cx,
             redraw(cx);
             assert_eq!(selection_of(&editor, cx).head, expected);
         }
-        // at the last cell Tab stays put
+        // at the last cell Tab adds a row (the table is written out in full, as after any
+        // structural edit) and the caret goes to its first cell
+        assert_eq!(text_of(&editor, cx), TABLE);
         cx.dispatch_action(Tab);
         redraw(cx);
+        assert_eq!(
+            text_of(&editor, cx),
+            "intro\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n|  |  |"
+        );
+        assert_eq!(selection_of(&editor, cx).head, 42);
+        // Shift+Tab goes back through the cells
+        cx.dispatch_action(OutdentLine);
+        redraw(cx);
+        assert_eq!(selection_of(&editor, cx).head, 37);
+        cx.dispatch_action(OutdentLine);
+        redraw(cx);
         assert_eq!(selection_of(&editor, cx).head, 33);
+        // one undo takes the new row (and the tidying of the table) back
+        cx.dispatch_action(Undo);
         assert_eq!(text_of(&editor, cx), TABLE);
-        cx.dispatch_action(OutdentLine);
-        redraw(cx);
-        assert_eq!(selection_of(&editor, cx).head, 29);
-        cx.dispatch_action(OutdentLine);
-        redraw(cx);
-        assert_eq!(selection_of(&editor, cx).head, 13);
     }
 
     #[gpui::test]
@@ -2408,6 +2517,104 @@ body", cx,
             let far = gpui::point(gpui::px(5000.0), at.y);
             assert!((33..=34).contains(&layout.index_for_position(far)));
         });
+    }
+
+    #[gpui::test]
+    fn enter_in_a_table_goes_down_a_row_and_adds_one_at_the_end(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live(TABLE, cx);
+        caret_to(&editor, 9, cx); // header cell `a`
+        // the first body row, same column: nothing typed
+        cx.dispatch_action(Enter);
+        redraw(cx);
+        assert_eq!(selection_of(&editor, cx).head, 29);
+        assert_eq!(text_of(&editor, cx), TABLE);
+        // in the last row a new row is added below, the caret in the same column
+        cx.dispatch_action(Enter);
+        redraw(cx);
+        assert_eq!(
+            text_of(&editor, cx),
+            "intro\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n|  |  |"
+        );
+        assert_eq!(selection_of(&editor, cx).head, 42);
+        // Undo takes the row (and the tidying) back in one step
+        cx.dispatch_action(Undo);
+        assert_eq!(text_of(&editor, cx), TABLE);
+        // outside a table Enter is still a line break
+        let (editor, cx) = setup_live("a\n\n| x |\n|---|", cx);
+        caret_to(&editor, 1, cx);
+        cx.dispatch_action(Enter);
+        assert_eq!(text_of(&editor, cx), "a\n\n\n| x |\n|---|");
+    }
+
+    #[gpui::test]
+    fn a_pipe_typed_in_a_cell_is_escaped_and_elsewhere_it_is_not(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live(TABLE, cx);
+        caret_to(&editor, 29, cx); // before the `1`
+        cx.simulate_input("|");
+        assert_eq!(
+            text_of(&editor, cx),
+            "intro\n\n| a | b |\n|---|---|\n| \\|1 | 2 |"
+        );
+        // in plain text it is just a pipe
+        caret_to(&editor, 0, cx);
+        cx.simulate_input("|");
+        assert!(text_of(&editor, cx).starts_with("|intro"));
+    }
+
+    #[gpui::test]
+    fn a_table_edit_is_one_undo_step(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live(TABLE, cx);
+        caret_to(&editor, 29, cx);
+        assert!(editor.update(cx, |e, cx| e.table_op(TableOp::InsertColumnRight, cx)));
+        assert_eq!(
+            text_of(&editor, cx),
+            "intro\n\n| a |  | b |\n| --- | --- | --- |\n| 1 |  | 2 |"
+        );
+        // no table, no edit
+        caret_to(&editor, 0, cx);
+        assert!(!editor.update(cx, |e, cx| e.table_op(TableOp::InsertRowBelow, cx)));
+        caret_to(&editor, 30, cx);
+        cx.dispatch_action(Undo);
+        assert_eq!(text_of(&editor, cx), TABLE);
+    }
+
+    #[gpui::test]
+    fn a_right_click_in_a_cell_puts_the_caret_there_and_asks_for_the_menu(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live(TABLE, cx);
+        caret_to(&editor, 0, cx);
+        let (inside, outside) = editor.read_with(cx, |e, _| {
+            let layout = e.layout.as_ref().unwrap();
+            let line = &layout.lines[4];
+            let columns = &line.table.as_ref().unwrap().columns;
+            let origin = e.last_bounds.unwrap().origin;
+            (
+                origin + point(columns[0] + px(1.0), line.y + line.pad_top + px(1.0)),
+                origin + point(px(5.0), px(1.0)),
+            )
+        });
+        let right = |position| gpui::MouseDownEvent {
+            button: MouseButton::Right,
+            position,
+            modifiers: gpui::Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        };
+        // on the intro text: no menu
+        cx.update(|window, cx| {
+            editor.update(cx, |e, cx| {
+                e.on_right_mouse_down(&right(outside), window, cx)
+            })
+        });
+        assert!(editor.update(cx, |e, _| e.take_table_menu()).is_none());
+        // in the second column of the last row: the caret goes into that cell
+        cx.update(|window, cx| {
+            editor.update(cx, |e, cx| {
+                e.on_right_mouse_down(&right(inside), window, cx)
+            })
+        });
+        assert_eq!(editor.update(cx, |e, _| e.take_table_menu()), Some(inside));
+        assert!((33..=34).contains(&selection_of(&editor, cx).head));
+        assert!(editor.update(cx, |e, _| e.take_table_menu()).is_none());
     }
 
     #[gpui::test]

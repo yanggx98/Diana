@@ -1134,6 +1134,13 @@ impl EditorLayout {
             .is_some_and(|i| self.lines[i].table.is_some())
     }
 
+    /// Whether source offset `index` is on a row of a rendered table that has cells (not the
+    /// delimiter row).
+    pub fn on_table_cell(&self, index: usize) -> bool {
+        self.line_for_index(index)
+            .is_some_and(|i| self.lines[i].table.is_some() && !self.lines[i].cells.is_empty())
+    }
+
     /// Where Tab (or Shift+Tab with `back`) takes the caret from `index` in a table: the start
     /// of the next (previous) cell, going on to the next (previous) row. `None` at the ends.
     pub fn table_tab(&self, index: usize, back: bool) -> Option<usize> {

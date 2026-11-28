@@ -75,6 +75,12 @@ impl EntityInputHandler for Editor {
         self.open_line_below_picture();
         let range = self.target_range(range_utf16.as_ref());
         let composing = self.marked_range.is_some();
+        // a `|` typed in a table cell is text, not a new column: it is written escaped
+        let new_text = if new_text == "|" && !composing && self.in_table_cell() {
+            "\\|"
+        } else {
+            new_text
+        };
         let now = Instant::now();
         if composing {
             // committing a composition belongs to the undo step it opened

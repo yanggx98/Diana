@@ -1,0 +1,607 @@
+//! Structural edits of a GFM table: rows and columns added and removed, column alignment, the
+//! whole table removed. Pure functions over the note text; the editor applies the result.
+//!
+//! An edit rewrites the table in the plain `| a | b |` form (one space inside the pipes),
+//! keeping the text of every cell as it was written. A table with extra cells in a row keeps
+//! them (the table gets as many columns as its widest row) so nothing typed is lost.
+
+use std::ops::Range;
+
+use crate::{
+    FormatEdit, Selection,
+    markdown::{Span, SpanKind},
+};
+
+/// How a column's text is aligned (the delimiter row: `---`, `:---`, `:---:`, `---:`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColumnAlign {
+    #[default]
+    None,
+    Left,
+    Center,
+    Right,
+}
+
+/// What to do to the table the caret is in. `Row` and `Column` are those of the caret's cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableOp {
+    /// Not on the header row (nothing can go above it).
+    InsertRowAbove,
+    InsertRowBelow,
+    /// A new empty row at the end of the table, the caret in its first cell.
+    AppendRow,
+    /// Not the header row.
+    DeleteRow,
+    InsertColumnLeft,
+    InsertColumnRight,
+    /// Not the last column that is left.
+    DeleteColumn,
+    Align(ColumnAlign),
+    DeleteTable,
+}
+
+/// A table read from the text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Table {
+    /// The indentation of the header line, kept on every line.
+    indent: String,
+    header: Vec<String>,
+    aligns: Vec<ColumnAlign>,
+    body: Vec<Vec<String>>,
+}
+
+/// Where the caret is in a table: a row (`None` is the header, `Some(i)` the body row `i`, a
+/// caret on the delimiter row counts as the header) and a column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Cell {
+    row: Option<usize>,
+    column: usize,
+}
+
+/// The edit that applies `op` to the table the caret (`caret`, a byte offset into `text`) is in,
+/// or `None` when there is no table there or the operation does not make sense (deleting the
+/// header, the last column, ...). `spans` are the text's parsed spans.
+pub fn apply(text: &str, spans: &[Span], caret: usize, op: TableOp) -> Option<FormatEdit> {
+    let (lines, caret_line) = table_lines(text, spans, caret)?;
+    let first = lines.first()?.start;
+    let last = lines.last()?.end;
+    let range = first..last;
+    let mut table = read_table(text, &lines)?;
+    let columns = table.columns();
+    let line = lines[caret_line.min(lines.len() - 1)].clone();
+    let column = column_at(&text[line.clone()], caret.saturating_sub(line.start)).min(columns - 1);
+    // line 0 is the header, line 1 the delimiter row, the rest the body
+    let row = caret_line.checked_sub(2);
+    let here = Cell { row, column };
+
+    let target = match op {
+        TableOp::InsertRowAbove => {
+            let at = row?; // not above the header, nor above the delimiter row
+            table.body.insert(at, vec![String::new(); columns]);
+            Cell {
+                row: Some(at),
+                column,
+            }
+        }
+        TableOp::AppendRow => {
+            table.body.push(vec![String::new(); columns]);
+            Cell {
+                row: Some(table.body.len() - 1),
+                column: 0,
+            }
+        }
+        TableOp::InsertRowBelow => {
+            let at = row.map_or(0, |r| r + 1);
+            table.body.insert(at, vec![String::new(); columns]);
+            Cell {
+                row: Some(at),
+                column,
+            }
+        }
+        TableOp::DeleteRow => {
+            let at = row?;
+            table.body.remove(at);
+            match (
+                at.min(table.body.len().saturating_sub(1)),
+                table.body.is_empty(),
+            ) {
+                (_, true) => Cell { row: None, column },
+                (i, false) => Cell {
+                    row: Some(i),
+                    column,
+                },
+            }
+        }
+        TableOp::InsertColumnLeft | TableOp::InsertColumnRight => {
+            let at = if op == TableOp::InsertColumnLeft {
+                column
+            } else {
+                column + 1
+            };
+            table.header.insert(at, String::new());
+            table.aligns.insert(at, ColumnAlign::None);
+            for body in &mut table.body {
+                body.insert(at, String::new());
+            }
+            Cell { row, column: at }
+        }
+        TableOp::DeleteColumn => {
+            if columns < 2 {
+                return None;
+            }
+            table.header.remove(column);
+            table.aligns.remove(column);
+            for body in &mut table.body {
+                body.remove(column);
+            }
+            Cell {
+                row,
+                column: column.min(columns - 2),
+            }
+        }
+        TableOp::Align(align) => {
+            table.aligns[column] = align;
+            here
+        }
+        TableOp::DeleteTable => {
+            return Some(FormatEdit {
+                selection: Selection::caret(range.start),
+                range,
+                replacement: String::new(),
+            });
+        }
+    };
+    let (replacement, caret_at) = table.write(target);
+    Some(FormatEdit {
+        selection: Selection::caret(range.start + caret_at),
+        range,
+        replacement,
+    })
+}
+
+/// Where the caret goes for "the cell below" (Enter): the start of the text of the cell in the
+/// same column of the next row. `None` when the caret is not in a table or is in its last row.
+pub fn cell_below(text: &str, spans: &[Span], caret: usize) -> Option<usize> {
+    let (lines, caret_line) = table_lines(text, spans, caret)?;
+    // from the header (and the delimiter row) the next row is the first body row
+    let next = lines.get(if caret_line < 2 { 2 } else { caret_line + 1 })?;
+    let here = &lines[caret_line];
+    let column = column_at(&text[here.clone()], caret.saturating_sub(here.start));
+    Some(next.start + cell_start(&text[next.clone()], column))
+}
+
+/// The offset in `line` where the text of cell `column` starts (after its pipe and the space
+/// that follows it).
+fn cell_start(line: &str, column: usize) -> usize {
+    let leading = usize::from(line.trim_start().starts_with('|'));
+    let wanted = column + leading;
+    let mut at = line.len() - line.trim_start().len();
+    if wanted > 0 {
+        let mut pipes = 0;
+        let mut backslashes = 0;
+        at = line.len();
+        for (i, c) in line.char_indices() {
+            if c == '|' && backslashes % 2 == 0 {
+                pipes += 1;
+                if pipes == wanted {
+                    at = i + 1;
+                    break;
+                }
+            }
+            backslashes = if c == '\\' { backslashes + 1 } else { 0 };
+        }
+    }
+    // an empty cell starts right after its pipe; any other at its text
+    let rest = &line[at..];
+    let cell = rest.split('|').next().unwrap_or("");
+    if !cell.trim().is_empty() {
+        at += cell.len() - cell.trim_start().len();
+    }
+    at
+}
+
+impl Table {
+    fn columns(&self) -> usize {
+        self.header
+            .len()
+            .max(self.aligns.len())
+            .max(self.body.iter().map(Vec::len).max().unwrap_or(0))
+            .max(1)
+    }
+
+    /// The table as text (no newline at the end) and the offset in it of the inside of `cell`.
+    fn write(&self, cell: Cell) -> (String, usize) {
+        let columns = self.columns();
+        let mut out = String::new();
+        let mut caret = 0;
+        let mut line = |cells: &[String], at: Option<usize>, out: &mut String| {
+            out.push_str(&self.indent);
+            out.push('|');
+            for c in 0..columns {
+                out.push(' ');
+                let empty = cells.get(c).is_none_or(String::is_empty);
+                if at == Some(c) {
+                    // an empty cell starts right after its pipe, the others at their text
+                    caret = if empty { out.len() - 1 } else { out.len() };
+                }
+                out.push_str(cells.get(c).map_or("", String::as_str));
+                out.push_str(" |");
+            }
+        };
+        line(
+            &self.header,
+            (cell.row.is_none()).then_some(cell.column),
+            &mut out,
+        );
+        out.push('\n');
+        let delimiter: Vec<String> = (0..columns)
+            .map(|c| {
+                match self.aligns.get(c).copied().unwrap_or_default() {
+                    ColumnAlign::None => "---",
+                    ColumnAlign::Left => ":---",
+                    ColumnAlign::Center => ":---:",
+                    ColumnAlign::Right => "---:",
+                }
+                .to_owned()
+            })
+            .collect();
+        line(&delimiter, None, &mut out);
+        for (i, body) in self.body.iter().enumerate() {
+            out.push('\n');
+            line(body, (cell.row == Some(i)).then_some(cell.column), &mut out);
+        }
+        (out, caret)
+    }
+}
+
+/// The table lines around `caret` (byte ranges of whole lines, header first) and the index of
+/// the caret's line among them.
+fn table_lines(text: &str, spans: &[Span], caret: usize) -> Option<(Vec<Range<usize>>, usize)> {
+    let mut lines: Vec<Range<usize>> = spans
+        .iter()
+        .filter(|s| matches!(s.kind, SpanKind::TableRow { .. } | SpanKind::TableDelimiter))
+        .map(|s| line_of(text, s.range.start))
+        .collect();
+    lines.sort_by_key(|l| l.start);
+    lines.dedup();
+    // the run of lines that follow each other (another table is separated by other text)
+    let at = lines
+        .iter()
+        .position(|l| l.start <= caret && caret <= l.end)?;
+    let (mut from, mut to) = (at, at);
+    while from > 0 && lines[from - 1].end + 1 == lines[from].start {
+        from -= 1;
+    }
+    while to + 1 < lines.len() && lines[to].end + 1 == lines[to + 1].start {
+        to += 1;
+    }
+    let group = lines[from..=to].to_vec();
+    // a table inside a quote is left alone: its lines carry a prefix we would lose
+    if group.len() < 2
+        || group
+            .iter()
+            .any(|l| text[l.clone()].trim_start().starts_with('>'))
+    {
+        return None;
+    }
+    Some((group, at - from))
+}
+
+/// The whole line (without its newline) holding byte offset `at`.
+fn line_of(text: &str, at: usize) -> Range<usize> {
+    let start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let end = text[at..].find('\n').map_or(text.len(), |i| at + i);
+    start..end.min(text.len())
+}
+
+fn read_table(text: &str, lines: &[Range<usize>]) -> Option<Table> {
+    let raw = |i: usize| &text[lines[i].clone()];
+    let header_line = raw(0);
+    let indent = header_line[..header_line.len() - header_line.trim_start().len()].to_owned();
+    let aligns = split_cells(raw(1))
+        .iter()
+        .map(|c| match (c.starts_with(':'), c.ends_with(':')) {
+            (true, true) if c.len() > 1 => ColumnAlign::Center,
+            (true, _) => ColumnAlign::Left,
+            (false, true) => ColumnAlign::Right,
+            _ => ColumnAlign::None,
+        })
+        .collect();
+    Some(Table {
+        indent,
+        header: split_cells(header_line),
+        aligns,
+        body: (2..lines.len()).map(|i| split_cells(raw(i))).collect(),
+    })
+}
+
+/// The cells of a table line: the text between unescaped pipes, trimmed. One pipe at the start
+/// and one at the end only frame the row.
+fn split_cells(line: &str) -> Vec<String> {
+    let t = line.trim();
+    let t = t.strip_prefix('|').unwrap_or(t);
+    let t = match t.strip_suffix('|') {
+        Some(inner) if !ends_escaped(inner) => inner,
+        _ => t,
+    };
+    let mut cells = Vec::new();
+    let mut cell = String::new();
+    let mut backslashes = 0;
+    for c in t.chars() {
+        if c == '|' && backslashes % 2 == 0 {
+            cells.push(cell.trim().to_owned());
+            cell.clear();
+            backslashes = 0;
+            continue;
+        }
+        backslashes = if c == '\\' { backslashes + 1 } else { 0 };
+        cell.push(c);
+    }
+    cells.push(cell.trim().to_owned());
+    cells
+}
+
+/// Whether `s` ends in a backslash that escapes what comes next (an odd number of them).
+fn ends_escaped(s: &str) -> bool {
+    s.chars().rev().take_while(|&c| c == '\\').count() % 2 == 1
+}
+
+/// The column of the cell holding byte `offset` of `line`: the unescaped pipes before it, not
+/// counting the one that opens the row.
+fn column_at(line: &str, offset: usize) -> usize {
+    let offset = offset.min(line.len());
+    let before = &line[..offset];
+    let leading = usize::from(line.trim_start().starts_with('|'));
+    let mut pipes = 0usize;
+    let mut backslashes = 0;
+    for c in before.chars() {
+        if c == '|' && backslashes % 2 == 0 {
+            pipes += 1;
+        }
+        backslashes = if c == '\\' { backslashes + 1 } else { 0 };
+    }
+    pipes.saturating_sub(leading)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::markdown::parse;
+
+    const BAR: char = '‸';
+
+    /// Applies `op` at the caret marker of `input` and shows the whole text with the caret
+    /// marker again, or `None` when there is no edit.
+    fn run(input: &str, op: TableOp) -> Option<String> {
+        let at = input.find(BAR).expect("a caret marker");
+        let text = input.replace(BAR, "");
+        let spans = parse(&text);
+        let edit = apply(&text, &spans, at, op)?;
+        let mut out = text.clone();
+        out.replace_range(edit.range.clone(), &edit.replacement);
+        out.insert(edit.selection.head, BAR);
+        Some(out)
+    }
+
+    /// The caret is in the cell with `2`.
+    const T: &str = "| a | b |\n|---|:-:|\n| 1 | ‸2 |\n| 3 | 4 |";
+
+    #[test]
+    fn cells_split_at_unescaped_pipes_only() {
+        assert_eq!(split_cells("| a | b |"), ["a", "b"]);
+        assert_eq!(split_cells("a | b"), ["a", "b"]);
+        assert_eq!(split_cells(r"| a \| b | c |"), [r"a \| b", "c"]);
+        assert_eq!(split_cells("| a | |"), ["a", ""]);
+        assert_eq!(split_cells("|  |  |"), ["", ""]);
+        assert_eq!(split_cells(r"| a | b \|"), ["a", r"b \|"]);
+        assert_eq!(column_at("| a | b |", 7), 1);
+        assert_eq!(column_at("| a | b |", 2), 0);
+        assert_eq!(column_at("a | b", 4), 1);
+        assert_eq!(column_at(r"| a \| b | c |", 8), 0);
+    }
+
+    #[test]
+    fn rows_are_inserted_above_and_below_with_the_caret_in_the_new_row() {
+        assert_eq!(
+            run(T, TableOp::InsertRowBelow).unwrap(),
+            "| a | b |\n| --- | :---: |\n| 1 | 2 |\n|  |‸  |\n| 3 | 4 |"
+        );
+        assert_eq!(
+            run(T, TableOp::InsertRowAbove).unwrap(),
+            "| a | b |\n| --- | :---: |\n|  |‸  |\n| 1 | 2 |\n| 3 | 4 |"
+        );
+        // from the header: nothing above it, a new first row below it
+        let header = "| a | ‸b |\n|---|---|\n| 1 | 2 |";
+        assert_eq!(run(header, TableOp::InsertRowAbove), None);
+        assert_eq!(
+            run(header, TableOp::InsertRowBelow).unwrap(),
+            "| a | b |\n| --- | --- |\n|  |‸  |\n| 1 | 2 |"
+        );
+        // from the delimiter row the same
+        let delimiter = "| a | b |\n|-‸--|---|\n| 1 | 2 |";
+        assert_eq!(run(delimiter, TableOp::InsertRowAbove), None);
+        assert_eq!(run(delimiter, TableOp::DeleteRow), None);
+        assert_eq!(
+            run(delimiter, TableOp::InsertRowBelow).unwrap(),
+            "| a | b |\n| --- | --- |\n|‸  |  |\n| 1 | 2 |"
+        );
+    }
+
+    #[test]
+    fn a_row_is_deleted_but_never_the_header() {
+        assert_eq!(
+            run(T, TableOp::DeleteRow).unwrap(),
+            "| a | b |\n| --- | :---: |\n| 3 | ‸4 |"
+        );
+        // the last body row: the caret goes up to the row before it
+        let last = "| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | ‸4 |";
+        assert_eq!(
+            run(last, TableOp::DeleteRow).unwrap(),
+            "| a | b |\n| --- | --- |\n| 1 | ‸2 |"
+        );
+        // the only body row: the caret goes to the header
+        let only = "| a | b |\n|---|---|\n| 1 | ‸2 |";
+        assert_eq!(
+            run(only, TableOp::DeleteRow).unwrap(),
+            "| a | ‸b |\n| --- | --- |"
+        );
+        assert_eq!(
+            run("| a | ‸b |\n|---|---|\n| 1 | 2 |", TableOp::DeleteRow),
+            None
+        );
+    }
+
+    #[test]
+    fn columns_are_inserted_left_and_right() {
+        assert_eq!(
+            run(T, TableOp::InsertColumnRight).unwrap(),
+            "| a | b |  |\n| --- | :---: | --- |\n| 1 | 2 |‸  |\n| 3 | 4 |  |"
+        );
+        assert_eq!(
+            run(T, TableOp::InsertColumnLeft).unwrap(),
+            "| a |  | b |\n| --- | --- | :---: |\n| 1 |‸  | 2 |\n| 3 |  | 4 |"
+        );
+    }
+
+    #[test]
+    fn a_column_is_deleted_unless_it_is_the_last_one() {
+        assert_eq!(
+            run(T, TableOp::DeleteColumn).unwrap(),
+            "| a |\n| --- |\n| ‸1 |\n| 3 |"
+        );
+        let first = "| ‸a | b |\n|---|---|\n| 1 | 2 |";
+        assert_eq!(
+            run(first, TableOp::DeleteColumn).unwrap(),
+            "| ‸b |\n| --- |\n| 2 |"
+        );
+        assert_eq!(run("| ‸a |\n|---|\n| 1 |", TableOp::DeleteColumn), None);
+    }
+
+    #[test]
+    fn alignment_is_set_in_the_delimiter_row_and_the_caret_stays() {
+        assert_eq!(
+            run(T, TableOp::Align(ColumnAlign::Right)).unwrap(),
+            "| a | b |\n| --- | ---: |\n| 1 | ‸2 |\n| 3 | 4 |"
+        );
+        assert_eq!(
+            run(T, TableOp::Align(ColumnAlign::Left)).unwrap(),
+            "| a | b |\n| --- | :--- |\n| 1 | ‸2 |\n| 3 | 4 |"
+        );
+        assert_eq!(
+            run(T, TableOp::Align(ColumnAlign::None)).unwrap(),
+            "| a | b |\n| --- | --- |\n| 1 | ‸2 |\n| 3 | 4 |"
+        );
+        // the other columns keep theirs
+        let mixed = "| a | b | c |\n|:--|:-:|--:|\n| 1 | ‸2 | 3 |";
+        assert_eq!(
+            run(mixed, TableOp::Align(ColumnAlign::None)).unwrap(),
+            "| a | b | c |\n| :--- | --- | ---: |\n| 1 | ‸2 | 3 |"
+        );
+    }
+
+    #[test]
+    fn the_whole_table_can_go() {
+        assert_eq!(
+            run(
+                "intro\n\n| a |\n|---|\n| ‸1 |\n\nafter",
+                TableOp::DeleteTable
+            )
+            .unwrap(),
+            "intro\n\n‸\n\nafter"
+        );
+    }
+
+    #[test]
+    fn only_the_table_the_caret_is_in_changes() {
+        let two = "| a |\n|---|\n| 1 |\n\n| x |\n|---|\n| ‸2 |";
+        assert_eq!(
+            run(two, TableOp::InsertRowBelow).unwrap(),
+            "| a |\n|---|\n| 1 |\n\n| x |\n| --- |\n| 2 |\n|‸  |"
+        );
+        assert_eq!(run("no ‸table here", TableOp::InsertRowBelow), None);
+        assert_eq!(run("text\n‸\n| a |\n|---|", TableOp::DeleteTable), None);
+    }
+
+    #[test]
+    fn indentation_cell_text_and_extra_cells_are_kept() {
+        assert_eq!(
+            run(
+                "  | a | b |\n  |---|---|\n  | ‸1 | 2 |",
+                TableOp::InsertRowBelow
+            )
+            .unwrap(),
+            "  | a | b |\n  | --- | --- |\n  | 1 | 2 |\n  |‸  |  |"
+        );
+        // an escaped pipe and inline Markdown stay as written
+        assert_eq!(
+            run(
+                r"| a \| b | **c** |
+|---|---|
+| ‸`x` | y |",
+                TableOp::Align(ColumnAlign::Left)
+            )
+            .unwrap(),
+            r"| a \| b | **c** |
+| :--- | --- |
+| ‸`x` | y |"
+        );
+        // a row with more cells than the header: the table grows a column, nothing is dropped
+        assert_eq!(
+            run(
+                "| a |\n|---|\n| ‸1 | 2 |",
+                TableOp::Align(ColumnAlign::None)
+            )
+            .unwrap(),
+            "| a |  |\n| --- | --- |\n| ‸1 | 2 |"
+        );
+    }
+
+    #[test]
+    fn a_row_can_be_appended_and_the_cell_below_found() {
+        assert_eq!(
+            run(T, TableOp::AppendRow).unwrap(),
+            "| a | b |\n| --- | :---: |\n| 1 | 2 |\n| 3 | 4 |\n|‸  |  |"
+        );
+        let below = |input: &str| {
+            let at = input.find(BAR).unwrap();
+            let text = input.replace(BAR, "");
+            cell_below(&text, &parse(&text), at).map(|i| {
+                let mut shown = text.clone();
+                shown.insert(i, BAR);
+                shown
+            })
+        };
+        assert_eq!(
+            below("| a | b |\n|---|---|\n| 1 | ‸2 |\n| 3 | 4 |").unwrap(),
+            "| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | ‸4 |"
+        );
+        // from the header, and from the delimiter row, to the first body row
+        assert_eq!(
+            below("| a | ‸b |\n|---|---|\n| 1 | 2 |").unwrap(),
+            "| a | b |\n|---|---|\n| 1 | ‸2 |"
+        );
+        assert_eq!(
+            below("| a | b |\n|-‸--|---|\n| 1 | 2 |").unwrap(),
+            "| a | b |\n|---|---|\n| ‸1 | 2 |"
+        );
+        // an empty cell, a row without outer pipes, and the last row
+        assert_eq!(
+            below("| a | ‸b |\n|---|---|\n|  |  |").unwrap(),
+            "| a | b |\n|---|---|\n|  |‸  |"
+        );
+        assert_eq!(
+            below("a | ‸b\n---|---\n1 | 2").unwrap(),
+            "a | b\n---|---\n1 | ‸2"
+        );
+        assert_eq!(below("| a |\n|---|\n| ‸1 |"), None);
+        assert_eq!(below("no ‸table"), None);
+    }
+
+    #[test]
+    fn a_table_in_a_quote_is_left_alone() {
+        assert_eq!(
+            run("> | a |\n> |---|\n> | ‸1 |", TableOp::InsertRowBelow),
+            None
+        );
+    }
+}

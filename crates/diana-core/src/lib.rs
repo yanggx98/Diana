@@ -19,6 +19,7 @@ pub mod motion;
 mod outline;
 pub mod search;
 pub mod slash;
+pub mod table_edit;
 pub mod tags;
 mod tree;
 mod vault;

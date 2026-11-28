@@ -14,6 +14,7 @@ use diana_core::{
     attachment, filter_rows,
     frontmatter::{self, FrontMatter, Value},
     headings,
+    table_edit::{ColumnAlign, TableOp},
     tags::{TagCount, TagIndex},
     top_level_folders, visible_rows,
     watch::{Changes, VaultWatcher},
@@ -361,6 +362,8 @@ pub struct Workspace {
     delete: Option<Note>,
     /// The right-click menu of a folder and where it was opened.
     folder_menu: Option<(PathBuf, Point<Pixels>)>,
+    /// Where the table menu is open (the caret is in the cell that was right-clicked).
+    table_menu: Option<Point<Pixels>>,
     /// The folder the user is asked to confirm moving to the trash.
     delete_folder: Option<PathBuf>,
     vault: Option<Vault>,
@@ -483,6 +486,7 @@ impl Workspace {
             rename: None,
             delete: None,
             folder_menu: None,
+            table_menu: None,
             delete_folder: None,
             vault: None,
             db: None,
@@ -857,6 +861,7 @@ impl Workspace {
     fn overlay_open(&self) -> bool {
         self.menu.is_some()
             || self.folder_menu.is_some()
+            || self.table_menu.is_some()
             || self.emoji_picker.is_some()
             || self.search_panel.is_some()
             || self.rename.is_some()
@@ -1536,6 +1541,7 @@ impl Workspace {
                 EditorEvent::TagClick => this.on_tag_click(cx),
                 EditorEvent::Images => this.on_images(cx),
                 EditorEvent::ImageClick => this.on_image_click(cx),
+                EditorEvent::TableMenu => this.on_table_menu(cx),
             },
         ));
         // a search result was chosen: show the match
@@ -2520,6 +2526,154 @@ impl Workspace {
     }
 
     /// The right-click menu of a folder, over a backdrop that closes it when clicked.
+    /// A table cell was right-clicked in the open note: the table menu opens there.
+    fn on_table_menu(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.clone() else {
+            return;
+        };
+        if let Some(at) = editor.update(cx, |e, _| e.take_table_menu()) {
+            self.table_menu = Some(at);
+            cx.notify();
+        }
+    }
+
+    /// The right-click menu of a table: rows, columns, alignment, the whole table.
+    fn render_table_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let at = self.table_menu?;
+        let t = cx.theme();
+        let (hover, border) = (t.list_hover, t.border);
+        let entries: [(&'static str, IconName, &'static str, TableOp); 11] = [
+            (
+                "tm-above",
+                IconName::ArrowUp,
+                "Insert row above",
+                TableOp::InsertRowAbove,
+            ),
+            (
+                "tm-below",
+                IconName::ArrowDown,
+                "Insert row below",
+                TableOp::InsertRowBelow,
+            ),
+            (
+                "tm-left",
+                IconName::ArrowLeft,
+                "Insert column left",
+                TableOp::InsertColumnLeft,
+            ),
+            (
+                "tm-right",
+                IconName::ArrowRight,
+                "Insert column right",
+                TableOp::InsertColumnRight,
+            ),
+            (
+                "tm-del-row",
+                IconName::Minus,
+                "Delete row",
+                TableOp::DeleteRow,
+            ),
+            (
+                "tm-del-col",
+                IconName::Minus,
+                "Delete column",
+                TableOp::DeleteColumn,
+            ),
+            (
+                "tm-align-left",
+                IconName::TextAlignStart,
+                "Align column left",
+                TableOp::Align(ColumnAlign::Left),
+            ),
+            (
+                "tm-align-center",
+                IconName::TextAlignCenter,
+                "Align column center",
+                TableOp::Align(ColumnAlign::Center),
+            ),
+            (
+                "tm-align-right",
+                IconName::TextAlignEnd,
+                "Align column right",
+                TableOp::Align(ColumnAlign::Right),
+            ),
+            (
+                "tm-align-none",
+                IconName::X,
+                "No alignment",
+                TableOp::Align(ColumnAlign::None),
+            ),
+            (
+                "tm-del-table",
+                IconName::Trash,
+                "Delete table",
+                TableOp::DeleteTable,
+            ),
+        ];
+        // a line between the groups: insert, delete, align, delete table
+        let separated = |index: usize| matches!(index, 4 | 6 | 10);
+        let items = entries
+            .into_iter()
+            .enumerate()
+            .map(|(index, (id, icon_name, label, op))| {
+                v_flex()
+                    .when(separated(index), |d| {
+                        d.child(div().h(px(1.0)).my_1().bg(border))
+                    })
+                    .child(
+                        h_flex()
+                            .id(id)
+                            .h(px(28.0))
+                            .px_2()
+                            .gap_2()
+                            .items_center()
+                            .rounded(t.radius)
+                            .cursor_pointer()
+                            .text_sm()
+                            .hover(move |d| d.bg(hover))
+                            .child(icon(icon_name))
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.table_menu = None;
+                                if let Some(editor) = this.editor.clone() {
+                                    editor.update(cx, |e, cx| e.table_op(op, cx));
+                                }
+                                this.focus_editor_or_root(window, cx);
+                                cx.notify();
+                            })),
+                    )
+            });
+        let close =
+            |this: &mut Self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
+                this.table_menu = None;
+                cx.notify();
+            };
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, cx.listener(close))
+                .on_mouse_down(MouseButton::Right, cx.listener(close))
+                .child(
+                    v_flex()
+                        .absolute()
+                        .left(at.x)
+                        .top(at.y)
+                        .w(px(200.0))
+                        .p_1()
+                        .rounded(t.radius)
+                        .border_1()
+                        .border_color(t.border)
+                        .bg(t.popover)
+                        .text_color(t.popover_foreground)
+                        // a click inside the menu must not reach the backdrop
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .children(items),
+                ),
+        )
+    }
+
     fn render_folder_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let (folder, at) = self.folder_menu.clone()?;
         let t = cx.theme();
@@ -4128,6 +4282,7 @@ impl Render for Workspace {
             .children(self.render_lightbox(window, cx))
             .children(self.render_menu(cx))
             .children(self.render_folder_menu(cx))
+            .children(self.render_table_menu(cx))
             .children(self.render_rename(cx))
             .children(self.render_delete_folder(cx))
             .children(self.render_emoji_picker(cx))
@@ -4719,6 +4874,39 @@ mod tests {
         let text = editor.read_with(cx, |e, _| e.doc().text().to_owned());
         assert!(text.contains("![p](assets/p.png)"), "{text}");
         assert_eq!(status(&f, cx), None);
+    }
+
+    #[gpui::test]
+    fn a_right_click_in_a_table_cell_opens_the_table_menu(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("n.md", b"intro\n\n| a | b |\n|---|---|\n| 1 | 2 |")], cx);
+        open_note(&f, "n.md", cx);
+        let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+        editor.update(cx, |e, cx| e.select_range(0..0, cx));
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|window, _| window.refresh());
+        }
+        let inside = editor.read_with(cx, |e, _| e.table_cell_position_for_test());
+        let inside = inside.expect("the table is laid out");
+        let event = gpui::MouseDownEvent {
+            button: MouseButton::Right,
+            position: inside,
+            modifiers: gpui::Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        };
+        cx.update(|window, cx| {
+            editor.update(cx, |e, cx| e.on_right_mouse_down(&event, window, cx))
+        });
+        cx.run_until_parked();
+        f.ws.read_with(cx, |w, _| {
+            assert_eq!(w.table_menu, Some(inside));
+            assert!(w.overlay_open());
+        });
+        // one of its entries edits the table and closes the menu
+        editor.update(cx, |e, cx| e.table_op(TableOp::InsertRowBelow, cx));
+        let text = editor.read_with(cx, |e, _| e.doc().text().to_owned());
+        assert!(text.ends_with("| 1 | 2 |\n|  |  |"), "{text}");
     }
 
     #[gpui::test]
