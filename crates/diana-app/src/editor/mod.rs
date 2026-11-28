@@ -702,13 +702,6 @@ impl Editor {
         true
     }
 
-    /// Duplicates a block as one undo step.
-    pub fn duplicate_block(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.edit_block(cx, |text, spans| {
-            block_edit::duplicate_block(text, spans, index)
-        });
-    }
-
     /// Deletes a block as one undo step.
     pub fn delete_block(&mut self, index: usize, cx: &mut Context<Self>) {
         self.edit_block(cx, |text, spans| {
@@ -2222,9 +2215,9 @@ mod gpui_tests {
         assert_eq!(text(&editor, cx), "# Second\n\n# First\n");
         cx.simulate_keystrokes("alt-up");
         assert_eq!(text(&editor, cx), "# First\n\n# Second\n");
-        editor.update(cx, |e, cx| e.duplicate_block(1, cx));
-        assert_eq!(text(&editor, cx), "# First\n\n# Second\n\n# Second\n");
-        editor.update(cx, |e, cx| e.delete_block(2, cx));
+        editor.update(cx, |e, cx| e.delete_block(1, cx));
+        assert_eq!(text(&editor, cx), "# First\n");
+        editor.update(cx, |e, _| assert!(e.doc.undo()));
         assert_eq!(text(&editor, cx), "# First\n\n# Second\n");
         redraw(cx);
         let position = editor.read_with(cx, |e, _| {
@@ -2751,6 +2744,21 @@ body", cx,
             e.layout.as_ref().unwrap().code_boxes[1].copy_button(width)
         });
         assert!(!editor.update(cx, |e, cx| e.copy_code_at(empty.center(), width, cx)));
+    }
+
+    #[gpui::test]
+    fn code_blocks_with_nothing_between_them_are_two_boxes(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live(
+            "a\n\n```rust\nfn main\n```\n```c++\nvoid main(void)\n```\n\nb",
+            cx,
+        );
+        caret_to(&editor, 0, cx);
+        settle(cx);
+        editor.read_with(cx, |e, _| {
+            let layout = e.layout.as_ref().unwrap();
+            assert_eq!(layout.code_boxes.len(), 2);
+            assert!(layout.code_boxes[0].bottom <= layout.code_boxes[1].top);
+        });
     }
 
     #[gpui::test]

@@ -2585,7 +2585,6 @@ impl Workspace {
             ("block-up", IconName::ArrowUp, "Move up", up),
             ("block-down", IconName::ArrowDown, "Move down", down),
             ("block-clip", IconName::Copy, "Copy block", true),
-            ("block-copy", IconName::Copy, "Duplicate block", true),
             ("block-delete", IconName::Trash, "Delete block", true),
         ];
         let items = entries
@@ -2613,7 +2612,6 @@ impl Workspace {
                                 }
                                 "block-up" => e.move_block(index, index.saturating_sub(1), cx),
                                 "block-down" => e.move_block(index, index + 2, cx),
-                                "block-copy" => e.duplicate_block(index, cx),
                                 _ => e.delete_block(index, cx),
                             });
                         }
@@ -2622,7 +2620,7 @@ impl Workspace {
                     }))
             });
         let width = px(200.0);
-        let height = px(150.0);
+        let height = px(122.0);
         let view = window.viewport_size();
         let menu = v_flex()
             .absolute()

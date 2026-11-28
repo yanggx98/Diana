@@ -85,6 +85,9 @@ pub struct LineBlock {
     /// The language written after the opening fence, on that line when it is a
     /// [`CodeLine::HiddenFence`] (the block's corner label).
     pub code_label: Option<String>,
+    /// The line is the first line of a fenced code block (so two blocks with nothing between
+    /// them are still two boxes).
+    pub code_start: bool,
     /// A horizontal rule (the text is empty).
     pub rule: bool,
     pub table: Option<TableLine>,
@@ -98,6 +101,7 @@ impl LineBlock {
         self.quote.hash(h);
         self.code.hash(h);
         self.code_label.hash(h);
+        self.code_start.hash(h);
         self.rule.hash(h);
         self.image.hash(h);
         if let Some(t) = &self.table {
@@ -401,6 +405,7 @@ pub fn display_line_for(
                 } else {
                     CodeLine::Content
                 };
+                block.code_start = s.range.start >= line_start && s.range.start <= line_end;
                 // a block the selection is not in shows its code only; the fences come back
                 // while it is edited. An empty block keeps them, or nothing would be left.
                 let has_code = match s.markers.as_slice() {

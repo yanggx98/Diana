@@ -913,6 +913,11 @@ impl EditorLayout {
             .iter()
             .map(|l| l.code != CodeLine::None)
             .collect();
+        let starts: Vec<bool> = self
+            .lines
+            .iter()
+            .map(|l| l.display.as_ref().is_some_and(|d| d.block.code_start))
+            .collect();
         let mut y = Pixels::ZERO;
         for (i, line) in self.lines.iter_mut().enumerate() {
             let table = line.table.as_ref().map(|t| t.delimiter);
@@ -943,7 +948,7 @@ impl EditorLayout {
                 metrics.image_padding
             } else if table.is_some() {
                 table_pad
-            } else if codes[i] && (i == 0 || !codes[i - 1]) {
+            } else if codes[i] && (i == 0 || !codes[i - 1] || starts[i]) {
                 let label = line
                     .display
                     .as_ref()
@@ -962,7 +967,7 @@ impl EditorLayout {
                 metrics.image_padding
             } else if table.is_some() {
                 table_pad
-            } else if codes[i] && (i + 1 == codes.len() || !codes[i + 1]) {
+            } else if codes[i] && (i + 1 == codes.len() || !codes[i + 1] || starts[i + 1]) {
                 metrics.code_margin + metrics.code_padding_y
             } else {
                 Pixels::ZERO
@@ -1153,7 +1158,9 @@ impl EditorLayout {
                 continue;
             }
             let bottom = line.y + line.height - metrics.code_margin;
-            match boxes.last_mut().filter(|_| open) {
+            // a block that starts right under another one is a box of its own
+            let starts = line.display.as_ref().is_some_and(|d| d.block.code_start);
+            match boxes.last_mut().filter(|_| open && !starts) {
                 Some(b) => {
                     b.bottom = bottom;
                     b.last = i;
