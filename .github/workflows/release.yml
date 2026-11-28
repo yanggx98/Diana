@@ -1,65 +1,151 @@
 name: Release
 
-# Pushing a tag like v0.2.0 builds the Windows app and publishes a GitHub release with the
-# zip, its SHA-256 and the notes from CHANGELOG.md. See "Versions and releases" in AGENTS.md.
 on:
   push:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+defaults:
+  run:
+    shell: pwsh
 
 jobs:
-  windows:
-    runs-on: windows-latest
-    defaults:
-      run:
-        shell: pwsh
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.metadata.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate tag and extract release notes
+        id: metadata
+        run: |
+          $manifest = Get-Content Cargo.toml -Raw
+          $match = [regex]::Match($manifest, '(?m)^version = "(\d+\.\d+\.\d+)"\r?$')
+          if (-not $match.Success) { throw "No release version found in Cargo.toml" }
+          $version = $match.Groups[1].Value
+          if ($env:GITHUB_REF_NAME -cne "v$version") {
+            throw "Tag $env:GITHUB_REF_NAME does not match Cargo.toml version $version"
+          }
+
+          $text = Get-Content CHANGELOG.md -Raw
+          $pattern = "(?ms)^## \[$([regex]::Escape($version))\][^\r\n]*\r?\n(.*?)(?=^## \[|^\[[^\]]+\]: |\z)"
+          $notes = [regex]::Match($text, $pattern).Groups[1].Value.Trim()
+          if (-not $notes) { throw "No release notes for $version in CHANGELOG.md" }
+          $notes | Set-Content release-notes.md -Encoding utf8
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: release-notes.md
+          if-no-files-found: error
+
+  package:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            platform: windows-x64
+          - runner: ubuntu-24.04
+            platform: linux-x64
+          - runner: macos-15
+            platform: macos-arm64
+          - runner: macos-15-intel
+            platform: macos-x64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/native-dependencies
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-
-      - name: Check that the tag matches the version in Cargo.toml
-        run: |
-          $tag = "${{ github.ref_name }}"
-          $line = Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1
-          $version = $line.Matches[0].Groups[1].Value
-          if ($tag -ne "v$version") { throw "Tag $tag does not match Cargo.toml version $version" }
-          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append
-
-      - name: Run the tests
-        run: cargo test --workspace
-
+      - name: Run tests
+        run: cargo test --locked --workspace
+      - name: Free space for the release build
+        run: cargo clean --profile dev
       - name: Build
-        run: cargo build --release -p diana-app
-
+        run: cargo build --locked --release -p diana-app
       - name: Package
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          PLATFORM: ${{ matrix.platform }}
         run: |
-          $name = "Diana-$env:VERSION-windows-x64"
-          New-Item -ItemType Directory -Path "dist/$name" | Out-Null
-          Copy-Item target/release/diana-app.exe "dist/$name/Diana.exe"
-          Copy-Item CHANGELOG.md "dist/$name/CHANGELOG.md"
-          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
-          $hash = (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLower()
-          "$hash  $name.zip" | Out-File -FilePath "dist/$name.zip.sha256" -Encoding ascii
-          "ASSET=dist/$name.zip" | Out-File -FilePath $env:GITHUB_ENV -Append
+          $name = "Diana-$env:VERSION-$env:PLATFORM"
+          $folder = "stage/$name"
+          New-Item -ItemType Directory -Path $folder, dist | Out-Null
+          Copy-Item CHANGELOG.md "$folder/CHANGELOG.md"
 
-      - name: Release notes from CHANGELOG.md
-        run: |
-          $text = Get-Content CHANGELOG.md -Raw
-          $pattern = "(?ms)^## \[$([regex]::Escape($env:VERSION))\][^\r\n]*\r?\n(.*?)(?=^## \[|^\[[^\]]+\]: )"
-          $match = [regex]::Match($text, $pattern)
-          if (-not $match.Success) { throw "No section for $env:VERSION in CHANGELOG.md" }
-          $match.Groups[1].Value.Trim() | Out-File -FilePath release-notes.md -Encoding utf8
+          if ($IsWindows) {
+            $archive = "$name.zip"
+            Copy-Item target/release/diana-app.exe "$folder/Diana.exe"
+            Compress-Archive -Path $folder -DestinationPath "dist/$archive"
+          } elseif ($IsLinux) {
+            $archive = "$name.tar.gz"
+            install -m 755 target/release/diana-app "$folder/diana"
+            tar -czf "dist/$archive" -C stage $name
+          } else {
+            $archive = "$name.zip"
+            $bundle = "$folder/Diana.app/Contents"
+            New-Item -ItemType Directory -Path "$bundle/MacOS" | Out-Null
+            install -m 755 target/release/diana-app "$bundle/MacOS/Diana"
+            @"
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>Diana</string>
+            <key>CFBundleExecutable</key><string>Diana</string>
+            <key>CFBundleIdentifier</key><string>io.github.yanggx98.Diana</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>$env:VERSION</string>
+            <key>CFBundleVersion</key><string>$env:VERSION</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          "@ | Set-Content "$bundle/Info.plist" -Encoding utf8
+            plutil -lint "$bundle/Info.plist"
+            codesign --force --sign - "$folder/Diana.app"
+            ditto -c -k --keepParent $folder "dist/$archive"
+          }
 
-      - name: Publish the release
+          $hash = (Get-FileHash "dist/$archive" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $archive" | Set-Content "dist/$archive.sha256" -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: [prepare, package]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: package-*
+          path: dist
+          merge-multiple: true
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          gh release create "${{ github.ref_name }}" $env:ASSET "$env:ASSET.sha256" `
-            --title "Diana $env:VERSION" `
-            --notes-file release-notes.md
+          $assets = (Get-ChildItem dist -File).FullName
+          if ($assets.Count -ne 8) { throw "Expected four packages and four checksums" }
+          gh release create $env:GITHUB_REF_NAME @assets --repo $env:GITHUB_REPOSITORY `
+            --verify-tag --title "Diana $env:VERSION" --notes-file release-notes.md

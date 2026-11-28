@@ -268,7 +268,7 @@ impl Vault {
         if !note.path.starts_with(&self.root) {
             return Err(VaultError::Missing(note.path.clone()));
         }
-        trash::delete(&note.path).map_err(|e| VaultError::Io {
+        move_to_trash(&note.path).map_err(|e| VaultError::Io {
             path: note.path.clone(),
             source: io::Error::other(e.to_string()),
         })
@@ -318,7 +318,7 @@ impl Vault {
     /// The vault root cannot be trashed.
     pub fn trash_folder(&self, folder: &Path) -> Result<(), VaultError> {
         self.inner_folder_parent(folder)?;
-        trash::delete(folder).map_err(|e| VaultError::Io {
+        move_to_trash(folder).map_err(|e| VaultError::Io {
             path: folder.to_path_buf(),
             source: io::Error::other(e.to_string()),
         })
@@ -347,6 +347,20 @@ impl Vault {
 }
 
 /// Rejects titles that are empty or cannot be a file name on Windows, macOS or Linux.
+fn move_to_trash(path: &Path) -> Result<(), trash::Error> {
+    #[cfg(target_os = "macos")]
+    {
+        use trash::macos::{DeleteMethod, TrashContextExtMacos};
+
+        // The native file manager API works without Finder automation permission.
+        let mut context = trash::TrashContext::new();
+        context.set_delete_method(DeleteMethod::NsFileManager);
+        context.delete(path)
+    }
+    #[cfg(not(target_os = "macos"))]
+    trash::delete(path)
+}
+
 fn check_title(title: &str) -> Result<(), VaultError> {
     let bad = title.is_empty()
         || title.ends_with('.')
