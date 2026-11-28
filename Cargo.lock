@@ -1399,6 +1399,7 @@ dependencies = [
  "gpui-pre",
  "serde",
  "serde_json",
+ "sys-locale",
  "tempfile",
  "toml 1.2.2+spec-1.1.0",
  "ureq",

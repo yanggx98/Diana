@@ -22,13 +22,13 @@ pub enum SaveState {
 }
 
 impl SaveState {
-    pub fn label(&self) -> &'static str {
+    pub fn label_key(&self) -> &'static str {
         match self {
-            SaveState::Saved => "Saved",
-            SaveState::Dirty => "Unsaved",
-            SaveState::Saving => "Saving…",
-            SaveState::Failed(_) => "Save failed",
-            SaveState::Conflict => "File changed on disk",
+            SaveState::Saved => "saved",
+            SaveState::Dirty => "unsaved",
+            SaveState::Saving => "saving",
+            SaveState::Failed(_) => "save_failed",
+            SaveState::Conflict => "file_changed",
         }
     }
 

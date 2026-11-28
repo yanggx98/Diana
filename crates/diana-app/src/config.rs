@@ -14,6 +14,8 @@ use tempfile::NamedTempFile;
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// Interface language; missing or unrecognized values follow the system.
+    pub language: Option<String>,
     /// The folder that was open when the app was last used.
     pub last_vault: Option<PathBuf>,
     /// The note that was open in that folder.
@@ -108,6 +110,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sub").join("config.toml");
         let config = Config {
+            language: Some("zh-CN".into()),
             last_vault: Some(PathBuf::from("/notes")),
             last_note: Some(PathBuf::from("/notes/a.md")),
             recent_emoji: vec!["😀".into()],

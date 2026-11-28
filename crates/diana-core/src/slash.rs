@@ -293,6 +293,14 @@ fn blocks_menu(span: &Span, at: usize) -> bool {
 /// that start with it first, then names that contain it, each group in menu order. Block
 /// commands are left out unless `block_ok`.
 pub fn filter(query: &str, block_ok: bool) -> Vec<&'static SlashCommand> {
+    filter_with(query, block_ok, |_| None)
+}
+
+fn filter_with(
+    query: &str,
+    block_ok: bool,
+    translated_title: impl Fn(&SlashCommand) -> Option<&'static str>,
+) -> Vec<&'static SlashCommand> {
     let q = query.to_lowercase();
     let mut hits: Vec<(u8, &SlashCommand)> = COMMANDS
         .iter()
@@ -301,6 +309,7 @@ pub fn filter(query: &str, block_ok: bool) -> Vec<&'static SlashCommand> {
             let names = || {
                 std::iter::once(c.title)
                     .chain(c.keywords.iter().copied())
+                    .chain(translated_title(c))
                     .map(str::to_lowercase)
             };
             if names().any(|n| n.starts_with(&q)) {
@@ -319,7 +328,14 @@ pub fn filter(query: &str, block_ok: bool) -> Vec<&'static SlashCommand> {
 /// The commands the menu offers for `trigger`: [`filter`] for its query, without the ones that do
 /// not fit in a list item (a divider would read as `- ---`; a task box needs no second one).
 pub fn filter_for(trigger: &SlashTrigger) -> Vec<&'static SlashCommand> {
-    let mut hits = filter(&trigger.query, trigger.block_ok);
+    filter_for_with(trigger, |_| None)
+}
+
+pub fn filter_for_with(
+    trigger: &SlashTrigger,
+    translated_title: impl Fn(&SlashCommand) -> Option<&'static str>,
+) -> Vec<&'static SlashCommand> {
+    let mut hits = filter_with(&trigger.query, trigger.block_ok, translated_title);
     hits.retain(|c| match c.action {
         SlashAction::Divider => !trigger.in_list,
         SlashAction::Task => !trigger.in_task,

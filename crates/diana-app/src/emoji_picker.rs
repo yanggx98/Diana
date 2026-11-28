@@ -1,6 +1,7 @@
 //! The emoji picker: a search box over a grid of emojis (recent ones first, then the Unicode
 //! groups). It only reports what was chosen; the code that opens it decides what to do.
 
+use crate::i18n::{self, tr};
 use std::{collections::HashSet, ops::Range, rc::Rc, sync::OnceLock};
 
 use diana_core::emoji::{self, Emoji};
@@ -31,7 +32,7 @@ pub const HEIGHT: f32 = 360.0;
 pub enum PickerEvent {
     /// An emoji was chosen.
     Picked(String),
-    /// "Remove icon" was pressed (only when the picker was opened with it).
+    /// tr("remove_icon") was pressed (only when the picker was opened with it).
     Removed,
     /// The picker asked to be closed (Escape).
     Closed,
@@ -194,6 +195,24 @@ fn section_icon(title: &str) -> &'static str {
     }
 }
 
+fn section_label(title: &str) -> &str {
+    let key = match title {
+        "Recent" => "emoji_recent",
+        "Results" => "emoji_results",
+        "Smileys & Emotion" => "emoji_smileys",
+        "People & Body" => "emoji_people",
+        "Animals & Nature" => "emoji_animals",
+        "Food & Drink" => "emoji_food",
+        "Travel & Places" => "emoji_travel",
+        "Activities" => "emoji_activities",
+        "Objects" => "emoji_objects",
+        "Symbols" => "emoji_symbols",
+        "Flags" => "emoji_flags",
+        _ => return title,
+    };
+    tr(key)
+}
+
 fn build_tabs(rows: &[Row]) -> Vec<SectionTab> {
     rows.iter()
         .enumerate()
@@ -235,7 +254,7 @@ impl Focusable for EmojiPicker {
 
 impl EmojiPicker {
     /// `recent` is the list of recently picked emojis, newest first. `allow_remove` adds a
-    /// "Remove icon" button.
+    /// tr("remove_icon") button.
     pub fn new(
         recent: Vec<String>,
         allow_remove: bool,
@@ -243,7 +262,7 @@ impl EmojiPicker {
         cx: &mut Context<Self>,
     ) -> Self {
         let supported = supported_emojis(window, cx);
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search emoji"));
+        let search = i18n::input("search_emoji", window, cx);
         search.update(cx, |s, cx| s.focus(window, cx));
         let sub = cx.subscribe(&search, |this, state, event: &InputEvent, cx| match event {
             InputEvent::Change => {
@@ -356,7 +375,7 @@ impl EmojiPicker {
                 .px_1()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
-                .child(title.clone())
+                .child(SharedString::from(section_label(title.as_ref()).to_owned()))
                 .into_any_element(),
             Row::Cells(cells) => h_flex()
                 .h(px(CELL))
@@ -436,7 +455,7 @@ impl Render for EmojiPicker {
                         .h(px(24.0))
                         .px_0()
                         .selected(self.active_tab == idx)
-                        .tooltip(tab.title.clone())
+                        .tooltip(section_label(tab.title.as_ref()).to_owned())
                         .child(icon)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.active_tab = idx;
@@ -461,7 +480,7 @@ impl Render for EmojiPicker {
                         .flex_none()
                         .items_center()
                         .gap_1()
-                        .child(div().text_xs().text_color(muted).child("Skin tone"))
+                        .child(div().text_xs().text_color(muted).child(tr("skin_tone")))
                         .children(variants.iter().map(|e| self.cell(e, false, cx))),
                 )
             })
@@ -485,7 +504,7 @@ impl Render for EmojiPicker {
                     Button::new("emoji-remove")
                         .ghost()
                         .small()
-                        .label("Remove icon")
+                        .label(tr("remove_icon"))
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(PickerEvent::Removed))),
                 )
             })

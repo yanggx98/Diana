@@ -7,6 +7,10 @@ may change behaviour).
 
 ## [Unreleased]
 
+### Added
+
+- Switch the interface between English, Simplified Chinese and the system language in Settings.
+
 ### Changed
 
 - App settings use `config.toml`. Diana imports settings from an existing `config.json` on first load and keeps it as a backup.

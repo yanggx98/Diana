@@ -1,3 +1,4 @@
+use crate::i18n::{self, message, tr};
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -339,8 +340,8 @@ struct OpenGit {
 /// What the user is told when a name was refused.
 fn rename_error(e: &VaultError) -> SharedString {
     match e {
-        VaultError::InvalidName(_) => "A name can't be empty, end with a dot or contain \\ / : * ? \" < > | (a folder's can't start with a dot either).".into(),
-        VaultError::Exists(_) => "A note or folder with that name already exists here.".into(),
+        VaultError::InvalidName(_) => tr("invalid_name").into(),
+        VaultError::Exists(_) => tr("name_exists").into(),
         e => e.to_string().into(),
     }
 }
@@ -470,7 +471,7 @@ impl Workspace {
         cx.background_executor()
             .spawn(async { diana_core::highlight::warm_up() })
             .detach();
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search notes"));
+        let search = i18n::input("search_notes", window, cx);
         let search_sub = cx.subscribe(&search, |this, state, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.query = state.read(cx).value().to_string();
@@ -593,7 +594,7 @@ impl Workspace {
         let mut config = Config::load_from(path);
         change(&mut config);
         if let Err(e) = config.save_to(path) {
-            self.status = Some(format!("Could not save your settings: {e}").into());
+            self.status = Some(message("save_settings_failed", &[("error", &e)]).into());
         }
     }
 
@@ -620,7 +621,7 @@ impl Workspace {
         match target {
             Some(path) if known => self.restore_note(&path, cx),
             _ => {
-                self.status = Some(format!("No note found for the link “{address}”.").into());
+                self.status = Some(message("link_missing", &[("address", &address)]).into());
                 cx.notify();
             }
         }
@@ -714,10 +715,7 @@ impl Workspace {
             && editor.read(cx).doc().is_modified()
         {
             if self.save.blocks_switching() {
-                self.status = Some(
-                    "This note has changes that could not be saved. Resolve that before opening another note."
-                        .into(),
-                );
+                self.status = Some(tr("unsaved_switch").into());
                 cx.notify();
                 return;
             }
@@ -944,15 +942,12 @@ impl Workspace {
             .clone()
             .filter(|n| n.path.starts_with(&folder));
         if open.is_some() && self.save == SaveState::Saving {
-            self.fail_rename("Saving your changes. Try again in a moment.".into(), cx);
+            self.fail_rename(tr("saving_retry").into(), cx);
             return;
         }
         if open.is_some() && !self.can_close(cx) {
             self.close_warned = false;
-            self.fail_rename(
-                "The note has changes that could not be saved first.".into(),
-                cx,
-            );
+            self.fail_rename(tr("save_before_action").into(), cx);
             return;
         }
         self.save_timer = None;
@@ -1011,7 +1006,7 @@ impl Workspace {
             .as_ref()
             .is_some_and(|n| n.path.starts_with(&folder));
         if open && self.save == SaveState::Saving {
-            self.status = Some("Saving your changes. Try deleting again in a moment.".into());
+            self.status = Some(tr("saving_delete").into());
             cx.notify();
             return;
         }
@@ -1042,8 +1037,7 @@ impl Workspace {
                         }
                     }
                     Err(e) => {
-                        this.status =
-                            Some(format!("Couldn't move the folder to the trash: {e}").into());
+                        this.status = Some(message("trash_folder_failed", &[("error", &e)]).into());
                         if open
                             && this
                                 .editor
@@ -1070,16 +1064,13 @@ impl Workspace {
         };
         let open = self.is_open(&note);
         if open && self.save == SaveState::Saving {
-            self.fail_rename("Saving your changes. Try again in a moment.".into(), cx);
+            self.fail_rename(tr("saving_retry").into(), cx);
             return;
         }
         // the open note is written first, so the rename carries every edit with it
         if open && !self.can_close(cx) {
             self.close_warned = false;
-            self.fail_rename(
-                "The note has changes that could not be saved first.".into(),
-                cx,
-            );
+            self.fail_rename(tr("save_before_action").into(), cx);
             return;
         }
         self.save_timer = None;
@@ -1426,7 +1417,7 @@ impl Workspace {
                         }
                     }
                     Err(e) => {
-                        this.status = Some(format!("Couldn't save icon: {e}").into());
+                        this.status = Some(message("save_icon_failed", &[("error", &e)]).into());
                     }
                 }
                 cx.notify();
@@ -1469,7 +1460,7 @@ impl Workspace {
         };
         let open = self.is_open(&note);
         if open && self.save == SaveState::Saving {
-            self.status = Some("Saving your changes. Try deleting again in a moment.".into());
+            self.status = Some(tr("saving_delete").into());
             cx.notify();
             return;
         }
@@ -1501,8 +1492,10 @@ impl Workspace {
                         }
                     }
                     Err(e) => {
-                        this.status =
-                            Some(format!("Couldn't move {} to the trash: {e}", note.title).into());
+                        this.status = Some(
+                            message("trash_note_failed", &[("name", &note.title), ("error", &e)])
+                                .into(),
+                        );
                         if open
                             && this
                                 .editor
@@ -1539,6 +1532,9 @@ impl Workspace {
         let base_dir = note.path.parent().map(Path::to_path_buf);
         let editor = cx.new(|cx| {
             let mut editor = Editor::new(doc, cx);
+            editor.set_slash_matcher(crate::slash_menu::has_matches, cx);
+            cx.observe_global::<i18n::Language>(|editor, cx| editor.refresh_slash(cx))
+                .detach();
             editor.set_base_dir(base_dir, cx);
             editor.set_scroll_handle(handle);
             editor.set_live(live, cx);
@@ -1604,7 +1600,7 @@ impl Workspace {
             && let Some(editor) = &self.editor
         {
             let focus = editor.focus_handle(cx);
-            let view = cx.new(|_| SlashMenu::new(focus));
+            let view = cx.new(|cx| SlashMenu::new(focus, cx));
             let sub = cx.subscribe(&view, |this, _, event: &SlashMenuEvent, cx| {
                 let SlashMenuEvent::Picked(action) = event;
                 this.on_slash_picked(*action, cx)
@@ -1787,7 +1783,7 @@ impl Workspace {
             }
             Err(e) => {
                 self.pending_select = None;
-                let message = format!("Couldn't save {}: {e}", note.title);
+                let message = message("save_note_failed", &[("name", &note.title), ("error", &e)]);
                 if current {
                     self.save = SaveState::Failed(message.clone());
                 }
@@ -1821,7 +1817,7 @@ impl Workspace {
         if self.save == SaveState::Saving {
             // the autosave in flight changes the file under our feet; a second write now would
             // look like an outside change. It finishes in moments: close again then.
-            self.status = Some("Saving your changes. Close again in a moment.".into());
+            self.status = Some(tr("saving_close").into());
             cx.notify();
             return false;
         }
@@ -1836,13 +1832,7 @@ impl Workspace {
                     }
                     _ => SaveState::Failed(e.to_string()),
                 };
-                self.status = Some(
-                    format!(
-                        "{} has changes that could not be saved. Close again to discard them.",
-                        note.title
-                    )
-                    .into(),
-                );
+                self.status = Some(message("close_unsaved", &[("name", &note.title)]).into());
                 cx.notify();
                 false
             }
@@ -1869,7 +1859,7 @@ impl Workspace {
         match VaultWatcher::start(vault.root()) {
             Ok(watcher) => self.watcher = Some(watcher),
             Err(e) => {
-                self.status = Some(format!("Outside changes will not show up: {e}").into());
+                self.status = Some(message("watch_failed", &[("error", &e)]).into());
                 return;
             }
         }
@@ -1987,7 +1977,7 @@ impl Workspace {
                     if this.editor.as_ref() == Some(&editor) {
                         editor.update(cx, |e, cx| e.insert_text(&lines.join("\n"), cx));
                     } else {
-                        problems.push("the note was closed before the image was added".to_owned());
+                        problems.push(tr("note_closed_before_insert").to_owned());
                     }
                 }
                 if !problems.is_empty() {
@@ -2016,9 +2006,9 @@ impl Workspace {
             .count();
         let Some(editor) = self.editor.clone().filter(|_| images > 0) else {
             self.status = Some(if self.editor.is_none() {
-                "Open a note first, then drop the pictures on it.".into()
+                tr("drop_open_note").into()
             } else {
-                "Only png, jpg, gif, webp, svg and bmp pictures can be dropped on a note.".into()
+                tr("drop_types").into()
             });
             cx.notify();
             return;
@@ -2241,7 +2231,7 @@ impl Workspace {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Open".into()),
+            prompt: Some(tr("open").into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = chosen.await else {
@@ -2304,7 +2294,13 @@ impl Workspace {
                 true
             }
             Err(e) => {
-                self.status = Some(format!("Cannot open {}: {e}", root.display()).into());
+                self.status = Some(
+                    message(
+                        "open_vault_failed",
+                        &[("path", &root.display()), ("error", &e)],
+                    )
+                    .into(),
+                );
                 cx.notify();
                 false
             }
@@ -2345,7 +2341,7 @@ impl Workspace {
                     .child(
                         div()
                             .text_color(t.muted_foreground)
-                            .child("Open a folder of Markdown notes to start."),
+                            .child(tr("open_notes_folder")),
                     )
                     .when_some(self.status.clone(), |d, status| {
                         d.child(div().text_sm().text_color(t.danger).child(status))
@@ -2353,7 +2349,7 @@ impl Workspace {
                     .child(
                         Button::new("open-folder-empty")
                             .small()
-                            .child(icon_with_label(IconName::Folder, "Open folder…"))
+                            .child(icon_with_label(IconName::Folder, tr("open_folder")))
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.choose_folder(window, cx)),
                             ),
@@ -2364,24 +2360,18 @@ impl Workspace {
     fn render_dialog(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let dialog = self.dialog?;
         let (title, body) = match dialog {
-            ConflictDialog::Removed => (
-                "File removed",
-                "This note's file was removed from disk. Your edits are still here.",
-            ),
-            ConflictDialog::Changed => (
-                "File changed on disk",
-                "This note was changed outside Diana while you have unsaved edits. Diana never overwrites the file.",
-            ),
+            ConflictDialog::Removed => (tr("file_removed"), tr("file_removed_hint")),
+            ConflictDialog::Changed => (tr("file_changed"), tr("file_changed_hint")),
         };
         let second = if dialog == ConflictDialog::Removed {
             Button::new("dialog-close-note")
                 .ghost()
-                .label("Close note")
+                .label(tr("close_note"))
                 .on_click(cx.listener(|this, _, _, cx| this.close_note(cx)))
         } else {
             Button::new("dialog-reload")
                 .ghost()
-                .label("Reload from disk")
+                .label(tr("reload_disk"))
                 .on_click(cx.listener(|this, _, _, cx| this.reload_from_disk(cx)))
         };
         let t = cx.theme();
@@ -2412,7 +2402,7 @@ impl Workspace {
                                 .child(
                                     Button::new("dialog-keep")
                                         .ghost()
-                                        .label("Keep editing")
+                                        .label(tr("keep_editing"))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.dialog = None;
                                             cx.notify();
@@ -2470,22 +2460,26 @@ impl Workspace {
                         .text_color(t.popover_foreground)
                         // a click inside the menu must not reach the backdrop
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(item("menu-rename", IconName::Pencil, "Rename").on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                this.start_rename(rename_note.clone(), window, cx)
-                            }),
-                        ))
-                        .child(item("menu-icon", IconName::Sticker, "Set icon…").on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                this.open_emoji_picker(
-                                    PickerTarget::Icon(icon_note.clone()),
-                                    window,
-                                    cx,
-                                )
-                            }),
-                        ))
                         .child(
-                            item("menu-delete", IconName::Trash, "Move to trash").on_click(
+                            item("menu-rename", IconName::Pencil, tr("rename")).on_click(
+                                cx.listener(move |this, _, window, cx| {
+                                    this.start_rename(rename_note.clone(), window, cx)
+                                }),
+                            ),
+                        )
+                        .child(
+                            item("menu-icon", IconName::Sticker, tr("set_icon_ellipsis")).on_click(
+                                cx.listener(move |this, _, window, cx| {
+                                    this.open_emoji_picker(
+                                        PickerTarget::Icon(icon_note.clone()),
+                                        window,
+                                        cx,
+                                    )
+                                }),
+                            ),
+                        )
+                        .child(
+                            item("menu-delete", IconName::Trash, tr("move_to_trash")).on_click(
                                 cx.listener(move |this, _, _, cx| {
                                     this.menu = None;
                                     this.delete = Some(delete_note.clone());
@@ -2525,9 +2519,9 @@ impl Workspace {
         let rename = self.rename.as_ref()?;
         let danger = cx.theme().danger;
         let (title, ok_label) = match rename.target {
-            RenameTarget::Note(_) => ("Rename note", "Rename"),
-            RenameTarget::Folder(_) => ("Rename folder", "Rename"),
-            RenameTarget::NewFolder(_) => ("New folder", "Create"),
+            RenameTarget::Note(_) => (tr("rename_note"), tr("rename")),
+            RenameTarget::Folder(_) => (tr("rename_folder"), tr("rename")),
+            RenameTarget::NewFolder(_) => (tr("new_folder"), tr("create")),
         };
         let content = v_flex()
             .gap_3()
@@ -2543,7 +2537,7 @@ impl Workspace {
                     .child(
                         Button::new("rename-cancel")
                             .ghost()
-                            .label("Cancel")
+                            .label(tr("cancel"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.rename = None;
                                 cx.notify();
@@ -2582,10 +2576,10 @@ impl Workspace {
         let t = cx.theme();
         let (hover, radius) = (t.list_hover, t.radius);
         let entries = [
-            ("block-up", IconName::ArrowUp, "Move up", up),
-            ("block-down", IconName::ArrowDown, "Move down", down),
-            ("block-clip", IconName::Copy, "Copy block", true),
-            ("block-delete", IconName::Trash, "Delete block", true),
+            ("block-up", IconName::ArrowUp, tr("move_up"), up),
+            ("block-down", IconName::ArrowDown, tr("move_down"), down),
+            ("block-clip", IconName::Copy, tr("copy_block"), true),
+            ("block-delete", IconName::Trash, tr("delete_block"), true),
         ];
         let items = entries
             .into_iter()
@@ -2684,67 +2678,67 @@ impl Workspace {
             (
                 "tm-above",
                 IconName::ArrowUp,
-                "Insert row above",
+                tr("insert_row_above"),
                 TableOp::InsertRowAbove,
             ),
             (
                 "tm-below",
                 IconName::ArrowDown,
-                "Insert row below",
+                tr("insert_row_below"),
                 TableOp::InsertRowBelow,
             ),
             (
                 "tm-left",
                 IconName::ArrowLeft,
-                "Insert column left",
+                tr("insert_col_left"),
                 TableOp::InsertColumnLeft,
             ),
             (
                 "tm-right",
                 IconName::ArrowRight,
-                "Insert column right",
+                tr("insert_col_right"),
                 TableOp::InsertColumnRight,
             ),
             (
                 "tm-del-row",
                 IconName::Minus,
-                "Delete row",
+                tr("delete_row"),
                 TableOp::DeleteRow,
             ),
             (
                 "tm-del-col",
                 IconName::Minus,
-                "Delete column",
+                tr("delete_col"),
                 TableOp::DeleteColumn,
             ),
             (
                 "tm-align-left",
                 IconName::TextAlignStart,
-                "Align column left",
+                tr("align_left"),
                 TableOp::Align(ColumnAlign::Left),
             ),
             (
                 "tm-align-center",
                 IconName::TextAlignCenter,
-                "Align column center",
+                tr("align_center"),
                 TableOp::Align(ColumnAlign::Center),
             ),
             (
                 "tm-align-right",
                 IconName::TextAlignEnd,
-                "Align column right",
+                tr("align_right"),
                 TableOp::Align(ColumnAlign::Right),
             ),
             (
                 "tm-align-none",
                 IconName::X,
-                "No alignment",
+                tr("no_alignment"),
                 TableOp::Align(ColumnAlign::None),
             ),
             (
                 "tm-del-table",
                 IconName::Trash,
-                "Delete table",
+                tr("delete_table"),
                 TableOp::DeleteTable,
             ),
         ];
@@ -2880,27 +2874,29 @@ impl Workspace {
                         .text_color(t.popover_foreground)
                         // a click inside the menu must not reach the backdrop
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(item("fmenu-note", IconName::Plus, "New note").on_click(
+                        .child(item("fmenu-note", IconName::Plus, tr("new_note")).on_click(
                             cx.listener(move |this, _, _, cx| {
                                 this.expanded.insert(note_in.clone());
                                 this.create_note_in(note_in.clone(), cx)
                             }),
                         ))
                         .child(
-                            item("fmenu-folder", IconName::Folder, "New folder").on_click(
+                            item("fmenu-folder", IconName::Folder, tr("new_folder")).on_click(
                                 cx.listener(move |this, _, window, cx| {
                                     this.expanded.insert(folder_in.clone());
                                     this.start_new_folder(folder_in.clone(), window, cx)
                                 }),
                             ),
                         )
-                        .child(item("fmenu-rename", IconName::Pencil, "Rename").on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                this.start_rename_folder(rename_folder.clone(), window, cx)
-                            }),
-                        ))
                         .child(
-                            item("fmenu-delete", IconName::Trash, "Move to trash").on_click(
+                            item("fmenu-rename", IconName::Pencil, tr("rename")).on_click(
+                                cx.listener(move |this, _, window, cx| {
+                                    this.start_rename_folder(rename_folder.clone(), window, cx)
+                                }),
+                            ),
+                        )
+                        .child(
+                            item("fmenu-delete", IconName::Trash, tr("move_to_trash")).on_click(
                                 cx.listener(move |this, _, _, cx| {
                                     this.folder_menu = None;
                                     this.delete_folder = Some(delete_folder.clone());
@@ -2924,13 +2920,9 @@ impl Workspace {
             .and_then(|t| t.find_folder(folder))
             .map_or(0, Folder::note_count);
         let detail = match notes {
-            0 => "The folder is empty. It goes to the system trash, where you can restore it."
-                .to_owned(),
-            1 => "The folder and its 1 note go to the system trash, where you can restore them."
-                .to_owned(),
-            n => format!(
-                "The folder and its {n} notes go to the system trash, where you can restore them."
-            ),
+            0 => tr("empty_folder_trash").to_owned(),
+            1 => tr("one_note_folder_trash").to_owned(),
+            n => message("folder_trash_count", &[("count", &n)]),
         };
         let muted = cx.theme().muted_foreground;
         let content = v_flex()
@@ -2938,7 +2930,7 @@ impl Workspace {
             .child(
                 div()
                     .font_medium()
-                    .child(format!("Move the folder “{name}” to the trash?")),
+                    .child(message("trash_folder_question", &[("name", &name)])),
             )
             .child(div().text_sm().text_color(muted).child(detail))
             .child(
@@ -2948,7 +2940,7 @@ impl Workspace {
                     .child(
                         Button::new("delete-folder-cancel")
                             .ghost()
-                            .label("Cancel")
+                            .label(tr("cancel"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.delete_folder = None;
                                 cx.notify();
@@ -2957,7 +2949,7 @@ impl Workspace {
                     .child(
                         Button::new("delete-folder-ok")
                             .danger()
-                            .label("Move to trash")
+                            .label(tr("move_to_trash"))
                             .on_click(cx.listener(|this, _, _, cx| this.commit_delete_folder(cx))),
                     ),
             );
@@ -2972,13 +2964,13 @@ impl Workspace {
             .child(
                 div()
                     .font_medium()
-                    .child(format!("Move “{}” to the trash?", note.title)),
+                    .child(message("trash_note_question", &[("name", &note.title)])),
             )
             .child(
                 div()
                     .text_sm()
                     .text_color(muted)
-                    .child("The file goes to the system trash, where you can restore it."),
+                    .child(tr("note_trash_hint")),
             )
             .child(
                 h_flex()
@@ -2987,7 +2979,7 @@ impl Workspace {
                     .child(
                         Button::new("delete-cancel")
                             .ghost()
-                            .label("Cancel")
+                            .label(tr("cancel"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.delete = None;
                                 cx.notify();
@@ -2996,7 +2988,7 @@ impl Workspace {
                     .child(
                         Button::new("delete-ok")
                             .danger()
-                            .label("Move to trash")
+                            .label(tr("move_to_trash"))
                             .on_click(cx.listener(|this, _, _, cx| this.commit_delete(cx))),
                     ),
             );
@@ -3007,7 +2999,7 @@ impl Workspace {
     fn subtitle(&self) -> String {
         let folder = self.folder_label();
         if self.editor.is_some() {
-            format!("{folder} · {}", self.save.label())
+            format!("{folder} · {}", tr(self.save.label_key()))
         } else {
             folder
         }
@@ -3167,7 +3159,7 @@ impl Workspace {
                 .py_2()
                 .text_sm()
                 .text_color(t.muted_foreground)
-                .child("No tags yet. Write #tag in a note, or tags: in its front matter.")
+                .child(tr("no_tags"))
         });
         v_flex()
             .flex_1()
@@ -3292,11 +3284,11 @@ impl Workspace {
             .as_ref()
             .and_then(|v| v.root().file_name())
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Open folder".to_owned());
+            .unwrap_or_else(|| tr("open_folder_label").to_owned());
         let empty_text = if searching {
-            "No notes match."
+            tr("no_matching_notes")
         } else {
-            "No notes yet."
+            tr("no_notes")
         };
         let t = cx.theme();
         let hint = |text: &'static str| {
@@ -3329,7 +3321,7 @@ impl Workspace {
                             Button::new("open-folder")
                                 .ghost()
                                 .small()
-                                .tooltip("Open folder…")
+                                .tooltip(tr("open_folder"))
                                 .on_click(
                                     cx.listener(|this, _, window, cx| {
                                         this.choose_folder(window, cx)
@@ -3383,13 +3375,13 @@ impl Workspace {
                                     .gap_0p5()
                                     .child(self.sidebar_tab_button(
                                         "tab-notes",
-                                        "Notes",
+                                        tr("notes"),
                                         SidebarTab::Notes,
                                         cx,
                                     ))
                                     .child(self.sidebar_tab_button(
                                         "tab-tags",
-                                        "Tags",
+                                        tr("tags"),
                                         SidebarTab::Tags,
                                         cx,
                                     )),
@@ -3399,14 +3391,14 @@ impl Workspace {
                                     .gap_0p5()
                                     .child(
                                         icon_button("search-vault", IconName::TextSearch)
-                                            .tooltip("Search the text of all notes")
+                                            .tooltip(tr("vault_search"))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.open_search(window, cx)
                                             })),
                                     )
                                     .child(
                                         icon_button("new-folder", IconName::FolderPlus)
-                                            .tooltip("New folder")
+                                            .tooltip(tr("new_folder"))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 let Some(vault) = this.vault.as_ref() else {
                                                     return;
@@ -3420,7 +3412,7 @@ impl Workspace {
                                     )
                                     .child(
                                         icon_button("new-note", IconName::Plus)
-                                            .tooltip("New note")
+                                            .tooltip(tr("new_note"))
                                             .on_click(
                                                 cx.listener(|this, _, _, cx| this.new_note(cx)),
                                             ),
@@ -3471,7 +3463,7 @@ impl Workspace {
                                     .gap_2()
                                     .items_center()
                                     .child(icon(IconName::Settings))
-                                    .child("Settings"),
+                                    .child(tr("settings")),
                             )
                             .on_click(|_, _, cx| crate::settings::open(cx)),
                     ),
@@ -3598,7 +3590,7 @@ impl Workspace {
             } else {
                 IconName::ChevronRight
             }))
-            .child(div().text_xs().text_color(muted).child("Properties"))
+            .child(div().text_xs().text_color(muted).child(tr("properties")))
             .when(!open, |d| {
                 d.children(tags.iter().take(8).map(|tag| chip(format!("#{tag}"))))
             });
@@ -3853,9 +3845,9 @@ impl Workspace {
             };
         // the button of minimal mode: in the peek it leaves it again
         let left = if peek {
-            icon_button("toggle-minimal", IconName::Minimize2).tooltip("Leave minimal mode")
+            icon_button("toggle-minimal", IconName::Minimize2).tooltip(tr("leave_minimal"))
         } else {
-            icon_button("toggle-minimal", IconName::Focus).tooltip("Minimal mode")
+            icon_button("toggle-minimal", IconName::Focus).tooltip(tr("minimal_mode"))
         }
         .on_click(cx.listener(|this, _, window, cx| this.toggle_minimal(window, cx)));
 
@@ -3896,13 +3888,13 @@ impl Workspace {
                         .border_color(t.border)
                         .child(mode_button(
                             "view-source",
-                            "Source",
+                            tr("source_view"),
                             IconName::Code,
                             ViewMode::Source,
                         ))
                         .child(mode_button(
                             "view-live",
-                            "Live",
+                            tr("live_view"),
                             IconName::Eye,
                             ViewMode::Live,
                         )),
@@ -3910,7 +3902,7 @@ impl Workspace {
                 .child(
                     div().occlude().child(
                         icon_button("toggle-outline", IconName::List)
-                            .tooltip("Outline")
+                            .tooltip(tr("outline"))
                             .selected(self.outline_open)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.outline_open = !this.outline_open;
@@ -3975,19 +3967,19 @@ impl Workspace {
             .border_color(t.border)
             .children(
                 [
-                    ("fmt-bold", IconName::Bold, "Bold", Format::Bold),
-                    ("fmt-italic", IconName::Italic, "Italic", Format::Italic),
+                    ("fmt-bold", IconName::Bold, tr("bold"), Format::Bold),
+                    ("fmt-italic", IconName::Italic, tr("italic"), Format::Italic),
                     (
                         "fmt-strike",
                         IconName::Strikethrough,
-                        "Strikethrough",
+                        tr("strikethrough"),
                         Format::Strike,
                     ),
                     ("fmt-heading", IconName::Heading, "Heading", Format::Heading),
                     ("fmt-list", IconName::List, "List", Format::List),
                     ("fmt-task", IconName::ListChecks, "Task list", Format::Task),
-                    ("fmt-code", IconName::Code, "Code", Format::Code),
-                    ("fmt-link", IconName::Link, "Link", Format::Link),
+                    ("fmt-code", IconName::Code, tr("inline_code"), Format::Code),
+                    ("fmt-link", IconName::Link, tr("link"), Format::Link),
                 ]
                 .map(|(id, icon, tip, format)| {
                     icon_button(id, icon).tooltip(tip).on_click(
@@ -3999,7 +3991,7 @@ impl Workspace {
             )
             .child(
                 icon_button("fmt-emoji", IconName::Sticker)
-                    .tooltip("Emoji")
+                    .tooltip(tr("emoji"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_emoji_picker(PickerTarget::Insert, window, cx)
                     })),
@@ -4007,7 +3999,7 @@ impl Workspace {
             .child(div().flex_1())
             .child(
                 icon_button("find-in-note", IconName::Search)
-                    .tooltip("Find in note")
+                    .tooltip(tr("find_in_note"))
                     .selected(self.find_bar.is_some())
                     .on_click(cx.listener(|this, _, window, cx| {
                         if this.find_bar.is_some() {
@@ -4030,7 +4022,10 @@ impl Workspace {
                 .cursor_pointer()
                 .text_color(t.primary)
                 .hover(|d| d.underline())
-                .child(format!("Update {} available", release.version))
+                .child(message(
+                    "release_available",
+                    &[("version", &release.version)],
+                ))
                 .on_click(|_, _, cx| crate::settings::open(cx))
         });
         h_flex()
@@ -4042,7 +4037,12 @@ impl Workspace {
             .text_xs()
             .text_color(t.muted_foreground)
             .child(div().children(notice))
-            .child(div().children(words.map(|n| format!("{n} words"))))
+            .child(div().children(words.map(|n| {
+                message(
+                    if n == 1 { "one_word" } else { "word_count" },
+                    &[("count", &n)],
+                )
+            })))
             .into_any_element()
     }
 
@@ -4138,7 +4138,11 @@ impl Workspace {
                         d.child(div().mb_3().text_sm().text_color(t.danger).child(status))
                     })
                     .when(self.selected.is_none(), |d| {
-                        d.child(div().text_color(t.muted_foreground).child("Select a note"))
+                        d.child(
+                            div()
+                                .text_color(t.muted_foreground)
+                                .child(tr("select_note")),
+                        )
                     })
                     .when_some(front, |d, front| {
                         d.child(self.render_properties(&front, cx))

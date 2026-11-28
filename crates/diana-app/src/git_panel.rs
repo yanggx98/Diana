@@ -1,6 +1,7 @@
 //! Right-side Git synchronization panel: repository status, commit/pull/push/sync actions,
 //! changed files list, conflict resolution, and recent commit history.
 
+use crate::i18n::{self, message, tr};
 use std::path::PathBuf;
 
 use diana_core::git::{
@@ -20,6 +21,13 @@ use gpui_kit::component::{
 };
 
 pub const WIDTH: f32 = 276.0;
+
+fn git_error(error: git::GitError) -> SharedString {
+    match error {
+        git::GitError::NotInstalled => tr("git_missing").into(),
+        error => error.to_string().into(),
+    }
+}
 
 /// Events emitted by [`GitPanel`] to [`Workspace`].
 pub enum GitPanelEvent {
@@ -56,10 +64,8 @@ impl Focusable for GitPanel {
 
 impl GitPanel {
     pub fn new(repo: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let commit_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Commit message (optional)"));
-        let remote_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Remote URL (e.g. git@...)"));
+        let commit_input = i18n::input("commit_message", window, cx);
+        let remote_input = i18n::input("remote_url_placeholder", window, cx);
         let _commit_sub = cx.subscribe(&commit_input, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.sync(cx);
@@ -98,7 +104,7 @@ impl GitPanel {
                         }
                     }
                     Err(e) => {
-                        this.error = Some(e.to_string().into());
+                        this.error = Some(git_error(e));
                     }
                 }
                 cx.notify();
@@ -159,7 +165,7 @@ impl GitPanel {
                         }
                     }
                     Err(e) => {
-                        this.error = Some(e.to_string().into());
+                        this.error = Some(git_error(e));
                         this.refresh(cx);
                     }
                 }
@@ -177,7 +183,7 @@ impl GitPanel {
             move |repo| {
                 let r = (!remote.is_empty()).then_some(remote.as_str());
                 git::init_repo(&repo, r)?;
-                Ok((Some("Repository initialized".into()), true))
+                Ok((Some(tr("repo_initialized").into()), true))
             },
             |_, _| {},
             cx,
@@ -187,7 +193,7 @@ impl GitPanel {
     fn save_remote(&mut self, cx: &mut Context<Self>) {
         let remote = self.remote_input.read(cx).value().trim().to_owned();
         if remote.is_empty() {
-            self.error = Some("Remote URL cannot be empty".into());
+            self.error = Some(tr("remote_empty").into());
             cx.notify();
             return;
         }
@@ -195,7 +201,7 @@ impl GitPanel {
             false,
             move |repo| {
                 git::set_remote(&repo, &remote)?;
-                Ok((Some("Remote updated".into()), false))
+                Ok((Some(tr("remote_updated").into()), false))
             },
             |this, _| this.editing_remote = false,
             cx,
@@ -209,9 +215,9 @@ impl GitPanel {
             move |repo| {
                 let committed = git::commit_all(&repo, &msg)?;
                 let notice = if committed {
-                    Some("Committed changes".into())
+                    Some(tr("committed").into())
                 } else {
-                    Some("Nothing to commit".into())
+                    Some(tr("nothing_to_commit").into())
                 };
                 Ok((notice, false))
             },
@@ -232,16 +238,16 @@ impl GitPanel {
                 SyncOutcome::Synced { pulled, .. } => Ok((
                     Some(
                         if pulled {
-                            "Pulled updates"
+                            tr("pulled")
                         } else {
-                            "Already up to date"
+                            tr("up_to_date")
                         }
                         .into(),
                     ),
                     pulled,
                 )),
                 SyncOutcome::Conflicts(files) => Ok((
-                    Some(format!("{} file(s) have conflicts", files.len()).into()),
+                    Some(message("git_conflict_count", &[("count", &files.len())]).into()),
                     true,
                 )),
             },
@@ -258,9 +264,9 @@ impl GitPanel {
                 Ok((
                     Some(
                         if pushed {
-                            "Pushed to remote"
+                            tr("pushed")
                         } else {
-                            "No remote configured"
+                            tr("no_remote")
                         }
                         .into(),
                     ),
@@ -283,15 +289,15 @@ impl GitPanel {
                     pushed,
                 } => {
                     let msg = match (committed, pulled, pushed) {
-                        (false, false, false) => "Already up to date",
-                        (_, _, true) => "Synced with remote",
-                        (true, _, false) => "Committed locally (no remote)",
-                        (false, true, false) => "Pulled updates",
+                        (false, false, false) => tr("up_to_date"),
+                        (_, _, true) => tr("synced"),
+                        (true, _, false) => tr("committed_local"),
+                        (false, true, false) => tr("pulled"),
                     };
                     Ok((Some(msg.into()), pulled))
                 }
                 SyncOutcome::Conflicts(files) => Ok((
-                    Some(format!("{} file(s) have conflicts", files.len()).into()),
+                    Some(message("git_conflict_count", &[("count", &files.len())]).into()),
                     true,
                 )),
             },
@@ -306,7 +312,7 @@ impl GitPanel {
             false,
             move |repo| {
                 git::discard_file(&repo, &file.path, untracked)?;
-                Ok((Some("Changes discarded".into()), true))
+                Ok((Some(tr("discarded").into()), true))
             },
             |_, _| {},
             cx,
@@ -318,7 +324,7 @@ impl GitPanel {
             false,
             move |repo| {
                 git::resolve_conflict(&repo, &path, choice)?;
-                Ok((Some("Conflict marked resolved".into()), true))
+                Ok((Some(tr("conflict_resolved").into()), true))
             },
             |_, _| {},
             cx,
@@ -329,9 +335,9 @@ impl GitPanel {
         self.run_task(
             true,
             |repo| match git::continue_rebase(&repo)? {
-                SyncOutcome::Synced { .. } => Ok((Some("Rebase completed & synced".into()), true)),
+                SyncOutcome::Synced { .. } => Ok((Some(tr("rebase_synced").into()), true)),
                 SyncOutcome::Conflicts(files) => Ok((
-                    Some(format!("{} file(s) still have conflicts", files.len()).into()),
+                    Some(message("git_remaining_conflicts", &[("count", &files.len())]).into()),
                     true,
                 )),
             },
@@ -345,7 +351,7 @@ impl GitPanel {
             false,
             |repo| {
                 git::abort_rebase(&repo)?;
-                Ok((Some("Sync aborted".into()), true))
+                Ok((Some(tr("sync_aborted").into()), true))
             },
             |_, _| {},
             cx,
@@ -361,7 +367,7 @@ impl GitPanel {
                 div()
                     .text_sm()
                     .text_color(t.muted_foreground)
-                    .child("This vault is not a Git repository yet."),
+                    .child(tr("not_repo")),
             )
             .child(
                 v_flex()
@@ -370,7 +376,7 @@ impl GitPanel {
                         div()
                             .text_xs()
                             .text_color(t.muted_foreground)
-                            .child("Remote URL (optional)"),
+                            .child(tr("remote_url_optional")),
                     )
                     .child(Input::new(&self.remote_input).small()),
             )
@@ -378,7 +384,7 @@ impl GitPanel {
                 Button::new("git-init")
                     .primary()
                     .small()
-                    .label("Initialize Repository")
+                    .label(tr("init_repo"))
                     .disabled(self.busy)
                     .on_click(cx.listener(|this, _, _, cx| this.init_repo(cx))),
             )
@@ -400,7 +406,11 @@ impl GitPanel {
             (a, b) => Some(format!("↑{a} ↓{b}")),
         };
 
-        let remote_label = st.remote.as_deref().unwrap_or("no remote").to_owned();
+        let remote_label = st
+            .remote
+            .as_deref()
+            .unwrap_or(tr("git_no_remote"))
+            .to_owned();
 
         let show_remote_editor = self.editing_remote || st.remote.is_none();
 
@@ -453,7 +463,7 @@ impl GitPanel {
                         Button::new(("git-ours", i))
                             .ghost()
                             .xsmall()
-                            .label("Mine")
+                            .label(tr("mine"))
                             .disabled(self.busy)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.resolve(path_for_ours.clone(), ConflictChoice::Ours, cx)
@@ -463,7 +473,7 @@ impl GitPanel {
                         Button::new(("git-theirs", i))
                             .ghost()
                             .xsmall()
-                            .label("Theirs")
+                            .label(tr("theirs"))
                             .disabled(self.busy)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.resolve(path_for_theirs.clone(), ConflictChoice::Theirs, cx)
@@ -478,7 +488,7 @@ impl GitPanel {
                             .w(px(20.0))
                             .h(px(20.0))
                             .px_0()
-                            .tooltip("Discard changes")
+                            .tooltip(tr("discard_changes"))
                             .disabled(self.busy)
                             .child(Icon::new(IconName::Undo).size_3())
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -570,7 +580,7 @@ impl GitPanel {
                                             .w(px(20.0))
                                             .h(px(20.0))
                                             .px_0()
-                                            .tooltip("Set remote URL")
+                                            .tooltip(tr("set_remote"))
                                             .child(Icon::new(IconName::Link).size_3())
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.editing_remote = !this.editing_remote;
@@ -601,7 +611,7 @@ impl GitPanel {
                                 .child(
                                     Button::new("git-save-remote")
                                         .small()
-                                        .label("Set")
+                                        .label(tr("set"))
                                         .disabled(self.busy)
                                         .on_click(
                                             cx.listener(|this, _, _, cx| this.save_remote(cx)),
@@ -621,7 +631,7 @@ impl GitPanel {
                                     div()
                                         .text_xs()
                                         .text_color(danger)
-                                        .child("Rebase conflict — resolve files below"),
+                                        .child(tr("rebase_conflict")),
                                 )
                                 .child(
                                     h_flex()
@@ -630,7 +640,7 @@ impl GitPanel {
                                             Button::new("git-abort")
                                                 .small()
                                                 .flex_1()
-                                                .label("Abort")
+                                                .label(tr("abort"))
                                                 .disabled(self.busy)
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.abort_rebase(cx)
@@ -641,7 +651,7 @@ impl GitPanel {
                                                 .primary()
                                                 .small()
                                                 .flex_1()
-                                                .label("Continue")
+                                                .label(tr("continue"))
                                                 .disabled(self.busy)
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.continue_rebase(cx)
@@ -659,7 +669,7 @@ impl GitPanel {
                                         Button::new("git-commit")
                                             .small()
                                             .flex_1()
-                                            .label("Commit")
+                                            .label(tr("commit"))
                                             .disabled(self.busy || st.changes.is_empty())
                                             .on_click(
                                                 cx.listener(|this, _, _, cx| this.commit(cx)),
@@ -670,7 +680,11 @@ impl GitPanel {
                                             .primary()
                                             .small()
                                             .flex_1()
-                                            .label(if self.busy { "Syncing…" } else { "Sync" })
+                                            .label(if self.busy {
+                                                "Syncing…"
+                                            } else {
+                                                tr("git_sync")
+                                            })
                                             .disabled(self.busy)
                                             .on_click(cx.listener(|this, _, _, cx| this.sync(cx))),
                                     ),
@@ -683,7 +697,7 @@ impl GitPanel {
                                             .ghost()
                                             .xsmall()
                                             .flex_1()
-                                            .label("Pull")
+                                            .label(tr("pull"))
                                             .disabled(self.busy || st.remote.is_none())
                                             .on_click(cx.listener(|this, _, _, cx| this.pull(cx))),
                                     )
@@ -692,7 +706,7 @@ impl GitPanel {
                                             .ghost()
                                             .xsmall()
                                             .flex_1()
-                                            .label("Push")
+                                            .label(tr("push"))
                                             .disabled(self.busy || st.remote.is_none())
                                             .on_click(cx.listener(|this, _, _, cx| this.push(cx))),
                                     ),
@@ -718,7 +732,10 @@ impl GitPanel {
                                     .text_xs()
                                     .font_medium()
                                     .text_color(muted)
-                                    .child(format!("Changes ({})", st.changes.len())),
+                                    .child(message(
+                                        "changes_count",
+                                        &[("count", &st.changes.len())],
+                                    )),
                             )
                             .when(st.changes.is_empty(), |d| {
                                 d.child(
@@ -726,7 +743,7 @@ impl GitPanel {
                                         .px_1p5()
                                         .text_xs()
                                         .text_color(muted)
-                                        .child("Working tree clean"),
+                                        .child(tr("working_tree_clean")),
                                 )
                             })
                             .children(change_rows),
@@ -742,7 +759,7 @@ impl GitPanel {
                                         .text_xs()
                                         .font_medium()
                                         .text_color(muted)
-                                        .child("History"),
+                                        .child(tr("history")),
                                 )
                                 .children(history_rows),
                         )
@@ -798,7 +815,7 @@ impl Render for GitPanel {
                                     .w(px(24.0))
                                     .h(px(24.0))
                                     .px_0()
-                                    .tooltip("Refresh")
+                                    .tooltip(tr("refresh"))
                                     .disabled(self.busy)
                                     .child(Icon::new(IconName::RefreshCw).size_3p5())
                                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
@@ -810,7 +827,7 @@ impl Render for GitPanel {
                                     .w(px(24.0))
                                     .h(px(24.0))
                                     .px_0()
-                                    .tooltip("Close")
+                                    .tooltip(tr("close"))
                                     .child(Icon::new(IconName::Close).size_3p5())
                                     .on_click(
                                         cx.listener(|_, _, _, cx| cx.emit(GitPanelEvent::Closed)),
@@ -847,7 +864,7 @@ impl Render for GitPanel {
                     .p_3()
                     .text_xs()
                     .text_color(muted)
-                    .child("Checking repository…")
+                    .child(tr("checking_repo"))
                     .into_any_element(),
                 Some(RepoState::NotRepo) => self.render_not_repo(cx).into_any_element(),
                 Some(RepoState::Ready(st)) => self.render_ready(st, cx).into_any_element(),

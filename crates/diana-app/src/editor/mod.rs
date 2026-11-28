@@ -277,6 +277,7 @@ pub struct Editor {
     active_match: Option<usize>,
     /// The slash menu that is due now (always has at least one matching command).
     slash: Option<SlashTrigger>,
+    slash_has_matches: fn(&SlashTrigger) -> bool,
     /// The `/` (byte offset) the user closed the menu for with Escape.
     slash_dismissed: Option<usize>,
     /// The address of a clicked note link, until the owner has taken it.
@@ -453,6 +454,7 @@ impl Editor {
             search_matches: Vec::new(),
             active_match: None,
             slash: None,
+            slash_has_matches: |trigger| !slash::filter_for(trigger).is_empty(),
             slash_dismissed: None,
             note_link: None,
             tag_click: None,
@@ -487,14 +489,22 @@ impl Editor {
     /// Recomputes the slash menu from the text and caret; tells listeners when it changed.
     /// Only in Live mode (Source mode has no spans), and never over a selection or while an
     /// input-method composition is open.
-    fn refresh_slash(&mut self, cx: &mut Context<Self>) {
+    pub fn set_slash_matcher(
+        &mut self,
+        matcher: fn(&SlashTrigger) -> bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.slash_has_matches = matcher;
+        self.refresh_slash(cx);
+    }
+
+    pub fn refresh_slash(&mut self, cx: &mut Context<Self>) {
         let sel = self.doc.selection();
         let mut next = if self.marked_range.is_some() || !sel.is_empty() {
             None
         } else {
             self.spans().and_then(|spans| {
-                slash::trigger(self.doc.text(), sel.head, &spans)
-                    .filter(|t| !slash::filter_for(t).is_empty())
+                slash::trigger(self.doc.text(), sel.head, &spans).filter(self.slash_has_matches)
             })
         };
         match (self.slash_dismissed, &next) {

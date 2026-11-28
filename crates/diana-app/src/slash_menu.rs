@@ -10,6 +10,8 @@ use gpui::{
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{ActiveTheme, Icon, h_flex, v_flex};
 
+use crate::i18n::{Language, translation};
+
 /// Width of the menu in pixels.
 pub const WIDTH: f32 = 280.0;
 /// Height of one row in pixels.
@@ -26,6 +28,7 @@ pub enum SlashMenuEvent {
 }
 
 pub struct SlashMenu {
+    trigger: Option<slash::SlashTrigger>,
     items: Vec<&'static SlashCommand>,
     selected: usize,
     scroll: ScrollHandle,
@@ -34,6 +37,18 @@ pub struct SlashMenu {
 }
 
 impl EventEmitter<SlashMenuEvent> for SlashMenu {}
+
+fn title(item: &SlashCommand) -> &'static str {
+    translation(&format!("slash.{}", item.id)).unwrap_or(item.title)
+}
+
+fn matching_commands(trigger: &slash::SlashTrigger) -> Vec<&'static SlashCommand> {
+    slash::filter_for_with(trigger, |item| Some(title(item)))
+}
+
+pub(crate) fn has_matches(trigger: &slash::SlashTrigger) -> bool {
+    !matching_commands(trigger).is_empty()
+}
 
 fn icon_for(action: SlashAction) -> IconName {
     match action {
@@ -54,8 +69,15 @@ fn icon_for(action: SlashAction) -> IconName {
 }
 
 impl SlashMenu {
-    pub fn new(return_focus: FocusHandle) -> Self {
+    pub fn new(return_focus: FocusHandle, cx: &mut Context<Self>) -> Self {
+        cx.observe_global::<Language>(|this, cx| {
+            if let Some(trigger) = this.trigger.clone() {
+                this.set(&trigger, cx);
+            }
+        })
+        .detach();
         Self {
+            trigger: None,
             items: Vec::new(),
             selected: 0,
             scroll: ScrollHandle::new(),
@@ -66,7 +88,8 @@ impl SlashMenu {
     /// Shows the commands matching `query`. The selection stays where it is while the list is
     /// the same and goes back to the first row when the list changes.
     pub fn set(&mut self, trigger: &slash::SlashTrigger, cx: &mut Context<Self>) {
-        let items = slash::filter_for(trigger);
+        self.trigger = Some(trigger.clone());
+        let items = matching_commands(trigger);
         let same = items.len() == self.items.len()
             && items.iter().zip(&self.items).all(|(a, b)| a.id == b.id);
         if !same {
@@ -138,7 +161,7 @@ impl Render for SlashMenu {
                 .when(i == self.selected, |d| d.bg(active))
                 .hover(move |d| d.bg(hover))
                 .child(Icon::new(icon_for(action)).size_3p5())
-                .child(div().flex_1().child(item.title))
+                .child(div().flex_1().child(title(item)))
                 .child(div().text_xs().text_color(muted).child(item.hint))
                 .on_mouse_move(cx.listener(move |this, _, _, cx| {
                     if this.selected != i {

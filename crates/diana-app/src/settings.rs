@@ -1,5 +1,6 @@
 //! The settings window: a window of its own, opened from the sidebar.
 
+use crate::i18n::{self, Language, message, tr};
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, Global, IntoElement, Render, Window,
     WindowBounds, WindowOptions, div, img, prelude::*, px, relative, size,
@@ -114,6 +115,7 @@ pub fn only_settings_left(cx: &App) -> bool {
 }
 
 struct SettingsView {
+    language_error: Option<String>,
     fluent_tab: &'static str,
     google_tab: &'static str,
 }
@@ -133,6 +135,7 @@ impl SettingsView {
             _ => "noto",
         };
         Self {
+            language_error: None,
             fluent_tab,
             google_tab,
         }
@@ -182,7 +185,7 @@ impl SettingsView {
                 Button::new("emoji-source-system")
                     .ghost()
                     .small()
-                    .label("System")
+                    .label(tr("system_emoji"))
                     .selected(active.is_none())
                     .on_click(|_, _, cx| emoji_packs::select(None, cx)),
             );
@@ -220,7 +223,7 @@ impl SettingsView {
             .child(
                 v_flex()
                     .gap_1()
-                    .child(div().text_sm().font_medium().child("Active style"))
+                    .child(div().text_sm().font_medium().child(tr("active_style")))
                     .child(preview),
             )
             .child(control)
@@ -233,12 +236,16 @@ impl SettingsView {
         let state = update::state(cx);
         let status = match &state {
             UpdateState::Idle => format!("Diana {version}"),
-            UpdateState::Checking => format!("Diana {version} · checking for updates…"),
-            UpdateState::UpToDate => format!("Diana {version} · you are up to date"),
-            UpdateState::Available(release) => {
-                format!("Diana {version} · version {} is available", release.version)
-            }
-            UpdateState::Failed(error) => format!("Diana {version} · could not check: {error}"),
+            UpdateState::Checking => message("checking_updates", &[("version", &version)]),
+            UpdateState::UpToDate => message("version_current", &[("version", &version)]),
+            UpdateState::Available(release) => message(
+                "version_available",
+                &[("version", &version), ("available", &release.version)],
+            ),
+            UpdateState::Failed(error) => message(
+                "check_updates_failed",
+                &[("version", &version), ("error", error)],
+            ),
         };
         let status_color = match &state {
             UpdateState::Available(_) => t.primary,
@@ -253,14 +260,14 @@ impl SettingsView {
                     Button::new("update-view")
                         .ghost()
                         .small()
-                        .label("View release")
+                        .label(tr("view_release"))
                         .on_click(move |_, _, cx| cx.open_url(&page)),
                 )
                 .child(
                     Button::new("update-skip")
                         .ghost()
                         .small()
-                        .label("Skip this version")
+                        .label(tr("skip_version"))
                         .on_click(move |_, _, cx| update::skip(&skipped, cx)),
                 );
         }
@@ -268,7 +275,7 @@ impl SettingsView {
             Button::new("update-check")
                 .ghost()
                 .small()
-                .label("Check for updates")
+                .label(tr("check_updates"))
                 .disabled(state == UpdateState::Checking)
                 .on_click(|_, _, cx| update::check_now(cx)),
         );
@@ -282,7 +289,7 @@ impl SettingsView {
             .child(
                 v_flex()
                     .min_w(px(0.0))
-                    .child(div().text_sm().font_medium().child("Version"))
+                    .child(div().text_sm().font_medium().child(tr("version")))
                     .child(div().text_xs().text_color(status_color).child(status)),
             )
             .child(buttons)
@@ -344,25 +351,35 @@ impl SettingsView {
                 div()
                     .text_xs()
                     .text_color(t.muted_foreground)
-                    .child(format!("Downloading {pct}% ({done}/{total})…"))
+                    .child(message(
+                        "downloading",
+                        &[("percent", &pct), ("done", &done), ("total", &total)],
+                    ))
             }
             Some(DownloadState::Failed(err)) => div()
                 .text_xs()
                 .text_color(t.danger)
                 .truncate()
-                .child(format!("Download failed: {err}")),
+                .child(message("download_failed", &[("error", err)])),
             None if active => div()
                 .text_xs()
                 .text_color(t.primary)
                 .truncate()
-                .child(format!("{} · {} · Active", pack.description, pack.license)),
+                .child(format!(
+                    "{} · {} · {}",
+                    pack.description,
+                    pack.license,
+                    tr("active")
+                )),
             None if installed => div()
                 .text_xs()
                 .text_color(t.muted_foreground)
                 .truncate()
                 .child(format!(
-                    "{} · {} · Installed",
-                    pack.description, pack.license
+                    "{} · {} · {}",
+                    pack.description,
+                    pack.license,
+                    tr("installed")
                 )),
             None => div()
                 .text_xs()
@@ -397,7 +414,7 @@ impl SettingsView {
                 Button::new(format!("emoji-cancel-{selected_id}"))
                     .ghost()
                     .small()
-                    .label("Cancel")
+                    .label(tr("cancel"))
                     .on_click(move |_, _, cx| emoji_packs::cancel_download(selected_id, cx))
                     .into_any_element()
             }
@@ -409,7 +426,7 @@ impl SettingsView {
                         Button::new(format!("emoji-use-{selected_id}"))
                             .ghost()
                             .small()
-                            .label("Use")
+                            .label(tr("use"))
                             .on_click(move |_, _, cx| emoji_packs::select(Some(selected_id), cx)),
                     )
                 })
@@ -418,7 +435,7 @@ impl SettingsView {
                         .ghost()
                         .small()
                         .icon(IconName::Trash)
-                        .tooltip("Remove pack")
+                        .tooltip(tr("remove_pack"))
                         .on_click(move |_, _, cx| emoji_packs::remove(selected_id, cx)),
                 )
                 .into_any_element(),
@@ -426,7 +443,11 @@ impl SettingsView {
                 Button::new(format!("emoji-download-{selected_id}"))
                     .ghost()
                     .small()
-                    .label(if dl.is_some() { "Retry" } else { "Download" })
+                    .label(if dl.is_some() {
+                        tr("retry")
+                    } else {
+                        tr("download")
+                    })
                     .on_click(move |_, _, cx| emoji_packs::start_download(selected_id, cx))
                     .into_any_element()
             }
@@ -462,6 +483,23 @@ impl Render for SettingsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dark = cx.theme().is_dark();
         let blink = cx.try_global::<CaretBlink>().is_none_or(|b| b.0);
+        let language_control =
+            h_flex()
+                .gap_1()
+                .flex_none()
+                .children(Language::ALL.into_iter().map(|language| {
+                    Button::new(format!("language-{}", language.code()))
+                        .ghost()
+                        .small()
+                        .label(language.label())
+                        .selected(i18n::selected(cx) == language)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.language_error = i18n::select(language, cx)
+                                .err()
+                                .map(|error| error.to_string());
+                            cx.notify();
+                        }))
+                }));
         let mode_button = |id: &'static str, label: &'static str, mode: ThemeMode| {
             Button::new(id)
                 .ghost()
@@ -480,11 +518,11 @@ impl Render for SettingsView {
             .rounded(cx.theme().radius)
             .border_1()
             .border_color(cx.theme().border)
-            .child(mode_button("theme-light", "Light", ThemeMode::Light))
-            .child(mode_button("theme-dark", "Dark", ThemeMode::Dark));
+            .child(mode_button("theme-light", tr("light"), ThemeMode::Light))
+            .child(mode_button("theme-dark", tr("dark"), ThemeMode::Dark));
         let blink_control = Switch::new("caret-blink")
             .checked(blink)
-            .accessibility_label("Blinking cursor")
+            .accessibility_label(tr("cursor_blink"))
             .on_click(|checked, _, cx| {
                 cx.set_global(CaretBlink(*checked));
                 cx.refresh_windows();
@@ -521,7 +559,7 @@ impl Render for SettingsView {
 
         let auto_control = Switch::new("update-auto")
             .checked(update::auto_enabled(cx))
-            .accessibility_label("Check for updates automatically")
+            .accessibility_label(tr("auto_update_accessibility"))
             .on_click(|checked, _, cx| update::set_auto(*checked, cx));
 
         let muted = cx.theme().muted_foreground;
@@ -530,7 +568,7 @@ impl Render for SettingsView {
             .size_full()
             .bg(t.background)
             .text_color(t.foreground)
-            .child(TitleBar::new().child(div().text_sm().font_medium().child("Settings")))
+            .child(TitleBar::new().child(div().text_sm().font_medium().child(tr("settings"))))
             .child(
                 v_flex()
                     .id("settings-body")
@@ -539,34 +577,43 @@ impl Render for SettingsView {
                     .px_6()
                     .pt_4()
                     .pb_6()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(t.muted_foreground)
-                            .child("Appearance"),
-                    )
+                    .child(div().text_xs().text_color(muted).child(tr("general")))
                     .child(Self::row(
-                        "Theme",
-                        "Light or dark colors.",
-                        theme_control,
+                        tr("interface_language"),
+                        tr("language_hint"),
+                        language_control,
                         cx,
                     ))
+                    .children(self.language_error.as_ref().map(|error| {
+                        div()
+                            .text_xs()
+                            .text_color(t.danger)
+                            .child(message("save_settings_failed", &[("error", error)]))
+                    }))
                     .child(
                         div()
                             .pt_4()
                             .text_xs()
                             .text_color(t.muted_foreground)
-                            .child("Editor"),
+                            .child(tr("appearance")),
+                    )
+                    .child(Self::row(tr("theme"), tr("theme_hint"), theme_control, cx))
+                    .child(
+                        div()
+                            .pt_4()
+                            .text_xs()
+                            .text_color(t.muted_foreground)
+                            .child(tr("editor")),
                     )
                     .child(Self::row(
-                        "Blinking cursor",
-                        "Blink the text cursor while editing.",
+                        tr("cursor_blink"),
+                        tr("cursor_blink_hint"),
                         blink_control,
                         cx,
                     ))
                     .child(Self::row(
-                        "Scroll speed",
-                        "How far one mouse wheel step scrolls a note.",
+                        tr("scroll_speed"),
+                        tr("scroll_speed_hint"),
                         speed_control,
                         cx,
                     ))
@@ -575,15 +622,15 @@ impl Render for SettingsView {
                             .pt_4()
                             .text_xs()
                             .text_color(t.muted_foreground)
-                            .child("Emoji"),
+                            .child(tr("emoji")),
                     )
                     .child(Self::emoji_preview_row(cx))
                     .child(self.vendor_pack_row(
                         "Microsoft Fluent",
                         &[
                             ("fluent-3d", "3D"),
-                            ("fluent-color", "Color"),
-                            ("fluent-flat", "Flat"),
+                            ("fluent-color", tr("color")),
+                            ("fluent-flat", tr("flat")),
                         ],
                         self.fluent_tab,
                         |this, id| this.fluent_tab = id,
@@ -597,11 +644,11 @@ impl Render for SettingsView {
                         cx,
                     ))
                     .child(self.vendor_pack_row("Twitter Twemoji", &[], "twemoji", |_, _| {}, cx))
-                    .child(div().pt_4().text_xs().text_color(muted).child("About"))
+                    .child(div().pt_4().text_xs().text_color(muted).child(tr("about")))
                     .child(Self::version_row(cx))
                     .child(Self::row(
-                        "Check automatically",
-                        "Look for a new version once a day while Diana runs.",
+                        tr("auto_update"),
+                        tr("auto_update_hint"),
                         auto_control,
                         cx,
                     )),

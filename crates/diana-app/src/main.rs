@@ -10,6 +10,7 @@ mod emoji_packs;
 mod emoji_picker;
 mod find_bar;
 mod git_panel;
+mod i18n;
 mod save;
 mod search_panel;
 mod settings;
@@ -58,6 +59,7 @@ fn main() {
         .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx: &mut App| {
             gpui_kit::init(cx);
+            i18n::init(cx);
             editor::init(cx);
             workspace::init(cx);
             settings::init(cx);

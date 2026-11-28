@@ -1,6 +1,7 @@
 //! Floating in-note find bar: searches the open editor's text, highlights every match, and
 //! steps between them.
 
+use crate::i18n::tr;
 use std::ops::Range;
 
 use diana_core::search::find_in_text;
@@ -49,14 +50,13 @@ impl FindBar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = cx.new(|cx| {
-            let mut state = InputState::new(window, cx).placeholder("Find in note");
+        let input = crate::i18n::input("find_in_note", window, cx);
+        input.update(cx, |state, cx| {
             if let Some(q) = initial_query
                 && !q.is_empty()
             {
                 state.set_value(q, window, cx);
             }
-            state
         });
         input.update(cx, |s, cx| s.focus(window, cx));
         let sub = cx.subscribe(&input, |this, _, event: &InputEvent, cx| match event {
@@ -237,21 +237,17 @@ impl Render for FindBar {
                     .h(px(24.0))
                     .px_0()
                     .selected(self.case_sensitive)
-                    .tooltip("Match case")
+                    .tooltip(tr("match_case"))
                     .child(div().text_xs().font_medium().child("Aa"))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_case(cx))),
             )
             .child(
-                nav_button(
-                    "find-prev",
-                    IconName::ChevronUp,
-                    "Previous match (Shift+Enter)",
-                )
-                .disabled(!has_matches)
-                .on_click(cx.listener(|this, _, _, cx| this.prev(cx))),
+                nav_button("find-prev", IconName::ChevronUp, tr("previous_match"))
+                    .disabled(!has_matches)
+                    .on_click(cx.listener(|this, _, _, cx| this.prev(cx))),
             )
             .child(
-                nav_button("find-next", IconName::ChevronDown, "Next match (Enter)")
+                nav_button("find-next", IconName::ChevronDown, tr("next_match"))
                     .disabled(!has_matches)
                     .on_click(cx.listener(|this, _, _, cx| this.next(cx))),
             )

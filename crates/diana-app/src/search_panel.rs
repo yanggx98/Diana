@@ -1,6 +1,7 @@
 //! The vault search panel: a search box over the matches found in every note. It only reports
 //! which match was chosen; the code that opens it decides what to do.
 
+use crate::i18n::{self, message, tr};
 use std::{
     collections::HashMap,
     ops::Range,
@@ -70,7 +71,7 @@ enum Status {
         truncated: bool,
         skipped: usize,
     },
-    Failed(SharedString),
+    Failed(SearchError),
 }
 
 pub struct SearchPanel {
@@ -127,8 +128,7 @@ impl SearchPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search the text of all notes"));
+        let input = i18n::input("vault_search", window, cx);
         input.update(cx, |s, cx| s.focus(window, cx));
         let sub = cx.subscribe(&input, |this, _, event: &InputEvent, cx| match event {
             InputEvent::Change => this.query_changed(cx),
@@ -191,9 +191,9 @@ impl SearchPanel {
                             skipped: results.skipped,
                         };
                     }
-                    Err(e @ (SearchError::Regex(_) | SearchError::Vault(_))) => {
+                    Err(e) => {
                         this.rows = Rc::new(Vec::new());
-                        this.status = Status::Failed(e.to_string().into());
+                        this.status = Status::Failed(e);
                     }
                 }
                 cx.notify();
@@ -309,32 +309,41 @@ impl SearchPanel {
     fn status_text(&self) -> Option<String> {
         match &self.status {
             Status::Idle => None,
-            Status::Searching => Some("Searching…".to_owned()),
-            Status::Failed(e) => Some(e.to_string()),
+            Status::Searching => Some(tr("searching").to_owned()),
+            Status::Failed(SearchError::Regex(error)) => {
+                Some(message("search_regex_failed", &[("error", error)]))
+            }
+            Status::Failed(SearchError::Vault(error)) => {
+                Some(message("search_vault_failed", &[("error", error)]))
+            }
             Status::Done {
                 total: 0, skipped, ..
-            } => Some(format!(
-                "No matches{}",
-                if *skipped > 0 {
-                    format!(" ({skipped} notes could not be read)")
-                } else {
-                    String::new()
-                }
-            )),
+            } => Some(if *skipped == 0 {
+                tr("no_matches").to_owned()
+            } else {
+                message("no_matches_skipped", &[("skipped", skipped)])
+            }),
             Status::Done {
                 total,
                 notes,
                 truncated,
                 skipped,
-            } => Some(format!(
-                "{total}{} matches in {notes} notes{}",
-                if *truncated { "+" } else { "" },
-                if *skipped > 0 {
-                    format!(" · {skipped} notes could not be read")
+            } => {
+                let total = if *truncated {
+                    format!("{total}+")
                 } else {
-                    String::new()
-                }
-            )),
+                    total.to_string()
+                };
+                let key = if *skipped == 0 {
+                    "search_matches"
+                } else {
+                    "search_matches_skipped"
+                };
+                Some(message(
+                    key,
+                    &[("count", &total), ("notes", notes), ("skipped", skipped)],
+                ))
+            }
         }
     }
 }
@@ -378,7 +387,7 @@ impl Render for SearchPanel {
                     .child(self.option_button(
                         "search-case",
                         "Aa",
-                        "Match case",
+                        tr("match_case"),
                         self.options.case_sensitive,
                         |o| o.case_sensitive = !o.case_sensitive,
                         cx,
@@ -386,7 +395,7 @@ impl Render for SearchPanel {
                     .child(self.option_button(
                         "search-regex",
                         ".*",
-                        "Regular expression",
+                        tr("regular_expression"),
                         self.options.regex,
                         |o| o.regex = !o.regex,
                         cx,
