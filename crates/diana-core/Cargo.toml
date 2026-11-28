@@ -16,6 +16,8 @@ two-face = { version = "0.5.2", default-features = false, features = ["syntect-f
 regex = "1"
 # watching the vault folder for changes made outside the app (already in the build)
 notify = "8"
+# local date and time for the name of a pasted image (already in the build through gpui)
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 
 [dev-dependencies]

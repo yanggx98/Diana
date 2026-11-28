@@ -25,9 +25,10 @@ use diana_core::{
     slash::{SlashAction, SlashTrigger},
 };
 use gpui::{
-    App, ClipboardItem, Context, CursorStyle, EventEmitter, FocusHandle, Focusable, Global,
-    IntoElement, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, ScrollHandle, Window, actions, div, point, prelude::*, px,
+    App, ClipboardEntry, ClipboardItem, Context, CursorStyle, EventEmitter, ExternalPaths,
+    FocusHandle, Focusable, Global, IntoElement, KeyBinding, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, Window, actions, div, point,
+    prelude::*, px,
 };
 
 use self::element::EditorElement;
@@ -180,6 +181,9 @@ pub enum EditorEvent {
     NoteLink,
     /// A `#tag` was Ctrl/Cmd-clicked; read its name with [`Editor::take_tag`].
     TagClick,
+    /// Images were pasted or dropped on the note; read them with [`Editor::take_images`]. The
+    /// caret is where they should go.
+    Images,
 }
 
 /// A key pressed while the slash menu is open.
@@ -251,6 +255,8 @@ pub struct Editor {
     note_link: Option<String>,
     /// The name of a clicked tag, until the owner has taken it.
     tag_click: Option<String>,
+    /// Images pasted or dropped, until the owner has taken them.
+    incoming_images: Vec<diana_core::attachment::ImageSource>,
 }
 
 impl EventEmitter<EditorEvent> for Editor {}
@@ -409,6 +415,7 @@ impl Editor {
             slash_dismissed: None,
             note_link: None,
             tag_click: None,
+            incoming_images: Vec::new(),
         }
     }
 
@@ -798,9 +805,51 @@ impl Editor {
     }
 
     fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        // text wins: a browser copies the picture next to the words it copied
+        if let Some(text) = item.text() {
             self.edit(cx, |d, now| d.insert(&text, now));
+            return;
         }
+        let images = clipboard_images(&item);
+        if !images.is_empty() {
+            self.request_images(images, cx);
+        }
+    }
+
+    /// Tells the owner that `images` came in (see [`EditorEvent::Images`]).
+    pub(crate) fn request_images(
+        &mut self,
+        images: Vec<diana_core::attachment::ImageSource>,
+        cx: &mut Context<Self>,
+    ) {
+        self.incoming_images = images;
+        cx.emit(EditorEvent::Images);
+    }
+
+    /// The images that were just pasted or dropped (see [`EditorEvent::Images`]).
+    pub fn take_images(&mut self) -> Vec<diana_core::attachment::ImageSource> {
+        std::mem::take(&mut self.incoming_images)
+    }
+
+    /// Image files were dropped on the note: the caret goes where they were let go, and the
+    /// owner is asked to store them. Other files are left alone.
+    fn drop_files(&mut self, files: &ExternalPaths, window: &Window, cx: &mut Context<Self>) {
+        let images: Vec<_> = files
+            .paths()
+            .iter()
+            .filter(|p| diana_core::attachment::image_extension(p).is_some())
+            .map(|p| diana_core::attachment::ImageSource::File(p.clone()))
+            .collect();
+        if images.is_empty() {
+            return;
+        }
+        let index = self.index_for_mouse(window.mouse_position());
+        self.doc.set_selection(Selection::caret(index));
+        self.moved(cx);
+        self.request_images(images, cx);
     }
 
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
@@ -1152,6 +1201,9 @@ impl Render for Editor {
             .cursor(CursorStyle::IBeam)
             .w_full()
             .min_h(px(240.0))
+            .on_drop(
+                cx.listener(|t, files: &ExternalPaths, window, cx| t.drop_files(files, window, cx)),
+            )
             .on_action(cx.listener(|t, _: &Backspace, _, cx| t.edit(cx, |d, n| d.backspace(n))))
             .on_action(cx.listener(|t, _: &Delete, _, cx| t.edit(cx, |d, n| d.delete_forward(n))))
             .on_action(cx.listener(|t, _: &DeleteWordBackward, _, cx| {
@@ -1241,6 +1293,29 @@ impl Render for Editor {
                 editor: cx.entity(),
             })
     }
+}
+
+/// The images on the clipboard: pictures it holds, and image files that were copied.
+fn clipboard_images(item: &ClipboardItem) -> Vec<diana_core::attachment::ImageSource> {
+    use diana_core::attachment::{ImageSource, image_extension};
+    let mut out = Vec::new();
+    for entry in item.entries() {
+        match entry {
+            ClipboardEntry::Image(image) => out.push(ImageSource::Bytes {
+                extension: image.format.extension().to_owned(),
+                bytes: image.bytes.clone(),
+            }),
+            ClipboardEntry::ExternalPaths(paths) => out.extend(
+                paths
+                    .paths()
+                    .iter()
+                    .filter(|p| image_extension(p).is_some())
+                    .map(|p| ImageSource::File(p.clone())),
+            ),
+            ClipboardEntry::String(_) => {}
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2387,6 +2462,62 @@ body", cx,
         assert_eq!(text(&editor, cx), "");
         cx.dispatch_action(Paste);
         assert_eq!(text(&editor, cx), "hellohello");
+    }
+
+    #[gpui::test]
+    fn a_pasted_picture_is_handed_to_the_owner_but_text_wins(cx: &mut TestAppContext) {
+        use diana_core::attachment::ImageSource;
+        let (editor, cx) = setup("x", cx);
+        let picture = gpui::Image::from_bytes(gpui::ImageFormat::Jpeg, vec![1, 2, 3]);
+        cx.write_to_clipboard(ClipboardItem::new_image(&picture));
+        cx.dispatch_action(Paste);
+        let taken = editor.update(cx, |e, _| e.take_images());
+        assert_eq!(
+            taken,
+            [ImageSource::Bytes {
+                extension: "jpg".to_owned(),
+                bytes: vec![1, 2, 3]
+            }]
+        );
+        assert_eq!(text(&editor, cx), "x", "nothing was typed");
+        assert!(editor.update(cx, |e, _| e.take_images()).is_empty());
+        // words and a picture together: the words are pasted, the picture is not asked for
+        cx.write_to_clipboard(ClipboardItem {
+            entries: vec![
+                ClipboardEntry::String(gpui::ClipboardString::new("words".to_owned())),
+                ClipboardEntry::Image(picture),
+            ],
+        });
+        cx.dispatch_action(Paste);
+        assert_eq!(text(&editor, cx), "wordsx");
+        assert!(editor.update(cx, |e, _| e.take_images()).is_empty());
+    }
+
+    #[gpui::test]
+    fn dropped_image_files_ask_for_storing_and_other_files_are_ignored(cx: &mut TestAppContext) {
+        use diana_core::attachment::ImageSource;
+        let (editor, cx) = setup("abc", cx);
+        let files = ExternalPaths(
+            [
+                std::path::PathBuf::from("a.png"),
+                std::path::PathBuf::from("notes.txt"),
+                std::path::PathBuf::from("b.JPG"),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        cx.update(|window, cx| editor.update(cx, |e, cx| e.drop_files(&files, window, cx)));
+        let taken = editor.update(cx, |e, _| e.take_images());
+        assert_eq!(
+            taken,
+            [
+                ImageSource::File("a.png".into()),
+                ImageSource::File("b.JPG".into())
+            ]
+        );
+        let none = ExternalPaths([std::path::PathBuf::from("c.pdf")].into_iter().collect());
+        cx.update(|window, cx| editor.update(cx, |e, cx| e.drop_files(&none, window, cx)));
+        assert!(editor.update(cx, |e, _| e.take_images()).is_empty());
     }
 
     #[gpui::test]

@@ -1408,6 +1408,7 @@ dependencies = [
 name = "diana-core"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "emojis",
  "notify",
  "pulldown-cmark",

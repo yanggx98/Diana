@@ -11,7 +11,7 @@ use std::{
 use diana_core::slash::SlashAction;
 use diana_core::{
     Document, Folder, Format, Heading, Note, TreeRow, TreeRowKind, Vault, VaultDb, VaultError,
-    filter_rows,
+    attachment, filter_rows,
     frontmatter::{self, FrontMatter, Value},
     headings,
     tags::{TagCount, TagIndex},
@@ -1520,6 +1520,7 @@ impl Workspace {
                 EditorEvent::SlashKey(key) => this.on_slash_key(key, cx),
                 EditorEvent::NoteLink => this.open_note_link(cx),
                 EditorEvent::TagClick => this.on_tag_click(cx),
+                EditorEvent::Images => this.on_images(cx),
             },
         ));
         // a search result was chosen: show the match
@@ -1896,6 +1897,56 @@ impl Workspace {
                 }
             }
         }));
+    }
+
+    /// Images were pasted or dropped on the open note: they are stored in the `assets` folder
+    /// next to it (off the UI thread) and their Markdown goes in at the caret, one line each. The
+    /// ones that could not be stored are reported in the status line.
+    fn on_images(&mut self, cx: &mut Context<Self>) {
+        let (Some(editor), Some(note), Some(vault)) = (
+            self.editor.clone(),
+            self.editor_note.clone(),
+            self.vault.clone(),
+        ) else {
+            return;
+        };
+        let sources = editor.update(cx, |e, _| e.take_images());
+        let Some(dir) = note.path.parent().map(Path::to_path_buf) else {
+            return;
+        };
+        if sources.is_empty() {
+            return;
+        }
+        let root = vault.root().to_path_buf();
+        cx.spawn(async move |this, cx| {
+            let results = cx
+                .background_executor()
+                .spawn(async move { attachment::store_all(&root, &dir, &sources) })
+                .await;
+            this.update(cx, |this, cx| {
+                let mut lines = Vec::new();
+                let mut problems = Vec::new();
+                for result in results {
+                    match result {
+                        Ok(stored) => lines.push(stored.markdown()),
+                        Err(e) => problems.push(e.to_string()),
+                    }
+                }
+                if !lines.is_empty() {
+                    if this.editor.as_ref() == Some(&editor) {
+                        editor.update(cx, |e, cx| e.insert_text(&lines.join("\n"), cx));
+                    } else {
+                        problems.push("the note was closed before the image was added".to_owned());
+                    }
+                }
+                if !problems.is_empty() {
+                    this.status = Some(problems.join("; ").into());
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// A tag was clicked in the open note: the sidebar shows its notes (on the next frame).
@@ -4395,6 +4446,70 @@ mod tests {
             assert_eq!(rows.len(), 1);
             assert!(matches!(&rows[0], SideRow::Tag(t) if t.name == "other"));
         });
+    }
+
+    #[gpui::test]
+    fn pasted_and_dropped_images_are_stored_beside_the_note_and_linked(cx: &mut TestAppContext) {
+        use diana_core::attachment::ImageSource;
+        let (f, cx) = open_vault(&[("Work/n.md", b"before after")], cx);
+        // a file from outside the vault, to be dropped
+        let outside = tempfile::tempdir().unwrap();
+        let photo = outside.path().join("my photo.PNG");
+        fs::write(&photo, b"photo").unwrap();
+        open_note(&f, "Work/n.md", cx);
+        let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+        editor.update(cx, |e, cx| e.select_range(7..7, cx));
+        editor.update(cx, |e, cx| {
+            e.request_images(
+                vec![
+                    ImageSource::Bytes {
+                        extension: "png".to_owned(),
+                        bytes: vec![7, 7],
+                    },
+                    ImageSource::File(photo.clone()),
+                    // not an image: refused, and said so
+                    ImageSource::File(outside.path().join("a.txt")),
+                ],
+                cx,
+            )
+        });
+        // the work is done off the UI thread
+        for _ in 0..50 {
+            cx.run_until_parked();
+            if editor.read_with(cx, |e, _| e.doc().text().contains("![")) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let assets = f.dir.path().join("Work").join("assets");
+        let mut names: Vec<_> = fs::read_dir(&assets)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(
+            names
+                .iter()
+                .any(|n| n.starts_with("Pasted image ") && n.ends_with(".png"))
+        );
+        assert!(names.contains(&"my photo.png".to_owned()));
+        assert_eq!(fs::read(assets.join("my photo.png")).unwrap(), b"photo");
+        // the Markdown went in at the caret, one line each, as one text
+        let text = editor.read_with(cx, |e, _| e.doc().text().to_owned());
+        assert!(
+            text.starts_with("before ![](assets/Pasted%20image%20"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\n![my photo](assets/my%20photo.png)after"),
+            "{text}"
+        );
+        assert!(f.ws.read_with(cx, |w, _| {
+            w.status
+                .as_ref()
+                .is_some_and(|s| s.contains("not an image file"))
+        }));
     }
 
     #[gpui::test]

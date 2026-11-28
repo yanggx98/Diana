@@ -143,21 +143,22 @@ mod tests {
     use super::*;
     use crate::Vault;
 
-    /// Waits (the OS reports changes a moment later) for changes that include `path`.
-    fn wait_for(watcher: &VaultWatcher, path: &Path) -> Changes {
+    /// Waits (the OS reports changes a moment later) until what has been reported so far
+    /// satisfies `done`, and returns all of it.
+    fn wait_until(watcher: &VaultWatcher, what: &str, done: impl Fn(&Changes) -> bool) -> Changes {
         let mut seen = Changes::default();
         let end = Instant::now() + Duration::from_secs(10);
         while Instant::now() < end {
             if let Some(more) = watcher.take() {
                 seen.changed.extend(more.changed);
                 seen.structural.extend(more.structural);
-                if seen.touches(path) {
+                if done(&seen) {
                     return seen;
                 }
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        panic!("no change reported for {}: {seen:?}", path.display());
+        panic!("never reported: {what}; got {seen:?}");
     }
 
     #[test]
@@ -167,16 +168,16 @@ mod tests {
         let watcher = VaultWatcher::start(&root).unwrap();
         let note = root.join("a.md");
         fs::write(&note, "one").unwrap();
-        let created = wait_for(&watcher, &note);
-        assert!(created.structural.contains(&note));
-        // a plain edit touches the note but is not structural
-        std::thread::sleep(Duration::from_millis(300));
+        wait_until(&watcher, "a new note", |c| c.structural.contains(&note));
+        // a plain edit touches the note but is not structural: let the creation's late events
+        // go by first
+        std::thread::sleep(Duration::from_millis(500));
         let _ = watcher.take();
         fs::write(&note, "two").unwrap();
-        let edited = wait_for(&watcher, &note);
+        let edited = wait_until(&watcher, "an edit", |c| c.touches(&note));
         assert!(!edited.structural.contains(&note));
         fs::remove_file(&note).unwrap();
-        assert!(wait_for(&watcher, &note).structural.contains(&note));
+        wait_until(&watcher, "a removed note", |c| c.structural.contains(&note));
     }
 
     #[test]
