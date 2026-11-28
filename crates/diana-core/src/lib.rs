@@ -1,6 +1,7 @@
 //! UI-free core of Diana. Must not depend on gpui.
 
 pub mod attachment;
+pub mod block_edit;
 mod buffer;
 pub mod db;
 pub mod display;
