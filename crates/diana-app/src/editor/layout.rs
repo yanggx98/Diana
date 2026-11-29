@@ -134,6 +134,8 @@ pub struct LineLayout {
     pub table_handle_band: Pixels,
     /// The picture of a line that is one image, once it is loaded.
     pub image: Option<ImageSlot>,
+    pub(super) diagram_start: Option<usize>,
+    diagram_hidden: bool,
 }
 
 /// One cell of a table row, shaped.
@@ -307,6 +309,7 @@ pub struct LayoutInput<'a> {
     pub reveal: u64,
     /// What is known about the images of the note.
     pub images: Option<&'a ImageStore>,
+    pub diagrams: &'a super::mermaid::Diagrams,
     pub visible: Visible,
     /// Offsets whose lines must be shaped (the caret and the other end of the selection).
     pub force: &'a [usize],
@@ -356,6 +359,8 @@ impl LayoutCache {
         input.version.hash(&mut h);
         input.spans.is_some().hash(&mut h);
         input.reveal.hash(&mut h);
+        input.marked.hash(&mut h);
+        input.diagrams.revision.hash(&mut h);
         input.images.map_or(0, |s| s.revision).hash(&mut h);
         input.setup.key(input.width).hash(&mut h);
         h.finish()
@@ -384,6 +389,7 @@ impl LayoutCache {
         let mut start = 0usize;
         // spans sorted by start: those that may touch the current line
         let (mut next, mut active): (usize, Vec<&Span>) = (0, Vec::new());
+        let mut preview_block = None;
         for raw in input.text.split('\n') {
             let len = raw.len();
             let end = start + len;
@@ -393,9 +399,48 @@ impl LayoutCache {
             }
             active.retain(|s| s.range.end >= start);
             let composing = local_marked(input.marked, start, len).is_some();
-            let display = (!active.is_empty() && !composing)
-                .then(|| display_line_for(raw, start, &active, &input.selection))
-                .map(Rc::new);
+            if preview_block.is_some_and(|(end, _, _, _)| end <= start) {
+                preview_block = None;
+            }
+            if preview_block.is_none() {
+                preview_block = active.iter().find_map(|span| {
+                    if span.range.start < start
+                        || span.range.end <= start
+                        || diana_core::display::is_revealed(span, &input.selection)
+                        || super::mermaid::intersects(span, input.marked)
+                    {
+                        return None;
+                    }
+                    let source = super::mermaid::source(input.text, span, input.blocks)?;
+                    let preview = input.diagrams.get(source);
+                    let failure = super::mermaid::failure(source)
+                        .or_else(|| preview.and_then(|result| result.as_ref().err().copied()));
+                    Some((
+                        span.range.end,
+                        span.range.start,
+                        preview.and_then(|result| result.as_ref().ok()),
+                        failure,
+                    ))
+                });
+            }
+            let diagram = preview_block.map(|(_, at, image, failure)| (at, image, failure));
+            let diagram_start = diagram
+                .filter(|(at, image, _)| *at >= start && image.is_some())
+                .map(|(at, _, _)| at);
+            let diagram_hidden =
+                diagram.is_some_and(|(at, image, _)| at < start && image.is_some());
+            let display =
+                (!active.is_empty() && !composing && diagram_start.is_none() && !diagram_hidden)
+                    .then(|| {
+                        let mut display = display_line_for(raw, start, &active, &input.selection);
+                        if let Some((at, _, Some(failure))) = diagram
+                            && at >= start
+                            && display.block.code_label.is_some()
+                        {
+                            display.block.code_label = Some(failure.to_owned());
+                        }
+                        Rc::new(display)
+                    });
             let block = display.as_ref().map(|d| &d.block);
             let (x, wrap_width) = line_box(block, input.width, &metrics);
             let style_key = *style_keys
@@ -427,9 +472,22 @@ impl LayoutCache {
                     }
                 }
             }
+            if let Some((_, Some(data), _)) = diagram.filter(|_| diagram_start.is_some()) {
+                let natural = data.size(0);
+                let (width, height) = fit(
+                    (natural.width.0 as f32 / 1.5, natural.height.0 as f32 / 1.5),
+                    input.width - px(2.0 * super::image::INSET),
+                    metrics.image_max_height,
+                );
+                image = Some(ImageSlot {
+                    data: data.clone(),
+                    width,
+                    height,
+                });
+            }
             let shaped = if composing {
                 None // shaped with its underline when it is needed
-            } else if image.is_some() {
+            } else if image.is_some() || diagram_hidden {
                 Some(Rc::new(WrappedLine::default()))
             } else if placeholder.is_some() {
                 placeholder
@@ -464,6 +522,8 @@ impl LayoutCache {
                 table: None,
                 table_handle_band: Pixels::ZERO,
                 image,
+                diagram_start,
+                diagram_hidden,
                 display,
             });
             start += len + 1;
@@ -932,7 +992,9 @@ impl EditorLayout {
                     .map(|c| c.shaped.size(line.line_height).height)
                     .fold(line.line_height, Pixels::max),
                 // a hidden fence only carries the block's padding
-                (None, None) if line.code == CodeLine::HiddenFence => Pixels::ZERO,
+                (None, None) if line.diagram_hidden || line.code == CodeLine::HiddenFence => {
+                    Pixels::ZERO
+                }
                 (None, None) => line
                     .shaped
                     .as_ref()
@@ -1284,6 +1346,9 @@ impl EditorLayout {
         let y = pt.y.max(Pixels::ZERO);
         let i = self.lines.partition_point(|l| l.y <= y).saturating_sub(1);
         let line = &self.lines[i];
+        if let Some(start) = line.diagram_start {
+            return start;
+        }
         if let Some(table) = &line.table {
             // the thin delimiter row has no cells: use the row nearest to the point
             let line = if table.delimiter {

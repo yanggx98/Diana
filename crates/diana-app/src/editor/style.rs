@@ -12,6 +12,7 @@ use gpui::{
 /// library it uses; the editor itself knows nothing about them.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Palette {
+    pub dark: bool,
     pub link: Hsla,
     pub code_background: Hsla,
     /// Revealed markers and frontmatter.
@@ -64,6 +65,7 @@ pub struct Palette {
 impl Default for Palette {
     fn default() -> Self {
         Self {
+            dark: false,
             link: hsla(0.6, 0.8, 0.45, 1.0),
             code_background: hsla(0.0, 0.0, 0.5, 0.15),
             marker: hsla(0.0, 0.0, 0.5, 1.0),

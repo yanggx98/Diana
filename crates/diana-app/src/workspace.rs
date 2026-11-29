@@ -178,6 +178,7 @@ fn editor_palette(cx: &App) -> Palette {
     // a code block is a faint veil of the text color over the page, so it shows on any theme
     let veil = if t.is_dark() { 0.07 } else { 0.045 };
     Palette {
+        dark: t.is_dark(),
         link: t.link,
         code_background: t.muted,
         marker: t.muted_foreground,

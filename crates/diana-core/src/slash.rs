@@ -49,6 +49,7 @@ pub enum SlashAction {
     Task,
     Quote,
     CodeBlock,
+    Mermaid,
     Table,
     Divider,
     Image,
@@ -132,6 +133,13 @@ static COMMANDS: &[SlashCommand] = &[
         hint: "```",
         keywords: &["code", "fence", "代码", "代码块"],
         action: SlashAction::CodeBlock,
+    },
+    SlashCommand {
+        id: "mermaid",
+        title: "Mermaid diagram",
+        hint: "```mermaid",
+        keywords: &["diagram", "flowchart", "图表", "流程图"],
+        action: SlashAction::Mermaid,
     },
     SlashCommand {
         id: "table",
@@ -382,6 +390,12 @@ pub fn apply(
             let at = 4 + p.len(); // the empty middle line
             (format!("```\n{p}\n{p}```"), at..at)
         }
+        SlashAction::Mermaid => {
+            let header = "```mermaid";
+            let body = "flowchart LR";
+            let at = header.len() + body.len() + p.len() + 1;
+            (format!("{header}\n{p}{body}\n{p}  A --> B\n{p}```"), at..at)
+        }
         SlashAction::Table => {
             let head = "| Column 1 | Column 2 | Column 3 |";
             (
@@ -481,6 +495,18 @@ mod tests {
         assert_eq!((t.start, t.query.as_str(), t.block_ok), (6, "ta", true));
         let t = trig("some text /ima‸").expect("trigger");
         assert_eq!((t.start, t.query.as_str(), t.block_ok), (10, "ima", false));
+    }
+
+    #[test]
+    fn mermaid_inserts_a_closed_flowchart_fence() {
+        let text = "/mermaid";
+        let trigger = trigger(text, text.len(), &[]).unwrap();
+        let command = filter_for(&trigger)[0];
+        assert_eq!(command.action, SlashAction::Mermaid);
+        let edit = apply(text, &trigger, text.len(), command.action).unwrap();
+        assert_eq!(edit.replacement, "```mermaid\nflowchart LR\n  A --> B\n```");
+        assert_eq!(edit.range, 0..text.len());
+        assert_eq!(edit.selection.head, "```mermaid\nflowchart LR".len());
     }
 
     #[test]

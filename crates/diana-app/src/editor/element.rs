@@ -372,6 +372,7 @@ fn layout_for(
         selection,
         reveal,
         images: Some(&images),
+        diagrams: &editor.diagrams,
         visible,
         force,
     };
@@ -991,7 +992,7 @@ impl Prepaint {
                 window.paint_quad(quad);
             }
         }
-        // pictures
+        // Pictures and inline diagrams.
         for (index, line, top) in visible_lines.clone() {
             if let Some(slot) = &line.image {
                 let top = top + line.pad_top;
@@ -999,20 +1000,23 @@ impl Prepaint {
                     point(bounds.origin.x + line.x + px(super::image::INSET), top),
                     size(slot.width, slot.height),
                 );
-                let radii = Corners::all(px(4.0));
-                // a soft shadow under the picture, the picture, then a thin line over its
-                // edge (a picture with a white background would otherwise melt into the page)
-                window.paint_drop_shadows(
-                    image_bounds,
-                    radii,
-                    &[BoxShadow {
-                        color: hsla(0.0, 0.0, 0.0, 0.16),
-                        offset: point(px(0.0), px(1.0)),
-                        blur_radius: px(4.0),
-                        spread_radius: px(0.0),
-                        inset: false,
-                    }],
-                );
+                let picture = line.diagram_start.is_none();
+                let radii = Corners::all(px(if picture { 4.0 } else { 0.0 }));
+                if picture {
+                    // a soft shadow under the picture, the picture, then a thin line over its
+                    // edge (a picture with a white background would otherwise melt into the page)
+                    window.paint_drop_shadows(
+                        image_bounds,
+                        radii,
+                        &[BoxShadow {
+                            color: hsla(0.0, 0.0, 0.0, 0.16),
+                            offset: point(px(0.0), px(1.0)),
+                            blur_radius: px(4.0),
+                            spread_radius: px(0.0),
+                            inset: false,
+                        }],
+                    );
+                }
                 window
                     .paint_image(
                         image_bounds,
@@ -1023,14 +1027,16 @@ impl Prepaint {
                         false,
                     )
                     .ok();
-                window.paint_quad(quad(
-                    image_bounds,
-                    radii,
-                    hsla(0.0, 0.0, 0.0, 0.0),
-                    Edges::all(px(1.0)),
-                    self.palette.image_border,
-                    BorderStyle::Solid,
-                ));
+                if picture {
+                    window.paint_quad(quad(
+                        image_bounds,
+                        radii,
+                        hsla(0.0, 0.0, 0.0, 0.0),
+                        Edges::all(px(1.0)),
+                        self.palette.image_border,
+                        BorderStyle::Solid,
+                    ));
+                }
                 // the caret is on this picture: a ring around it says it is selected
                 if self.picture == Some(index) {
                     window.paint_quad(quad(

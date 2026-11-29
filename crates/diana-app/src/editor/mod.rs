@@ -12,6 +12,8 @@ mod table;
 
 pub use style::Palette;
 
+use crate::mermaid;
+
 use std::{
     cell::{Cell, RefCell},
     ops::Range,
@@ -235,6 +237,7 @@ pub struct Editor {
     palette: Palette,
     /// The images of the note (loaded from local files, never from the network).
     images: Rc<RefCell<image::ImageStore>>,
+    diagrams: mermaid::Diagrams,
     /// The note's spans for the text `version` they were parsed from.
     blocks_cache: RefCell<Option<(u64, Rc<Vec<Block>>)>>,
     spans_cache: RefCell<Option<(u64, Rc<Vec<Span>>)>>,
@@ -427,6 +430,7 @@ impl Editor {
             live: false,
             palette: Palette::default(),
             images: Rc::default(),
+            diagrams: mermaid::Diagrams::default(),
             blocks_cache: RefCell::new(None),
             spans_cache: RefCell::new(None),
             layout: None,
@@ -1884,8 +1888,46 @@ struct BlockDrag {
     active: bool,
 }
 
+impl Editor {
+    fn queue_diagrams(&mut self, cx: &mut Context<Self>) {
+        let (Some(spans), Some(blocks)) = (self.spans(), self.blocks()) else {
+            return;
+        };
+        let dark = self.palette.dark;
+        let text = self.doc.text();
+        let sources = spans
+            .iter()
+            .filter_map(|span| mermaid::source(text, span, &blocks));
+        let Some(source) = self.diagrams.next(dark, sources) else {
+            return;
+        };
+        let svg = cx.svg_renderer();
+        let input = source.clone();
+        let render = cx
+            .background_executor()
+            .spawn(async move { mermaid::render(&input, dark, &svg) });
+        cx.spawn(async move |this, cx| {
+            let result = render.await;
+            let _ = this.update(cx, |editor, cx| {
+                editor.diagrams.finish(dark, source, result);
+                if let (Some(scroll), Some(layout), Some(bounds)) =
+                    (&editor.scroll, &editor.layout, editor.last_bounds)
+                {
+                    let caret = layout.position_for_index(editor.doc.selection().head);
+                    let y = bounds.origin.y + caret.y;
+                    let viewport = scroll.bounds();
+                    editor.reveal_caret |= y >= viewport.top() && y < viewport.bottom();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
 impl Render for Editor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.queue_diagrams(cx);
         div()
             .key_context(CONTEXT)
             .track_focus(&self.focus)
@@ -2373,6 +2415,33 @@ mod gpui_tests {
 
     fn selection_of(editor: &gpui::Entity<Editor>, cx: &VisualTestContext) -> Selection {
         editor.read_with(cx, |e, _| e.doc.selection())
+    }
+
+    #[gpui::test]
+    fn mermaid_preview_reveals_source_on_click_without_editing(cx: &mut TestAppContext) {
+        let original = "Before\n\n```mermaid\nflowchart LR\nA --> B\n```\n\nAfter";
+        let (editor, cx) = setup_live(original, cx);
+        settle(cx);
+        redraw(cx);
+        let target = editor.read_with(cx, |editor, _| {
+            let layout = editor.layout.as_ref().unwrap();
+            let line = &layout.lines[2];
+            assert!(line.image.is_some());
+            assert_eq!(layout.lines[3].height, Pixels::ZERO);
+            assert_eq!(layout.lines[5].height, Pixels::ZERO);
+            layout.index_for_position(point(line.x + px(10.0), line.y + px(10.0)))
+        });
+        caret_to(&editor, target, cx);
+        assert_eq!(shown(&editor, cx)[3], "flowchart LR");
+        editor.read_with(cx, |editor, _| {
+            assert!(editor.layout.as_ref().unwrap().lines[2].image.is_none());
+            assert!(!editor.doc.is_modified());
+        });
+        caret_to(&editor, 0, cx);
+        editor.update(cx, |editor, cx| editor.set_live(false, cx));
+        redraw(cx);
+        assert_eq!(shown(&editor, cx)[2], "```mermaid");
+        assert_eq!(text(&editor, cx), original);
     }
 
     #[gpui::test]

@@ -13,10 +13,12 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 dirs.workspace = true
+roxmltree = "0.21"
 sys-locale = "0.3"
 tempfile.workspace = true
 toml = "1"
 ureq = "2"
+merman = { version = "0.11", default-features = false, features = ["svg", "diagram-flowchart", "diagram-sequence", "system-timing"] }
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

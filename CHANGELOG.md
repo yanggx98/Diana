@@ -7,6 +7,14 @@ may change behaviour).
 
 ## [Unreleased]
 
+### Added
+
+- Preview Mermaid flowcharts and sequence diagrams offline in Live mode and insert a starter diagram from the slash menu.
+
+### Changed
+
+- Give Mermaid previews neutral light and dark palettes and draw them inline without the picture frame.
+
 ## [0.2.1] - 2026-11-28
 
 ### Fixed

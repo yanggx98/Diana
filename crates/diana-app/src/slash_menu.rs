@@ -60,6 +60,7 @@ fn icon_for(action: SlashAction) -> IconName {
         SlashAction::Task => IconName::ListChecks,
         SlashAction::Quote => IconName::Quote,
         SlashAction::CodeBlock => IconName::Code,
+        SlashAction::Mermaid => IconName::Workflow,
         SlashAction::Table => IconName::Table,
         SlashAction::Divider => IconName::Minus,
         SlashAction::Image => IconName::Image,
