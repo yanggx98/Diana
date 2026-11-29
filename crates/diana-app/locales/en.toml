@@ -179,6 +179,7 @@
 "slash.numbered" = "Numbered list"
 "slash.quote" = "Quote"
 "slash.mermaid" = "Mermaid diagram"
+"slash.plantuml" = "PlantUML diagram"
 "slash.table" = "Table"
 "slash.task" = "Task list"
 "source_view" = "Source"

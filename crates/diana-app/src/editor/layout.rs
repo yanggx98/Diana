@@ -309,7 +309,7 @@ pub struct LayoutInput<'a> {
     pub reveal: u64,
     /// What is known about the images of the note.
     pub images: Option<&'a ImageStore>,
-    pub diagrams: &'a super::mermaid::Diagrams,
+    pub diagrams: &'a super::diagram::Diagrams,
     pub visible: Visible,
     /// Offsets whose lines must be shaped (the caret and the other end of the selection).
     pub force: &'a [usize],
@@ -407,13 +407,13 @@ impl LayoutCache {
                     if span.range.start < start
                         || span.range.end <= start
                         || diana_core::display::is_revealed(span, &input.selection)
-                        || super::mermaid::intersects(span, input.marked)
+                        || super::diagram::intersects(span, input.marked)
                     {
                         return None;
                     }
-                    let source = super::mermaid::source(input.text, span, input.blocks)?;
-                    let preview = input.diagrams.get(source);
-                    let failure = super::mermaid::failure(source)
+                    let diagram = super::diagram::extract(input.text, span, input.blocks)?;
+                    let preview = input.diagrams.get(diagram);
+                    let failure = super::diagram::failure(diagram)
                         .or_else(|| preview.and_then(|result| result.as_ref().err().copied()));
                     Some((
                         span.range.end,

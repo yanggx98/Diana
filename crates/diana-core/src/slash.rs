@@ -50,6 +50,7 @@ pub enum SlashAction {
     Quote,
     CodeBlock,
     Mermaid,
+    PlantUml,
     Table,
     Divider,
     Image,
@@ -140,6 +141,21 @@ static COMMANDS: &[SlashCommand] = &[
         hint: "```mermaid",
         keywords: &["diagram", "flowchart", "图表", "流程图"],
         action: SlashAction::Mermaid,
+    },
+    SlashCommand {
+        id: "plantuml",
+        title: "PlantUML diagram",
+        hint: "```plantuml",
+        keywords: &[
+            "plantuml",
+            "puml",
+            "uml",
+            "diagram",
+            "sequence",
+            "图表",
+            "时序图",
+        ],
+        action: SlashAction::PlantUml,
     },
     SlashCommand {
         id: "table",
@@ -396,6 +412,12 @@ pub fn apply(
             let at = header.len() + body.len() + p.len() + 1;
             (format!("{header}\n{p}{body}\n{p}  A --> B\n{p}```"), at..at)
         }
+        SlashAction::PlantUml => {
+            let header = "```plantuml";
+            let body = "Alice -> Bob: Hello";
+            let at = header.len() + body.len() + p.len() + 1;
+            (format!("{header}\n{p}{body}\n{p}```"), at..at)
+        }
         SlashAction::Table => {
             let head = "| Column 1 | Column 2 | Column 3 |";
             (
@@ -507,6 +529,21 @@ mod tests {
         assert_eq!(edit.replacement, "```mermaid\nflowchart LR\n  A --> B\n```");
         assert_eq!(edit.range, 0..text.len());
         assert_eq!(edit.selection.head, "```mermaid\nflowchart LR".len());
+    }
+
+    #[test]
+    fn plantuml_inserts_a_closed_sequence_fence() {
+        let text = "/plantuml";
+        let trigger = trigger(text, text.len(), &[]).unwrap();
+        let command = filter_for(&trigger)[0];
+        assert_eq!(command.action, SlashAction::PlantUml);
+        let edit = apply(text, &trigger, text.len(), command.action).unwrap();
+        assert_eq!(edit.replacement, "```plantuml\nAlice -> Bob: Hello\n```");
+        assert_eq!(edit.range, 0..text.len());
+        assert_eq!(
+            edit.selection.head,
+            "```plantuml\nAlice -> Bob: Hello".len()
+        );
     }
 
     #[test]

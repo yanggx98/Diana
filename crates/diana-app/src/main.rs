@@ -5,13 +5,13 @@
 
 mod anim;
 mod config;
+mod diagram;
 mod editor;
 mod emoji_packs;
 mod emoji_picker;
 mod find_bar;
 mod git_panel;
 mod i18n;
-mod mermaid;
 mod save;
 mod search_panel;
 mod settings;

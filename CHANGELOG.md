@@ -10,6 +10,7 @@ may change behaviour).
 ### Added
 
 - Preview Mermaid flowcharts and sequence diagrams offline in Live mode and insert a starter diagram from the slash menu.
+- Preview PlantUML (`plantuml`, `puml`, `uml`) diagrams offline in Live mode with light/dark theme styling and insert a starter diagram via `/plantuml`.
 
 ### Changed
 

@@ -179,6 +179,7 @@
 "slash.numbered" = "有序列表"
 "slash.quote" = "引用"
 "slash.mermaid" = "Mermaid 图表"
+"slash.plantuml" = "PlantUML 图表"
 "slash.table" = "表格"
 "slash.task" = "待办列表"
 "source_view" = "源码"
