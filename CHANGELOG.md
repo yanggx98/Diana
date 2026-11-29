@@ -13,7 +13,7 @@ may change behaviour).
 
 ### Changed
 
-- Give Mermaid previews neutral light and dark palettes and draw them inline without the picture frame.
+- Give Mermaid previews softly rounded nodes, thin outlines and neutral light and dark palettes.
 
 ## [0.2.1] - 2026-11-28
 

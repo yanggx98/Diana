@@ -99,6 +99,20 @@ pub(crate) fn failure(source: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn render(source: &str, dark: bool, svg: &SvgRenderer) -> Preview {
+    let output = render_svg(source, dark)?;
+    let data = output.svg();
+    let (width, height) = raster_size(data).ok_or("mermaid — invalid preview dimensions")?;
+    let parsed = svg
+        .parse_svg(data.as_bytes())
+        .map_err(|_| "mermaid — invalid preview")?;
+    svg.render_parsed(
+        &parsed,
+        SvgSize::ExactSize(gpui::size(width.into(), height.into())),
+    )
+    .map_err(|_| "mermaid — invalid preview")
+}
+
+fn render_svg(source: &str, dark: bool) -> Result<merman::SvgOutput, &'static str> {
     if let Some(failure) = failure(source) {
         return Err(failure);
     }
@@ -106,12 +120,12 @@ pub(crate) fn render(source: &str, dark: bool, svg: &SvgRenderer) -> Preview {
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty() && !line.starts_with("%%"));
-    if !matches!(
-        header.and_then(|line| line.split_whitespace().next()),
-        Some("flowchart" | "graph" | "sequenceDiagram")
-    ) {
-        return Err("mermaid — unsupported diagram type");
-    }
+    let look = match header.and_then(|line| line.split_whitespace().next()) {
+        Some("flowchart" | "graph") => "neo",
+        // Classic keeps sequence participants' fill intact in GPUI's SVG renderer.
+        Some("sequenceDiagram") => "classic",
+        _ => return Err("mermaid — unsupported diagram type"),
+    };
     if source.lines().count() > 120 || source.matches('>').count() > 160 {
         return Err("mermaid — diagram too large");
     }
@@ -121,14 +135,18 @@ pub(crate) fn render(source: &str, dark: bool, svg: &SvgRenderer) -> Preview {
     let (background, surface, border, text, line) = if dark {
         ("#18181b", "#27272a", "#71717a", "#f4f4f5", "#a1a1aa")
     } else {
-        ("#ffffff", "#f4f4f5", "#a1a1aa", "#27272a", "#52525b")
+        ("#ffffff", "#f4f4f5", "#a1a1aa", "#27272a", "#71717a")
     };
     let renderer = Renderer::new().with_presentation_engine(MermaidEngine::new().with_site_config(
         SourcePresentationConfig::from_value(serde_json::json!({
             "theme": "base",
-            "look": "classic",
+            "look": look,
             "themeVariables": {
                 "darkMode": dark,
+                "radius": 8,
+                "strokeWidth": 1,
+                "dropShadow": "none",
+                "useGradient": false,
                 "background": background,
                 "primaryColor": surface,
                 "mainBkg": surface,
@@ -169,16 +187,7 @@ pub(crate) fn render(source: &str, dark: bool, svg: &SvgRenderer) -> Preview {
     let RenderOutput::Svg(Some(output)) = output else {
         return Err("mermaid — could not render diagram");
     };
-    let data = output.svg();
-    let (width, height) = raster_size(data).ok_or("mermaid — invalid preview dimensions")?;
-    let parsed = svg
-        .parse_svg(data.as_bytes())
-        .map_err(|_| "mermaid — invalid preview")?;
-    svg.render_parsed(
-        &parsed,
-        SvgSize::ExactSize(gpui::size(width.into(), height.into())),
-    )
-    .map_err(|_| "mermaid — invalid preview")
+    Ok(output)
 }
 
 /// Read the view box emitted by the renderer before allocating a pixel buffer.
@@ -234,10 +243,27 @@ mod tests {
                 dark_pixels
                     .as_chunks::<4>()
                     .0
-                    .contains(&[0x2a, 0x27, 0x27, 0xff])
+                    .contains(&[0x2a, 0x27, 0x27, 0xff]),
+                "{source}"
             );
             assert_eq!(&pixels[..4], &[0, 0, 0, 0]);
             assert_eq!(&dark_pixels[..4], &[0, 0, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn flowchart_nodes_and_sequence_participants_have_rounded_corners() {
+        for (source, radius) in [
+            ("flowchart LR\nA --> B", "8"),
+            ("sequenceDiagram\nAlice->>Bob: Hello", "3"),
+        ] {
+            let svg = render_svg(source, false).unwrap();
+            let document = roxmltree::Document::parse(svg.svg()).unwrap();
+            let rounded_boxes = document
+                .descendants()
+                .filter(|node| node.has_tag_name("rect") && node.attribute("rx") == Some(radius))
+                .count();
+            assert!(rounded_boxes >= 2, "{source}");
         }
     }
 
