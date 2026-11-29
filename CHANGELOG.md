@@ -15,6 +15,7 @@ may change behaviour).
 ### Changed
 
 - Give Mermaid previews softly rounded nodes, thin outlines and neutral light and dark palettes.
+- Hide front matter source lines in Live mode when the properties header renders them (still editable in Source mode).
 
 ## [0.2.1] - 2026-11-28
 

@@ -73,6 +73,7 @@ impl EntityInputHandler for Editor {
     ) {
         // typing from a picture starts on a new line below it
         self.open_line_below_picture();
+        self.ensure_body_line_after_front_matter();
         let range = self.target_range(range_utf16.as_ref());
         let composing = self.marked_range.is_some();
         // a `|` typed in a table cell is text, not a new column: it is written escaped
@@ -105,6 +106,7 @@ impl EntityInputHandler for Editor {
     ) {
         // typing from a picture starts on a new line below it
         self.open_line_below_picture();
+        self.ensure_body_line_after_front_matter();
         let range = self.target_range(range_utf16.as_ref());
         let first = self.marked_range.is_none();
         let start = range.start;

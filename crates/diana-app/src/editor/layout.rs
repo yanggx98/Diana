@@ -136,6 +136,7 @@ pub struct LineLayout {
     pub image: Option<ImageSlot>,
     pub(super) diagram_start: Option<usize>,
     diagram_hidden: bool,
+    pub(super) front_matter_hidden: bool,
 }
 
 /// One cell of a table row, shaped.
@@ -353,6 +354,16 @@ impl LineLayout {
     }
 }
 
+/// Length in bytes of the front matter block hidden in Live mode (because the properties header
+/// renders it above the editor). Returns 0 when there is no non-empty front matter.
+pub(super) fn hidden_front_matter_len(text: &str) -> usize {
+    if diana_core::frontmatter::read(text).is_some_and(|f| !f.is_empty()) {
+        diana_core::markdown::frontmatter_len(text).unwrap_or(0)
+    } else {
+        0
+    }
+}
+
 impl LayoutCache {
     fn whole_key(input: &LayoutInput) -> u64 {
         let mut h = DefaultHasher::new();
@@ -384,6 +395,11 @@ impl LayoutCache {
         let setup = input.setup;
         let metrics = setup.block_metrics();
         let spans = input.spans.unwrap_or(&[]);
+        let hidden_fm = if input.spans.is_some() {
+            hidden_front_matter_len(input.text)
+        } else {
+            0
+        };
         let mut style_keys: HashMap<u32, u64> = HashMap::new();
         let mut lines: Vec<LineLayout> = Vec::new();
         let mut start = 0usize;
@@ -399,10 +415,11 @@ impl LayoutCache {
             }
             active.retain(|s| s.range.end >= start);
             let composing = local_marked(input.marked, start, len).is_some();
+            let front_matter_hidden = start < hidden_fm;
             if preview_block.is_some_and(|(end, _, _, _)| end <= start) {
                 preview_block = None;
             }
-            if preview_block.is_none() {
+            if !front_matter_hidden && preview_block.is_none() {
                 preview_block = active.iter().find_map(|span| {
                     if span.range.start < start
                         || span.range.end <= start
@@ -429,18 +446,21 @@ impl LayoutCache {
                 .map(|(at, _, _)| at);
             let diagram_hidden =
                 diagram.is_some_and(|(at, image, _)| at < start && image.is_some());
-            let display =
-                (!active.is_empty() && !composing && diagram_start.is_none() && !diagram_hidden)
-                    .then(|| {
-                        let mut display = display_line_for(raw, start, &active, &input.selection);
-                        if let Some((at, _, Some(failure))) = diagram
-                            && at >= start
-                            && display.block.code_label.is_some()
-                        {
-                            display.block.code_label = Some(failure.to_owned());
-                        }
-                        Rc::new(display)
-                    });
+            let display = (!active.is_empty()
+                && !composing
+                && !front_matter_hidden
+                && diagram_start.is_none()
+                && !diagram_hidden)
+                .then(|| {
+                    let mut display = display_line_for(raw, start, &active, &input.selection);
+                    if let Some((at, _, Some(failure))) = diagram
+                        && at >= start
+                        && display.block.code_label.is_some()
+                    {
+                        display.block.code_label = Some(failure.to_owned());
+                    }
+                    Rc::new(display)
+                });
             let block = display.as_ref().map(|d| &d.block);
             let (x, wrap_width) = line_box(block, input.width, &metrics);
             let style_key = *style_keys
@@ -487,7 +507,7 @@ impl LayoutCache {
             }
             let shaped = if composing {
                 None // shaped with its underline when it is needed
-            } else if image.is_some() || diagram_hidden {
+            } else if image.is_some() || diagram_hidden || front_matter_hidden {
                 Some(Rc::new(WrappedLine::default()))
             } else if placeholder.is_some() {
                 placeholder
@@ -524,6 +544,7 @@ impl LayoutCache {
                 image,
                 diagram_start,
                 diagram_hidden,
+                front_matter_hidden,
                 display,
             });
             start += len + 1;
@@ -991,8 +1012,12 @@ impl EditorLayout {
                     .iter()
                     .map(|c| c.shaped.size(line.line_height).height)
                     .fold(line.line_height, Pixels::max),
-                // a hidden fence only carries the block's padding
-                (None, None) if line.diagram_hidden || line.code == CodeLine::HiddenFence => {
+                // a hidden fence or hidden front matter takes no vertical space
+                (None, None)
+                    if line.front_matter_hidden
+                        || line.diagram_hidden
+                        || line.code == CodeLine::HiddenFence =>
+                {
                     Pixels::ZERO
                 }
                 (None, None) => line
@@ -1346,6 +1371,9 @@ impl EditorLayout {
         let y = pt.y.max(Pixels::ZERO);
         let i = self.lines.partition_point(|l| l.y <= y).saturating_sub(1);
         let line = &self.lines[i];
+        if line.front_matter_hidden {
+            return line.start + line.len;
+        }
         if let Some(start) = line.diagram_start {
             return start;
         }
@@ -1397,11 +1425,20 @@ impl EditorLayout {
         line.start + local.min(line.len)
     }
 
+    /// Source offset of the first line not hidden by rendered front matter.
+    pub fn first_visible_offset(&self) -> usize {
+        self.lines
+            .iter()
+            .find(|l| !l.front_matter_hidden)
+            .map(|l| l.start)
+            .unwrap_or_else(|| self.lines.last().map_or(0, |l| l.start + l.len))
+    }
+
     /// The offset one display row above `index`, near horizontal position `x`.
     pub fn index_above(&self, index: usize, x: Pixels) -> usize {
         let at = self.position_for_index(index);
         if at.y <= Pixels::ZERO {
-            return 0;
+            return self.first_visible_offset();
         }
         // a table row is one step; its padding must not be mistaken for the next row
         let above = match self.line_for_index(index).map(|i| &self.lines[i]) {

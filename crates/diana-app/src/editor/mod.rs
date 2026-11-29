@@ -771,10 +771,51 @@ impl Editor {
         if self.live != live {
             self.cancel_block_drag(cx);
             self.live = live;
+            self.clamp_selection_to_visible();
             self.version += 1;
             self.refresh_slash(cx);
             cx.notify();
         }
+    }
+
+    /// Byte offset where the visible body starts in Live mode (past hidden front matter).
+    fn visible_start(&self) -> usize {
+        if !self.live {
+            return 0;
+        }
+        layout::hidden_front_matter_len(self.doc.text())
+    }
+
+    /// Keeps the caret and selection out of front matter hidden in Live mode.
+    fn clamp_selection_to_visible(&mut self) {
+        let min = self.visible_start();
+        if min == 0 {
+            return;
+        }
+        let sel = self.doc.selection();
+        if sel.anchor < min || sel.head < min {
+            self.doc.set_selection(Selection {
+                anchor: sel.anchor.max(min),
+                head: sel.head.max(min),
+            });
+        }
+    }
+
+    /// When a note consists solely of hidden front matter with no trailing newline, starts a new
+    /// line below it before typing so edits never corrupt the closing `---`.
+    pub(crate) fn ensure_body_line_after_front_matter(&mut self) {
+        let min = self.visible_start();
+        if min == 0 || min != self.doc.text().len() {
+            return;
+        }
+        let sel = self.doc.selection();
+        if sel.head < min {
+            return;
+        }
+        self.marked_range = None;
+        self.doc
+            .replace(min..min, "\n", diana_core::EditKind::Other, Instant::now());
+        self.doc.set_selection(Selection::caret(min + 1));
     }
 
     /// Jumps to `line` (zero-based; past the end means the last line): the caret goes to its start
@@ -847,6 +888,7 @@ impl Editor {
             at -= 1;
         }
         self.doc.set_selection(Selection::caret(at));
+        self.clamp_selection_to_visible();
         self.marked_range = None;
         self.images.borrow_mut().clear();
         self.version += 1;
@@ -890,6 +932,7 @@ impl Editor {
     pub(crate) fn edit(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Document, Instant)) {
         // whatever is done to the text from a picture happens on a new line below it
         self.open_line_below_picture();
+        self.ensure_body_line_after_front_matter();
         self.marked_range = None;
         f(&mut self.doc, Instant::now());
         self.changed(cx);
@@ -1012,12 +1055,14 @@ impl Editor {
                 head: to,
             });
         }
+        self.clamp_selection_to_visible();
         self.moved(cx);
     }
 
     /// Runs a caret movement on the document.
     fn motion(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Document)) {
         f(&mut self.doc);
+        self.clamp_selection_to_visible();
         self.moved(cx);
     }
 
@@ -1038,7 +1083,7 @@ impl Editor {
                 .map_or(px(400.0), |s| s.bounds().size.height);
             let y = if down { at.y + page } else { at.y - page };
             if y < Pixels::ZERO {
-                0
+                layout.first_visible_offset()
             } else if y >= layout.total_height {
                 len
             } else {
@@ -1942,6 +1987,11 @@ impl Render for Editor {
             .on_action(cx.listener(|t, _: &MoveBlockUp, _, cx| t.move_block_by(-1, cx)))
             .on_action(cx.listener(|t, _: &MoveBlockDown, _, cx| t.move_block_by(1, cx)))
             .on_action(cx.listener(|t, _: &Backspace, _, cx| {
+                let min = t.visible_start();
+                let sel = t.doc.selection();
+                if min > 0 && sel.is_empty() && sel.head <= min {
+                    return;
+                }
                 if !t.delete_picture(cx) {
                     t.edit(cx, |d, n| d.backspace(n));
                 }
@@ -1952,7 +2002,13 @@ impl Render for Editor {
                 }
             }))
             .on_action(cx.listener(|t, _: &DeleteWordBackward, _, cx| {
-                t.edit(cx, |d, n| d.delete_word_backward(n))
+                let min = t.visible_start();
+                let sel = t.doc.selection();
+                if min > 0 && sel.is_empty() && sel.head <= min {
+                    return;
+                }
+                t.edit(cx, |d, n| d.delete_word_backward(n));
+                t.clamp_selection_to_visible();
             }))
             .on_action(cx.listener(|t, _: &DeleteWordForward, _, cx| {
                 t.edit(cx, |d, n| d.delete_word_forward(n))
@@ -2469,6 +2525,52 @@ mod gpui_tests {
         redraw(cx);
         assert_eq!(shown(&editor, cx)[2], "```plantuml");
         assert_eq!(text(&editor, cx), original);
+    }
+
+    #[gpui::test]
+    fn live_hides_front_matter_source_and_protects_it_from_editing(cx: &mut TestAppContext) {
+        let original = "---\ntags: test\nauthor: pulis\n---\nHello";
+        let body_start = "---\ntags: test\nauthor: pulis\n---\n".len();
+        let (editor, cx) = setup_live(original, cx);
+        editor.read_with(cx, |editor, _| {
+            let layout = editor.layout.as_ref().unwrap();
+            assert!(layout.lines[0].front_matter_hidden);
+            assert!(layout.lines[3].front_matter_hidden);
+            assert!(!layout.lines[4].front_matter_hidden);
+            assert_eq!(layout.lines[0].height, Pixels::ZERO);
+            assert_eq!(layout.lines[3].height, Pixels::ZERO);
+            assert_eq!(layout.lines[4].y, Pixels::ZERO);
+            assert_eq!(editor.doc.selection().head, body_start);
+            assert_eq!(
+                layout.index_for_position(point(px(0.0), px(0.0))),
+                body_start
+            );
+        });
+        cx.dispatch_action(Left);
+        cx.dispatch_action(Up);
+        cx.dispatch_action(Backspace);
+        cx.run_until_parked();
+        assert_eq!(text(&editor, cx), original);
+        assert_eq!(
+            editor.read_with(cx, |e, _| e.doc.selection().head),
+            body_start
+        );
+        // Source mode reveals the front matter lines again.
+        editor.update(cx, |editor, cx| editor.set_live(false, cx));
+        redraw(cx);
+        editor.read_with(cx, |editor, _| {
+            let layout = editor.layout.as_ref().unwrap();
+            assert!(!layout.lines[0].front_matter_hidden);
+            assert!(layout.lines[0].height > Pixels::ZERO);
+        });
+    }
+
+    #[gpui::test]
+    fn typing_with_only_hidden_front_matter_starts_a_new_body_line(cx: &mut TestAppContext) {
+        let original = "---\ntags: test\n---";
+        let (editor, cx) = setup_live(original, cx);
+        editor.update(cx, |e, cx| e.edit(cx, |d, now| d.insert("Hello", now)));
+        assert_eq!(text(&editor, cx), "---\ntags: test\n---\nHello");
     }
 
     #[gpui::test]
