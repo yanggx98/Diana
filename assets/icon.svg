@@ -1,37 +1,26 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
   <title>Diana</title>
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="0.8" y2="1">
-      <stop offset="0" stop-color="#34336e"/>
-      <stop offset="1" stop-color="#13122f"/>
-    </linearGradient>
-    <linearGradient id="moon" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#fff6e0"/>
-      <stop offset="1" stop-color="#f3d9a4"/>
-    </linearGradient>
-    <!-- the crescent: a full disc with a second disc cut out of it -->
-    <mask id="crescent">
-      <rect width="1024" height="1024" fill="#fff"/>
-      <circle cx="640" cy="440" r="262" fill="#000"/>
-    </mask>
-  </defs>
+  <!-- Warm cream squircle base -->
+  <rect width="1024" height="1024" rx="224" fill="#F7F2E7"/>
+  <rect x="10" y="10" width="1004" height="1004" rx="214" fill="none" stroke="#E5DCCB" stroke-width="10"/>
 
-  <rect width="1024" height="1024" rx="228" fill="url(#bg)"/>
+  <!-- Smooth ink line flowing directly from the nib tip -->
+  <path d="M 226 756 C 290 718, 358 724, 412 752 C 478 786, 568 794, 672 752 C 718 734, 756 722, 796 726"
+        fill="none" stroke="#DFD5C3" stroke-width="26" stroke-linecap="round"/>
+  <path d="M 226 756 C 290 718, 358 724, 412 752"
+        fill="none" stroke="#C99648" stroke-width="26" stroke-linecap="round"/>
 
-  <!-- a few stars -->
-  <g fill="#fff6e0">
-    <circle cx="790" cy="238" r="9" opacity=".9"/>
-    <circle cx="858" cy="318" r="6" opacity=".6"/>
-    <circle cx="214" cy="248" r="7" opacity=".55"/>
-  </g>
-
-  <circle cx="470" cy="520" r="300" fill="url(#moon)" mask="url(#crescent)"/>
-
-  <!-- the note held in the hollow of the moon: a heading and two lines of text -->
-  <g stroke-linecap="round" fill="none">
-    <path d="M600 380H800" stroke="#ffc766" stroke-width="44"/>
-    <path d="M600 472H838" stroke="#fff6e0" stroke-width="30" opacity=".9"/>
-    <path d="M600 548H760" stroke="#fff6e0" stroke-width="30" opacity=".9"/>
-    <path d="M600 624H700" stroke="#fff6e0" stroke-width="30" opacity=".55"/>
+  <!-- Sculpted geometric fountain pen nib -->
+  <g transform="translate(566 472) rotate(36)">
+    <!-- Upper barrel cap -->
+    <rect x="-84" y="-282" width="168" height="112" rx="24" fill="#1E2024"/>
+    <!-- Champagne gold collar ring -->
+    <rect x="-94" y="-152" width="188" height="44" rx="15" fill="#C99648"/>
+    <!-- Main nib body -->
+    <path d="M -78 -90 L 78 -90 L 138 44 C 144 58, 142 74, 132 88 L 12 268 C 5 278, -5 278, -12 268 L -132 88 C -142 74, -144 58, -138 44 Z"
+          fill="#1E2024"/>
+    <!-- Nib slit & breather hole -->
+    <line x1="0" y1="272" x2="0" y2="58" stroke="#F7F2E7" stroke-width="19" stroke-linecap="round"/>
+    <circle cx="0" cy="44" r="26" fill="#F7F2E7"/>
   </g>
 </svg>
