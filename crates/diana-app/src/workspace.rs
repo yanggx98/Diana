@@ -383,6 +383,8 @@ pub struct Workspace {
     git_toggled: bool,
     /// A note to open and the text to select in it, once it has loaded (a search result).
     pending_jump: Option<(PathBuf, Range<usize>)>,
+    /// A heading anchor to jump to once a linked note finishes loading.
+    pending_anchor: Option<(PathBuf, String)>,
     rename: Option<Rename>,
     /// The note the user is asked to confirm moving to the trash.
     delete: Option<Note>,
@@ -451,6 +453,8 @@ pub struct Workspace {
     prop_edit: Option<PropEdit>,
     /// The tags of every note, kept up to date (see `refresh_tag_index`).
     tag_index: TagIndex,
+    /// Outgoing/incoming note links across the vault, refreshed alongside `tag_index`.
+    backlink_index: diana_core::link::BacklinkIndex,
     /// What the tag index still has to read (see `queue_tags`), and the task doing it.
     tag_sync: bool,
     tag_files: std::collections::BTreeSet<PathBuf>,
@@ -513,6 +517,7 @@ impl Workspace {
             git_open: false,
             git_toggled: false,
             pending_jump: None,
+            pending_anchor: None,
             rename: None,
             delete: None,
             folder_menu: None,
@@ -554,6 +559,7 @@ impl Workspace {
             props_open: false,
             prop_edit: None,
             tag_index: TagIndex::default(),
+            backlink_index: diana_core::link::BacklinkIndex::default(),
             tag_sync: false,
             tag_files: Default::default(),
             tag_task: None,
@@ -622,8 +628,8 @@ impl Workspace {
         }
     }
 
-    /// Opens the note the open note's clicked link points to. A link to a note that does not
-    /// exist is reported in the status line and changes nothing.
+    /// Opens the note (and optional `#heading` anchor) that a clicked link points to, or jumps to
+    /// an in-note `#heading` anchor. Missing targets are reported in the status line.
     fn open_note_link(&mut self, cx: &mut Context<Self>) {
         let (Some(editor), Some(note), Some(vault)) = (
             self.editor.clone(),
@@ -635,15 +641,51 @@ impl Workspace {
         let Some(address) = editor.update(cx, |e, _| e.take_note_link()) else {
             return;
         };
-        let target = note
-            .path
-            .parent()
-            .and_then(|dir| diana_core::link::resolve_note_link(vault.root(), dir, &address));
-        let known = target
-            .as_deref()
-            .is_some_and(|p| self.tree.as_ref().is_some_and(|t| t.find_note(p).is_some()));
+        let target = note.path.parent().and_then(|dir| {
+            diana_core::link::resolve_note_link_target(vault.root(), dir, &address)
+        });
         match target {
-            Some(path) if known => self.restore_note(&path, cx),
+            Some(diana_core::link::NoteLinkTarget {
+                path: None,
+                anchor: Some(anchor),
+            }) => {
+                let line = diana_core::link::find_heading_line(editor.read(cx).doc.text(), &anchor);
+                if let Some(line) = line {
+                    self.scroll_velocity = 0.0;
+                    editor.update(cx, |e, cx| e.go_to_line(line, cx));
+                    cx.notify();
+                } else {
+                    self.status = Some(message("link_missing", &[("address", &address)]).into());
+                    cx.notify();
+                }
+            }
+            Some(diana_core::link::NoteLinkTarget {
+                path: Some(path),
+                anchor,
+            }) if self
+                .tree
+                .as_ref()
+                .is_some_and(|t| t.find_note(&path).is_some()) =>
+            {
+                if path == note.path {
+                    if let Some(anchor) = anchor {
+                        if let Some(line) =
+                            diana_core::link::find_heading_line(editor.read(cx).doc.text(), &anchor)
+                        {
+                            self.scroll_velocity = 0.0;
+                            editor.update(cx, |e, cx| e.go_to_line(line, cx));
+                            cx.notify();
+                        } else {
+                            self.status =
+                                Some(message("link_missing", &[("address", &address)]).into());
+                            cx.notify();
+                        }
+                    }
+                    return;
+                }
+                self.pending_anchor = anchor.map(|a| (path.clone(), a));
+                self.restore_note(&path, cx);
+            }
             _ => {
                 self.status = Some(message("link_missing", &[("address", &address)]).into());
                 cx.notify();
@@ -1597,6 +1639,12 @@ impl Workspace {
             && path == note.path
         {
             editor.update(cx, |e, cx| e.select_range(range, cx));
+        } else if let Some((path, anchor)) = self.pending_anchor.take()
+            && path == note.path
+            && let Some(line) =
+                diana_core::link::find_heading_line(editor.read(cx).doc.text(), &anchor)
+        {
+            editor.update(cx, |e, cx| e.go_to_line(line, cx));
         }
         if let Some(fb) = &self.find_bar {
             fb.view.update(cx, |v, cx| v.set_editor(editor.clone(), cx));
@@ -1936,25 +1984,41 @@ impl Workspace {
                     let notes = sync
                         .then(|| this.tree.as_ref().map(Folder::all_notes))
                         .flatten();
-                    Some((this.tag_index.clone(), notes, files))
+                    let root = this.vault.as_ref().map(|v| v.root().to_path_buf());
+                    Some((
+                        this.tag_index.clone(),
+                        this.backlink_index.clone(),
+                        root,
+                        notes,
+                        files,
+                    ))
                 });
-                let Ok(Some((mut index, notes, files))) = work else {
+                let Ok(Some((mut index, mut backlinks, root, notes, files))) = work else {
                     break;
                 };
-                let index = cx
+                let (index, backlinks) = cx
                     .background_executor()
                     .spawn(async move {
                         if let Some(notes) = notes {
                             index.sync(&notes);
+                            if let Some(root) = root.as_deref() {
+                                let paths: Vec<PathBuf> =
+                                    notes.iter().map(|n| n.path.clone()).collect();
+                                backlinks.sync(root, &paths);
+                            }
                         }
                         for file in &files {
                             index.refresh_file(file);
+                            if let Some(root) = root.as_deref() {
+                                backlinks.refresh_file(root, file);
+                            }
                         }
-                        index
+                        (index, backlinks)
                     })
                     .await;
                 let applied = this.update(cx, |this, cx| {
                     this.tag_index = index;
+                    this.backlink_index = backlinks;
                     cx.notify();
                 });
                 if applied.is_err() {
@@ -2310,6 +2374,7 @@ impl Workspace {
                 self.git_open = false;
                 self.git_toggled = false;
                 self.pending_jump = None;
+                self.pending_anchor = None;
                 self.rename = None;
                 self.delete = None;
                 self.folder_menu = None;
@@ -2321,6 +2386,7 @@ impl Workspace {
                 self.db = None;
                 self.note_icons.clear();
                 self.tag_index = TagIndex::default();
+                self.backlink_index = diana_core::link::BacklinkIndex::default();
                 self.sidebar_tab = SidebarTab::Notes;
                 self.selected_tag = None;
                 self.tree = None;
@@ -2610,6 +2676,7 @@ impl Workspace {
     ) -> Option<impl IntoElement + use<>> {
         let (index, at) = self.block_menu?;
         let (up, down) = self.editor.as_ref()?.read(cx).block_moves(index);
+        let convertible = self.editor.as_ref()?.read(cx).block_can_turn_into(index);
         let t = cx.theme();
         let (hover, radius) = (t.list_hover, t.radius);
         let entries = [
@@ -2650,8 +2717,102 @@ impl Workspace {
                         cx.notify();
                     }))
             });
+        let turn_into_section = convertible.then(|| {
+            use diana_core::block_edit::TurnInto;
+            let targets = [
+                (
+                    "turn-p",
+                    IconName::Pilcrow,
+                    tr("turn_paragraph"),
+                    TurnInto::Paragraph,
+                ),
+                (
+                    "turn-h1",
+                    IconName::Heading1,
+                    tr("slash.h1"),
+                    TurnInto::Heading(1),
+                ),
+                (
+                    "turn-h2",
+                    IconName::Heading2,
+                    tr("slash.h2"),
+                    TurnInto::Heading(2),
+                ),
+                (
+                    "turn-h3",
+                    IconName::Heading3,
+                    tr("slash.h3"),
+                    TurnInto::Heading(3),
+                ),
+                (
+                    "turn-ul",
+                    IconName::List,
+                    tr("slash.bullet"),
+                    TurnInto::Bullet,
+                ),
+                (
+                    "turn-ol",
+                    IconName::ListOrdered,
+                    tr("slash.numbered"),
+                    TurnInto::Numbered,
+                ),
+                (
+                    "turn-task",
+                    IconName::ListChecks,
+                    tr("slash.task"),
+                    TurnInto::Task,
+                ),
+                (
+                    "turn-quote",
+                    IconName::Quote,
+                    tr("slash.quote"),
+                    TurnInto::Quote,
+                ),
+                (
+                    "turn-code",
+                    IconName::Code,
+                    tr("slash.code"),
+                    TurnInto::CodeBlock,
+                ),
+            ];
+            v_flex()
+                .mt_1()
+                .pt_1()
+                .border_t_1()
+                .border_color(t.border)
+                .child(
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .text_xs()
+                        .text_color(t.muted_foreground)
+                        .child(tr("turn_into")),
+                )
+                .children(targets.into_iter().map(|(id, icon_name, label, target)| {
+                    h_flex()
+                        .id(id)
+                        .h(px(26.0))
+                        .px_2()
+                        .gap_2()
+                        .items_center()
+                        .rounded(radius)
+                        .cursor_pointer()
+                        .text_sm()
+                        .hover(move |d| d.bg(hover))
+                        .child(icon(icon_name))
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.block_menu = None;
+                            if let Some(editor) = this.editor.clone() {
+                                editor.update(cx, |e, cx| e.turn_block_into(index, target, cx));
+                            }
+                            this.focus_editor_or_root(window, cx);
+                            cx.notify();
+                        }))
+                }))
+        });
         let width = px(200.0);
-        let height = px(122.0);
+        let height = px(if convertible { 380.0 } else { 122.0 });
         let view = window.viewport_size();
         let menu = v_flex()
             .absolute()
@@ -2666,7 +2827,8 @@ impl Workspace {
             .text_color(t.popover_foreground)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .children(items);
+            .children(items)
+            .children(turn_into_section);
         let close =
             |this: &mut Self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
                 this.block_menu = None;
@@ -4667,6 +4829,55 @@ impl Workspace {
                     }))
             }
         });
+        let backlinks_section = expanded.then(|| {
+            let current = self.editor_note.as_ref()?;
+            let linked = self.backlink_index.backlinks_to(&current.path);
+            if linked.is_empty() {
+                return None;
+            }
+            let tree = self.tree.as_ref()?;
+            let hover = t.list_hover;
+            let radius = t.radius;
+            let entries: Vec<_> = linked
+                .into_iter()
+                .filter_map(|path| tree.find_note(&path).cloned())
+                .collect();
+            if entries.is_empty() {
+                return None;
+            }
+            Some(
+                v_flex()
+                    .mt_4()
+                    .pt_3()
+                    .border_t_1()
+                    .border_color(line)
+                    .gap_1()
+                    .child(div().px_1().text_xs().text_color(muted).child(format!(
+                        "{} ({})",
+                        tr("backlinks"),
+                        entries.len()
+                    )))
+                    .children(entries.into_iter().enumerate().map(|(i, note)| {
+                        let path = note.path.clone();
+                        h_flex()
+                            .id(("backlink", i))
+                            .h(px(26.0))
+                            .px_1p5()
+                            .gap_1p5()
+                            .items_center()
+                            .rounded(radius)
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(muted)
+                            .hover(move |d| d.bg(hover))
+                            .child(icon(IconName::Link).xsmall())
+                            .child(div().min_w(px(0.0)).truncate().child(note.title))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.restore_note(&path, cx);
+                            }))
+                    })),
+            )
+        });
         div()
             .id("outline")
             .flex_none()
@@ -4675,6 +4886,7 @@ impl Workspace {
             .pt(px(top))
             .overflow_y_scroll()
             .children(rows)
+            .children(backlinks_section.flatten())
     }
 }
 

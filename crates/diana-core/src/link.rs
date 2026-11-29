@@ -1,6 +1,12 @@
 //! Link and image addresses in notes: which are local files, and which note a link points to.
 
-use std::path::{Component, Path, PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::{Component, Path, PathBuf},
+};
+
+use crate::{markdown::frontmatter_len, outline};
 
 /// Whether the address starts with a URL scheme (`http:`, `data:`, `mailto:`, ...). A single
 /// letter before the colon is a Windows drive, not a scheme.
@@ -75,6 +81,156 @@ pub fn resolve_note_link(root: &Path, from_dir: &Path, address: &str) -> Option<
     out.starts_with(root).then_some(out)
 }
 
+/// Resolved target of a local note link or in-note heading anchor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteLinkTarget {
+    /// Target `.md` note path, or `None` for an in-note `#heading` anchor.
+    pub path: Option<PathBuf>,
+    /// Decoded heading anchor after `#`, if present and non-empty.
+    pub anchor: Option<String>,
+}
+
+/// Resolves a note link address (including optional `#heading` anchor) or a bare `#heading`
+/// in-note anchor.
+pub fn resolve_note_link_target(
+    root: &Path,
+    from_dir: &Path,
+    address: &str,
+) -> Option<NoteLinkTarget> {
+    let address = address.trim();
+    if address.is_empty() {
+        return None;
+    }
+    let (before_hash, raw_anchor) = match address.split_once('#') {
+        Some((before, after)) => (before, Some(after)),
+        None => (address, None),
+    };
+    let anchor = raw_anchor
+        .map(percent_decode)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    if before_hash.is_empty() {
+        return anchor.map(|a| NoteLinkTarget {
+            path: None,
+            anchor: Some(a),
+        });
+    }
+    let path = resolve_note_link(root, from_dir, before_hash)?;
+    Some(NoteLinkTarget {
+        path: Some(path),
+        anchor,
+    })
+}
+
+/// Produces a GitHub-style heading slug (lowercase, whitespace to `-`, keeping Unicode letters and
+/// digits).
+pub fn heading_slug(text: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in text.trim().chars() {
+        if ch.is_alphanumeric() || ch == '_' {
+            for lower in ch.to_lowercase() {
+                out.push(lower);
+            }
+            last_dash = false;
+        } else if (ch.is_whitespace() || ch == '-') && !out.is_empty() && !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    out.trim_end_matches('-').to_owned()
+}
+
+/// Finds the zero-based line number of the heading matching `anchor` (exact text, case-insensitive
+/// text, or GitHub-style slug).
+pub fn find_heading_line(text: &str, anchor: &str) -> Option<usize> {
+    let anchor = anchor.trim().trim_start_matches('#').trim();
+    if anchor.is_empty() {
+        return None;
+    }
+    let anchor_lower = anchor.to_lowercase();
+    let anchor_slug = heading_slug(anchor);
+    let headings = outline::headings(text);
+    headings
+        .iter()
+        .find(|h| {
+            h.text == anchor
+                || h.text.to_lowercase() == anchor_lower
+                || (!anchor_slug.is_empty() && heading_slug(&h.text) == anchor_slug)
+        })
+        .map(|h| h.line)
+}
+
+/// Extracts deduplicated paths of other notes linked from `note_path`'s Markdown `text`.
+pub fn note_links_in(root: &Path, note_path: &Path, text: &str) -> Vec<PathBuf> {
+    let Some(from_dir) = note_path.parent() else {
+        return Vec::new();
+    };
+    let body = match frontmatter_len(text) {
+        Some(len) => &text[len..],
+        None => text,
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for event in pulldown_cmark::Parser::new(body) {
+        if let pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link { dest_url, .. }) = event
+            && let Some(target) = resolve_note_link(root, from_dir, dest_url.as_ref())
+            && target != note_path
+            && seen.insert(target.clone())
+        {
+            out.push(target);
+        }
+    }
+    out
+}
+
+/// In-memory index of outgoing note links so backlinks to any open note can be queried instantly.
+#[derive(Clone, Debug, Default)]
+pub struct BacklinkIndex {
+    outgoing: HashMap<PathBuf, Vec<PathBuf>>,
+}
+
+impl BacklinkIndex {
+    /// Updates the outgoing links recorded for `note_path`.
+    pub fn set(&mut self, root: &Path, note_path: PathBuf, text: &str) {
+        let links = note_links_in(root, &note_path, text);
+        self.outgoing.insert(note_path, links);
+    }
+
+    /// Reads `note_path` from disk and updates its outgoing links (removes it if missing).
+    pub fn refresh_file(&mut self, root: &Path, note_path: &Path) {
+        match fs::read_to_string(note_path) {
+            Ok(text) => self.set(root, note_path.to_path_buf(), &text),
+            Err(_) => {
+                self.outgoing.remove(note_path);
+            }
+        }
+    }
+
+    /// Drops removed notes and reads any notes not yet indexed.
+    pub fn sync(&mut self, root: &Path, notes: &[PathBuf]) {
+        let present: HashSet<&PathBuf> = notes.iter().collect();
+        self.outgoing.retain(|path, _| present.contains(path));
+        for path in notes {
+            if !self.outgoing.contains_key(path) {
+                self.refresh_file(root, path);
+            }
+        }
+    }
+
+    /// Returns the sorted paths of all notes that link to `target`.
+    pub fn backlinks_to(&self, target: &Path) -> Vec<PathBuf> {
+        let mut sources: Vec<PathBuf> = self
+            .outgoing
+            .iter()
+            .filter(|(src, links)| *src != target && links.iter().any(|l| l == target))
+            .map(|(src, _)| src.clone())
+            .collect();
+        sources.sort();
+        sources
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,5 +281,49 @@ mod tests {
         ] {
             assert_eq!(resolve_note_link(root, from, a), None, "{a:?}");
         }
+    }
+
+    #[test]
+    fn resolves_heading_anchors_and_finds_matching_heading_lines() {
+        let root = Path::new("/v");
+        let from = Path::new("/v/Work");
+        assert_eq!(
+            resolve_note_link_target(root, from, "#Getting%20Started"),
+            Some(NoteLinkTarget {
+                path: None,
+                anchor: Some("Getting Started".into()),
+            })
+        );
+        assert_eq!(
+            resolve_note_link_target(root, from, "b.md#section-2"),
+            Some(NoteLinkTarget {
+                path: Some(PathBuf::from("/v/Work/b.md")),
+                anchor: Some("section-2".into()),
+            })
+        );
+        let note = "# Getting Started\n\nIntro\n\n## 第二节 架构\n\nText\n";
+        assert_eq!(find_heading_line(note, "getting-started"), Some(0));
+        assert_eq!(find_heading_line(note, "Getting Started"), Some(0));
+        assert_eq!(find_heading_line(note, "第二节-架构"), Some(4));
+        assert_eq!(find_heading_line(note, "missing"), None);
+    }
+
+    #[test]
+    fn backlink_index_tracks_links_across_notes() {
+        let root = Path::new("/v");
+        let a = PathBuf::from("/v/a.md");
+        let b = PathBuf::from("/v/sub/b.md");
+        let c = PathBuf::from("/v/c.md");
+        let mut index = BacklinkIndex::default();
+        index.set(
+            root,
+            a.clone(),
+            "See [B](sub/b.md#top) and [B again](sub/b.md)",
+        );
+        index.set(root, b.clone(), "Back to [A](../a.md)");
+        index.set(root, c.clone(), "Also [B](sub/b.md)");
+        assert_eq!(index.backlinks_to(&b), vec![a.clone(), c.clone()]);
+        assert_eq!(index.backlinks_to(&a), vec![b.clone()]);
+        assert!(index.backlinks_to(&c).is_empty());
     }
 }

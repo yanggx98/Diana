@@ -720,6 +720,25 @@ impl Editor {
         true
     }
 
+    /// Whether top-level block `index` can be converted via "Turn into".
+    pub fn block_can_turn_into(&self, index: usize) -> bool {
+        self.blocks()
+            .and_then(|blocks| blocks.get(index).map(|b| block_edit::can_turn_into(b.kind)))
+            .unwrap_or(false)
+    }
+
+    /// Converts top-level block `index` into `target` as one undo step.
+    pub fn turn_block_into(
+        &mut self,
+        index: usize,
+        target: block_edit::TurnInto,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_block(cx, |text, spans| {
+            block_edit::turn_into(text, spans, index, target)
+        });
+    }
+
     /// Deletes a block as one undo step.
     pub fn delete_block(&mut self, index: usize, cx: &mut Context<Self>) {
         self.edit_block(cx, |text, spans| {

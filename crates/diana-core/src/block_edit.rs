@@ -199,6 +199,161 @@ pub fn duplicate_block(text: &str, spans: &[Span], index: usize) -> Option<Forma
     Some(edit(text, start..start, replacement, start + prefix.len()))
 }
 
+/// Target block kind for a "Turn into" structural conversion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnInto {
+    Paragraph,
+    Heading(u8),
+    Bullet,
+    Numbered,
+    Task,
+    Quote,
+    CodeBlock,
+}
+
+/// Whether a block of `kind` can be converted via [`turn_into`].
+pub fn can_turn_into(kind: BlockKind) -> bool {
+    matches!(
+        kind,
+        BlockKind::Paragraph
+            | BlockKind::Heading
+            | BlockKind::Quote
+            | BlockKind::List
+            | BlockKind::CodeBlock
+    )
+}
+
+/// Converts top-level block `index` into `target`, stripping its previous block prefix/fence and
+/// applying the new one. Returns `None` when the block is not convertible or already matches.
+pub fn turn_into(text: &str, spans: &[Span], index: usize, target: TurnInto) -> Option<FormatEdit> {
+    let blocks = blocks(text, spans);
+    let block = blocks.get(index)?;
+    if !can_turn_into(block.kind) {
+        return None;
+    }
+    let raw = &text[block.range.clone()];
+    let has_trailing_nl = raw.ends_with('\n');
+    let body = raw.strip_suffix('\n').unwrap_or(raw);
+    let inner_lines = strip_block_syntax(block.kind, body);
+
+    let mut converted = match target {
+        TurnInto::Paragraph => inner_lines.join("\n"),
+        TurnInto::Heading(level) => {
+            let level = level.clamp(1, 6) as usize;
+            let hashes = "#".repeat(level);
+            let joined = inner_lines
+                .iter()
+                .map(|l| l.trim())
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("{hashes} {joined}")
+        }
+        TurnInto::Bullet => inner_lines
+            .iter()
+            .map(|l| format!("- {l}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        TurnInto::Numbered => inner_lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| format!("{}. {l}", i + 1))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        TurnInto::Task => inner_lines
+            .iter()
+            .map(|l| format!("- [ ] {l}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        TurnInto::Quote => inner_lines
+            .iter()
+            .map(|l| {
+                if l.is_empty() {
+                    ">".to_owned()
+                } else {
+                    format!("> {l}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        TurnInto::CodeBlock => format!("```\n{}\n```", inner_lines.join("\n")),
+    };
+    if has_trailing_nl {
+        converted.push('\n');
+    }
+    if converted == raw {
+        return None;
+    }
+    let caret = block.range.start + converted.trim_end_matches('\n').len();
+    Some(edit(text, block.range.clone(), converted, caret))
+}
+
+fn strip_block_syntax(kind: BlockKind, body: &str) -> Vec<String> {
+    match kind {
+        BlockKind::CodeBlock => {
+            let lines: Vec<&str> = body.split('\n').collect();
+            let start = usize::from(lines.first().is_some_and(|l| {
+                l.trim_start().starts_with("```") || l.trim_start().starts_with("~~~")
+            }));
+            let end = if lines.len() > start
+                && lines.last().is_some_and(|l| {
+                    l.trim().chars().all(|c| c == '`' || c == '~') && l.trim().len() >= 3
+                }) {
+                lines.len() - 1
+            } else {
+                lines.len()
+            };
+            lines[start..end].iter().map(|l| (*l).to_owned()).collect()
+        }
+        BlockKind::Heading => {
+            let line = body.trim_start();
+            let stripped = line
+                .trim_start_matches('#')
+                .strip_prefix(' ')
+                .unwrap_or_else(|| line.trim_start_matches('#'))
+                .trim_end();
+            vec![stripped.to_owned()]
+        }
+        BlockKind::Quote => body
+            .split('\n')
+            .map(|l| {
+                let s = l.trim_start();
+                let s = s.strip_prefix('>').unwrap_or(s);
+                s.strip_prefix(' ').unwrap_or(s).to_owned()
+            })
+            .collect(),
+        BlockKind::List => body
+            .split('\n')
+            .map(|l| strip_list_marker(l).to_owned())
+            .collect(),
+        _ => body.split('\n').map(str::to_owned).collect(),
+    }
+}
+
+fn strip_list_marker(line: &str) -> &str {
+    let s = line.trim_start();
+    if let Some(rest) = s
+        .strip_prefix("- ")
+        .or_else(|| s.strip_prefix("* "))
+        .or_else(|| s.strip_prefix("+ "))
+    {
+        return rest
+            .strip_prefix("[ ] ")
+            .or_else(|| rest.strip_prefix("[x] "))
+            .or_else(|| rest.strip_prefix("[X] "))
+            .unwrap_or(rest);
+    }
+    let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits > 0
+        && let Some(rest) = s[digits..]
+            .strip_prefix(". ")
+            .or_else(|| s[digits..].strip_prefix(") "))
+    {
+        return rest;
+    }
+    s
+}
+
 /// Deletes the selected block and its following separator, or the preceding separator at EOF.
 pub fn delete_block(text: &str, spans: &[Span], index: usize) -> Option<FormatEdit> {
     let blocks = blocks(text, spans);
@@ -376,5 +531,33 @@ mod tests {
             apply("only", delete_block("only", &[], 0)),
             (String::new(), 0)
         );
+    }
+
+    #[test]
+    fn turn_into_converts_between_block_kinds() {
+        let apply_turn = |text: &str, target: TurnInto| {
+            let edit = turn_into(text, &parse(text), 0, target).expect("edit");
+            let mut out = text.to_owned();
+            out.replace_range(edit.range, &edit.replacement);
+            out
+        };
+        assert_eq!(apply_turn("Hello\n", TurnInto::Heading(2)), "## Hello\n");
+        assert_eq!(apply_turn("## Hello\n", TurnInto::Paragraph), "Hello\n");
+        assert_eq!(apply_turn("one\ntwo\n", TurnInto::Bullet), "- one\n- two\n");
+        assert_eq!(
+            apply_turn("- [x] one\n- [ ] two\n", TurnInto::Numbered),
+            "1. one\n2. two\n"
+        );
+        assert_eq!(apply_turn("> quoted\n", TurnInto::Task), "- [ ] quoted\n");
+        assert_eq!(
+            apply_turn("let x = 1;\n", TurnInto::CodeBlock),
+            "```\nlet x = 1;\n```\n"
+        );
+        assert_eq!(
+            apply_turn("```rust\nlet x = 1;\n```\n", TurnInto::Paragraph),
+            "let x = 1;\n"
+        );
+        let fm = "---\ntags: [a]\n---\nbody";
+        assert_eq!(turn_into(fm, &parse(fm), 0, TurnInto::Paragraph), None);
     }
 }

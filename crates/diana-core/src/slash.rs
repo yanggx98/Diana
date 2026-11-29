@@ -51,6 +51,7 @@ pub enum SlashAction {
     CodeBlock,
     Mermaid,
     PlantUml,
+    Math,
     Table,
     Divider,
     Image,
@@ -156,6 +157,13 @@ static COMMANDS: &[SlashCommand] = &[
             "时序图",
         ],
         action: SlashAction::PlantUml,
+    },
+    SlashCommand {
+        id: "math",
+        title: "Math formula",
+        hint: "```math",
+        keywords: &["math", "latex", "formula", "equation", "公式", "数学"],
+        action: SlashAction::Math,
     },
     SlashCommand {
         id: "table",
@@ -415,6 +423,12 @@ pub fn apply(
         SlashAction::PlantUml => {
             let header = "```plantuml";
             let body = "Alice -> Bob: Hello";
+            let at = header.len() + body.len() + p.len() + 1;
+            (format!("{header}\n{p}{body}\n{p}```"), at..at)
+        }
+        SlashAction::Math => {
+            let header = "```math";
+            let body = "E = mc^2";
             let at = header.len() + body.len() + p.len() + 1;
             (format!("{header}\n{p}{body}\n{p}```"), at..at)
         }

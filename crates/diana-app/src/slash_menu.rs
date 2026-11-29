@@ -62,6 +62,7 @@ fn icon_for(action: SlashAction) -> IconName {
         SlashAction::CodeBlock => IconName::Code,
         SlashAction::Mermaid => IconName::Workflow,
         SlashAction::PlantUml => IconName::Workflow,
+        SlashAction::Math => IconName::Sigma,
         SlashAction::Table => IconName::Table,
         SlashAction::Divider => IconName::Minus,
         SlashAction::Image => IconName::Image,

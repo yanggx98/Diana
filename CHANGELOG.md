@@ -14,6 +14,9 @@ may change behaviour).
 - Double-click rendered Mermaid or PlantUML diagrams to enlarge them in the lightbox, and render additional Mermaid diagram types (class, state, ER, Gantt, mindmap, pie).
 - Edit front matter properties and tags inline from the Live-mode properties header without touching unrelated YAML keys or comments.
 - Download, SHA-256 verify, and install Diana updates directly from Settings > About, with one-click restart.
+- Convert blocks via a Turn into section in the block handle menu (paragraph, headings, lists, tasks, quote, code block).
+- Jump to `#heading` and `note.md#heading` anchors on Ctrl/Cmd+click and browse Backlinks in the outline panel.
+- Render `math`/`latex`/`tex`/`katex` fenced blocks offline in Live mode via `latex-rust`, with `/math` in the slash menu.
 
 ### Changed
 
