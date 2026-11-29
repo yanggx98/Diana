@@ -11,9 +11,13 @@ may change behaviour).
 
 - Preview Mermaid flowcharts and sequence diagrams offline in Live mode and insert a starter diagram from the slash menu.
 - Preview PlantUML (`plantuml`, `puml`, `uml`) diagrams offline in Live mode with light/dark theme styling and insert a starter diagram via `/plantuml`.
+- Double-click rendered Mermaid or PlantUML diagrams to enlarge them in the lightbox, and render additional Mermaid diagram types (class, state, ER, Gantt, mindmap, pie).
+- Edit front matter properties and tags inline from the Live-mode properties header without touching unrelated YAML keys or comments.
+- Download, SHA-256 verify, and install Diana updates directly from Settings > About, with one-click restart.
 
 ### Changed
 
+- Remove the horizontal divider line below the note title in minimal mode.
 - Redesign the app icon with a minimalist flat warm-cream and fountain-pen nib mark.
 - Give Mermaid previews softly rounded nodes, thin outlines and neutral light and dark palettes.
 - Hide front matter source lines in Live mode when the properties header renders them (still editable in Source mode).

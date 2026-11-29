@@ -80,7 +80,7 @@ const PEEK_SECONDS: f32 = 0.16;
 /// keeps clear of the window buttons.
 const NOTE_TOP: f32 = 16.0;
 const NOTE_TOP_MINIMAL: f32 = 44.0;
-/// Height of the note's name block in minimal mode (the name, the line under it and the gap).
+/// Height of the note's name block in minimal mode (the name and the gap under it).
 const TITLE_BLOCK_HEIGHT: f32 = 72.0;
 
 actions!(
@@ -299,6 +299,26 @@ struct Rename {
     _sub: Subscription,
 }
 
+/// What the inline properties editor above the note is currently editing.
+enum PropEditKind {
+    /// Editing an existing property's value (lists are comma-separated).
+    Value { key: String, is_list: bool },
+    /// Adding a tag to `tags`/`tag`.
+    AddTag,
+    /// Adding a new `key: value` property.
+    AddProperty {
+        value_input: Entity<InputState>,
+        _value_sub: Subscription,
+    },
+}
+
+/// Active inline edit inside the Live-mode properties block.
+struct PropEdit {
+    kind: PropEditKind,
+    input: Entity<InputState>,
+    _sub: Subscription,
+}
+
 /// What a chosen emoji is for.
 enum PickerTarget {
     /// Insert it into the open note.
@@ -427,6 +447,8 @@ pub struct Workspace {
     outline_open: bool,
     /// The properties block above the note is open (it shows a row of tags when closed).
     props_open: bool,
+    /// Active inline edit inside the properties block, if any.
+    prop_edit: Option<PropEdit>,
     /// The tags of every note, kept up to date (see `refresh_tag_index`).
     tag_index: TagIndex,
     /// What the tag index still has to read (see `queue_tags`), and the task doing it.
@@ -530,6 +552,7 @@ impl Workspace {
             view: ViewMode::Live,
             outline_open: true,
             props_open: false,
+            prop_edit: None,
             tag_index: TagIndex::default(),
             tag_sync: false,
             tag_files: Default::default(),
@@ -2052,6 +2075,23 @@ impl Workspace {
             1.0
         };
         let alt = lightbox.image.alt.clone();
+        let t = cx.theme();
+        let content = img(lightbox.image.data.clone())
+            .w(px(w * scale))
+            .h(px(h * scale))
+            .rounded(px(6.0));
+        let frame = if lightbox.image.surface {
+            div()
+                .p_4()
+                .rounded(px(8.0))
+                .bg(t.background)
+                .border_1()
+                .border_color(t.border)
+                .child(content)
+                .into_any_element()
+        } else {
+            content.into_any_element()
+        };
         Some(
             div()
                 .id("lightbox")
@@ -2074,12 +2114,7 @@ impl Workspace {
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| this.close_lightbox(window, cx)),
                 )
-                .child(
-                    img(lightbox.image.data.clone())
-                        .w(px(w * scale))
-                        .h(px(h * scale))
-                        .rounded(px(6.0)),
-                )
+                .child(frame)
                 .when(!alt.is_empty(), |d| {
                     d.child(
                         div()
@@ -2311,6 +2346,7 @@ impl Workspace {
     fn close_note(&mut self, cx: &mut Context<Self>) {
         self.block_menu = None;
         self.table_handle_menu = None;
+        self.prop_edit = None;
         self.lightbox = None;
         self.dialog = None;
         self.find_bar = None;
@@ -3559,11 +3595,163 @@ impl Workspace {
         self.front_matter().filter(|_| self.view == ViewMode::Live)
     }
 
-    /// The note's front matter above its text, read-only: closed it is one line (the tags),
-    /// open every key with its value. The text itself, front matter included, is untouched.
+    /// Applies a round-trip front matter edit to the open editor as one undo step.
+    fn apply_frontmatter_edit(
+        &mut self,
+        edit: Option<(std::ops::Range<usize>, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((range, replacement)) = edit else {
+            return;
+        };
+        let Some(editor) = self.editor.clone() else {
+            return;
+        };
+        editor.update(cx, |e, cx| e.replace_raw_range(range, &replacement, cx));
+        cx.notify();
+    }
+
+    fn start_edit_property_value(
+        &mut self,
+        key: String,
+        initial: String,
+        is_list: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("property_value")));
+        input.update(cx, |input, cx| {
+            input.set_value(initial, window, cx);
+            input.focus(window, cx);
+        });
+        let sub = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.commit_prop_edit(cx);
+            }
+        });
+        self.prop_edit = Some(PropEdit {
+            kind: PropEditKind::Value { key, is_list },
+            input,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    fn start_add_tag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("add_tag")));
+        input.update(cx, |input, cx| input.focus(window, cx));
+        let sub = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.commit_prop_edit(cx);
+            }
+        });
+        self.prop_edit = Some(PropEdit {
+            kind: PropEditKind::AddTag,
+            input,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    fn start_add_property(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let key_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("property_name")));
+        let value_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("property_value")));
+        key_input.update(cx, |input, cx| input.focus(window, cx));
+        let sub = cx.subscribe(&key_input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.commit_prop_edit(cx);
+            }
+        });
+        let value_sub = cx.subscribe(&value_input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.commit_prop_edit(cx);
+            }
+        });
+        self.prop_edit = Some(PropEdit {
+            kind: PropEditKind::AddProperty {
+                value_input,
+                _value_sub: value_sub,
+            },
+            input: key_input,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    fn cancel_prop_edit(&mut self, cx: &mut Context<Self>) {
+        if self.prop_edit.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn commit_prop_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(edit) = self.prop_edit.take() else {
+            return;
+        };
+        let Some(editor) = self.editor.clone() else {
+            return;
+        };
+        let text = editor.read(cx).doc.text().to_owned();
+        let primary = edit.input.read(cx).value().to_string();
+        let change = match edit.kind {
+            PropEditKind::Value { key, is_list } => {
+                let value = if is_list {
+                    let items: Vec<String> = primary
+                        .split(',')
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    Value::List(items)
+                } else {
+                    Value::Text(primary)
+                };
+                frontmatter::set_property(&text, &key, &value)
+            }
+            PropEditKind::AddTag => frontmatter::add_tag(&text, &primary),
+            PropEditKind::AddProperty { value_input, .. } => {
+                let val = value_input.read(cx).value().to_string();
+                let key = primary.trim();
+                if key.eq_ignore_ascii_case("tags") || key.eq_ignore_ascii_case("tag") {
+                    let items: Vec<String> = val
+                        .split(|c: char| c == ',' || c.is_whitespace())
+                        .map(|s| s.trim().trim_start_matches('#').to_owned())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    frontmatter::set_property(&text, key, &Value::List(items))
+                } else {
+                    frontmatter::set_property(&text, key, &Value::Text(val))
+                }
+            }
+        };
+        self.apply_frontmatter_edit(change, cx);
+    }
+
+    fn remove_frontmatter_property(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.prop_edit = None;
+        let Some(editor) = self.editor.clone() else {
+            return;
+        };
+        let text = editor.read(cx).doc.text().to_owned();
+        let change = frontmatter::remove_property(&text, key);
+        self.apply_frontmatter_edit(change, cx);
+    }
+
+    fn remove_frontmatter_tag(&mut self, tag: &str, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.clone() else {
+            return;
+        };
+        let text = editor.read(cx).doc.text().to_owned();
+        let change = frontmatter::remove_tag(&text, tag);
+        self.apply_frontmatter_edit(change, cx);
+    }
+
+    /// The note's front matter above its text in Live mode: closed it is one line (the tags),
+    /// open every key with its value and inline editing controls.
     fn render_properties(&self, front: &FrontMatter, cx: &Context<Self>) -> gpui::AnyElement {
         let t = cx.theme();
-        let (muted, chip_bg, border) = (t.muted_foreground, t.muted, t.border);
+        let (muted, chip_bg, border, hover_bg) =
+            (t.muted_foreground, t.muted, t.border, t.list_hover);
         let chip = move |text: String| {
             div()
                 .px_2()
@@ -3584,6 +3772,9 @@ impl Workspace {
             .cursor_pointer()
             .on_click(cx.listener(|this, _, _, cx| {
                 this.props_open = !this.props_open;
+                if !this.props_open {
+                    this.prop_edit = None;
+                }
                 cx.notify();
             }))
             .child(icon(if open {
@@ -3596,37 +3787,133 @@ impl Workspace {
                 d.children(tags.iter().take(8).map(|tag| chip(format!("#{tag}"))))
             });
         let rows = open.then(|| {
-            v_flex()
-                .pl_6()
-                .pb_1()
-                .gap_1()
-                .children(front.entries.iter().map(|(key, value)| {
-                    // tags are always small tags, whether written as a list or as text
+            let mut tag_id = 0usize;
+            let entries = front
+                .entries
+                .iter()
+                .enumerate()
+                .map(|(row_idx, (key, value))| {
                     let is_tags =
                         key.eq_ignore_ascii_case("tags") || key.eq_ignore_ascii_case("tag");
-                    let chips = |items: Vec<String>, tags: bool| {
+                    let editing_this = matches!(
+                        self.prop_edit.as_ref().map(|e| &e.kind),
+                        Some(PropEditKind::Value { key: k, .. }) if k.eq_ignore_ascii_case(key)
+                    );
+                    let shown = if editing_this {
+                        let input = self.prop_edit.as_ref().unwrap().input.clone();
+                        div()
+                            .max_w(px(320.0))
+                            .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, cx| {
+                                if e.keystroke.key == "escape" {
+                                    this.cancel_prop_edit(cx);
+                                }
+                            }))
+                            .child(Input::new(&input).small())
+                            .into_any_element()
+                    } else if is_tags {
+                        let adding_tag = matches!(
+                            self.prop_edit.as_ref().map(|e| &e.kind),
+                            Some(PropEditKind::AddTag)
+                        );
+                        let tag_chips = front.tags().into_iter().map(|tag| {
+                            let id = tag_id;
+                            tag_id += 1;
+                            let tag_for_remove = tag.clone();
+                            h_flex()
+                                .px_2()
+                                .py_0p5()
+                                .gap_1()
+                                .items_center()
+                                .rounded_full()
+                                .bg(chip_bg)
+                                .text_xs()
+                                .text_color(muted)
+                                .child(format!("#{tag}"))
+                                .child(
+                                    div()
+                                        .id(("prop-tag-del", id))
+                                        .cursor_pointer()
+                                        .rounded_sm()
+                                        .hover(|s| s.bg(hover_bg))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.remove_frontmatter_tag(&tag_for_remove, cx);
+                                        }))
+                                        .child(icon(IconName::X).xsmall()),
+                                )
+                        });
+                        let add_control = if adding_tag {
+                            let input = self.prop_edit.as_ref().unwrap().input.clone();
+                            div()
+                                .w(px(140.0))
+                                .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, cx| {
+                                    if e.keystroke.key == "escape" {
+                                        this.cancel_prop_edit(cx);
+                                    }
+                                }))
+                                .child(Input::new(&input).small())
+                                .into_any_element()
+                        } else {
+                            div()
+                                .id("prop-tag-add")
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(muted)
+                                .hover(|s| s.bg(hover_bg))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.start_add_tag(window, cx);
+                                }))
+                                .child("+")
+                                .into_any_element()
+                        };
                         h_flex()
                             .flex_wrap()
+                            .items_center()
                             .gap_1()
-                            .children(items.into_iter().map(|item| {
-                                chip(if tags {
-                                    format!("#{}", item.trim_start_matches('#'))
-                                } else {
-                                    item
-                                })
+                            .children(tag_chips)
+                            .child(add_control)
+                            .into_any_element()
+                    } else {
+                        let (initial, is_list) = match value {
+                            Value::Text(text) => (text.clone(), false),
+                            Value::List(items) => (items.join(", "), true),
+                        };
+                        let key_for_edit = key.clone();
+                        let display = match value {
+                            Value::Text(text) if text.is_empty() => div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("—")
+                                .into_any_element(),
+                            Value::Text(text) => {
+                                h_flex().child(chip(text.clone())).into_any_element()
+                            }
+                            Value::List(items) => h_flex()
+                                .flex_wrap()
+                                .gap_1()
+                                .children(items.iter().cloned().map(chip))
+                                .into_any_element(),
+                        };
+                        div()
+                            .id(("prop-val", row_idx))
+                            .cursor_pointer()
+                            .rounded_sm()
+                            .hover(|s| s.bg(hover_bg))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.start_edit_property_value(
+                                    key_for_edit.clone(),
+                                    initial.clone(),
+                                    is_list,
+                                    window,
+                                    cx,
+                                );
                             }))
+                            .child(display)
                             .into_any_element()
                     };
-                    let shown = match value {
-                        Value::Text(text) if text.is_empty() => div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child("—")
-                            .into_any_element(),
-                        _ if is_tags => chips(front.tags(), true),
-                        Value::Text(text) => h_flex().child(chip(text.clone())).into_any_element(),
-                        Value::List(items) => chips(items.clone(), false),
-                    };
+                    let key_for_del = key.clone();
                     h_flex()
                         .gap_3()
                         .items_center()
@@ -3640,7 +3927,59 @@ impl Workspace {
                                 .child(key.clone()),
                         )
                         .child(div().flex_1().min_w(px(0.0)).child(shown))
-                }))
+                        .child(
+                            div()
+                                .id(("prop-del", row_idx))
+                                .p_0p5()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_color(muted)
+                                .hover(|s| s.bg(hover_bg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.remove_frontmatter_property(&key_for_del, cx);
+                                }))
+                                .child(icon(IconName::X).xsmall()),
+                        )
+                });
+            let footer = match self.prop_edit.as_ref() {
+                Some(PropEdit {
+                    kind: PropEditKind::AddProperty { value_input, .. },
+                    input,
+                    ..
+                }) => h_flex()
+                    .gap_2()
+                    .pt_1()
+                    .items_center()
+                    .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, cx| {
+                        if e.keystroke.key == "escape" {
+                            this.cancel_prop_edit(cx);
+                        }
+                    }))
+                    .child(div().w(px(96.0)).child(Input::new(input).small()))
+                    .child(div().w(px(200.0)).child(Input::new(value_input).small()))
+                    .into_any_element(),
+                _ => h_flex()
+                    .id("prop-add")
+                    .pt_0p5()
+                    .gap_1()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(muted)
+                    .hover(|s| s.text_color(t.foreground))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.start_add_property(window, cx);
+                    }))
+                    .child(icon(IconName::Plus).xsmall())
+                    .child(tr("add_property"))
+                    .into_any_element(),
+            };
+            v_flex()
+                .pl_6()
+                .pb_1()
+                .gap_1()
+                .children(entries)
+                .child(footer)
         });
         v_flex()
             .mt_3()
@@ -3695,6 +4034,7 @@ impl Workspace {
     fn toggle_view(&mut self, cx: &mut Context<Self>) {
         self.block_menu = None;
         self.table_handle_menu = None;
+        self.prop_edit = None;
         let mode = match self.view {
             ViewMode::Source => ViewMode::Live,
             ViewMode::Live => ViewMode::Source,
@@ -4047,8 +4387,8 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// The note's emoji and name, large, with a thin line under them: shown above the text in
-    /// minimal mode, where the title bar that normally carries them is hidden.
+    /// The note's emoji and name, large: shown above the text in minimal mode, where the title
+    /// bar that normally carries them is hidden.
     fn render_title_block(&self, cx: &Context<Self>) -> gpui::AnyElement {
         let Some(note) = &self.selected else {
             return div().into_any_element();
@@ -4072,7 +4412,6 @@ impl Workspace {
                             .child(note.title.clone()),
                     ),
             )
-            .child(div().mt(px(8.0)).h(px(1.0)).w_full().bg(cx.theme().border))
             .into_any_element()
     }
 
@@ -4814,6 +5153,38 @@ mod tests {
         // a note without any has no block
         open_note(&f, "b.md", cx);
         assert!(front(&f, cx).is_none());
+    }
+
+    #[gpui::test]
+    fn inline_property_edits_update_front_matter_and_preserve_body(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(
+            &[("a.md", b"---\ntags: [rust]\nauthor: Ann\n---\nHello body")],
+            cx,
+        );
+        open_note(&f, "a.md", cx);
+        f.ws.update(cx, |w, cx| {
+            let text = w.editor.as_ref().unwrap().read(cx).doc.text().to_owned();
+            w.apply_frontmatter_edit(frontmatter::add_tag(&text, "gpui"), cx);
+        });
+        cx.run_until_parked();
+        let text = f.ws.read_with(cx, |w, cx| {
+            w.editor.as_ref().unwrap().read(cx).doc.text().to_owned()
+        });
+        assert_eq!(
+            text,
+            "---\ntags: [rust, gpui]\nauthor: Ann\n---\nHello body"
+        );
+        f.ws.update(cx, |w, cx| {
+            w.remove_frontmatter_tag("rust", cx);
+        });
+        f.ws.update(cx, |w, cx| {
+            w.remove_frontmatter_property("author", cx);
+        });
+        cx.run_until_parked();
+        let text = f.ws.read_with(cx, |w, cx| {
+            w.editor.as_ref().unwrap().read(cx).doc.text().to_owned()
+        });
+        assert_eq!(text, "---\ntags: [gpui]\n---\nHello body");
     }
 
     #[gpui::test]

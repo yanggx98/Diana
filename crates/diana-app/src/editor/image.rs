@@ -33,6 +33,9 @@ pub struct Enlarged {
     pub data: Arc<RenderImage>,
     pub size: (f32, f32),
     pub alt: String,
+    /// Whether the lightbox should draw a themed backdrop behind the image (used for transparent
+    /// diagrams so light-mode lines stay legible over the dark lightbox veil).
+    pub surface: bool,
 }
 
 /// The images of the open note, by the address written in the note.

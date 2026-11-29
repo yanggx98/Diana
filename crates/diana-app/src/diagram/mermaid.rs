@@ -32,8 +32,11 @@ fn render_svg(source: &str, dark: bool) -> Result<merman::SvgOutput, &'static st
         .find(|line| !line.is_empty() && !line.starts_with("%%"));
     let look = match header.and_then(|line| line.split_whitespace().next()) {
         Some("flowchart" | "graph") => "neo",
-        // Classic keeps sequence participants' fill intact in GPUI's SVG renderer.
-        Some("sequenceDiagram") => "classic",
+        // Classic keeps fills and borders intact in GPUI's SVG renderer.
+        Some(
+            "sequenceDiagram" | "classDiagram" | "stateDiagram" | "stateDiagram-v2" | "erDiagram"
+            | "gantt" | "mindmap" | "pie",
+        ) => "classic",
         _ => return Err("mermaid — unsupported diagram type"),
     };
     if source.lines().count() > 120 || source.matches('>').count() > 160 {
@@ -153,10 +156,46 @@ mod tests {
     }
 
     #[test]
+    fn renders_additional_mermaid_families_through_gpui() {
+        let renderer = SvgRenderer::new(Arc::new(()));
+        for source in [
+            "classDiagram\nclass Note {\n  +String title\n}\nVault --> Note",
+            "stateDiagram-v2\n[*] --> Idle\nIdle --> Editing",
+            "erDiagram\nVAULT ||--o{ NOTE : contains",
+            "gantt\ntitle Plan\nsection Dev\nTask A :a1, 2026-01-01, 3d",
+            "mindmap\n  root((Diana))\n    Mermaid\n    PlantUML",
+            "pie title Usage\n  \"Notes\" : 70\n  \"Diagrams\" : 30",
+        ] {
+            let light =
+                render(source, false, &renderer).unwrap_or_else(|e| panic!("{e}: {source}"));
+            let dark = render(source, true, &renderer).unwrap_or_else(|e| panic!("{e}: {source}"));
+            assert!(
+                light
+                    .as_bytes(0)
+                    .unwrap()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|p| p[3] > 0),
+                "light empty: {source}"
+            );
+            assert!(
+                dark.as_bytes(0)
+                    .unwrap()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|p| p[3] > 0),
+                "dark empty: {source}"
+            );
+        }
+    }
+
+    #[test]
     fn rejects_unsupported_invalid_and_large_diagrams() {
         let renderer = SvgRenderer::new(Arc::new(()));
         for source in [
-            "pie\n\"A\": 1",
+            "sankey-beta\nA,B,1",
             "flowchart LR\nA[",
             &"a".repeat(MAX_SOURCE + 1),
         ] {

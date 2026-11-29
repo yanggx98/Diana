@@ -33,7 +33,7 @@ Diana 的笔记是普通的 `.md` 文件，**不加任何自定义语法**。本
 - 数学公式（`$...$`、`$$...$$`）
 - 其他图表代码块（当普通代码块显示）
 
-Live 模式可以离线预览顶层、已闭合的 `mermaid`（支持 `flowchart`（含 `graph`）和 `sequenceDiagram`）与 `plantuml`（含 `puml`、`uml` 别名，支持时序图、类图、活动图、状态图、思维导图等）代码围栏。点击图表或把光标移入块内即可编辑源码。Source 模式、无法渲染或超限的图表显示代码，预览不会改写文件。可用 `/mermaid` 或 `/plantuml` 插入示例。每篇笔记最多预览前 16 个符合大小限制的图表块。
+Live 模式可以离线预览顶层、已闭合的 `mermaid`（支持 `flowchart`/`graph`、`sequenceDiagram`、`classDiagram`、`stateDiagram`/`stateDiagram-v2`、`erDiagram`、`gantt`、`mindmap`、`pie`）与 `plantuml`（含 `puml`、`uml` 别名，支持时序图、类图、活动图、状态图、思维导图等）代码围栏。单击图表或把光标移入块内即可编辑源码，双击图表可打开灯箱放大查看。Source 模式、无法渲染或超限的图表显示代码，预览不会改写文件。可用 `/mermaid` 或 `/plantuml` 插入示例。每篇笔记最多预览前 16 个符合大小限制的图表块。
 
 ## 3. 文件与笔记库
 

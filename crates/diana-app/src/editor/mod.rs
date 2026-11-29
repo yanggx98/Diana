@@ -289,8 +289,11 @@ pub struct Editor {
     tag_click: Option<String>,
     /// Images pasted or dropped, until the owner has taken them.
     incoming_images: Vec<diana_core::attachment::ImageSource>,
-    /// The picture that was clicked, until the owner has taken it.
+    /// The picture or diagram that was double-clicked, until the owner has taken it.
     enlarged: Option<Enlarged>,
+    /// The diagram hit on the first click of a potential double-click (the first click reveals
+    /// the source, so the second click uses this to open the lightbox and restore the selection).
+    last_diagram_click: Option<(Instant, Enlarged, Selection)>,
     /// Where the table menu was asked for (window coordinates), until the owner has taken it.
     table_menu_at: Option<Point<Pixels>>,
 }
@@ -464,6 +467,7 @@ impl Editor {
             tag_click: None,
             incoming_images: Vec::new(),
             enlarged: None,
+            last_diagram_click: None,
             table_menu_at: None,
         }
     }
@@ -928,6 +932,40 @@ impl Editor {
         cx.notify();
     }
 
+    /// Replaces a raw byte range (such as a front matter edit) as one undo step while keeping the
+    /// caret anchored to the same spot in the visible body.
+    pub fn replace_raw_range(
+        &mut self,
+        range: Range<usize>,
+        replacement: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let sel = self.doc.selection();
+        let old_end = range.end;
+        let delta = replacement.len() as isize - (range.end - range.start) as isize;
+        self.marked_range = None;
+        self.doc.replace(
+            range,
+            replacement,
+            diana_core::EditKind::Other,
+            Instant::now(),
+        );
+        let len = self.doc.text().len();
+        let shift = |pos: usize| {
+            if pos >= old_end {
+                ((pos as isize) + delta).clamp(0, len as isize) as usize
+            } else {
+                pos.min(len)
+            }
+        };
+        self.doc.set_selection(Selection {
+            anchor: shift(sel.anchor),
+            head: shift(sel.head),
+        });
+        self.clamp_selection_to_visible();
+        self.changed(cx);
+    }
+
     /// Runs an edit on the document.
     pub(crate) fn edit(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Document, Instant)) {
         // whatever is done to the text from a picture happens on a new line below it
@@ -1155,10 +1193,21 @@ impl Editor {
         }
     }
 
-    /// The picture drawn at `at` (editor coordinates), as it would be shown larger.
+    /// The picture or rendered diagram drawn at `at` (editor coordinates), as it would be shown
+    /// larger.
     pub(crate) fn picture_at_local(&self, at: Point<Pixels>) -> Option<Enlarged> {
         let layout = self.layout.as_ref()?;
         let line = &layout.lines[layout.image_at(at)?];
+        if line.diagram_start.is_some() {
+            let slot = line.image.as_ref()?;
+            let natural = slot.data.size(0);
+            return Some(Enlarged {
+                data: slot.data.clone(),
+                size: (natural.width.0 as f32, natural.height.0 as f32),
+                alt: String::new(),
+                surface: true,
+            });
+        }
         let image = line.display.as_ref()?.block.image.as_ref()?;
         let image::ImageState::Ready { data, size } =
             self.images.borrow().get(&image.source).cloned()?
@@ -1169,6 +1218,7 @@ impl Editor {
             data,
             size,
             alt: image.alt.clone(),
+            surface: false,
         })
     }
 
@@ -1409,14 +1459,31 @@ impl Editor {
         if self.press_copy_button(event.position, cx) {
             return;
         }
-        // a double click on a picture shows it larger (a single click selects it, see
-        // `picture_line`)
-        if event.click_count == 2
-            && !event.modifiers.shift
-            && self.enlarge_picture_at(event.position, cx)
-        {
-            return;
+        // a double click on a picture or diagram shows it larger
+        if event.click_count == 2 && !event.modifiers.shift {
+            if self.enlarge_picture_at(event.position, cx) {
+                self.last_diagram_click = None;
+                return;
+            }
+            if let Some((at_time, enlarged, prev_selection)) = self.last_diagram_click.take()
+                && at_time.elapsed() <= Duration::from_millis(500)
+            {
+                self.doc.set_selection(prev_selection);
+                self.enlarged = Some(enlarged);
+                self.moved(cx);
+                cx.emit(EditorEvent::ImageClick);
+                return;
+            }
         }
+        self.last_diagram_click = if event.click_count == 1 && !event.modifiers.shift {
+            self.last_bounds.and_then(|bounds| {
+                let local = event.position - bounds.origin;
+                let enlarged = self.picture_at_local(local).filter(|e| e.surface)?;
+                Some((Instant::now(), enlarged, self.doc.selection()))
+            })
+        } else {
+            None
+        };
         let index = self.index_for_mouse(event.position);
         let press = self.press(
             index,
@@ -2506,14 +2573,24 @@ mod gpui_tests {
         let (editor, cx) = setup_live(original, cx);
         settle(cx);
         redraw(cx);
-        let target = editor.read_with(cx, |editor, _| {
+        let (target, inside) = editor.read_with(cx, |editor, _| {
             let layout = editor.layout.as_ref().unwrap();
             let line = &layout.lines[2];
             assert!(line.image.is_some());
             assert_eq!(layout.lines[3].height, Pixels::ZERO);
             assert_eq!(layout.lines[4].height, Pixels::ZERO);
-            layout.index_for_position(point(line.x + px(10.0), line.y + px(10.0)))
+            let inside = point(
+                line.x + px(image::INSET) + px(10.0),
+                line.y + line.pad_top + px(10.0),
+            );
+            (
+                layout.index_for_position(point(line.x + px(10.0), line.y + px(10.0))),
+                inside,
+            )
         });
+        assert!(editor.update(cx, |e, cx| e.enlarge_picture_at_local(inside, cx)));
+        let enlarged = editor.update(cx, |e, _| e.take_enlarged()).unwrap();
+        assert!(enlarged.surface);
         caret_to(&editor, target, cx);
         assert_eq!(shown(&editor, cx)[3], "Alice -> Bob: Hi");
         editor.read_with(cx, |editor, _| {

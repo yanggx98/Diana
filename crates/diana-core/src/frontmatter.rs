@@ -1,10 +1,11 @@
-//! A read-only look at the YAML front matter at the start of a note: its keys and values, and
-//! the tags and aliases among them.
+//! Reading and round-trip-safe editing of YAML front matter at the start of a note.
 //!
-//! This is not a YAML parser. It reads what notes use in practice: `key: value`, an inline list
-//! `[a, b]`, a block list (`- a` lines under the key) and a `|` or `>` text block. Anything else,
-//! such as nested maps, is skipped. Nothing here ever writes: the front matter stays in the note
-//! exactly as it was written.
+//! This is not a full YAML parser. It handles what notes use in practice: `key: value`, inline
+//! lists `[a, b]`, block lists (`- a` lines under the key) and `|` / `>` text blocks. Edits only
+//! replace the targeted key's lines (or insert right before the closing `---`), leaving comments,
+//! unrelated keys and nested maps untouched.
+
+use std::ops::Range;
 
 use crate::markdown::frontmatter_len;
 
@@ -186,6 +187,215 @@ fn unquote(value: &str) -> String {
     }
 }
 
+/// Sets or appends a front matter property, returning the byte range in `text` to replace and the
+/// replacement text. Unrelated keys, comments and nested maps are preserved verbatim.
+pub fn set_property(text: &str, key: &str, value: &Value) -> Option<(Range<usize>, String)> {
+    let key = valid_key(key)?;
+    let formatted = format_entry(key, value);
+    let Some(fm_len) = frontmatter_len(text) else {
+        return Some((0..0, format!("---\n{formatted}---\n")));
+    };
+    let spans = entry_spans(text, fm_len);
+    if let Some((_, range)) = spans
+        .iter()
+        .find(|(existing, _)| existing.eq_ignore_ascii_case(key))
+    {
+        return Some((range.clone(), formatted));
+    }
+    let insert_at = closing_line_start(text, fm_len);
+    Some((insert_at..insert_at, formatted))
+}
+
+/// Removes a front matter property (case-insensitive). If no non-empty lines remain in the front
+/// matter block, removes the entire front matter block.
+pub fn remove_property(text: &str, key: &str) -> Option<(Range<usize>, String)> {
+    let key = valid_key(key)?;
+    let fm_len = frontmatter_len(text)?;
+    let spans = entry_spans(text, fm_len);
+    let (_, range) = spans
+        .iter()
+        .find(|(existing, _)| existing.eq_ignore_ascii_case(key))?;
+    let body_start = opening_line_end(text, fm_len);
+    let close_start = closing_line_start(text, fm_len);
+    let before = &text[body_start..range.start];
+    let after = &text[range.end..close_start];
+    if before.trim().is_empty() && after.trim().is_empty() {
+        Some((0..fm_len, String::new()))
+    } else {
+        Some((range.clone(), String::new()))
+    }
+}
+
+/// Adds a tag to the note's front matter (`tags`, or `tag` if already present). Returns `None` if
+/// the tag is empty/invalid or already present.
+pub fn add_tag(text: &str, tag: &str) -> Option<(Range<usize>, String)> {
+    let tag = clean_tag(tag)?;
+    let existing = read(text);
+    let mut tags = existing.as_ref().map_or_else(Vec::new, FrontMatter::tags);
+    if tags.iter().any(|t| t == tag) {
+        return None;
+    }
+    tags.push(tag.to_owned());
+    let key = existing
+        .as_ref()
+        .and_then(|fm| {
+            fm.entries
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("tags") || k.eq_ignore_ascii_case("tag"))
+                .map(|(k, _)| k.as_str())
+        })
+        .unwrap_or("tags");
+    set_property(text, key, &Value::List(tags))
+}
+
+/// Removes a tag from the note's front matter. Removes the `tags`/`tag` key when no tags remain.
+pub fn remove_tag(text: &str, tag: &str) -> Option<(Range<usize>, String)> {
+    let tag = clean_tag(tag)?;
+    let existing = read(text)?;
+    let mut tags = existing.tags();
+    let before = tags.len();
+    tags.retain(|t| t != tag);
+    if tags.len() == before {
+        return None;
+    }
+    let key = existing
+        .entries
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("tags") || k.eq_ignore_ascii_case("tag"))
+        .map(|(k, _)| k.as_str())
+        .unwrap_or("tags");
+    if tags.is_empty() {
+        remove_property(text, key)
+    } else {
+        set_property(text, key, &Value::List(tags))
+    }
+}
+
+fn valid_key(key: &str) -> Option<&str> {
+    let key = key.trim();
+    if key.is_empty() || key.contains(['\n', '\r', ':']) || key.starts_with([' ', '\t', '#', '-']) {
+        return None;
+    }
+    Some(key)
+}
+
+fn clean_tag(tag: &str) -> Option<&str> {
+    let tag = tag.trim().trim_start_matches('#').trim();
+    if tag.is_empty() || tag.contains(['\n', '\r', ',']) {
+        return None;
+    }
+    Some(tag)
+}
+
+fn format_entry(key: &str, value: &Value) -> String {
+    match value {
+        Value::Text(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                format!("{key}:\n")
+            } else {
+                format!("{key}: {}\n", format_scalar(trimmed, false))
+            }
+        }
+        Value::List(items) => {
+            let rendered: Vec<String> = items
+                .iter()
+                .map(|item| format_scalar(item.trim(), true))
+                .filter(|item| !item.is_empty())
+                .collect();
+            format!("{key}: [{}]\n", rendered.join(", "))
+        }
+    }
+}
+
+fn format_scalar(value: &str, in_list: bool) -> String {
+    if value.is_empty() {
+        return String::new();
+    }
+    let needs_quotes = value.starts_with([
+        '[', '{', '"', '\'', '-', '?', '|', '>', '*', '&', '!', '%', '@', '`', '#',
+    ]) || value.contains(": ")
+        || value.contains(" #")
+        || value.contains(['\n', '\r'])
+        || (in_list && value.contains([',', ']']))
+        || value.ends_with(':');
+    if needs_quotes {
+        let escaped = value
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n");
+        format!("\"{escaped}\"")
+    } else {
+        value.to_owned()
+    }
+}
+
+/// Byte offset right after the opening `---\n` line.
+fn opening_line_end(text: &str, fm_len: usize) -> usize {
+    let block = &text[..fm_len];
+    block.find('\n').map_or(fm_len, |i| i + 1)
+}
+
+/// Byte offset of the start of the closing `---` / `...` line inside `text[..fm_len]`.
+fn closing_line_start(text: &str, fm_len: usize) -> usize {
+    let block = &text[..fm_len];
+    let trimmed = block.strip_suffix('\n').unwrap_or(block);
+    let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+    trimmed.rfind('\n').map_or(0, |i| i + 1)
+}
+
+/// Byte ranges of each top-level `key: ...` entry (including its indented / `- ` continuation
+/// lines, up to and including the trailing newline).
+fn entry_spans(text: &str, fm_len: usize) -> Vec<(&str, Range<usize>)> {
+    let body_start = opening_line_end(text, fm_len);
+    let close_start = closing_line_start(text, fm_len);
+    if body_start >= close_start {
+        return Vec::new();
+    }
+    let body = &text[body_start..close_start];
+    let mut lines: Vec<(usize, usize, &str)> = Vec::new();
+    let mut pos = body_start;
+    for raw in body.split_inclusive('\n') {
+        let len = raw.len();
+        let content = raw.trim_end_matches(['\r', '\n']);
+        lines.push((pos, pos + len, content));
+        pos += len;
+    }
+
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let (start, mut end, line) = lines[i];
+        i += 1;
+        if line.starts_with([' ', '\t', '#', '-']) || line.trim().is_empty() {
+            continue;
+        }
+        let Some((key, _)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let mut last_non_blank_end = end;
+        while i < lines.len() {
+            let (_, next_end, next) = lines[i];
+            let belongs = next.starts_with([' ', '\t']) || next.starts_with("- ") || next == "-";
+            if next.trim().is_empty() {
+                i += 1;
+            } else if belongs {
+                last_non_blank_end = next_end;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        end = last_non_blank_end;
+        out.push((key, start..end));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,5 +473,53 @@ mod tests {
         let fm = read("---\r\ntitle: A\r\ntags: [x]\r\n---\r\nbody").unwrap();
         assert_eq!(fm.get("title"), Some(&text("A")));
         assert_eq!(fm.tags(), ["x"]);
+    }
+
+    fn apply_edit(text: &str, edit: Option<(Range<usize>, String)>) -> String {
+        let (range, replacement) = edit.expect("expected edit");
+        let mut out = text.to_owned();
+        out.replace_range(range, &replacement);
+        out
+    }
+
+    #[test]
+    fn set_and_remove_property_preserves_other_lines_and_comments() {
+        let note = "---\n# keep comment\ntitle: Old\nmeta:\n  nested: 1\nauthor: Ann\n---\nBody";
+        let updated = apply_edit(note, set_property(note, "title", &text("New: Title")));
+        assert_eq!(
+            updated,
+            "---\n# keep comment\ntitle: \"New: Title\"\nmeta:\n  nested: 1\nauthor: Ann\n---\nBody"
+        );
+        let added = apply_edit(&updated, set_property(&updated, "status", &text("draft")));
+        assert_eq!(
+            added,
+            "---\n# keep comment\ntitle: \"New: Title\"\nmeta:\n  nested: 1\nauthor: Ann\nstatus: draft\n---\nBody"
+        );
+        let removed = apply_edit(&added, remove_property(&added, "author"));
+        assert_eq!(
+            removed,
+            "---\n# keep comment\ntitle: \"New: Title\"\nmeta:\n  nested: 1\nstatus: draft\n---\nBody"
+        );
+    }
+
+    #[test]
+    fn set_property_creates_front_matter_when_missing_and_remove_cleans_up_empty() {
+        let note = "Hello";
+        let with_fm = apply_edit(note, set_property(note, "author", &text("Bob")));
+        assert_eq!(with_fm, "---\nauthor: Bob\n---\nHello");
+        let back = apply_edit(&with_fm, remove_property(&with_fm, "author"));
+        assert_eq!(back, "Hello");
+    }
+
+    #[test]
+    fn add_and_remove_tags_round_trips_cleanly() {
+        let note = "---\ntags:\n  - rust\nauthor: Ann\n---\nBody";
+        assert!(add_tag(note, "#rust").is_none());
+        let added = apply_edit(note, add_tag(note, "#gpui"));
+        assert_eq!(added, "---\ntags: [rust, gpui]\nauthor: Ann\n---\nBody");
+        let one_left = apply_edit(&added, remove_tag(&added, "rust"));
+        assert_eq!(one_left, "---\ntags: [gpui]\nauthor: Ann\n---\nBody");
+        let none_left = apply_edit(&one_left, remove_tag(&one_left, "gpui"));
+        assert_eq!(none_left, "---\nauthor: Ann\n---\nBody");
     }
 }

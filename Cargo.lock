@@ -1473,18 +1473,21 @@ version = "0.2.1"
 dependencies = [
  "chrono",
  "emojis",
+ "flate2",
  "notify",
  "pulldown-cmark",
  "regex",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "syntect",
  "tempfile",
  "thiserror 2.0.21",
  "trash",
  "two-face",
  "unicode-segmentation",
+ "zip",
 ]
 
 [[package]]
@@ -4616,6 +4619,7 @@ dependencies = [
  "merman-model",
  "pulldown-cmark",
  "rustc-hash 2.1.3",
+ "ryu-js",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -4637,6 +4641,7 @@ dependencies = [
  "merman-markup",
  "merman-model",
  "rustc-hash 2.1.3",
+ "ryu-js",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
