@@ -4917,7 +4917,12 @@ impl Workspace {
     /// The title bar of the note pane: the sidebar and mode buttons around the note's name.
     /// `peek` is the copy shown over the note in minimal mode, where the left button leaves
     /// minimal mode instead of hiding the sidebar.
-    fn render_header(&self, peek: bool, cx: &Context<Self>) -> gpui::AnyElement {
+    fn render_header(
+        &self,
+        peek: bool,
+        words: Option<usize>,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
         let title = self
             .selected
             .as_ref()
@@ -4965,6 +4970,18 @@ impl Workspace {
                         .items_center()
                         .justify_center()
                         .window_control_area(WindowControlArea::Drag)
+                        .when_some(words, |d, n| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(t.muted_foreground)
+                                    .child(message(
+                                        if n == 1 { "one_word" } else { "word_count" },
+                                        &[("count", &n)],
+                                    )),
+                            )
+                        })
                         .when_some(title_icon, |d, emoji| d.child(emoji_icon(emoji, cx)))
                         .child(div().text_sm().font_medium().truncate().child(title))
                         .child(
@@ -5114,14 +5131,22 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// The bar under the note: the word count.
-    fn render_status_line(&self, words: Option<usize>, cx: &Context<Self>) -> gpui::AnyElement {
+    /// Floating update notice at the bottom left when a newer release is available.
+    fn render_update_notice(&self, cx: &Context<Self>) -> Option<gpui::AnyElement> {
+        let release = crate::update::pending(cx)?;
         let t = cx.theme();
-        // a newer release is mentioned quietly; a click opens the settings, which say more
-        let notice = crate::update::pending(cx).map(|release| {
+        Some(
             div()
                 .id("update-notice")
+                .absolute()
+                .bottom_2()
+                .left_3()
                 .cursor_pointer()
+                .px_1p5()
+                .py_0p5()
+                .rounded(t.radius)
+                .bg(t.background.opacity(0.85))
+                .text_xs()
                 .text_color(t.primary)
                 .hover(|d| d.underline())
                 .child(message(
@@ -5129,23 +5154,8 @@ impl Workspace {
                     &[("version", &release.version)],
                 ))
                 .on_click(|_, _, cx| crate::settings::open(cx))
-        });
-        h_flex()
-            .h(px(STATUS_BAR_HEIGHT))
-            .flex_none()
-            .px_3()
-            .items_center()
-            .justify_between()
-            .text_xs()
-            .text_color(t.muted_foreground)
-            .child(div().children(notice))
-            .child(div().children(words.map(|n| {
-                message(
-                    if n == 1 { "one_word" } else { "word_count" },
-                    &[("count", &n)],
-                )
-            })))
-            .into_any_element()
+                .into_any_element(),
+        )
     }
 
     /// The note's emoji and name, large: shown above the text in minimal mode, where the title
@@ -5275,7 +5285,7 @@ impl Workspace {
                 .overflow_hidden()
                 .h(px((HEADER_HEIGHT + TOOLBAR_HEIGHT) * rest))
                 .opacity(rest)
-                .child(self.render_header(false, cx))
+                .child(self.render_header(false, words, cx))
                 .child(self.render_toolbar(cx))
         });
         // the peek: the title bar and toolbar over the note, from the top edge (it is shown and
@@ -5296,7 +5306,7 @@ impl Workspace {
                 .bg(t.background)
                 .border_b_1()
                 .border_color(t.border)
-                .child(self.render_header(true, cx))
+                .child(self.render_header(true, words, cx))
         });
 
         v_flex()
@@ -5375,8 +5385,7 @@ impl Workspace {
                         .size_full(),
                     ),
             )
-            // the word count stays at the bottom right in every mode
-            .child(self.render_status_line(words, cx))
+            .children(self.render_update_notice(cx))
             .children(peek)
     }
 

@@ -30,6 +30,7 @@ may change behaviour).
 - Hide front matter source lines in Live mode when the properties header renders them (still editable in Source mode).
 - Rename notes and folders inline in the sidebar instead of in a modal dialog, and start newly created notes in inline filename edit mode.
 - Balance code block vertical padding, add vertical breathing room around headings, highlight the entire block when its handle menu is open, and slide the block menu out to the left of the handle.
+- Move the word count to the title bar to the left of the note name, let the note content and outline extend to the bottom edge of the window, and float the update notice at the bottom left only when an update is available.
 
 ### Fixed
 
