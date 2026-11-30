@@ -160,6 +160,8 @@
 "saving_retry" = "正在保存更改，请稍后重试。"
 "scroll_speed" = "滚动速度"
 "scroll_speed_hint" = "鼠标滚轮每格滚动的距离。"
+"line_height" = "行距"
+"line_height_hint" = "编辑器中每行文字之间的垂直间距倍数。"
 "search_emoji" = "搜索表情"
 "search_matches" = "找到 {count} 处匹配，分布在 {notes} 篇笔记中"
 "search_matches_skipped" = "找到 {count} 处匹配，分布在 {notes} 篇笔记中 · {skipped} 篇笔记无法读取"

@@ -426,6 +426,8 @@ pub struct Workspace {
     /// Where the table menu is open (the caret is in the cell that was right-clicked).
     table_menu: Option<Point<Pixels>>,
     block_menu: Option<(usize, Point<Pixels>)>,
+    /// Bumped each time `block_menu` opens so its pop-out animation replays cleanly.
+    block_menu_seq: usize,
     table_handle_menu: Option<(usize, TableHandle, Point<Pixels>)>,
     /// The folder the user is asked to confirm moving to the trash.
     delete_folder: Option<PathBuf>,
@@ -562,6 +564,7 @@ impl Workspace {
             folder_menu: None,
             table_menu: None,
             block_menu: None,
+            block_menu_seq: 0,
             table_handle_menu: None,
             delete_folder: None,
             vault: None,
@@ -1776,6 +1779,9 @@ impl Workspace {
                             .editor
                             .as_ref()
                             .and_then(|editor| editor.update(cx, |e, _| e.take_block_menu()));
+                        if this.block_menu.is_some() {
+                            this.block_menu_seq = this.block_menu_seq.wrapping_add(1);
+                        }
                         cx.notify();
                     }
                     EditorEvent::CalloutIcon => {
@@ -3301,10 +3307,21 @@ impl Workspace {
         let width = px(200.0);
         let height = px(if convertible { 380.0 } else { 122.0 });
         let view = window.viewport_size();
+        // Pop out to the left of the handle with comfortable breathing room so it doesn't touch
+        // the handle pill or cover the highlighted block; fall back to the right if narrow.
+        let gap = px(16.0);
+        let pop_left = at.x >= width + gap + px(8.0);
+        let target_x = if pop_left {
+            at.x - width - gap
+        } else {
+            (at.x + gap).min((view.width - width - px(8.0)).max(px(8.0)))
+        };
+        let target_y = at.y.min((view.height - height - px(8.0)).max(px(8.0)));
+        let slide_from = if pop_left { px(12.0) } else { px(-12.0) };
         let menu = v_flex()
             .absolute()
-            .left(at.x.min((view.width - width).max(px(0.0))))
-            .top(at.y.min((view.height - height).max(px(0.0))))
+            .left(target_x)
+            .top(target_y)
             .w(width)
             .p_1()
             .rounded(radius)
@@ -3312,10 +3329,19 @@ impl Workspace {
             .border_color(t.border)
             .bg(t.popover)
             .text_color(t.popover_foreground)
+            .shadow_md()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .children(items)
-            .children(turn_into_section);
+            .children(turn_into_section)
+            .with_animation(
+                ("block-menu-pop", self.block_menu_seq),
+                Animation::new(Duration::from_millis(140)).with_easing(ease_in_out),
+                move |menu, delta| {
+                    menu.left(target_x + slide_from * (1.0 - delta))
+                        .opacity(delta)
+                },
+            );
         let close =
             |this: &mut Self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
                 this.block_menu = None;
@@ -5223,6 +5249,7 @@ impl Workspace {
                         d.child(self.render_properties(&front, cx))
                     })
                     .when_some(self.editor.clone(), |d, editor| {
+                        let lh = crate::settings::line_height(cx);
                         d.child(
                             div()
                                 .mt_3()
@@ -5231,8 +5258,10 @@ impl Workspace {
                                     ViewMode::Source => d
                                         .font_family("Consolas")
                                         .text_size(px(13.0))
-                                        .line_height(px(21.0)),
-                                    ViewMode::Live => d.text_size(px(16.0)),
+                                        .line_height(px((13.0 * lh).round())),
+                                    ViewMode::Live => {
+                                        d.text_size(px(16.0)).line_height(px((16.0 * lh).round()))
+                                    }
                                 })
                                 .child(editor),
                         )
@@ -5469,8 +5498,12 @@ impl Render for Workspace {
             return self.render_welcome(cx).into_any_element();
         }
         let palette = editor_palette(cx);
+        let highlighted_block = self.block_menu.map(|(index, _)| index);
         if let Some(editor) = &self.editor {
-            editor.update(cx, |e, cx| e.set_palette(palette, cx));
+            editor.update(cx, |e, cx| {
+                e.set_palette(palette, cx);
+                e.set_highlighted_block(highlighted_block, cx);
+            });
         }
         if self.pending_lightbox_focus {
             self.pending_lightbox_focus = false;

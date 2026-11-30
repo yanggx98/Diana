@@ -35,10 +35,34 @@ pub fn scroll_speed(cx: &App) -> f32 {
     cx.try_global::<ScrollSpeed>().map_or(1.0, |s| s.0)
 }
 
+/// Editor line height multiplier relative to the font size (1.6 by default).
+#[derive(Clone, Copy)]
+pub struct LineHeight(pub f32);
+
+impl Global for LineHeight {}
+
+const LINE_HEIGHT_DEFAULT: f32 = 1.6;
+const LINE_HEIGHT_MIN: f32 = 1.2;
+const LINE_HEIGHT_MAX: f32 = 2.4;
+const LINE_HEIGHT_STEP: f32 = 0.1;
+
+/// The editor line height multiplier in force.
+pub fn line_height(cx: &App) -> f32 {
+    cx.try_global::<LineHeight>()
+        .map_or(LINE_HEIGHT_DEFAULT, |h| h.0)
+}
+
 /// Loads the saved settings into their globals.
 pub fn init(cx: &mut App) {
-    let saved = Config::load().scroll_speed.unwrap_or(1.0);
-    cx.set_global(ScrollSpeed(saved.clamp(SCROLL_SPEED_MIN, SCROLL_SPEED_MAX)));
+    let config = Config::load();
+    let saved_speed = config.scroll_speed.unwrap_or(1.0);
+    cx.set_global(ScrollSpeed(
+        saved_speed.clamp(SCROLL_SPEED_MIN, SCROLL_SPEED_MAX),
+    ));
+    let saved_lh = config.line_height.unwrap_or(LINE_HEIGHT_DEFAULT);
+    cx.set_global(LineHeight(
+        ((saved_lh * 10.0).round() / 10.0).clamp(LINE_HEIGHT_MIN, LINE_HEIGHT_MAX),
+    ));
     apply_foreground(cx);
 }
 
@@ -66,6 +90,20 @@ fn set_scroll_speed(speed: f32, cx: &mut App) {
         saved.scroll_speed = Some(speed);
         if let Err(e) = saved.save_to(&path) {
             eprintln!("cannot save the scroll speed: {e}");
+        }
+    }
+    cx.refresh_windows();
+}
+
+/// Applies a new editor line height multiplier and remembers it.
+fn set_line_height(value: f32, cx: &mut App) {
+    let value = ((value * 10.0).round() / 10.0).clamp(LINE_HEIGHT_MIN, LINE_HEIGHT_MAX);
+    cx.set_global(LineHeight(value));
+    if let Some(path) = config::default_path() {
+        let mut saved = Config::load_from(&path);
+        saved.line_height = Some(value);
+        if let Err(e) = saved.save_to(&path) {
+            eprintln!("cannot save the line height: {e}");
         }
     }
     cx.refresh_windows();
@@ -645,6 +683,35 @@ impl Render for SettingsView {
                 SCROLL_SPEED_STEP,
             ));
 
+        let lh = line_height(cx);
+        let lh_button = |id: &'static str, icon: IconName, change: f32| {
+            Button::new(id)
+                .ghost()
+                .small()
+                .icon(icon)
+                .on_click(move |_, _, cx| set_line_height(line_height(cx) + change, cx))
+        };
+        let line_height_control = h_flex()
+            .items_center()
+            .gap_1()
+            .child(lh_button(
+                "line-height-tighter",
+                IconName::Minus,
+                -LINE_HEIGHT_STEP,
+            ))
+            .child(
+                div()
+                    .w(px(48.0))
+                    .text_sm()
+                    .text_center()
+                    .child(format!("{lh:.1}")),
+            )
+            .child(lh_button(
+                "line-height-looser",
+                IconName::Plus,
+                LINE_HEIGHT_STEP,
+            ));
+
         let auto_control = Switch::new("update-auto")
             .checked(update::auto_enabled(cx))
             .accessibility_label(tr("auto_update_accessibility"))
@@ -703,6 +770,12 @@ impl Render for SettingsView {
                         tr("scroll_speed"),
                         tr("scroll_speed_hint"),
                         speed_control,
+                        cx,
+                    ))
+                    .child(Self::row(
+                        tr("line_height"),
+                        tr("line_height_hint"),
+                        line_height_control,
                         cx,
                     ))
                     .child(

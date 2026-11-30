@@ -24,6 +24,8 @@ pub struct Config {
     pub recent_emoji: Vec<String>,
     /// How far a mouse wheel step scrolls a note, 1.0 being the usual; `None` means 1.0.
     pub scroll_speed: Option<f32>,
+    /// Editor line height multiplier (e.g. 1.6); `None` means the default (1.6).
+    pub line_height: Option<f32>,
     /// Selected emoji pack ID (e.g. `"noto"`), or `None` for the system font.
     pub emoji_pack: Option<String>,
     /// Whether to look for a newer release in the background; `None` means yes.
@@ -115,6 +117,7 @@ mod tests {
             last_note: Some(PathBuf::from("/notes/a.md")),
             recent_emoji: vec!["😀".into()],
             scroll_speed: Some(0.75),
+            line_height: Some(1.8),
             emoji_pack: Some("noto".into()),
             auto_check_updates: Some(false),
             last_update_check: Some(1_700_000_000),

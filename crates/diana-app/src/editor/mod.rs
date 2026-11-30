@@ -268,6 +268,8 @@ pub struct Editor {
     last_mouse: Point<Pixels>,
     /// The code block the mouse is over, by the index of its first line: its copy button shows.
     hovered_block: Option<(usize, bool)>,
+    /// Block currently highlighted because its handle menu is open.
+    pub(crate) highlighted_block: Option<usize>,
     hovered_table: Option<(usize, Option<TableHandle>)>,
     table_handle_menu_at: Option<(usize, TableHandle, Point<Pixels>)>,
     block_menu_at: Option<(usize, Point<Pixels>)>,
@@ -460,6 +462,7 @@ impl Editor {
             drag: None,
             last_mouse: point(Pixels::ZERO, Pixels::ZERO),
             hovered_block: None,
+            highlighted_block: None,
             hovered_table: None,
             table_handle_menu_at: None,
             block_menu_at: None,
@@ -689,8 +692,17 @@ impl Editor {
         if self.blocks()?.get(block.index)?.kind == BlockKind::FrontMatter {
             return None;
         }
-        let on_handle = local.x < Pixels::ZERO && local.y < block.top + layout.handle_height(block);
+        let (h_top, h_bottom) = layout.handle_band(block);
+        let on_handle = local.x < Pixels::ZERO && local.y >= h_top && local.y < h_bottom;
         (local.x >= Pixels::ZERO || on_handle).then_some((block.index, on_handle))
+    }
+
+    /// Highlights (or clears the highlight of) a top-level block while its handle menu is open.
+    pub fn set_highlighted_block(&mut self, block: Option<usize>, cx: &mut Context<Self>) {
+        if self.highlighted_block != block {
+            self.highlighted_block = block;
+            cx.notify();
+        }
     }
 
     /// Takes the block index and window position of a handle click.

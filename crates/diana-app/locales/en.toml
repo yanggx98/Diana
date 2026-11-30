@@ -160,6 +160,8 @@
 "saving_retry" = "Saving your changes. Try again in a moment."
 "scroll_speed" = "Scroll speed"
 "scroll_speed_hint" = "How far one mouse wheel step scrolls a note."
+"line_height" = "Line spacing"
+"line_height_hint" = "Vertical spacing between lines in the editor."
 "search_emoji" = "Search emoji"
 "search_matches" = "Matches: {count} across {notes} notes"
 "search_matches_skipped" = "Matches: {count} across {notes} notes · Unreadable notes: {skipped}"

@@ -49,6 +49,7 @@ impl TextSetup {
         self.font.hash(&mut h);
         self.mono_font.hash(&mut h);
         f32::from(self.font_size).to_bits().hash(&mut h);
+        f32::from(self.line_height).to_bits().hash(&mut h);
         f32::from(width).to_bits().hash(&mut h);
         for v in [self.color.h, self.color.s, self.color.l, self.color.a] {
             v.to_bits().hash(&mut h);
@@ -1011,7 +1012,23 @@ fn shape(
     window: &mut Window,
 ) -> Shaped {
     let (font_size, _) = setup.metrics(display);
-    let shown = display.map_or(raw, |d| d.text.as_str());
+    // Checked (`☑`, U+2611) and unchecked (`☐`, U+2610) resolve to different fallback fonts on
+    // Windows (Segoe UI Emoji vs. Segoe UI Symbol) with different advance widths. Shape every
+    // checkbox run with the same 3-byte 1em placeholder (`\u{3000}`) so byte offsets are
+    // unchanged and checked/unchecked task items align to the pixel.
+    let shown_owned: String = match display {
+        Some(d) if d.runs.iter().any(|r| r.style.checkbox.is_some()) => {
+            let mut out = d.text.clone();
+            for r in d.runs.iter().filter(|r| r.style.checkbox.is_some()) {
+                if r.range.len() == '\u{3000}'.len_utf8() {
+                    out.replace_range(r.range.clone(), "\u{3000}");
+                }
+            }
+            out
+        }
+        Some(d) => d.text.clone(),
+        None => raw.to_owned(),
+    };
     let plain = |len: usize| {
         run_for(
             RunStyle::default(),
@@ -1057,7 +1074,7 @@ fn shape(
     window
         .text_system()
         .shape_text(
-            SharedString::from(shown.to_owned()),
+            SharedString::from(shown_owned),
             font_size,
             &runs,
             Some(wrap_width),
@@ -1182,6 +1199,9 @@ impl EditorLayout {
                 Some(false) => metrics.table_cell_padding * 0.4,
                 _ => Pixels::ZERO,
             };
+            let heading_level = line.display.as_ref().map_or(0, |d| d.heading);
+            let (heading_top, heading_bottom) =
+                super::style::heading_padding(heading_level, metrics.code_padding_x);
             line.pad_top = if line.callout_folded {
                 Pixels::ZERO
             } else if callout_is_header[i] {
@@ -1202,6 +1222,8 @@ impl EditorLayout {
                     } else {
                         Pixels::ZERO
                     }
+            } else if heading_level > 0 && y > Pixels::ZERO {
+                heading_top
             } else {
                 Pixels::ZERO
             };
@@ -1218,6 +1240,8 @@ impl EditorLayout {
                 table_pad
             } else if codes[i] && (i + 1 == codes.len() || !codes[i + 1] || starts[i + 1]) {
                 metrics.code_margin + metrics.code_padding_y
+            } else if heading_level > 0 {
+                heading_bottom
             } else {
                 Pixels::ZERO
             };
@@ -1389,13 +1413,26 @@ impl EditorLayout {
         }
     }
 
-    pub fn handle_height(&self, block: &BlockBox) -> Pixels {
-        self.lines[block.first..=block.last]
+    /// Vertical `(top, bottom)` band of a block's drag/menu handle in content coordinates,
+    /// aligned with the first line of text (past any top padding such as heading spacing).
+    pub fn handle_band(&self, block: &BlockBox) -> (Pixels, Pixels) {
+        let Some(line) = self.lines[block.first..=block.last]
             .iter()
             .find(|line| line.height > Pixels::ZERO)
-            .map_or(self.line_height, |line| {
-                line.height.min(self.line_height).max(px(12.0))
-            })
+        else {
+            return (block.top, block.top + self.line_height);
+        };
+        if line.code == CodeLine::HiddenFence {
+            let top = line.y + px(6.0);
+            return (top, top + self.line_height.max(px(16.0)));
+        }
+        let top = line.y + line.pad_top;
+        let h = if line.image.is_some() {
+            self.line_height.max(px(16.0))
+        } else {
+            line.line_height.max(px(12.0))
+        };
+        (top, top + h)
     }
 
     /// One box per run of code lines, inset by the block's outer margin.

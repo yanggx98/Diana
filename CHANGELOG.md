@@ -20,6 +20,7 @@ may change behaviour).
 - Add Callout blocks (`> [!type|color=... icon=...][+-] title`) with theme-aware colors, custom emojis, folding, in-card Live editing, visual style/icon pickers, and `/callout` in the slash menu.
 - Support uploading, dropping, linking, and opening non-image file attachments (`[name](assets/...)`) via drag-and-drop, toolbar button, or `/attachment`.
 - Add `/properties` to the slash menu to quickly open the inline properties editor or insert front matter.
+- Add a Line spacing (`line_height`) setting under Settings > Editor (saved in `config.toml`) to adjust vertical line spacing in Live and Source modes.
 
 ### Changed
 
@@ -28,11 +29,13 @@ may change behaviour).
 - Give Mermaid previews softly rounded nodes, thin outlines and neutral light and dark palettes.
 - Hide front matter source lines in Live mode when the properties header renders them (still editable in Source mode).
 - Rename notes and folders inline in the sidebar instead of in a modal dialog, and start newly created notes in inline filename edit mode.
+- Balance code block vertical padding, add vertical breathing room around headings, highlight the entire block when its handle menu is open, and slide the block menu out to the left of the handle.
 
 ### Fixed
 
 - Allow Up and Down arrow keys to move the caret out of code blocks (and other padded lines) instead of getting trapped in block padding.
 - Map clicks at the leftmost edge of an unrevealed heading in Live mode to the start of the line (before `#`) instead of after `# `.
+- Align block handles vertically with the first line of text (past top padding) and align checked and unchecked task checkboxes consistently across fallback fonts.
 
 ## [0.2.1] - 2026-11-28
 

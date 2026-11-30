@@ -644,15 +644,28 @@ impl Element for EditorElement {
         let palette = prepaint.palette;
         let editor = self.editor.read(cx);
         let preview = DragPreview::new(editor, &prepaint.layout, bounds);
+        let active_handle = editor
+            .highlighted_block
+            .map(|i| (i, true))
+            .or(editor.hovered_block);
         if preview.is_none()
             && editor.handles_visible()
-            && let Some((index, hover)) = editor.hovered_block
+            && let Some((index, hover)) = active_handle
             && let Some(block) = prepaint.layout.block_boxes.get(index)
         {
+            let (h_top, h_bottom) = prepaint.layout.handle_band(block);
             let center = point(
-                bounds.origin.x - px(BlockMetrics::HANDLE_WIDTH / 2.0),
-                bounds.origin.y + block.top + prepaint.layout.handle_height(block) / 2.0,
+                bounds.origin.x - px(BlockMetrics::HANDLE_WIDTH * 0.5 + 3.0),
+                bounds.origin.y + (h_top + h_bottom) * 0.5,
             );
+            if editor.highlighted_block == Some(index) || hover {
+                let mut pill = fill(
+                    Bounds::new(center - point(px(7.0), px(9.0)), size(px(14.0), px(18.0))),
+                    palette.code_block_background,
+                );
+                pill.corner_radii = Corners::all(px(4.0));
+                window.paint_quad(pill);
+            }
             paint_handle(
                 window,
                 center,
@@ -700,6 +713,7 @@ impl Element for EditorElement {
             editor.copied_code.map(|(line, _)| line),
             editor.hovered_callout,
         );
+        let highlighted_block = editor.highlighted_block;
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             prepaint.paint_document(
                 bounds,
@@ -737,6 +751,26 @@ impl Element for EditorElement {
                 }
             }
         });
+        if preview.is_none()
+            && let Some(index) = highlighted_block
+            && let Some(block) = prepaint.layout.block_boxes.get(index)
+        {
+            let mut highlight = fill(
+                Bounds::new(
+                    point(
+                        bounds.origin.x - px(6.0),
+                        bounds.origin.y + block.top - px(2.0),
+                    ),
+                    size(
+                        bounds.size.width + px(12.0),
+                        (block.bottom - block.top).max(px(1.0)) + px(4.0),
+                    ),
+                ),
+                palette.selection,
+            );
+            highlight.corner_radii = Corners::all(px(8.0));
+            window.paint_quad(highlight);
+        }
 
         if let Some(preview) = &preview {
             let geometry = preview.geometry.bounds;
@@ -750,10 +784,11 @@ impl Element for EditorElement {
             match preview.source {
                 Handle::Block(from) => {
                     if let Some(block) = prepaint.layout.block_boxes.get(from) {
+                        let (h_top, h_bottom) = prepaint.layout.handle_band(block);
                         handle = Some((
                             point(
                                 bounds.origin.x - handle_width / 2.0,
-                                inner.origin.y + prepaint.layout.handle_height(block) / 2.0,
+                                inner.origin.y + (h_top + h_bottom) * 0.5 - block.top,
                             ),
                             2,
                             3,
@@ -894,10 +929,10 @@ impl Prepaint {
                     &[run],
                     None,
                 );
-                // in line with the code's left edge; the top right is the copy button's
+                // in line with the code's left edge; balanced top inset matching the bottom padding
                 let at = point(
                     bounds.origin.x + metrics.code_padding_x,
-                    top + metrics.code_padding_y * 0.3,
+                    top + metrics.code_padding_y * 0.7,
                 );
                 shaped
                     .paint(at, size * 1.3, TextAlign::Left, None, window, cx)

@@ -217,7 +217,7 @@ pub struct BlockMetrics {
 pub const CODE_SCALE: f32 = 0.9;
 
 impl BlockMetrics {
-    pub const HANDLE_WIDTH: f32 = 20.0;
+    pub const HANDLE_WIDTH: f32 = 26.0;
     pub const TABLE_HANDLE_BAND: f32 = 16.0;
     pub fn new(font_size: Pixels) -> Self {
         Self {
@@ -227,9 +227,9 @@ impl BlockMetrics {
             quote_indent: font_size * 1.0,
             quote_bar_width: px(3.0),
             code_padding_x: font_size * 1.0,
-            code_padding_y: font_size * 0.75,
+            code_padding_y: font_size * 0.65,
             code_margin: font_size * 0.4,
-            code_label_band: font_size * 0.85,
+            code_label_band: font_size * 1.15,
             code_radius: px(8.0),
             image_padding: font_size * 0.25,
             rule_thickness: px(1.0),
@@ -288,6 +288,19 @@ pub fn heading_scale(level: u8) -> f32 {
         3 => 1.25,
         4 => 1.1,
         _ => 1.0,
+    }
+}
+
+/// Extra vertical breathing room `(pad_top, pad_bottom)` around a heading of `level`, scaled
+/// from the body `font_size` so headings stand apart from surrounding paragraphs without
+/// inflating the gap between wrapped lines of the same heading.
+pub fn heading_padding(level: u8, font_size: Pixels) -> (Pixels, Pixels) {
+    match level {
+        1 => (font_size * 0.75, font_size * 0.35),
+        2 => (font_size * 0.65, font_size * 0.30),
+        3 => (font_size * 0.50, font_size * 0.25),
+        4..=6 => (font_size * 0.35, font_size * 0.20),
+        _ => (Pixels::ZERO, Pixels::ZERO),
     }
 }
 
