@@ -21,6 +21,7 @@ may change behaviour).
 - Support uploading, dropping, linking, and opening non-image file attachments (`[name](assets/...)`) via drag-and-drop, toolbar button, or `/attachment`.
 - Add `/properties` to the slash menu to quickly open the inline properties editor or insert front matter.
 - Add a Line spacing (`line_height`) setting under Settings > Editor (saved in `config.toml`) to adjust vertical line spacing in Live and Source modes.
+- Support `==highlight==` syntax in Live mode with toolbar button, `Ctrl/Cmd+Shift+H` shortcut, and 11 highlight styles (including hand-drawn brush, double underline, and circle) across 7 theme-aware colors in Settings > Editor.
 
 ### Changed
 

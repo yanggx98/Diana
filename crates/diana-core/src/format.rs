@@ -9,6 +9,7 @@ pub enum Format {
     Bold,
     Italic,
     Strike,
+    Highlight,
     Code,
     Heading,
     List,
@@ -31,6 +32,7 @@ pub fn apply_format(text: &str, selection: Selection, format: Format) -> FormatE
         Format::Bold => toggle_inline(text, selection, "**", format),
         Format::Italic => toggle_inline(text, selection, "*", format),
         Format::Strike => toggle_inline(text, selection, "~~", format),
+        Format::Highlight => toggle_inline(text, selection, "==", format),
         Format::Code => toggle_inline(text, selection, "`", format),
         Format::Heading => heading(text, selection),
         Format::List => list(text, selection),
@@ -53,7 +55,7 @@ pub fn toggle_task(text: &str, marker: Range<usize>) -> (Range<usize>, &'static 
 /// asterisks is bold and italic at once, so italic needs an odd run and bold at least two.
 fn marker_run_ok(format: Format, run: usize) -> bool {
     match format {
-        Format::Bold | Format::Strike => run >= 2,
+        Format::Bold | Format::Strike | Format::Highlight => run >= 2,
         Format::Italic => run % 2 == 1,
         _ => run >= 1,
     }
@@ -384,5 +386,24 @@ mod tests {
         assert!(d.undo());
         assert_eq!(d.text(), "你好 世界");
         assert_eq!(d.selection(), Selection { anchor: 0, head: 6 });
+    }
+
+    #[test]
+    fn highlight_toggles_wrapping_and_empty_caret() {
+        assert_eq!(
+            run("hello world", (0, 5), Format::Highlight),
+            ("==hello== world".to_owned(), "hello".to_owned())
+        );
+        assert_eq!(
+            run("==hello== world", (2, 7), Format::Highlight),
+            ("hello world".to_owned(), "hello".to_owned())
+        );
+        assert_eq!(
+            run("==hello== world", (0, 9), Format::Highlight),
+            ("hello world".to_owned(), "hello".to_owned())
+        );
+        let edit = apply_format("ab", Selection::caret(1), Format::Highlight);
+        assert_eq!(edit.replacement, "====");
+        assert_eq!(edit.selection, Selection::caret(3));
     }
 }

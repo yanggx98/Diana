@@ -18,6 +18,7 @@ pub struct RunStyle {
     pub bold: bool,
     pub italic: bool,
     pub strike: bool,
+    pub highlight: bool,
     pub code: bool,
     pub link: bool,
     /// An inline `#tag`.
@@ -263,6 +264,7 @@ fn apply(style: &mut RunStyle, kind: SpanKind) {
         SpanKind::Strong => style.bold = true,
         SpanKind::Emphasis => style.italic = true,
         SpanKind::Strikethrough => style.strike = true,
+        SpanKind::Highlight => style.highlight = true,
         SpanKind::Code => style.code = true,
         SpanKind::Link | SpanKind::Image => style.link = true,
         SpanKind::CodeBlock => style.block_code = true,
@@ -491,6 +493,7 @@ pub fn display_line_for(
                             SpanKind::Strong
                                 | SpanKind::Emphasis
                                 | SpanKind::Strikethrough
+                                | SpanKind::Highlight
                                 | SpanKind::Code
                                 | SpanKind::Link
                                 | SpanKind::Image

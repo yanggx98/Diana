@@ -26,6 +26,10 @@ pub struct Config {
     pub scroll_speed: Option<f32>,
     /// Editor line height multiplier (e.g. 1.6); `None` means the default (1.6).
     pub line_height: Option<f32>,
+    /// Visual style of `==highlight==` spans (e.g. `"half_stroke"`); `None` means default.
+    pub highlight_style: Option<String>,
+    /// Color palette of `==highlight==` spans (e.g. `"mint"`); `None` means default.
+    pub highlight_color: Option<String>,
     /// Selected emoji pack ID (e.g. `"noto"`), or `None` for the system font.
     pub emoji_pack: Option<String>,
     /// Whether to look for a newer release in the background; `None` means yes.
@@ -118,6 +122,8 @@ mod tests {
             recent_emoji: vec!["😀".into()],
             scroll_speed: Some(0.75),
             line_height: Some(1.8),
+            highlight_style: Some("sketch_brush".into()),
+            highlight_color: Some("rose".into()),
             emoji_pack: Some("noto".into()),
             auto_check_updates: Some(false),
             last_update_check: Some(1_700_000_000),

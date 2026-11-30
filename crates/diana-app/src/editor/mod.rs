@@ -10,7 +10,7 @@ mod layout;
 mod style;
 mod table;
 
-pub use style::{Palette, callout_colors};
+pub use style::{HighlightColor, HighlightStyle, Palette, callout_colors};
 
 use crate::diagram;
 
@@ -88,6 +88,7 @@ actions!(
         FormatBold,
         FormatItalic,
         FormatStrike,
+        FormatHighlight,
         FormatCode,
         FormatLink,
     ]
@@ -175,6 +176,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new(command!("b"), FormatBold, c),
         KeyBinding::new(command!("i"), FormatItalic, c),
         KeyBinding::new(command!("shift-x"), FormatStrike, c),
+        KeyBinding::new(command!("shift-h"), FormatHighlight, c),
         KeyBinding::new(command!("e"), FormatCode, c),
         KeyBinding::new(command!("k"), FormatLink, c),
     ]);
@@ -2337,6 +2339,9 @@ impl Render for Editor {
             .on_action(cx.listener(|t, _: &FormatBold, _, cx| t.apply_format(Format::Bold, cx)))
             .on_action(cx.listener(|t, _: &FormatItalic, _, cx| t.apply_format(Format::Italic, cx)))
             .on_action(cx.listener(|t, _: &FormatStrike, _, cx| t.apply_format(Format::Strike, cx)))
+            .on_action(
+                cx.listener(|t, _: &FormatHighlight, _, cx| t.apply_format(Format::Highlight, cx)),
+            )
             .on_action(cx.listener(|t, _: &FormatCode, _, cx| t.apply_format(Format::Code, cx)))
             .on_action(cx.listener(|t, _: &FormatLink, _, cx| t.apply_format(Format::Link, cx)))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))

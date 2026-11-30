@@ -179,6 +179,8 @@ fn editor_palette(cx: &App) -> Palette {
     let veil = if t.is_dark() { 0.07 } else { 0.045 };
     Palette {
         dark: t.is_dark(),
+        highlight_style: crate::settings::highlight_style(cx),
+        highlight_color: crate::settings::highlight_color(cx),
         link: t.link,
         code_background: t.muted,
         marker: t.muted_foreground,
@@ -5088,6 +5090,12 @@ impl Workspace {
                         IconName::Strikethrough,
                         tr("strikethrough"),
                         Format::Strike,
+                    ),
+                    (
+                        "fmt-highlight",
+                        IconName::Highlighter,
+                        tr("highlight"),
+                        Format::Highlight,
                     ),
                     ("fmt-heading", IconName::Heading, "Heading", Format::Heading),
                     ("fmt-list", IconName::List, "List", Format::List),

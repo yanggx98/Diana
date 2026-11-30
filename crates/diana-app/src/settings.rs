@@ -16,7 +16,7 @@ use gpui_kit::component::{
 };
 
 use crate::config::{self, Config};
-use crate::editor::CaretBlink;
+use crate::editor::{CaretBlink, HighlightColor, HighlightStyle};
 use crate::emoji_packs::{self, DownloadState};
 use crate::update::{self, UpdateState};
 
@@ -52,6 +52,25 @@ pub fn line_height(cx: &App) -> f32 {
         .map_or(LINE_HEIGHT_DEFAULT, |h| h.0)
 }
 
+/// Visual style and color of `==highlight==` spans in Live mode.
+#[derive(Clone, Copy, Default)]
+pub struct HighlightAppearance {
+    pub style: HighlightStyle,
+    pub color: HighlightColor,
+}
+
+impl Global for HighlightAppearance {}
+
+pub fn highlight_style(cx: &App) -> HighlightStyle {
+    cx.try_global::<HighlightAppearance>()
+        .map_or_else(HighlightStyle::default, |h| h.style)
+}
+
+pub fn highlight_color(cx: &App) -> HighlightColor {
+    cx.try_global::<HighlightAppearance>()
+        .map_or_else(HighlightColor::default, |h| h.color)
+}
+
 /// Loads the saved settings into their globals.
 pub fn init(cx: &mut App) {
     let config = Config::load();
@@ -63,6 +82,17 @@ pub fn init(cx: &mut App) {
     cx.set_global(LineHeight(
         ((saved_lh * 10.0).round() / 10.0).clamp(LINE_HEIGHT_MIN, LINE_HEIGHT_MAX),
     ));
+    let style = config
+        .highlight_style
+        .as_deref()
+        .and_then(HighlightStyle::from_id)
+        .unwrap_or_default();
+    let color = config
+        .highlight_color
+        .as_deref()
+        .and_then(HighlightColor::from_id)
+        .unwrap_or_default();
+    cx.set_global(HighlightAppearance { style, color });
     apply_foreground(cx);
 }
 
@@ -104,6 +134,34 @@ fn set_line_height(value: f32, cx: &mut App) {
         saved.line_height = Some(value);
         if let Err(e) = saved.save_to(&path) {
             eprintln!("cannot save the line height: {e}");
+        }
+    }
+    cx.refresh_windows();
+}
+
+/// Applies a new highlight style and remembers it.
+fn set_highlight_style(style: HighlightStyle, cx: &mut App) {
+    let color = highlight_color(cx);
+    cx.set_global(HighlightAppearance { style, color });
+    if let Some(path) = config::default_path() {
+        let mut saved = Config::load_from(&path);
+        saved.highlight_style = Some(style.id().to_owned());
+        if let Err(e) = saved.save_to(&path) {
+            eprintln!("cannot save the highlight style: {e}");
+        }
+    }
+    cx.refresh_windows();
+}
+
+/// Applies a new highlight color and remembers it.
+fn set_highlight_color(color: HighlightColor, cx: &mut App) {
+    let style = highlight_style(cx);
+    cx.set_global(HighlightAppearance { style, color });
+    if let Some(path) = config::default_path() {
+        let mut saved = Config::load_from(&path);
+        saved.highlight_color = Some(color.id().to_owned());
+        if let Err(e) = saved.save_to(&path) {
+            eprintln!("cannot save the highlight color: {e}");
         }
     }
     cx.refresh_windows();
@@ -177,6 +235,26 @@ impl SettingsView {
             fluent_tab,
             google_tab,
         }
+    }
+
+    fn stacked_row(
+        title: &'static str,
+        hint: &'static str,
+        control: impl IntoElement,
+        cx: &App,
+    ) -> impl IntoElement {
+        let t = cx.theme();
+        v_flex()
+            .gap_2()
+            .py_3()
+            .border_b_1()
+            .border_color(t.border)
+            .child(
+                v_flex()
+                    .child(div().text_sm().font_medium().child(title))
+                    .child(div().text_xs().text_color(t.muted_foreground).child(hint)),
+            )
+            .child(control)
     }
 
     fn row(
@@ -683,6 +761,64 @@ impl Render for SettingsView {
                 SCROLL_SPEED_STEP,
             ));
 
+        let active_hl_style = highlight_style(cx);
+        let hl_style_control =
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .children(HighlightStyle::ALL.iter().copied().map(|style| {
+                    let label = tr(match style {
+                        HighlightStyle::Flat => "hl_style_flat",
+                        HighlightStyle::Pill => "hl_style_pill",
+                        HighlightStyle::HalfStroke => "hl_style_half_stroke",
+                        HighlightStyle::TintUnderline => "hl_style_tint_underline",
+                        HighlightStyle::Underline => "hl_style_underline",
+                        HighlightStyle::Wavy => "hl_style_wavy",
+                        HighlightStyle::Badge => "hl_style_badge",
+                        HighlightStyle::DualStroke => "hl_style_dual_stroke",
+                        HighlightStyle::SketchBrush => "hl_style_sketch_brush",
+                        HighlightStyle::SketchDouble => "hl_style_sketch_double",
+                        HighlightStyle::SketchCircle => "hl_style_sketch_circle",
+                    });
+                    Button::new(format!("hl-style-{}", style.id()))
+                        .ghost()
+                        .xsmall()
+                        .label(label)
+                        .selected(active_hl_style == style)
+                        .on_click(move |_, _, cx| set_highlight_style(style, cx))
+                }));
+
+        let active_hl_color = highlight_color(cx);
+        let hl_color_control =
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .children(HighlightColor::ALL.iter().copied().map(|color| {
+                    let label = tr(match color {
+                        HighlightColor::Mint => "hl_color_mint",
+                        HighlightColor::Teal => "hl_color_teal",
+                        HighlightColor::Rose => "hl_color_rose",
+                        HighlightColor::Lavender => "hl_color_lavender",
+                        HighlightColor::Sky => "hl_color_sky",
+                        HighlightColor::Warm => "hl_color_warm",
+                        HighlightColor::Peach => "hl_color_peach",
+                    });
+                    Button::new(format!("hl-color-{}", color.id()))
+                        .ghost()
+                        .xsmall()
+                        .selected(active_hl_color == color)
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(div().size(px(10.0)).rounded_full().bg(color.swatch()))
+                                .child(label),
+                        )
+                        .on_click(move |_, _, cx| set_highlight_color(color, cx))
+                }));
+
         let lh = line_height(cx);
         let lh_button = |id: &'static str, icon: IconName, change: f32| {
             Button::new(id)
@@ -776,6 +912,18 @@ impl Render for SettingsView {
                         tr("line_height"),
                         tr("line_height_hint"),
                         line_height_control,
+                        cx,
+                    ))
+                    .child(Self::stacked_row(
+                        tr("highlight_style"),
+                        tr("highlight_style_hint"),
+                        hl_style_control,
+                        cx,
+                    ))
+                    .child(Self::stacked_row(
+                        tr("highlight_color"),
+                        tr("highlight_color_hint"),
+                        hl_color_control,
                         cx,
                     ))
                     .child(
