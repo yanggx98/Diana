@@ -880,7 +880,7 @@ impl Prepaint {
                 let run = TextRun {
                     len: label.len(),
                     font: style.font(),
-                    color: palette.marker,
+                    color: palette.code_label,
                     background_color: None,
                     underline: None,
                     strikethrough: None,
@@ -909,6 +909,14 @@ impl Prepaint {
         }
         // quote bars and rules
         for (line, top) in visible_lines.clone().map(|(_, line, top)| (line, top)) {
+            if line.quote > 0 && palette.quote_background.a > 0.0 {
+                let left = bounds.origin.x + metrics.quote_indent * 0.25;
+                let width = (bounds.size.width - metrics.quote_indent * 0.25).max(Pixels::ZERO);
+                window.paint_quad(fill(
+                    Bounds::new(point(left, top), size(width, line.height)),
+                    palette.quote_background,
+                ));
+            }
             for depth in 0..line.quote {
                 let x = bounds.origin.x
                     + metrics.quote_indent * f32::from(depth)

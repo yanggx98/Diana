@@ -175,13 +175,34 @@ enum ViewMode {
 /// component library's theme.
 fn editor_palette(cx: &App) -> Palette {
     let t = cx.theme();
+    let dark = t.is_dark();
+    let appearance = crate::theme::current(cx);
+    let colorful = appearance.is_colorful();
     // a code block is a faint veil of the text color over the page, so it shows on any theme
-    let veil = if t.is_dark() { 0.07 } else { 0.045 };
+    let veil = if dark { 0.07 } else { 0.045 };
+    let (code_foreground, code_background) =
+        match crate::theme::inline_code_colors(appearance, dark) {
+            Some((fg, bg)) => (Some(fg), bg),
+            None => (None, t.muted),
+        };
+    let accent_soft = appearance.accent.soft(dark);
+    let (tag, tag_background) = if colorful {
+        (t.primary, accent_soft)
+    } else {
+        // the theme's link color is its (near black) primary, which would not set a tag apart
+        (t.blue, t.blue.opacity(0.12))
+    };
     Palette {
-        dark: t.is_dark(),
+        dark,
         link: t.link,
-        code_background: t.muted,
+        code_foreground,
+        code_background,
         marker: t.muted_foreground,
+        list_marker: if colorful {
+            t.primary.opacity(0.85)
+        } else {
+            t.muted_foreground
+        },
         caret: t.primary,
         handle: t.muted_foreground,
         drag_background: t.background.opacity(0.94),
@@ -190,15 +211,28 @@ fn editor_palette(cx: &App) -> Palette {
         selection: t.selection,
         search_match: t.yellow.opacity(0.28),
         search_active_match: t.yellow.opacity(0.58),
-        quote_bar: t.border,
+        quote_bar: if colorful { t.primary } else { t.border },
+        quote_background: if colorful {
+            accent_soft.opacity(if dark { 0.45 } else { 0.55 })
+        } else {
+            gpui::transparent_black()
+        },
         code_block_background: t.foreground.opacity(veil),
         code_block_border: t.border,
-        // the theme's link color is its (near black) primary, which would not set a tag apart
-        tag: t.blue,
-        tag_background: t.blue.opacity(0.12),
+        code_label: if colorful {
+            t.primary
+        } else {
+            t.muted_foreground
+        },
+        tag,
+        tag_background,
+        tag_palette: (colorful && appearance.colorful_tags)
+            .then(|| crate::theme::tag_palette(dark)),
+        heading_1: (colorful && appearance.colorful_headings).then_some(t.primary),
+        heading_2: (colorful && appearance.colorful_headings).then_some(t.primary.opacity(0.82)),
         rule: t.border,
         table_border: t.border,
-        table_header_background: t.muted,
+        table_header_background: crate::theme::table_header_background(appearance, dark, t.muted),
         image_border: t.border,
         image_placeholder: t.muted_foreground,
         checkbox: t.primary,
@@ -206,7 +240,7 @@ fn editor_palette(cx: &App) -> Palette {
         // replaced by the code theme just below
         ..Palette::default()
     }
-    .with_syntax(t.is_dark())
+    .with_syntax(dark)
 }
 
 /// Side of the square that holds an icon button.
@@ -3242,6 +3276,9 @@ impl Workspace {
             .hover(move |d| d.bg(hover));
         match row.kind {
             TreeRowKind::Folder { expanded } => {
+                let appearance = crate::theme::current(cx);
+                let folder_color =
+                    crate::theme::folder_icon_color(appearance, t.is_dark(), t.muted_foreground);
                 let (path, menu_path) = (row.path.clone(), row.path);
                 base.on_click(cx.listener(move |this, _, _, cx| this.toggle_folder(&path, cx)))
                     .on_mouse_down(
@@ -3256,14 +3293,20 @@ impl Workspace {
                     } else {
                         IconName::ChevronRight
                     }))
-                    .child(icon(if expanded {
-                        IconName::FolderOpen
-                    } else {
-                        IconName::Folder
-                    }))
+                    .child(
+                        icon(if expanded {
+                            IconName::FolderOpen
+                        } else {
+                            IconName::Folder
+                        })
+                        .text_color(folder_color),
+                    )
                     .child(div().min_w(px(0.0)).truncate().child(row.label))
             }
             TreeRowKind::Note => {
+                let appearance = crate::theme::current(cx);
+                let colorful = appearance.is_colorful();
+                let primary = t.primary;
                 let selected = self.selected.as_ref().is_some_and(|n| n.path == row.path);
                 let note = Note {
                     path: row.path,
@@ -3272,20 +3315,24 @@ impl Workspace {
                 let menu_note = note.clone();
                 let note_icon = self.note_icons.get(&note.path).cloned();
                 let label = row.label;
-                base.when(selected, |d| d.bg(selected_bg))
-                    .on_click(cx.listener(move |this, _, _, cx| this.select_note(note.clone(), cx)))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                            this.open_menu(menu_note.clone(), e.position, cx)
-                        }),
-                    )
-                    .child(div().w(px(14.0)))
-                    .child(match note_icon {
-                        Some(emoji) => emoji_icon(emoji, cx),
-                        None => icon(IconName::FileText).into_any_element(),
+                base.when(selected, |d| {
+                    d.bg(selected_bg).when(colorful, |d| {
+                        d.text_color(primary).border_l_2().border_color(primary)
                     })
-                    .child(div().min_w(px(0.0)).truncate().child(label))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.select_note(note.clone(), cx)))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                        this.open_menu(menu_note.clone(), e.position, cx)
+                    }),
+                )
+                .child(div().w(px(14.0)))
+                .child(match note_icon {
+                    Some(emoji) => emoji_icon(emoji, cx),
+                    None => icon(IconName::FileText).into_any_element(),
+                })
+                .child(div().min_w(px(0.0)).truncate().child(label))
             }
         }
     }
@@ -3400,6 +3447,15 @@ impl Workspace {
         };
         match row {
             SideRow::Tag(tag) => {
+                let appearance = crate::theme::current(cx);
+                let colorful = appearance.is_colorful();
+                let (tag_fg, tag_bg) = crate::theme::tag_colors(
+                    &tag.name,
+                    appearance,
+                    t.is_dark(),
+                    t.sidebar_foreground,
+                    gpui::transparent_black(),
+                );
                 let name = tag.name.clone();
                 base(SharedString::from(format!("tag-{}", tag.name)))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -3407,11 +3463,21 @@ impl Workspace {
                         cx.notify();
                     }))
                     .child(
-                        div()
-                            .min_w(px(0.0))
-                            .flex_1()
-                            .truncate()
-                            .child(format!("#{}", tag.name)),
+                        div().min_w(px(0.0)).flex_1().flex().items_center().child(
+                            div()
+                                .max_w_full()
+                                .truncate()
+                                .when(colorful, |d| {
+                                    d.px_2()
+                                        .py_0p5()
+                                        .rounded_full()
+                                        .bg(tag_bg)
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(tag_fg)
+                                })
+                                .child(format!("#{}", tag.name)),
+                        ),
                     )
                     .child(
                         div()
@@ -3912,6 +3978,8 @@ impl Workspace {
     /// open every key with its value and inline editing controls.
     fn render_properties(&self, front: &FrontMatter, cx: &Context<Self>) -> gpui::AnyElement {
         let t = cx.theme();
+        let dark = t.is_dark();
+        let appearance = crate::theme::current(cx);
         let (muted, chip_bg, border, hover_bg) =
             (t.muted_foreground, t.muted, t.border, t.list_hover);
         let chip = move |text: String| {
@@ -3923,6 +3991,17 @@ impl Workspace {
                 .text_xs()
                 .text_color(muted)
                 .child(text)
+        };
+        let tag_chip = move |tag: &str| {
+            let (fg, bg) = crate::theme::tag_colors(tag, appearance, dark, muted, chip_bg);
+            div()
+                .px_2()
+                .py_0p5()
+                .rounded_full()
+                .bg(bg)
+                .text_xs()
+                .text_color(fg)
+                .child(format!("#{tag}"))
         };
         let open = self.props_open;
         let tags = front.tags();
@@ -3946,7 +4025,7 @@ impl Workspace {
             }))
             .child(div().text_xs().text_color(muted).child(tr("properties")))
             .when(!open, |d| {
-                d.children(tags.iter().take(8).map(|tag| chip(format!("#{tag}"))))
+                d.children(tags.iter().take(8).map(|tag| tag_chip(tag)))
             });
         let rows = open.then(|| {
             let mut tag_id = 0usize;
@@ -3980,6 +4059,8 @@ impl Workspace {
                         let tag_chips = front.tags().into_iter().map(|tag| {
                             let id = tag_id;
                             tag_id += 1;
+                            let (tag_fg, tag_bg) =
+                                crate::theme::tag_colors(&tag, appearance, dark, muted, chip_bg);
                             let tag_for_remove = tag.clone();
                             h_flex()
                                 .px_2()
@@ -3987,9 +4068,9 @@ impl Workspace {
                                 .gap_1()
                                 .items_center()
                                 .rounded_full()
-                                .bg(chip_bg)
+                                .bg(tag_bg)
                                 .text_xs()
-                                .text_color(muted)
+                                .text_color(tag_fg)
                                 .child(format!("#{tag}"))
                                 .child(
                                     div()
@@ -4518,12 +4599,18 @@ impl Workspace {
     /// The bar under the note: the word count.
     fn render_status_line(&self, words: Option<usize>, cx: &Context<Self>) -> gpui::AnyElement {
         let t = cx.theme();
+        let appearance = crate::theme::current(cx);
+        let colorful = appearance.is_colorful();
+        let notice_bg = appearance.accent.soft(t.is_dark());
+        let saved_dot =
+            crate::theme::status_saved_color(appearance, t.is_dark(), t.muted_foreground);
         // a newer release is mentioned quietly; a click opens the settings, which say more
         let notice = crate::update::pending(cx).map(|release| {
             div()
                 .id("update-notice")
                 .cursor_pointer()
                 .text_color(t.primary)
+                .when(colorful, |d| d.px_2().py_0p5().rounded_full().bg(notice_bg))
                 .hover(|d| d.underline())
                 .child(message(
                     "release_available",
@@ -4540,11 +4627,17 @@ impl Workspace {
             .text_xs()
             .text_color(t.muted_foreground)
             .child(div().children(notice))
-            .child(div().children(words.map(|n| {
-                message(
-                    if n == 1 { "one_word" } else { "word_count" },
-                    &[("count", &n)],
-                )
+            .child(h_flex().items_center().gap_1p5().children(words.map(|n| {
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .when(colorful, |d| {
+                        d.child(div().size(px(6.0)).rounded_full().bg(saved_dot))
+                    })
+                    .child(message(
+                        if n == 1 { "one_word" } else { "word_count" },
+                        &[("count", &n)],
+                    ))
             })))
             .into_any_element()
     }

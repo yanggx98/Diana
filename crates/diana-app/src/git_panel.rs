@@ -392,14 +392,7 @@ impl GitPanel {
 
     fn render_ready(&self, st: &RepoStatus, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = cx.theme();
-        let (muted, hover, border, danger, green, yellow) = (
-            t.muted_foreground,
-            t.list_hover,
-            t.border,
-            t.danger,
-            t.green,
-            t.yellow,
-        );
+        let (muted, hover, border, danger) = (t.muted_foreground, t.list_hover, t.border, t.danger);
 
         let sync_counts = match (st.ahead, st.behind) {
             (0, 0) => None,
@@ -414,12 +407,12 @@ impl GitPanel {
 
         let show_remote_editor = self.editing_remote || st.remote.is_none();
 
+        let appearance = crate::theme::current(cx);
+        let colorful = appearance.is_colorful();
+        let dark = t.is_dark();
         let change_rows = st.changes.iter().enumerate().map(|(i, file)| {
-            let badge_color = match file.kind {
-                FileStatusKind::Added | FileStatusKind::Untracked => green,
-                FileStatusKind::Deleted | FileStatusKind::Conflicted => danger,
-                FileStatusKind::Modified | FileStatusKind::Renamed => yellow,
-            };
+            let badge_color =
+                crate::theme::git_status_color(file.kind, appearance, dark, muted, danger);
             let open_path = PathBuf::from(&file.path);
             let is_md = file.path.ends_with(".md");
             let file_for_discard = file.clone();
@@ -437,11 +430,13 @@ impl GitPanel {
                 .hover(move |d| d.bg(hover))
                 .child(
                     div()
-                        .w(px(14.0))
+                        .w(px(18.0))
                         .flex_none()
+                        .text_center()
                         .text_xs()
                         .font_semibold()
                         .text_color(badge_color)
+                        .when(colorful, |d| d.rounded_sm().bg(badge_color.opacity(0.14)))
                         .child(file.kind.badge()),
                 )
                 .child(

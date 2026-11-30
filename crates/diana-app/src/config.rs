@@ -32,6 +32,18 @@ pub struct Config {
     pub last_update_check: Option<u64>,
     /// A release the user chose not to be told about again (`0.2.0`).
     pub skipped_update: Option<String>,
+    /// Appearance mode: `"light"` or `"dark"`.
+    pub theme_mode: Option<String>,
+    /// Color style: `"plain"` (monochrome) or `"colorful"`.
+    pub color_style: Option<String>,
+    /// Selected color theme preset ID (e.g. `"default"`, `"paper"`, `"ocean"`).
+    pub color_theme: Option<String>,
+    /// Selected accent color ID (e.g. `"blue"`, `"amber"`, `"emerald"`).
+    pub accent_color: Option<String>,
+    /// Whether tags use multi-hue colors in colorful mode; `None` means yes.
+    pub colorful_tags: Option<bool>,
+    /// Whether headings use subtle accent colors in colorful mode; `None` means yes.
+    pub colorful_headings: Option<bool>,
 }
 
 /// How many recent emojis are kept.
@@ -119,6 +131,12 @@ mod tests {
             auto_check_updates: Some(false),
             last_update_check: Some(1_700_000_000),
             skipped_update: Some("0.2.0".into()),
+            theme_mode: Some("dark".into()),
+            color_style: Some("colorful".into()),
+            color_theme: Some("paper".into()),
+            accent_color: Some("amber".into()),
+            colorful_tags: Some(true),
+            colorful_headings: Some(false),
         };
         config.save_to(&path).unwrap();
         assert_eq!(Config::load_from(&path), config);

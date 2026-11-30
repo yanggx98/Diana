@@ -16,6 +16,7 @@ mod save;
 mod search_panel;
 mod settings;
 mod slash_menu;
+mod theme;
 mod update;
 mod workspace;
 
@@ -63,6 +64,7 @@ fn main() {
             i18n::init(cx);
             editor::init(cx);
             workspace::init(cx);
+            theme::init(cx);
             settings::init(cx);
             update::init(cx);
             emoji_packs::init(cx);

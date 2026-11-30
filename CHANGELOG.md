@@ -17,6 +17,7 @@ may change behaviour).
 - Convert blocks via a Turn into section in the block handle menu (paragraph, headings, lists, tasks, quote, code block).
 - Jump to `#heading` and `note.md#heading` anchors on Ctrl/Cmd+click and browse Backlinks in the outline panel.
 - Render `math`/`latex`/`tex`/`katex` fenced blocks offline in Live mode via `latex-rust`, with `/math` in the slash menu.
+- Add a Plain/Colorful appearance style in Settings > Appearance with 6 light/dark color palettes, 7 accent colors, multi-color tags across editor/front matter/sidebar, tinted headings, rich quote and inline code styling, and semantic sidebar/Git/status colors, all persisted in `config.toml`.
 
 ### Changed
 

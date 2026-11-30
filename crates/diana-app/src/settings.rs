@@ -7,17 +7,17 @@ use gpui::{
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Selectable, Sizable, StyledExt, Theme, TitleBar,
+    ActiveTheme, Disableable, Selectable, Sizable, StyledExt, TitleBar,
     button::{Button, ButtonVariants},
     h_flex,
     switch::Switch,
-    theme::ThemeMode,
     v_flex,
 };
 
 use crate::config::{self, Config};
 use crate::editor::CaretBlink;
 use crate::emoji_packs::{self, DownloadState};
+use crate::theme::{self, AccentColor, AppearanceMode, ColorStyle, ColorTheme};
 use crate::update::{self, UpdateState};
 
 /// How far one mouse wheel step scrolls a note, relative to the usual (1.0).
@@ -39,22 +39,6 @@ pub fn scroll_speed(cx: &App) -> f32 {
 pub fn init(cx: &mut App) {
     let saved = Config::load().scroll_speed.unwrap_or(1.0);
     cx.set_global(ScrollSpeed(saved.clamp(SCROLL_SPEED_MIN, SCROLL_SPEED_MAX)));
-    apply_foreground(cx);
-}
-
-/// Softens the theme's foreground colors so light mode isn't harsh black and dark mode isn't
-/// blinding white.
-pub fn apply_foreground(cx: &mut App) {
-    Theme::update(cx, |theme| {
-        let fg = if theme.is_dark() {
-            gpui::hsla(0.0, 0.0, 0.84, 1.0)
-        } else {
-            gpui::hsla(0.0, 0.0, 0.18, 1.0)
-        };
-        theme.colors.foreground = fg;
-        theme.colors.popover_foreground = fg;
-        theme.colors.sidebar_foreground = fg;
-    });
 }
 
 /// Applies a new scroll speed and remembers it.
@@ -569,7 +553,8 @@ impl SettingsView {
 
 impl Render for SettingsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let dark = cx.theme().is_dark();
+        let appearance = theme::current(cx);
+        let dark = appearance.mode.is_dark();
         let blink = cx.try_global::<CaretBlink>().is_none_or(|b| b.0);
         let language_control =
             h_flex()
@@ -588,16 +573,13 @@ impl Render for SettingsView {
                             cx.notify();
                         }))
                 }));
-        let mode_button = |id: &'static str, label: &'static str, mode: ThemeMode| {
+        let mode_button = |id: &'static str, label: &'static str, mode: AppearanceMode| {
             Button::new(id)
                 .ghost()
                 .small()
                 .label(label)
-                .selected((mode == ThemeMode::Dark) == dark)
-                .on_click(move |_, window, cx| {
-                    Theme::change(mode, Some(window), cx);
-                    apply_foreground(cx);
-                })
+                .selected(appearance.mode == mode)
+                .on_click(move |_, _, cx| theme::set_mode(mode, cx))
         };
 
         let theme_control = h_flex()
@@ -606,8 +588,168 @@ impl Render for SettingsView {
             .rounded(cx.theme().radius)
             .border_1()
             .border_color(cx.theme().border)
-            .child(mode_button("theme-light", tr("light"), ThemeMode::Light))
-            .child(mode_button("theme-dark", tr("dark"), ThemeMode::Dark));
+            .child(mode_button(
+                "theme-light",
+                tr("light"),
+                AppearanceMode::Light,
+            ))
+            .child(mode_button("theme-dark", tr("dark"), AppearanceMode::Dark));
+
+        let style_button = |id: &'static str, label: &'static str, style: ColorStyle| {
+            Button::new(id)
+                .ghost()
+                .small()
+                .label(label)
+                .selected(appearance.style == style)
+                .on_click(move |_, _, cx| theme::set_style(style, cx))
+        };
+        let color_style_control = h_flex()
+            .p_0p5()
+            .gap_0p5()
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(cx.theme().border)
+            .child(style_button(
+                "color-style-plain",
+                tr("color_style_plain"),
+                ColorStyle::Plain,
+            ))
+            .child(style_button(
+                "color-style-colorful",
+                tr("color_style_colorful"),
+                ColorStyle::Colorful,
+            ));
+
+        let colorful_rows = appearance.is_colorful().then(|| {
+            let t = cx.theme();
+            let border = t.border;
+            let primary = t.primary;
+            let radius = t.radius;
+            let muted = t.muted;
+            let muted_fg = t.muted_foreground;
+
+            let theme_picker = h_flex().flex_wrap().gap_1p5().pt_2().children(
+                ColorTheme::ALL
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, preset)| {
+                        let selected = appearance.theme == preset;
+                        let [sw_bg, sw_side, sw_acc] = preset.preview_swatches(dark);
+                        h_flex()
+                            .id(("color-theme", idx))
+                            .items_center()
+                            .gap_1p5()
+                            .px_2p5()
+                            .py_1()
+                            .rounded(radius)
+                            .border_1()
+                            .border_color(if selected { primary } else { border })
+                            .when(selected, |el| el.bg(muted))
+                            .cursor_pointer()
+                            .on_click(move |_, _, cx| theme::set_theme(preset, cx))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .size(px(10.0))
+                                            .rounded_full()
+                                            .bg(sw_bg)
+                                            .border_1()
+                                            .border_color(border),
+                                    )
+                                    .child(
+                                        div()
+                                            .size(px(10.0))
+                                            .rounded_full()
+                                            .bg(sw_side)
+                                            .border_1()
+                                            .border_color(border),
+                                    )
+                                    .child(div().size(px(10.0)).rounded_full().bg(sw_acc)),
+                            )
+                            .child(div().text_xs().child(tr(preset.i18n_key())))
+                    }),
+            );
+
+            let theme_row = v_flex()
+                .py_3()
+                .border_b_1()
+                .border_color(border)
+                .child(div().text_sm().font_medium().child(tr("color_theme")))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted_fg)
+                        .child(tr("color_theme_hint")),
+                )
+                .child(theme_picker);
+
+            let accent_picker = h_flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted_fg)
+                        .child(tr(appearance.accent.i18n_key())),
+                )
+                .children(
+                    AccentColor::ALL
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, accent)| {
+                            let selected = appearance.accent == accent;
+                            let swatch = accent.color(dark);
+                            div()
+                                .id(("accent-color", idx))
+                                .size(px(22.0))
+                                .rounded_full()
+                                .p(px(2.0))
+                                .border_2()
+                                .border_color(if selected {
+                                    primary
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .cursor_pointer()
+                                .on_click(move |_, _, cx| theme::set_accent(accent, cx))
+                                .child(div().size_full().rounded_full().bg(swatch))
+                        }),
+                );
+
+            let tags_switch = Switch::new("colorful-tags")
+                .checked(appearance.colorful_tags)
+                .accessibility_label(tr("colorful_tags"))
+                .on_click(|checked, _, cx| theme::set_colorful_tags(*checked, cx));
+
+            let headings_switch = Switch::new("colorful-headings")
+                .checked(appearance.colorful_headings)
+                .accessibility_label(tr("colorful_headings"))
+                .on_click(|checked, _, cx| theme::set_colorful_headings(*checked, cx));
+
+            v_flex()
+                .child(theme_row)
+                .child(Self::row(
+                    tr("accent_color"),
+                    tr("accent_color_hint"),
+                    accent_picker,
+                    cx,
+                ))
+                .child(Self::row(
+                    tr("colorful_tags"),
+                    tr("colorful_tags_hint"),
+                    tags_switch,
+                    cx,
+                ))
+                .child(Self::row(
+                    tr("colorful_headings"),
+                    tr("colorful_headings_hint"),
+                    headings_switch,
+                    cx,
+                ))
+        });
         let blink_control = Switch::new("caret-blink")
             .checked(blink)
             .accessibility_label(tr("cursor_blink"))
@@ -686,6 +828,13 @@ impl Render for SettingsView {
                             .child(tr("appearance")),
                     )
                     .child(Self::row(tr("theme"), tr("theme_hint"), theme_control, cx))
+                    .child(Self::row(
+                        tr("color_style"),
+                        tr("color_style_hint"),
+                        color_style_control,
+                        cx,
+                    ))
+                    .children(colorful_rows)
                     .child(
                         div()
                             .pt_4()

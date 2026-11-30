@@ -1,10 +1,13 @@
 //! How a display run looks: fonts, colors and decorations for live rendering.
 
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+
 use diana_core::display::RunStyle;
 use diana_core::highlight::Token;
+use diana_core::tags;
 use gpui::{
     Font, FontStyle, FontWeight, Hsla, Pixels, StrikethroughStyle, TextRun, UnderlineStyle, hsla,
-    px,
+    px, transparent_black,
 };
 
 /// The colors the editor draws with besides the text color (which it takes from the text style
@@ -14,9 +17,13 @@ use gpui::{
 pub struct Palette {
     pub dark: bool,
     pub link: Hsla,
+    /// Optional tint for inline code text (falls back to body text when `None`).
+    pub code_foreground: Option<Hsla>,
     pub code_background: Hsla,
     /// Revealed markers and frontmatter.
     pub marker: Hsla,
+    /// List bullets and numbers in the gutter.
+    pub list_marker: Hsla,
     pub caret: Hsla,
     pub handle: Hsla,
     pub drag_background: Hsla,
@@ -30,11 +37,20 @@ pub struct Palette {
     pub search_active_match: Hsla,
     /// The vertical bar left of quoted text.
     pub quote_bar: Hsla,
+    /// Optional subtle background behind quoted lines (use transparent for none).
+    pub quote_background: Hsla,
     /// The background behind a code block (include its transparency).
     pub code_block_background: Hsla,
+    /// The language label shown in a code block's top-left corner.
+    pub code_label: Hsla,
     /// An inline `#tag`: its text and the faint background behind it (include the transparency).
     pub tag: Hsla,
     pub tag_background: Hsla,
+    /// Optional multi-hue tag palette; when `Some`, each `#tag` picks a pair by name hash.
+    pub tag_palette: Option<[(Hsla, Hsla); 6]>,
+    /// Optional accent colors for H1 and H2 headings.
+    pub heading_1: Option<Hsla>,
+    pub heading_2: Option<Hsla>,
     /// The 1 px outline of a code block.
     pub code_block_border: Hsla,
     /// Horizontal rules.
@@ -67,14 +83,18 @@ impl Default for Palette {
         Self {
             dark: false,
             link: hsla(0.6, 0.8, 0.45, 1.0),
+            code_foreground: None,
             code_background: hsla(0.0, 0.0, 0.5, 0.15),
             marker: hsla(0.0, 0.0, 0.5, 1.0),
+            list_marker: hsla(0.0, 0.0, 0.5, 1.0),
             caret: hsla(0.6, 0.8, 0.45, 1.0),
             selection: hsla(0.6, 0.8, 0.45, 0.3),
             search_match: hsla(0.13, 0.85, 0.55, 0.25),
             search_active_match: hsla(0.08, 0.9, 0.55, 0.45),
             quote_bar: hsla(0.0, 0.0, 0.6, 1.0),
+            quote_background: transparent_black(),
             code_block_background: hsla(0.0, 0.0, 0.5, 0.12),
+            code_label: hsla(0.0, 0.0, 0.5, 1.0),
             drag_background: hsla(0.0, 0.0, 1.0, 0.94),
             drag_shadow: hsla(0.0, 0.0, 0.0, 0.22),
             handle: hsla(0.0, 0.0, 0.5, 1.0),
@@ -82,6 +102,9 @@ impl Default for Palette {
             code_block_border: hsla(0.0, 0.0, 0.5, 0.3),
             tag: hsla(0.58, 0.7, 0.42, 1.0),
             tag_background: hsla(0.58, 0.7, 0.5, 0.12),
+            tag_palette: None,
+            heading_1: None,
+            heading_2: None,
             rule: hsla(0.0, 0.0, 0.6, 1.0),
             table_border: hsla(0.0, 0.0, 0.6, 1.0),
             table_header_background: hsla(0.0, 0.0, 0.5, 0.12),
@@ -136,20 +159,36 @@ impl Palette {
         }
     }
 
-    /// The colors as bits, for cache keys.
-    pub fn bits(&self) -> [u32; 112] {
-        let mut out = [0u32; 112];
-        let colors = [
+    /// A digest of every color in the palette, for layout cache keys.
+    pub fn bits(&self) -> u64 {
+        fn feed(h: &mut DefaultHasher, c: Hsla) {
+            c.h.to_bits().hash(h);
+            c.s.to_bits().hash(h);
+            c.l.to_bits().hash(h);
+            c.a.to_bits().hash(h);
+        }
+        fn feed_opt(h: &mut DefaultHasher, c: Option<Hsla>) {
+            c.is_some().hash(h);
+            if let Some(c) = c {
+                feed(h, c);
+            }
+        }
+        let mut h = DefaultHasher::new();
+        self.dark.hash(&mut h);
+        for c in [
             self.link,
             self.code_background,
             self.marker,
+            self.list_marker,
             self.caret,
             self.selection,
             self.search_match,
             self.search_active_match,
             self.quote_bar,
+            self.quote_background,
             self.code_block_background,
             self.code_block_border,
+            self.code_label,
             self.tag,
             self.tag_background,
             self.rule,
@@ -168,14 +207,20 @@ impl Palette {
             self.syntax_type,
             self.syntax_operator,
             self.syntax_punctuation,
-        ];
-        for (i, c) in colors.iter().enumerate() {
-            out[i * 4] = c.h.to_bits();
-            out[i * 4 + 1] = c.s.to_bits();
-            out[i * 4 + 2] = c.l.to_bits();
-            out[i * 4 + 3] = c.a.to_bits();
+        ] {
+            feed(&mut h, c);
         }
-        out
+        feed_opt(&mut h, self.code_foreground);
+        feed_opt(&mut h, self.heading_1);
+        feed_opt(&mut h, self.heading_2);
+        self.tag_palette.is_some().hash(&mut h);
+        if let Some(tp) = self.tag_palette {
+            for (fg, bg) in tp {
+                feed(&mut h, fg);
+                feed(&mut h, bg);
+            }
+        }
+        h.finish()
     }
 }
 
@@ -244,10 +289,12 @@ pub fn heading_scale(level: u8) -> f32 {
 }
 
 /// The text run for `len` bytes drawn in `style`. `base` and `mono` are the body and the
-/// fixed-width font; `color` is the body text color.
+/// fixed-width font; `color` is the body text color. `text` is the run's slice (used for
+/// deterministic multi-hue tag coloring when `palette.tag_palette` is set).
 pub fn run_for(
     style: RunStyle,
     len: usize,
+    text: &str,
     base: &Font,
     mono: &Font,
     color: Hsla,
@@ -263,11 +310,34 @@ pub fn run_for(
         font.style = FontStyle::Italic;
     }
     let mut color = color;
+    if style.heading == 1
+        && let Some(h1) = palette.heading_1
+    {
+        color = h1;
+    } else if style.heading == 2
+        && let Some(h2) = palette.heading_2
+    {
+        color = h2;
+    }
+    if style.code
+        && !style.marker
+        && let Some(cf) = palette.code_foreground
+    {
+        color = cf;
+    }
     if style.link {
         color = palette.link;
     }
+    let mut tag_bg = None;
     if style.tag {
-        color = palette.tag;
+        if let Some(tp) = palette.tag_palette {
+            let (fg, bg) = tp[tags::color_index(text, tp.len())];
+            color = fg;
+            tag_bg = Some(bg);
+        } else {
+            color = palette.tag;
+            tag_bg = Some(palette.tag_background);
+        }
     }
     if let Some(token) = style.token {
         color = match token {
@@ -296,7 +366,7 @@ pub fn run_for(
         background_color: if style.code && !style.marker {
             Some(palette.code_background)
         } else {
-            style.tag.then_some(palette.tag_background)
+            tag_bg
         },
         underline: style.link.then_some(UnderlineStyle {
             color: Some(color),
@@ -328,6 +398,7 @@ mod tests {
         run_for(
             style,
             4,
+            "#tag",
             &font("Body"),
             &font("Mono"),
             hsla(0.0, 0.0, 0.0, 1.0),
@@ -339,16 +410,20 @@ mod tests {
     fn palette_bits_change_with_every_color() {
         let base = Palette::default();
         let other = hsla(0.123, 0.456, 0.789, 0.5);
-        let variants: [fn(&mut Palette, Hsla); 28] = [
+        let variants: [fn(&mut Palette, Hsla); 35] = [
             |p, c| p.link = c,
+            |p, c| p.code_foreground = Some(c),
             |p, c| p.code_background = c,
             |p, c| p.marker = c,
+            |p, c| p.list_marker = c,
             |p, c| p.caret = c,
             |p, c| p.selection = c,
             |p, c| p.search_match = c,
             |p, c| p.search_active_match = c,
             |p, c| p.quote_bar = c,
+            |p, c| p.quote_background = c,
             |p, c| p.code_block_background = c,
+            |p, c| p.code_label = c,
             |p, c| p.rule = c,
             |p, c| p.table_border = c,
             |p, c| p.table_header_background = c,
@@ -359,6 +434,9 @@ mod tests {
             |p, c| p.code_block_border = c,
             |p, c| p.tag = c,
             |p, c| p.tag_background = c,
+            |p, c| p.tag_palette = Some([(c, c); 6]),
+            |p, c| p.heading_1 = Some(c),
+            |p, c| p.heading_2 = Some(c),
             |p, c| p.syntax_keyword = c,
             |p, c| p.syntax_string = c,
             |p, c| p.syntax_comment = c,

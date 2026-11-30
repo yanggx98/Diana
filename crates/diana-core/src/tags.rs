@@ -87,6 +87,26 @@ pub fn note_tags(text: &str) -> Vec<String> {
     tags
 }
 
+/// Maps a tag name (with or without leading `#`) deterministically into `0..palette_len`.
+///
+/// Nested tags share the color of their top-level prefix (`work/a` and `work/b` match `work`),
+/// and comparison ignores letter case so `#Rust` and `#rust` always get the same hue.
+pub fn color_index(tag: &str, palette_len: usize) -> usize {
+    if palette_len == 0 {
+        return 0;
+    }
+    let clean = tag.trim_start_matches('#');
+    let root = clean.split('/').next().unwrap_or(clean);
+    let mut hash: u32 = 2_166_136_261;
+    for ch in root.chars().flat_map(char::to_lowercase) {
+        for byte in ch.encode_utf8(&mut [0u8; 4]).as_bytes() {
+            hash ^= u32::from(*byte);
+            hash = hash.wrapping_mul(16_777_619);
+        }
+    }
+    (hash as usize) % palette_len
+}
+
 /// A tag and how many notes carry it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TagCount {

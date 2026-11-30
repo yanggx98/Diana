@@ -856,17 +856,14 @@ fn estimate_height(
 
 /// Shapes the bullet or number of a list item.
 fn shape_gutter(text: &str, setup: &TextSetup, window: &mut Window) -> Shaped {
-    let run = run_for(
-        RunStyle {
-            marker: true,
-            ..RunStyle::default()
-        },
-        text.len(),
-        &setup.font,
-        &setup.mono_font,
-        setup.color,
-        &setup.palette,
-    );
+    let run = TextRun {
+        len: text.len(),
+        font: setup.font.clone(),
+        color: setup.palette.list_marker,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
     window
         .text_system()
         .shape_text(
@@ -928,6 +925,7 @@ fn shape(
         run_for(
             RunStyle::default(),
             len,
+            "",
             &setup.font,
             &setup.mono_font,
             setup.color,
@@ -942,6 +940,7 @@ fn shape(
                 run_for(
                     r.style,
                     r.range.len(),
+                    &shown[r.range.clone()],
                     &setup.font,
                     &setup.mono_font,
                     setup.color,
