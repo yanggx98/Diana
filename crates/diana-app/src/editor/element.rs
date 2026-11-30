@@ -373,6 +373,8 @@ fn layout_for(
         reveal,
         images: Some(&images),
         diagrams: &editor.diagrams,
+        callout_folds: &editor.callout_folds,
+        callout_fold_rev: editor.callout_fold_rev,
         visible,
         force,
     };
@@ -696,6 +698,7 @@ impl Element for EditorElement {
         let code_state = (
             editor.hovered_code,
             editor.copied_code.map(|(line, _)| line),
+            editor.hovered_callout,
         );
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             prepaint.paint_document(
@@ -811,7 +814,7 @@ impl Element for EditorElement {
                         preview: Some(preview),
                         floating: true,
                     },
-                    (None, None),
+                    (None, None, None),
                     window,
                     cx,
                 );
@@ -834,7 +837,7 @@ impl Prepaint {
         &self,
         bounds: Bounds<Pixels>,
         pass: PaintPass<'_>,
-        (hovered, copied): (Option<usize>, Option<usize>),
+        (hovered, copied, hovered_callout): (Option<usize>, Option<usize>, Option<usize>),
         window: &mut Window,
         cx: &mut gpui::App,
     ) {
@@ -905,6 +908,149 @@ impl Prepaint {
                 let button = code_box.copy_button(bounds.size.width);
                 let button = Bounds::new(bounds.origin + button.origin, button.size);
                 paint_copy_button(window, button, shows_check, &palette);
+            }
+        }
+        // callout cards
+        for callout in &self.layout.callout_boxes {
+            let Some(dy) = pass.dy(callout.first) else {
+                continue;
+            };
+            let (top, bottom) = (
+                bounds.origin.y + callout.top + dy,
+                bounds.origin.y + callout.bottom + dy,
+            );
+            if bottom < visible.top() || top > visible.bottom() {
+                continue;
+            }
+            let (accent, bg, border) = super::style::callout_colors(callout.color, palette.dark);
+            let card = Bounds::new(
+                point(bounds.origin.x, top),
+                size(bounds.size.width, (bottom - top).max(px(1.0))),
+            );
+            let mut box_quad = fill(card, bg);
+            box_quad.corner_radii = Corners::all(metrics.callout_radius);
+            box_quad.border_widths = Edges::all(px(1.0));
+            box_quad.border_color = border;
+            window.paint_quad(box_quad);
+            // left accent bar inside the card (pill-rounded with radius <= width/2 so it never
+            // spikes past the card's rounded corners)
+            let bar_inset = px(4.0);
+            let bar_h = (bottom - top - bar_inset * 2.0).max(px(4.0));
+            let mut bar = fill(
+                Bounds::new(
+                    point(bounds.origin.x + px(1.0), top + bar_inset),
+                    size(metrics.callout_bar_width, bar_h),
+                ),
+                accent,
+            );
+            bar.corner_radii = Corners::all(metrics.callout_bar_width * 0.5);
+            window.paint_quad(bar);
+
+            if !callout.header_revealed {
+                let style = window.text_style();
+                let font_size = style.font_size.to_pixels(window.rem_size());
+                let header_h = (callout.header_bottom - callout.header_top).max(font_size * 1.4);
+                let header_y = bounds.origin.y + callout.header_top + dy;
+                // emoji / icon on the left
+                let icon_run = TextRun {
+                    len: callout.icon.len(),
+                    font: style.font(),
+                    color: accent,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped_icon = window.text_system().shape_line(
+                    SharedString::from(callout.icon.clone()),
+                    font_size,
+                    &[icon_run],
+                    None,
+                );
+                shaped_icon
+                    .paint(
+                        point(bounds.origin.x + metrics.callout_padding_x, header_y),
+                        header_h,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    )
+                    .ok();
+                // bold title in the callout's accent color
+                let mut bold_font = style.font();
+                bold_font.weight = gpui::FontWeight::SEMIBOLD;
+                let title_run = TextRun {
+                    len: callout.title.len(),
+                    font: bold_font,
+                    color: accent,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped_title = window.text_system().shape_line(
+                    SharedString::from(callout.title.clone()),
+                    font_size,
+                    &[title_run],
+                    None,
+                );
+                shaped_title
+                    .paint(
+                        point(
+                            bounds.origin.x + metrics.callout_padding_x + px(24.0),
+                            header_y,
+                        ),
+                        header_h,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    )
+                    .ok();
+            }
+            // fold chevron when foldable
+            if let Some(fold_btn) = callout.fold_button(bounds.size.width) {
+                let btn = Bounds::new(
+                    bounds.origin + fold_btn.origin + point(Pixels::ZERO, dy),
+                    fold_btn.size,
+                );
+                let cx_pt = btn.origin.x + btn.size.width * 0.5;
+                let cy_pt = btn.origin.y + btn.size.height * 0.5;
+                let mut chev = PathBuilder::stroke(px(1.6));
+                if callout.folded {
+                    chev.move_to(point(cx_pt - px(2.5), cy_pt - px(4.5)));
+                    chev.line_to(point(cx_pt + px(2.5), cy_pt));
+                    chev.line_to(point(cx_pt - px(2.5), cy_pt + px(4.5)));
+                } else {
+                    chev.move_to(point(cx_pt - px(4.5), cy_pt - px(2.5)));
+                    chev.line_to(point(cx_pt, cy_pt + px(2.5)));
+                    chev.line_to(point(cx_pt + px(4.5), cy_pt - px(2.5)));
+                }
+                if let Ok(path) = chev.build() {
+                    window.paint_path(path, accent);
+                }
+            }
+            // hover style/color button on top-right
+            if pass.preview.is_none() && hovered_callout == Some(callout.start) {
+                let style_btn = callout.style_button(bounds.size.width);
+                let btn = Bounds::new(
+                    bounds.origin + style_btn.origin + point(Pixels::ZERO, dy),
+                    style_btn.size,
+                );
+                let mut sq = fill(btn, bg);
+                sq.corner_radii = Corners::all(px(6.0));
+                sq.border_widths = Edges::all(px(1.0));
+                sq.border_color = border;
+                window.paint_quad(sq);
+                paint_handle(
+                    window,
+                    point(
+                        btn.origin.x + btn.size.width * 0.5,
+                        btn.origin.y + btn.size.height * 0.5,
+                    ),
+                    3,
+                    1,
+                    accent,
+                );
             }
         }
         // quote bars and rules
@@ -1055,6 +1201,9 @@ impl Prepaint {
         }
         // text and list gutters
         for (_, line, top) in visible_lines {
+            if line.callout_folded {
+                continue;
+            }
             let top = top + line.pad_top;
             if let Some(shaped) = &line.shaped {
                 let at = point(bounds.origin.x + line.x, top);

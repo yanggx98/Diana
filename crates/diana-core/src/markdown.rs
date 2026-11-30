@@ -70,6 +70,8 @@ pub struct Span {
     /// The highlighted ranges of a fenced code block's code (sorted, absolute offsets); empty
     /// for everything else and for blocks without a known language.
     pub tokens: Vec<(Range<usize>, Token)>,
+    /// Parsed callout header when this `BlockQuote` starts with `> [!type] ...`.
+    pub callout: Option<crate::callout::CalloutHeader>,
 }
 
 impl Span {
@@ -80,6 +82,7 @@ impl Span {
             markers,
             cells: Vec::new(),
             tokens: Vec::new(),
+            callout: None,
         }
     }
 
@@ -523,11 +526,11 @@ fn finish(body: &str, kind: SpanKind, open: &Open, out: &mut Vec<Span>) {
                 pos = line_end + 1;
             }
             let depth = deepest.max(open.max_quote) as u8;
-            out.push(Span::new(
-                SpanKind::BlockQuote { depth },
-                start..end,
-                markers,
-            ));
+            let first_end = line_end(body, start).min(end);
+            let callout = crate::callout::parse_header_line(&body[start..first_end]);
+            let mut span = Span::new(SpanKind::BlockQuote { depth }, start..end, markers);
+            span.callout = callout;
+            out.push(span);
         }
         SpanKind::TableRow { header } => {
             let (start, end) = (line_start(body, range.start), line_end(body, range.start));

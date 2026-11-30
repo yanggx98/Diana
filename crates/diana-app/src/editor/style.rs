@@ -1,5 +1,6 @@
 //! How a display run looks: fonts, colors and decorations for live rendering.
 
+use diana_core::callout::CalloutColor;
 use diana_core::display::RunStyle;
 use diana_core::highlight::Token;
 use gpui::{
@@ -204,6 +205,12 @@ pub struct BlockMetrics {
     pub rule_thickness: Pixels,
     pub table_cell_padding: Pixels,
     pub image_max_height: Pixels,
+    /// Padding and border geometry for callout cards.
+    pub callout_padding_x: Pixels,
+    pub callout_padding_y: Pixels,
+    pub callout_margin: Pixels,
+    pub callout_bar_width: Pixels,
+    pub callout_radius: Pixels,
 }
 
 /// The size of a code block's text, and its line height, relative to the body text.
@@ -228,7 +235,48 @@ impl BlockMetrics {
             rule_thickness: px(1.0),
             table_cell_padding: font_size * 0.6,
             image_max_height: font_size * 28.0,
+            callout_padding_x: font_size * 1.0,
+            callout_padding_y: font_size * 0.65,
+            callout_margin: font_size * 0.4,
+            callout_bar_width: px(3.5),
+            callout_radius: px(8.0),
         }
+    }
+}
+
+/// `(accent, background, border)` colors for a callout card in light or dark theme.
+pub fn callout_colors(color: CalloutColor, dark: bool) -> (Hsla, Hsla, Hsla) {
+    let (h, s) = match color {
+        CalloutColor::Red => (0.00, 0.76),
+        CalloutColor::Orange => (0.07, 0.85),
+        CalloutColor::Yellow => (0.12, 0.85),
+        CalloutColor::Green => (0.38, 0.62),
+        CalloutColor::Teal => (0.49, 0.65),
+        CalloutColor::Blue => (0.59, 0.78),
+        CalloutColor::Purple => (0.75, 0.65),
+        CalloutColor::Pink => (0.92, 0.70),
+        CalloutColor::Gray => (0.00, 0.00),
+    };
+    if dark {
+        let accent_l = if color == CalloutColor::Gray {
+            0.68
+        } else {
+            0.66
+        };
+        let accent = hsla(h, s, accent_l, 1.0);
+        let bg = hsla(h, s * 0.7, 0.55, 0.11);
+        let border = hsla(h, s * 0.7, 0.60, 0.26);
+        (accent, bg, border)
+    } else {
+        let accent_l = match color {
+            CalloutColor::Yellow => 0.36,
+            CalloutColor::Gray => 0.42,
+            _ => 0.43,
+        };
+        let accent = hsla(h, s, accent_l, 1.0);
+        let bg = hsla(h, s * 0.85, 0.50, 0.08);
+        let border = hsla(h, s * 0.7, 0.48, 0.24);
+        (accent, bg, border)
     }
 }
 

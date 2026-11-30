@@ -48,6 +48,7 @@ pub enum SlashAction {
     Numbered,
     Task,
     Quote,
+    Callout,
     CodeBlock,
     Mermaid,
     PlantUml,
@@ -55,7 +56,11 @@ pub enum SlashAction {
     Table,
     Divider,
     Image,
+    /// Not a text edit: the app opens a file picker to upload and link attachments.
+    Attachment,
     Link,
+    /// Not a text edit: the app opens the note properties editor (or inserts front matter).
+    Properties,
     /// Not a text edit: the app opens the emoji picker.
     Emoji,
 }
@@ -63,7 +68,10 @@ pub enum SlashAction {
 impl SlashAction {
     /// Block commands only make sense on an otherwise empty line.
     pub fn is_block(self) -> bool {
-        !matches!(self, Self::Image | Self::Link | Self::Emoji)
+        !matches!(
+            self,
+            Self::Image | Self::Attachment | Self::Link | Self::Properties | Self::Emoji
+        )
     }
 }
 
@@ -130,6 +138,23 @@ static COMMANDS: &[SlashCommand] = &[
         action: SlashAction::Quote,
     },
     SlashCommand {
+        id: "callout",
+        title: "Callout",
+        hint: "[!tip]",
+        keywords: &[
+            "callout",
+            "admonition",
+            "alert",
+            "tip",
+            "note",
+            "warning",
+            "提示",
+            "提示块",
+            "告警",
+        ],
+        action: SlashAction::Callout,
+    },
+    SlashCommand {
         id: "code",
         title: "Code block",
         hint: "```",
@@ -187,11 +212,41 @@ static COMMANDS: &[SlashCommand] = &[
         action: SlashAction::Image,
     },
     SlashCommand {
+        id: "attachment",
+        title: "Attachment",
+        hint: "📎",
+        keywords: &[
+            "attachment",
+            "file",
+            "upload",
+            "pdf",
+            "附件",
+            "文件",
+            "上传",
+        ],
+        action: SlashAction::Attachment,
+    },
+    SlashCommand {
         id: "link",
         title: "Link",
         hint: "[]()",
         keywords: &["link", "url", "链接"],
         action: SlashAction::Link,
+    },
+    SlashCommand {
+        id: "properties",
+        title: "Properties",
+        hint: "---",
+        keywords: &[
+            "properties",
+            "property",
+            "frontmatter",
+            "yaml",
+            "meta",
+            "属性",
+            "笔记属性",
+        ],
+        action: SlashAction::Properties,
     },
     SlashCommand {
         id: "emoji",
@@ -385,8 +440,10 @@ pub fn apply(
     caret: usize,
     action: SlashAction,
 ) -> Option<FormatEdit> {
-    if action == SlashAction::Emoji
-        || (action.is_block() && !trigger.block_ok)
+    if matches!(
+        action,
+        SlashAction::Emoji | SlashAction::Attachment | SlashAction::Properties
+    ) || (action.is_block() && !trigger.block_ok)
         || (action == SlashAction::Divider && trigger.in_list)
         || (action == SlashAction::Task && trigger.in_task)
     {
@@ -410,6 +467,11 @@ pub fn apply(
         SlashAction::Task if trigger.in_list => ("[ ] ".into(), 4..4),
         SlashAction::Task => ("- [ ] ".into(), 6..6),
         SlashAction::Quote => ("> ".into(), 2..2),
+        SlashAction::Callout => {
+            let head = "> [!tip] ";
+            let at = head.len();
+            (format!("{head}\n{p}> "), at..at)
+        }
         SlashAction::CodeBlock => {
             let at = 4 + p.len(); // the empty middle line
             (format!("```\n{p}\n{p}```"), at..at)
@@ -442,7 +504,7 @@ pub fn apply(
         SlashAction::Divider => return Some(divider(text, trigger, caret, &line, p)),
         SlashAction::Image => ("![]()".into(), 2..2),
         SlashAction::Link => ("[]()".into(), 1..1),
-        SlashAction::Emoji => return None,
+        SlashAction::Emoji | SlashAction::Attachment | SlashAction::Properties => return None,
     };
     Some(FormatEdit {
         selection: Selection {
@@ -702,7 +764,10 @@ mod tests {
     fn an_empty_query_lists_everything_and_inline_only_drops_blocks() {
         assert_eq!(filter("", true).len(), COMMANDS.len());
         let inline: Vec<_> = filter("", false).iter().map(|c| c.id).collect();
-        assert_eq!(inline, ["image", "link", "emoji"]);
+        assert_eq!(
+            inline,
+            ["image", "attachment", "link", "properties", "emoji"]
+        );
     }
 
     #[test]

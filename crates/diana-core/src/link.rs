@@ -43,14 +43,10 @@ pub fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// The path of the note a link address points to, or `None` when it is not a link to a note:
-/// a web or other URL address, a bare `#heading`, or a file that is not `.md`.
-///
-/// `from_dir` is the folder of the note holding the link; a relative address starts there, an
-/// address starting with `/` starts at the vault `root`. A `#fragment` or `?query` is dropped and
-/// `%20`-style escapes are decoded. `.` and `..` are resolved by name only; an address that leads
-/// out of the vault gives `None`. The note may not exist: the caller checks.
-pub fn resolve_note_link(root: &Path, from_dir: &Path, address: &str) -> Option<PathBuf> {
+/// Resolves a local file link (any extension) relative to `from_dir` (or `root` when starting
+/// with `/`), stripping `#fragment` / `?query` and decoding `%20`-style escapes. Returns `None`
+/// for URL schemes, empty paths, or paths escaping `root`.
+pub fn resolve_local_file(root: &Path, from_dir: &Path, address: &str) -> Option<PathBuf> {
     let address = address.trim();
     let address = address.split(['#', '?']).next().unwrap_or_default();
     if address.is_empty() || has_scheme(address) {
@@ -59,12 +55,6 @@ pub fn resolve_note_link(root: &Path, from_dir: &Path, address: &str) -> Option<
     let decoded = percent_decode(address);
     let from_root = decoded.starts_with(['/', '\\']);
     let relative = Path::new(decoded.trim_start_matches(['/', '\\']));
-    if relative
-        .extension()
-        .is_none_or(|e| !e.eq_ignore_ascii_case("md"))
-    {
-        return None;
-    }
     let mut out = if from_root { root } else { from_dir }.to_path_buf();
     for part in relative.components() {
         match part {
@@ -79,6 +69,20 @@ pub fn resolve_note_link(root: &Path, from_dir: &Path, address: &str) -> Option<
         }
     }
     out.starts_with(root).then_some(out)
+}
+
+/// The path of the note a link address points to, or `None` when it is not a link to a note:
+/// a web or other URL address, a bare `#heading`, or a file that is not `.md`.
+///
+/// `from_dir` is the folder of the note holding the link; a relative address starts there, an
+/// address starting with `/` starts at the vault `root`. A `#fragment` or `?query` is dropped and
+/// `%20`-style escapes are decoded. `.` and `..` are resolved by name only; an address that leads
+/// out of the vault gives `None`. The note may not exist: the caller checks.
+pub fn resolve_note_link(root: &Path, from_dir: &Path, address: &str) -> Option<PathBuf> {
+    let out = resolve_local_file(root, from_dir, address)?;
+    out.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+        .then_some(out)
 }
 
 /// Resolved target of a local note link or in-note heading anchor.

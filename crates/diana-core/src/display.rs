@@ -7,6 +7,7 @@ use std::{
     ops::Range,
 };
 
+use crate::callout::{CalloutColor, CalloutFold};
 use crate::highlight::Token;
 use crate::markdown::{Marker, Span, SpanKind, image_destination};
 
@@ -71,6 +72,23 @@ pub struct ImageLine {
     pub source: String,
 }
 
+/// A line belonging to a callout block (`> [!type] title` and its body lines).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CalloutLine {
+    /// Byte offset of the callout's opening header line in the document.
+    pub start: usize,
+    /// True on the first line (`> [!type] title`), false on body lines.
+    pub header: bool,
+    /// Whether this line is currently revealed as source (caret/selection touches it).
+    pub revealed: bool,
+    pub color: CalloutColor,
+    pub icon: String,
+    pub title: String,
+    pub fold: CalloutFold,
+    /// Whether the callout has at least one body line after the header.
+    pub has_body: bool,
+}
+
 /// What a line looks like beyond its text: the block it belongs to. Pure data (levels and
 /// strings); turning it into indents, bars and backgrounds is up to whoever draws it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -92,6 +110,8 @@ pub struct LineBlock {
     pub rule: bool,
     pub table: Option<TableLine>,
     pub image: Option<ImageLine>,
+    /// Callout metadata when this line is part of a callout block.
+    pub callout: Option<CalloutLine>,
 }
 
 impl LineBlock {
@@ -104,6 +124,7 @@ impl LineBlock {
         self.code_start.hash(h);
         self.rule.hash(h);
         self.image.hash(h);
+        self.callout.hash(h);
         if let Some(t) = &self.table {
             (t.header, t.delimiter).hash(h);
             for cell in &t.cells {
@@ -196,7 +217,14 @@ impl LineDisplay {
 
     /// Source offset for a display offset. On the boundary between two chunks the next
     /// chunk's start wins; the end of the line maps to the end of the last chunk.
+    ///
+    /// At display offset 0 of a heading line (whose leading `# ` is hidden while unrevealed),
+    /// map to source offset 0 so clicking or selecting the very left of a heading lands before
+    /// the `#` markers instead of after them.
     pub fn source_from_display(&self, display: usize) -> usize {
+        if display == 0 && self.heading > 0 {
+            return 0;
+        }
         for chunk in &self.chunks {
             if display < chunk.display.end {
                 return if !chunk.replaced {
@@ -391,8 +419,24 @@ pub fn display_line_for(
                     });
                 }
             }
-            SpanKind::BlockQuote { .. } if !touched => {
-                if let Some((r, _)) = l.markers.first() {
+            SpanKind::BlockQuote { .. } => {
+                if let Some(callout) = &s.callout {
+                    let is_header = s.range.start == line_start;
+                    let has_body = s.range.end > line_end;
+                    block.callout = Some(CalloutLine {
+                        start: s.range.start,
+                        header: is_header,
+                        revealed: touched,
+                        color: callout.effective_color(),
+                        icon: callout.effective_icon().to_owned(),
+                        title: callout.display_title(),
+                        fold: callout.fold,
+                        has_body,
+                    });
+                    if is_header && !touched {
+                        return whole_line(block);
+                    }
+                } else if !touched && let Some((r, _)) = l.markers.first() {
                     block.quote = line[r.clone()].matches('>').count() as u8;
                 }
             }
@@ -709,9 +753,14 @@ mod tests {
         let away = line_of("# Hi", 100..100);
         assert_eq!(away.text, "Hi");
         assert_eq!(away.heading, 1);
+        // Clicking the leftmost edge of an unrevealed heading lands at source 0 (before `#`),
+        // while clicking inside the text still maps into the heading body.
+        assert_eq!(away.source_from_display(0), 0);
+        assert_eq!(away.source_from_display(1), 3);
         let on = line_of("# Hi", 3..3);
         assert_eq!(on.text, "# Hi");
         assert_eq!(on.heading, 1);
+        assert_eq!(on.source_from_display(0), 0);
     }
 
     #[test]

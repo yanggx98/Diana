@@ -17,6 +17,9 @@ may change behaviour).
 - Convert blocks via a Turn into section in the block handle menu (paragraph, headings, lists, tasks, quote, code block).
 - Jump to `#heading` and `note.md#heading` anchors on Ctrl/Cmd+click and browse Backlinks in the outline panel.
 - Render `math`/`latex`/`tex`/`katex` fenced blocks offline in Live mode via `latex-rust`, with `/math` in the slash menu.
+- Add Callout blocks (`> [!type|color=... icon=...][+-] title`) with theme-aware colors, custom emojis, folding, in-card Live editing, visual style/icon pickers, and `/callout` in the slash menu.
+- Support uploading, dropping, linking, and opening non-image file attachments (`[name](assets/...)`) via drag-and-drop, toolbar button, or `/attachment`.
+- Add `/properties` to the slash menu to quickly open the inline properties editor or insert front matter.
 
 ### Changed
 
@@ -24,6 +27,12 @@ may change behaviour).
 - Redesign the app icon with a minimalist flat warm-cream and fountain-pen nib mark.
 - Give Mermaid previews softly rounded nodes, thin outlines and neutral light and dark palettes.
 - Hide front matter source lines in Live mode when the properties header renders them (still editable in Source mode).
+- Rename notes and folders inline in the sidebar instead of in a modal dialog, and start newly created notes in inline filename edit mode.
+
+### Fixed
+
+- Allow Up and Down arrow keys to move the caret out of code blocks (and other padded lines) instead of getting trapped in block padding.
+- Map clicks at the leftmost edge of an unrevealed heading in Live mode to the start of the line (before `#`) instead of after `# `.
 
 ## [0.2.1] - 2026-11-28
 

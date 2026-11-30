@@ -17,10 +17,10 @@ pub const MAX_BYTES: u64 = 20 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum AttachmentError {
-    #[error("the image is {0} MB; images over 20 MB are not added")]
+    #[error("the file is {0} MB; files over 20 MB are not added")]
     TooBig(u64),
-    #[error("not an image file: {0}")]
-    NotAnImage(PathBuf),
+    #[error("not a regular file: {0}")]
+    NotAFile(PathBuf),
     #[error("the note is not inside the vault")]
     OutsideVault,
     #[error("io error at {path}: {source}")]
@@ -31,16 +31,16 @@ pub enum AttachmentError {
     },
 }
 
-/// Where an image comes from.
+/// Where an attachment comes from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ImageSource {
     /// Pasted: its bytes and the file extension of its format (`png`, `jpg`, ...).
     Bytes { extension: String, bytes: Vec<u8> },
-    /// Dropped: a file on disk, copied into the vault.
+    /// Dropped or picked: a file on disk, copied into the vault.
     File(PathBuf),
 }
 
-/// An image that was stored.
+/// An attachment that was stored.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stored {
     pub path: PathBuf,
@@ -48,14 +48,31 @@ pub struct Stored {
     /// break a Markdown link escaped.
     pub link: String,
     /// What to write between the brackets: the file name without its extension for a dropped
-    /// file, nothing for a pasted image.
+    /// image, nothing for a pasted image, or the full file name for a non-image attachment.
     pub alt: String,
+    /// Whether this attachment is an image (`![alt](link)`) or a linked file (`[alt](link)`).
+    pub is_image: bool,
+}
+
+fn escape_label(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '[' | ']') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 impl Stored {
-    /// The Markdown for the image.
+    /// The Markdown for the attachment: `![alt](link)` for images, `[name](link)` for other files.
     pub fn markdown(&self) -> String {
-        format!("![{}]({})", self.alt, self.link)
+        if self.is_image {
+            format!("![{}]({})", self.alt, self.link)
+        } else {
+            format!("[{}]({})", escape_label(&self.alt), self.link)
+        }
     }
 }
 
@@ -104,30 +121,52 @@ pub fn store(
     if !note_dir.starts_with(vault_root) {
         return Err(AttachmentError::OutsideVault);
     }
-    let (stem, extension, alt, bytes) = match source {
+    let (stem, extension, alt, is_image, bytes) = match source {
         ImageSource::Bytes { extension, bytes } => (
             pasted_name(now),
             extension.to_lowercase(),
             String::new(),
+            true,
             bytes.clone(),
         ),
         ImageSource::File(path) => {
-            let extension =
-                image_extension(path).ok_or_else(|| AttachmentError::NotAnImage(path.clone()))?;
             let io_err = |source| AttachmentError::Io {
                 path: path.clone(),
                 source,
             };
-            let size = fs::metadata(path).map_err(io_err)?.len();
+            let meta = fs::metadata(path).map_err(io_err)?;
+            if !meta.is_file() {
+                return Err(AttachmentError::NotAFile(path.clone()));
+            }
+            let size = meta.len();
             if size > MAX_BYTES {
                 return Err(AttachmentError::TooBig(size.div_ceil(1024 * 1024)));
             }
-            let stem = path
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "image".to_owned());
             let bytes = fs::read(path).map_err(io_err)?;
-            (stem.clone(), extension, stem, bytes)
+            if let Some(extension) = image_extension(path) {
+                let stem = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "image".to_owned());
+                (stem.clone(), extension, stem, true, bytes)
+            } else {
+                let file_name = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "file".to_owned());
+                let extension = path
+                    .extension()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let stem = if extension.is_empty() {
+                    file_name.clone()
+                } else {
+                    path.file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| file_name.clone())
+                };
+                (stem, extension, file_name, false, bytes)
+            }
         }
     };
     if bytes.len() as u64 > MAX_BYTES {
@@ -141,10 +180,11 @@ pub fn store(
         source,
     })?;
     for n in 1u32.. {
-        let name = if n == 1 {
-            format!("{stem}.{extension}")
-        } else {
-            format!("{stem} {n}.{extension}")
+        let name = match (n, extension.is_empty()) {
+            (1, true) => stem.clone(),
+            (1, false) => format!("{stem}.{extension}"),
+            (_, true) => format!("{stem} {n}"),
+            (_, false) => format!("{stem} {n}.{extension}"),
         };
         let path = folder.join(&name);
         match fs::OpenOptions::new()
@@ -161,6 +201,7 @@ pub fn store(
                     link: format!("{ASSETS_FOLDER}/{}", encode_link(&name)),
                     alt,
                     path,
+                    is_image,
                 });
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -270,14 +311,21 @@ mod tests {
     }
 
     #[test]
-    fn what_is_not_an_image_or_too_big_or_outside_the_vault_is_refused() {
+    fn non_image_files_are_stored_as_attachment_links_and_invalid_ones_refused() {
         let dir = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
-        let text = other.path().join("a.txt");
-        fs::write(&text, b"x").unwrap();
+        let doc = other.path().join("my report.pdf");
+        fs::write(&doc, b"pdf").unwrap();
+        let stored = store(dir.path(), dir.path(), &ImageSource::File(doc), at()).unwrap();
+        assert!(!stored.is_image);
+        assert_eq!(stored.path, dir.path().join("assets").join("my report.pdf"));
+        assert_eq!(stored.markdown(), "[my report.pdf](assets/my%20report.pdf)");
+
+        let subdir = other.path().join("folder");
+        fs::create_dir(&subdir).unwrap();
         assert!(matches!(
-            store(dir.path(), dir.path(), &ImageSource::File(text), at()),
-            Err(AttachmentError::NotAnImage(_))
+            store(dir.path(), dir.path(), &ImageSource::File(subdir), at()),
+            Err(AttachmentError::NotAFile(_))
         ));
         let huge = ImageSource::Bytes {
             extension: "png".to_owned(),
@@ -295,8 +343,6 @@ mod tests {
             store(dir.path(), other.path(), &pasted, at()),
             Err(AttachmentError::OutsideVault)
         ));
-        // nothing was created by the refused ones
-        assert!(!dir.path().join("assets").exists());
         assert!(!other.path().join("assets").exists());
     }
 }

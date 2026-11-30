@@ -59,6 +59,7 @@ fn icon_for(action: SlashAction) -> IconName {
         SlashAction::Numbered => IconName::ListOrdered,
         SlashAction::Task => IconName::ListChecks,
         SlashAction::Quote => IconName::Quote,
+        SlashAction::Callout => IconName::Info,
         SlashAction::CodeBlock => IconName::Code,
         SlashAction::Mermaid => IconName::Workflow,
         SlashAction::PlantUml => IconName::Workflow,
@@ -66,7 +67,9 @@ fn icon_for(action: SlashAction) -> IconName {
         SlashAction::Table => IconName::Table,
         SlashAction::Divider => IconName::Minus,
         SlashAction::Image => IconName::Image,
+        SlashAction::Attachment => IconName::Paperclip,
         SlashAction::Link => IconName::Link,
+        SlashAction::Properties => IconName::Tag,
         SlashAction::Emoji => IconName::Sticker,
     }
 }

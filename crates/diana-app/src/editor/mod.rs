@@ -10,7 +10,7 @@ mod layout;
 mod style;
 mod table;
 
-pub use style::Palette;
+pub use style::{Palette, callout_colors};
 
 use crate::diagram;
 
@@ -205,6 +205,10 @@ pub enum EditorEvent {
     BlockMenu,
     /// A table row or column handle requested its menu.
     TableHandleMenu,
+    /// A callout's icon was clicked: open the emoji picker for it (`take_callout_icon`).
+    CalloutIcon,
+    /// A callout's style button (or header right-click) requested the style menu (`take_callout_menu`).
+    CalloutMenu,
 }
 
 /// A key pressed while the slash menu is open.
@@ -274,6 +278,13 @@ pub struct Editor {
     pub(crate) hovered_code: Option<usize>,
     /// The block whose code was just copied (first line) and when: its button shows a tick.
     pub(crate) copied_code: Option<(usize, Instant)>,
+    /// User-toggled callout fold state, keyed by the callout header line's start byte offset.
+    pub(crate) callout_folds: std::collections::HashMap<usize, bool>,
+    pub(crate) callout_fold_rev: u64,
+    /// The callout the mouse is over (header start offset), for its top-right style button.
+    pub(crate) hovered_callout: Option<usize>,
+    callout_icon_at: Option<usize>,
+    callout_menu_at: Option<(usize, Point<Pixels>)>,
     /// In-note search matches (sorted, non-overlapping byte ranges).
     search_matches: Vec<Range<usize>>,
     /// Index of the active in-note search match in `search_matches`.
@@ -458,6 +469,11 @@ impl Editor {
             drag_motion: Rc::default(),
             hovered_code: None,
             copied_code: None,
+            callout_folds: std::collections::HashMap::new(),
+            callout_fold_rev: 0,
+            hovered_callout: None,
+            callout_icon_at: None,
+            callout_menu_at: None,
             search_matches: Vec::new(),
             active_match: None,
             slash: None,
@@ -555,7 +571,10 @@ impl Editor {
             return false;
         };
         let caret = self.doc.selection().head;
-        if action == SlashAction::Emoji {
+        if matches!(
+            action,
+            SlashAction::Emoji | SlashAction::Attachment | SlashAction::Properties
+        ) {
             self.edit(cx, |d, now| {
                 d.replace(trigger.start..caret, "", diana_core::EditKind::Other, now)
             });
@@ -1371,28 +1390,28 @@ impl Editor {
         std::mem::take(&mut self.incoming_images)
     }
 
-    /// Image files were dropped on the note (the owner receives the drop over the whole note
-    /// area, see `Workspace::on_files_dropped`): the caret goes where they were let go, and the
-    /// owner is asked to store them. Other files are left alone.
+    /// Files were dropped on the note (the owner receives the drop over the whole note area,
+    /// see `Workspace::on_files_dropped`): the caret goes where they were let go, and the owner
+    /// is asked to store them. Directories are left alone.
     pub(crate) fn drop_files(
         &mut self,
         files: &ExternalPaths,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let images: Vec<_> = files
+        let sources: Vec<_> = files
             .paths()
             .iter()
-            .filter(|p| diana_core::attachment::image_extension(p).is_some())
+            .filter(|p| !p.is_dir())
             .map(|p| diana_core::attachment::ImageSource::File(p.clone()))
             .collect();
-        if images.is_empty() {
+        if sources.is_empty() {
             return;
         }
         let index = self.index_for_mouse(window.mouse_position());
         self.doc.set_selection(Selection::caret(index));
         self.moved(cx);
-        self.request_images(images, cx);
+        self.request_images(sources, cx);
     }
 
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
@@ -1426,6 +1445,18 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let (Some(bounds), Some(layout)) = (self.last_bounds, self.layout.as_ref()) {
+            let local = event.position - bounds.origin;
+            if let Some(callout) = layout
+                .callout_box_at(local, bounds.size.width)
+                .filter(|b| local.y >= b.top && local.y <= b.header_bottom)
+            {
+                window.focus(&self.focus, cx);
+                self.callout_menu_at = Some((callout.start, event.position));
+                cx.emit(EditorEvent::CalloutMenu);
+                return;
+            }
+        }
         let index = self.index_for_mouse(event.position);
         if !self.layout.as_ref().is_some_and(|l| l.on_table_cell(index)) {
             return;
@@ -1444,6 +1475,72 @@ impl Editor {
     /// Where the table menu was asked for (see [`EditorEvent::TableMenu`]).
     pub fn take_table_menu(&mut self) -> Option<Point<Pixels>> {
         self.table_menu_at.take()
+    }
+
+    /// The callout header offset whose icon was clicked (see [`EditorEvent::CalloutIcon`]).
+    pub fn take_callout_icon(&mut self) -> Option<usize> {
+        self.callout_icon_at.take()
+    }
+
+    /// The callout header offset and window position for the style menu (`EditorEvent::CalloutMenu`).
+    pub fn take_callout_menu(&mut self) -> Option<(usize, Point<Pixels>)> {
+        self.callout_menu_at.take()
+    }
+
+    /// Parsed callout header at `line_start`, if that line is a callout header.
+    pub fn callout_header_at(
+        &self,
+        line_start: usize,
+    ) -> Option<diana_core::callout::CalloutHeader> {
+        let text = self.doc.text();
+        if line_start > text.len() || !text.is_char_boundary(line_start) {
+            return None;
+        }
+        let range = motion::line_range(text, line_start);
+        diana_core::callout::parse_header_line(&text[range])
+    }
+
+    /// Rewrites a callout's header line (`color=`, `icon=`, type, fold) as one undo step.
+    pub fn update_callout(
+        &mut self,
+        line_start: usize,
+        update: diana_core::callout::CalloutUpdate,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(edit) = diana_core::callout::update_header(self.doc.text(), line_start, update)
+        else {
+            return false;
+        };
+        let prev_sel = self.doc.selection();
+        self.edit(cx, |d, now| d.apply_edit(edit, now));
+        // Keep the user's caret out of the header if it was elsewhere, so the card stays rendered.
+        if prev_sel.range().start != line_start {
+            let clamped = prev_sel.head.min(self.doc.text().len());
+            let mut at = clamped;
+            while at > 0 && !self.doc.text().is_char_boundary(at) {
+                at -= 1;
+            }
+            self.doc.set_selection(Selection::caret(at));
+            self.moved(cx);
+        }
+        true
+    }
+
+    /// Toggles the collapsed/expanded state of the callout starting at `line_start`.
+    pub fn toggle_callout_fold(
+        &mut self,
+        line_start: usize,
+        default_folded: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self
+            .callout_folds
+            .get(&line_start)
+            .copied()
+            .unwrap_or(default_folded);
+        self.callout_folds.insert(line_start, !current);
+        self.callout_fold_rev = self.callout_fold_rev.wrapping_add(1);
+        cx.notify();
     }
 
     fn on_mouse_down(
@@ -1475,7 +1572,9 @@ impl Editor {
             return;
         }
         self.unmark();
-        if self.press_copy_button(event.position, cx) {
+        if self.press_copy_button(event.position, cx)
+            || self.press_callout_control(event.position, window, cx)
+        {
             return;
         }
         // a double click on a picture or diagram shows it larger
@@ -1841,6 +1940,45 @@ impl Editor {
         });
     }
 
+    /// A press at `position` (window coordinates) on a callout's icon, fold chevron or style
+    /// button. Returns whether the press was consumed.
+    fn press_callout_control(
+        &mut self,
+        position: Point<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (Some(bounds), Some(layout)) = (self.last_bounds, self.layout.as_ref()) else {
+            return false;
+        };
+        let local = position - bounds.origin;
+        let width = bounds.size.width;
+        let Some(callout) = layout.callout_box_at(local, width) else {
+            return false;
+        };
+        let start = callout.start;
+        let style_btn = callout.style_button(width);
+        let fold_btn = callout.fold_button(width);
+        let metrics = BlockMetrics::new(window.text_style().font_size.to_pixels(window.rem_size()));
+        let icon_btn = (!callout.header_revealed).then(|| callout.icon_button(&metrics));
+        let default_folded = callout.fold == diana_core::callout::CalloutFold::Collapsed;
+        if style_btn.contains(&local) {
+            self.callout_menu_at = Some((start, position));
+            cx.emit(EditorEvent::CalloutMenu);
+            return true;
+        }
+        if fold_btn.is_some_and(|b| b.contains(&local)) {
+            self.toggle_callout_fold(start, default_folded, cx);
+            return true;
+        }
+        if icon_btn.is_some_and(|b| b.contains(&local)) {
+            self.callout_icon_at = Some(start);
+            cx.emit(EditorEvent::CalloutIcon);
+            return true;
+        }
+        false
+    }
+
     /// A press at `position` (window coordinates) on a code block's copy button. Returns whether
     /// it was one (the press is then used up: no caret is placed).
     fn press_copy_button(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) -> bool {
@@ -1908,8 +2046,18 @@ impl Editor {
             self.hovered_block = block;
             cx.notify();
         }
+        let hovered_callout = match (self.last_bounds, self.layout.as_ref()) {
+            (Some(bounds), Some(layout)) => layout
+                .callout_box_at(position - bounds.origin, bounds.size.width)
+                .map(|b| b.start),
+            _ => None,
+        };
         if hovered != self.hovered_code {
             self.hovered_code = hovered;
+            cx.notify();
+        }
+        if hovered_callout != self.hovered_callout {
+            self.hovered_callout = hovered_callout;
             cx.notify();
         }
     }
@@ -2984,6 +3132,145 @@ body", cx,
     }
 
     #[gpui::test]
+    fn up_and_down_leave_a_code_block_across_its_padding(cx: &mut TestAppContext) {
+        let src = "before\n```rust\nlet x = 1;\n```\nafter";
+        let (editor, cx) = setup_live(src, cx);
+        let code_pos = src.find("let").unwrap();
+        let close_fence = src.rfind("```").unwrap();
+        let after_pos = src.find("after").unwrap();
+        let open_fence = src.find("```rust").unwrap();
+
+        // Down from code -> closing fence -> line after the code block
+        caret_to(&editor, code_pos, cx);
+        cx.dispatch_action(Down);
+        cx.run_until_parked();
+        let head = editor.read_with(cx, |e, _| e.doc.selection().head);
+        assert!(
+            head >= close_fence && head < after_pos,
+            "expected caret on closing fence, got {head}"
+        );
+        cx.dispatch_action(Down);
+        cx.run_until_parked();
+        let head = editor.read_with(cx, |e, _| e.doc.selection().head);
+        assert!(
+            head >= after_pos,
+            "expected caret to leave code block onto 'after', got {head}"
+        );
+
+        // Up from code -> opening fence -> line before the code block
+        caret_to(&editor, code_pos, cx);
+        cx.dispatch_action(Up);
+        cx.run_until_parked();
+        let head = editor.read_with(cx, |e, _| e.doc.selection().head);
+        assert!(
+            head >= open_fence && head < code_pos,
+            "expected caret on opening fence, got {head}"
+        );
+        cx.dispatch_action(Up);
+        cx.run_until_parked();
+        let head = editor.read_with(cx, |e, _| e.doc.selection().head);
+        assert!(
+            head < open_fence,
+            "expected caret to leave code block onto 'before', got {head}"
+        );
+
+        // A code block that starts at 0 and ends at EOF reaches both ends
+        let only = "```rust\nlet x = 1;\n```";
+        let (editor, cx) = setup_live(only, cx);
+        caret_to(&editor, only.rfind("```").unwrap(), cx);
+        cx.dispatch_action(Down);
+        cx.run_until_parked();
+        assert_eq!(
+            editor.read_with(cx, |e, _| e.doc.selection().head),
+            only.len()
+        );
+
+        caret_to(&editor, 3, cx);
+        cx.dispatch_action(Up);
+        cx.run_until_parked();
+        assert_eq!(editor.read_with(cx, |e, _| e.doc.selection().head), 0);
+    }
+
+    #[gpui::test]
+    fn callout_renders_card_folds_and_updates_color_and_icon(cx: &mut TestAppContext) {
+        use diana_core::callout::{CalloutColor, CalloutFold, CalloutUpdate};
+        let src = "intro\n\n> [!tip|color=blue icon=🚀]- Title\n> body line\n\nafter";
+        let (editor, cx) = setup_live(src, cx);
+        caret_to(&editor, 0, cx);
+        editor.read_with(cx, |e, _| {
+            let layout = e.layout.as_ref().unwrap();
+            assert_eq!(layout.callout_boxes.len(), 1);
+            let card = &layout.callout_boxes[0];
+            assert_eq!(card.color, CalloutColor::Blue);
+            assert_eq!(card.icon, "🚀");
+            assert_eq!(card.title, "Title");
+            assert!(card.folded);
+            assert!(!card.header_revealed);
+            // folded body line takes zero height
+            assert_eq!(layout.lines[card.first + 1].height, Pixels::ZERO);
+        });
+
+        // Toggle fold expands the body line
+        let callout_start = src.find("> [!tip").unwrap();
+        editor.update(cx, |e, cx| e.toggle_callout_fold(callout_start, true, cx));
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        editor.read_with(cx, |e, _| {
+            let layout = e.layout.as_ref().unwrap();
+            let card = &layout.callout_boxes[0];
+            assert!(!card.folded);
+            assert!(layout.lines[card.first + 1].height > Pixels::ZERO);
+        });
+
+        // In-card editing: caret inside body keeps the card rendered
+        let body_pos = src.find("body line").unwrap();
+        caret_to(&editor, body_pos, cx);
+        editor.read_with(cx, |e, _| {
+            let layout = e.layout.as_ref().unwrap();
+            assert_eq!(layout.callout_boxes.len(), 1);
+            assert!(!layout.callout_boxes[0].header_revealed);
+        });
+
+        // Updating color and icon rewrites the header with canonical `color=` / `icon=`
+        assert!(editor.update(cx, |e, cx| {
+            e.update_callout(
+                callout_start,
+                CalloutUpdate {
+                    color: Some(Some(CalloutColor::Purple)),
+                    icon: Some(Some("✨".to_owned())),
+                    fold: Some(CalloutFold::Expanded),
+                    ..Default::default()
+                },
+                cx,
+            )
+        }));
+        assert!(
+            text(&editor, cx).contains("> [!tip|color=purple icon=✨]+ Title"),
+            "{}",
+            text(&editor, cx)
+        );
+
+        // IME composition on either the header or a body line keeps all lines inside one card
+        let cur = text(&editor, cx);
+        let title_at = cur.find("Title").unwrap();
+        editor.update(cx, |e, cx| {
+            e.marked_range = Some(title_at..title_at + 2);
+            e.version += 1;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        editor.read_with(cx, |e, _| {
+            let layout = e.layout.as_ref().unwrap();
+            assert_eq!(layout.callout_boxes.len(), 1);
+            let card = &layout.callout_boxes[0];
+            assert_eq!(card.last, card.first + 1);
+            assert!(card.header_revealed);
+            assert!(layout.lines[card.first].x > Pixels::ZERO);
+        });
+    }
+
+    #[gpui::test]
     fn format_shortcuts_wrap_the_selection(cx: &mut TestAppContext) {
         for (action, expected) in [
             (0, "**hello** world"),
@@ -3901,13 +4188,15 @@ body", cx,
     }
 
     #[gpui::test]
-    fn dropped_image_files_ask_for_storing_and_other_files_are_ignored(cx: &mut TestAppContext) {
+    fn dropped_files_ask_for_storing_and_directories_are_ignored(cx: &mut TestAppContext) {
         use diana_core::attachment::ImageSource;
         let (editor, cx) = setup("abc", cx);
+        let dir = tempfile::tempdir().unwrap();
         let files = ExternalPaths(
             [
                 std::path::PathBuf::from("a.png"),
                 std::path::PathBuf::from("notes.txt"),
+                dir.path().to_path_buf(),
                 std::path::PathBuf::from("b.JPG"),
             ]
             .into_iter()
@@ -3919,11 +4208,12 @@ body", cx,
             taken,
             [
                 ImageSource::File("a.png".into()),
+                ImageSource::File("notes.txt".into()),
                 ImageSource::File("b.JPG".into())
             ]
         );
-        let none = ExternalPaths([std::path::PathBuf::from("c.pdf")].into_iter().collect());
-        cx.update(|window, cx| editor.update(cx, |e, cx| e.drop_files(&none, window, cx)));
+        let only_dir = ExternalPaths([dir.path().to_path_buf()].into_iter().collect());
+        cx.update(|window, cx| editor.update(cx, |e, cx| e.drop_files(&only_dir, window, cx)));
         assert!(editor.update(cx, |e, _| e.take_images()).is_empty());
     }
 

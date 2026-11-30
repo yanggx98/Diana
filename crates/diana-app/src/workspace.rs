@@ -281,7 +281,7 @@ struct OutlineCache {
     front: Option<Rc<FrontMatter>>,
 }
 
-/// What the name dialog is for.
+/// What the name input (inline in the sidebar, or modal for a new folder) is for.
 #[derive(Clone)]
 enum RenameTarget {
     Note(Note),
@@ -290,12 +290,39 @@ enum RenameTarget {
     NewFolder(PathBuf),
 }
 
-/// The name dialog: what it is for and the name typed so far.
+impl RenameTarget {
+    fn is_inline(&self) -> bool {
+        !matches!(self, RenameTarget::NewFolder(_))
+    }
+
+    fn is_note_path(&self, path: &Path) -> bool {
+        matches!(self, RenameTarget::Note(n) if n.path == path)
+    }
+
+    fn is_folder_path(&self, path: &Path) -> bool {
+        matches!(self, RenameTarget::Folder(p) if p == path)
+    }
+
+    fn original_name(&self) -> String {
+        match self {
+            RenameTarget::Note(n) => n.title.clone(),
+            RenameTarget::Folder(p) => p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            RenameTarget::NewFolder(_) => String::new(),
+        }
+    }
+}
+
+/// Active rename (inline in the sidebar for notes/folders, or a modal for a new folder).
 struct Rename {
     target: RenameTarget,
     input: Entity<InputState>,
     /// Why the last attempt failed.
     error: Option<SharedString>,
+    /// Move focus to the editor once this rename finishes or is cancelled (e.g. a new note).
+    focus_editor_after: bool,
     _sub: Subscription,
 }
 
@@ -325,6 +352,8 @@ enum PickerTarget {
     Insert,
     /// Make it the icon of this note (in its file name).
     Icon(Note),
+    /// Set or clear `icon=...` on the callout header at this byte offset.
+    CalloutIcon(usize),
 }
 
 /// The open emoji picker.
@@ -378,6 +407,10 @@ pub struct Workspace {
     /// The slash menu's Emoji command ran: open the picker at the next frame (it needs the
     /// window, which the editor's events do not carry).
     pending_emoji: bool,
+    pending_properties: bool,
+    pending_attachment: bool,
+    pending_callout_icon: Option<usize>,
+    callout_menu: Option<(usize, Point<Pixels>)>,
     git_panel: Option<OpenGit>,
     git_open: bool,
     git_toggled: bool,
@@ -437,8 +470,10 @@ pub struct Workspace {
     dialog: Option<ConflictDialog>,
     /// A close was refused because saving failed; a second close discards the edits.
     close_warned: bool,
-    /// Focus the editor as soon as it exists (a note was just created).
+    /// Focus the editor as soon as it exists.
     pending_focus: bool,
+    /// Start an inline rename for this newly created note on the next frame (needs the window).
+    pending_rename: Option<Note>,
     _activation: Option<Subscription>,
     /// Keeps the window's shortcuts working when nothing else has the focus: actions only reach
     /// a view from the element that is focused (or one inside it).
@@ -513,6 +548,10 @@ impl Workspace {
             find_bar: None,
             slash_menu: None,
             pending_emoji: false,
+            pending_properties: false,
+            pending_attachment: false,
+            pending_callout_icon: None,
+            callout_menu: None,
             git_panel: None,
             git_open: false,
             git_toggled: false,
@@ -551,6 +590,7 @@ impl Workspace {
             dialog: None,
             close_warned: false,
             pending_focus: false,
+            pending_rename: None,
             _activation: None,
             root_focus: cx.focus_handle(),
             status: None,
@@ -687,6 +727,20 @@ impl Workspace {
                 self.restore_note(&path, cx);
             }
             _ => {
+                if let Some(path) = note
+                    .path
+                    .parent()
+                    .and_then(|dir| {
+                        diana_core::link::resolve_local_file(vault.root(), dir, &address)
+                    })
+                    .filter(|p| p.is_file())
+                {
+                    if let Err(err) = open_local_file(&path) {
+                        self.status = Some(err.into());
+                        cx.notify();
+                    }
+                    return;
+                }
                 self.status = Some(message("link_missing", &[("address", &address)]).into());
                 cx.notify();
             }
@@ -860,8 +914,9 @@ impl Workspace {
                         this.expanded.insert(d.to_path_buf());
                         dir = d.parent();
                     }
+                    this.sidebar_tab = SidebarTab::Notes;
                     this.reload(cx);
-                    this.pending_focus = true;
+                    this.pending_rename = Some(note.clone());
                     this.select_note(note, cx);
                 }
                 Err(e) => {
@@ -881,9 +936,29 @@ impl Workspace {
         cx.notify();
     }
 
+    fn expand_ancestors(&mut self, path: &Path) {
+        let Some(vault) = self.vault.as_ref() else {
+            return;
+        };
+        let mut dir = path.parent();
+        while let Some(d) = dir.filter(|d| *d != vault.root()) {
+            self.expanded.insert(d.to_path_buf());
+            dir = d.parent();
+        }
+    }
+
     fn start_rename(&mut self, note: Note, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_tab = SidebarTab::Notes;
+        self.expand_ancestors(&note.path);
         let name = note.title.clone();
-        self.open_name_dialog(RenameTarget::Note(note), name, window, cx);
+        self.open_name_dialog(RenameTarget::Note(note), name, false, window, cx);
+    }
+
+    fn start_rename_new_note(&mut self, note: Note, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_tab = SidebarTab::Notes;
+        self.expand_ancestors(&note.path);
+        let name = note.title.clone();
+        self.open_name_dialog(RenameTarget::Note(note), name, true, window, cx);
     }
 
     fn start_rename_folder(
@@ -892,22 +967,31 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.sidebar_tab = SidebarTab::Notes;
+        self.expand_ancestors(&folder);
         let name = folder
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        self.open_name_dialog(RenameTarget::Folder(folder), name, window, cx);
+        self.open_name_dialog(RenameTarget::Folder(folder), name, false, window, cx);
     }
 
     /// Asks for the name of a new folder inside `parent`.
     fn start_new_folder(&mut self, parent: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_name_dialog(RenameTarget::NewFolder(parent), String::new(), window, cx);
+        self.open_name_dialog(
+            RenameTarget::NewFolder(parent),
+            String::new(),
+            false,
+            window,
+            cx,
+        );
     }
 
     fn open_name_dialog(
         &mut self,
         target: RenameTarget,
         name: String,
+        focus_editor_after: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -918,18 +1002,37 @@ impl Workspace {
             input.set_value(name, window, cx);
             input.focus(window, cx);
         });
-        let sub = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                this.commit_rename(cx);
-            }
+        let sub = cx.subscribe(&input, |this, _, event: &InputEvent, cx| match event {
+            InputEvent::PressEnter { .. } => this.commit_rename(cx),
+            InputEvent::Blur => this.on_rename_blur(cx),
+            _ => {}
         });
         self.rename = Some(Rename {
             target,
             input,
             error: None,
+            focus_editor_after,
             _sub: sub,
         });
         cx.notify();
+    }
+
+    /// Clicking outside an inline rename commits a changed name, or cancels if empty/unchanged.
+    fn on_rename_blur(&mut self, cx: &mut Context<Self>) {
+        let Some(rename) = self.rename.as_ref() else {
+            return;
+        };
+        if !rename.target.is_inline() {
+            return;
+        }
+        let value = rename.input.read(cx).value().to_string();
+        let trimmed = value.trim();
+        if trimmed.is_empty() || trimmed == rename.target.original_name() {
+            self.rename = None;
+            cx.notify();
+        } else {
+            self.commit_rename(cx);
+        }
     }
 
     /// Whether a menu, picker or dialog is covering the window.
@@ -939,9 +1042,10 @@ impl Workspace {
             || self.table_menu.is_some()
             || self.block_menu.is_some()
             || self.table_handle_menu.is_some()
+            || self.callout_menu.is_some()
             || self.emoji_picker.is_some()
             || self.search_panel.is_some()
-            || self.rename.is_some()
+            || self.rename.as_ref().is_some_and(|r| !r.target.is_inline())
             || self.delete.is_some()
             || self.delete_folder.is_some()
             || self.lightbox.is_some()
@@ -1003,6 +1107,15 @@ impl Workspace {
         let Some(vault) = self.vault.clone() else {
             return;
         };
+        let current = folder
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if name.trim() == current {
+            self.rename = None;
+            cx.notify();
+            return;
+        }
         let open = self
             .selected
             .clone()
@@ -1128,6 +1241,14 @@ impl Workspace {
         let Some(vault) = self.vault.clone() else {
             return;
         };
+        if title.trim() == note.title {
+            let focus = self.rename.take().is_some_and(|r| r.focus_editor_after);
+            if focus {
+                self.pending_focus = true;
+            }
+            cx.notify();
+            return;
+        }
         let open = self.is_open(&note);
         if open && self.save == SaveState::Saving {
             self.fail_rename(tr("saving_retry").into(), cx);
@@ -1159,11 +1280,14 @@ impl Workspace {
                 .await;
             this.update(cx, |this, cx| match result {
                 Ok(renamed) => {
-                    this.rename = None;
+                    let focus = this.rename.take().is_some_and(|r| r.focus_editor_after);
                     if let Some(icon) = this.note_icons.remove(&note.path) {
                         this.note_icons.insert(renamed.path.clone(), icon);
                     }
                     if open {
+                        if focus {
+                            this.pending_focus = true;
+                        }
                         this.close_note(cx);
                         this.select_note(renamed, cx);
                     } else {
@@ -1398,6 +1522,11 @@ impl Workspace {
             .unwrap_or_default();
         let has_icon = match &target {
             PickerTarget::Icon(note) => self.note_icons.contains_key(&note.path),
+            PickerTarget::CalloutIcon(start) => self
+                .editor
+                .as_ref()
+                .and_then(|e| e.read(cx).callout_header_at(*start))
+                .is_some_and(|h| h.icon.is_some()),
             PickerTarget::Insert => false,
         };
         let view = cx.new(|cx| EmojiPicker::new(recent, has_icon, window, cx));
@@ -1438,6 +1567,23 @@ impl Workspace {
                     self.remember(|c| c.push_recent_emoji(emoji));
                 }
                 self.set_note_icon(note, icon, cx);
+            }
+            (PickerTarget::CalloutIcon(start), Some(icon)) => {
+                if let Some(emoji) = &icon {
+                    self.remember(|c| c.push_recent_emoji(emoji));
+                }
+                if let Some(editor) = self.editor.clone() {
+                    editor.update(cx, |e, cx| {
+                        e.update_callout(
+                            start,
+                            diana_core::callout::CalloutUpdate {
+                                icon: Some(icon),
+                                ..Default::default()
+                            },
+                            cx,
+                        );
+                    });
+                }
             }
             _ => {}
         }
@@ -1632,6 +1778,20 @@ impl Workspace {
                             .and_then(|editor| editor.update(cx, |e, _| e.take_block_menu()));
                         cx.notify();
                     }
+                    EditorEvent::CalloutIcon => {
+                        this.pending_callout_icon = this
+                            .editor
+                            .as_ref()
+                            .and_then(|editor| editor.update(cx, |e, _| e.take_callout_icon()));
+                        cx.notify();
+                    }
+                    EditorEvent::CalloutMenu => {
+                        this.callout_menu = this
+                            .editor
+                            .as_ref()
+                            .and_then(|editor| editor.update(cx, |e, _| e.take_callout_menu()));
+                        cx.notify();
+                    }
                 }),
             );
         // a search result was chosen: show the match
@@ -1704,8 +1864,13 @@ impl Workspace {
             return;
         };
         let done = editor.update(cx, |e, cx| e.run_slash(action, cx));
-        if done && action == SlashAction::Emoji {
-            self.pending_emoji = true;
+        if done {
+            match action {
+                SlashAction::Emoji => self.pending_emoji = true,
+                SlashAction::Properties => self.pending_properties = true,
+                SlashAction::Attachment => self.pending_attachment = true,
+                _ => {}
+            }
         }
         cx.notify();
     }
@@ -2028,10 +2193,21 @@ impl Workspace {
         }));
     }
 
-    /// Images were pasted or dropped on the open note: they are stored in the `assets` folder
-    /// next to it (off the UI thread) and their Markdown goes in at the caret, one line each. The
-    /// ones that could not be stored are reported in the status line.
+    /// Images or attachments were pasted or dropped on the open note: store them in the `assets`
+    /// folder next to it (off the UI thread) and insert their Markdown at the caret.
     fn on_images(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.clone() else {
+            return;
+        };
+        let sources = editor.update(cx, |e, _| e.take_images());
+        self.store_and_insert_attachments(sources, cx);
+    }
+
+    fn store_and_insert_attachments(
+        &mut self,
+        sources: Vec<attachment::ImageSource>,
+        cx: &mut Context<Self>,
+    ) {
         let (Some(editor), Some(note), Some(vault)) = (
             self.editor.clone(),
             self.editor_note.clone(),
@@ -2039,7 +2215,6 @@ impl Workspace {
         ) else {
             return;
         };
-        let sources = editor.update(cx, |e, _| e.take_images());
         let Some(dir) = note.path.parent().map(Path::to_path_buf) else {
             return;
         };
@@ -2078,21 +2253,50 @@ impl Workspace {
         .detach();
     }
 
-    /// Files were dropped on the note area. The image files are added to the open note, at the
-    /// place they were let go; anything else is refused with a message (silence would look like a
-    /// drop that did not work).
+    /// Opens a file picker to copy one or more attachments into `assets/` and insert links at
+    /// the caret (`![alt](...)` for images, `[name](...)` for other files).
+    fn pick_attachments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor.is_none() {
+            self.status = Some(tr("drop_open_note").into());
+            cx.notify();
+            return;
+        }
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(tr("attach_file").into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else {
+                return;
+            };
+            let sources: Vec<_> = paths
+                .into_iter()
+                .filter(|p| !p.is_dir())
+                .map(attachment::ImageSource::File)
+                .collect();
+            if sources.is_empty() {
+                return;
+            }
+            this.update(cx, |this, cx| {
+                this.store_and_insert_attachments(sources, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Files were dropped on the note area. Regular files are copied into `assets/` next to the
+    /// note and linked at the drop position; directories are refused with a message.
     fn on_files_dropped(
         &mut self,
         files: &ExternalPaths,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let images = files
-            .paths()
-            .iter()
-            .filter(|p| attachment::image_extension(p).is_some())
-            .count();
-        let Some(editor) = self.editor.clone().filter(|_| images > 0) else {
+        let regular = files.paths().iter().filter(|p| !p.is_dir()).count();
+        let Some(editor) = self.editor.clone().filter(|_| regular > 0) else {
             self.status = Some(if self.editor.is_none() {
                 tr("drop_open_note").into()
             } else {
@@ -2619,13 +2823,9 @@ impl Workspace {
     }
 
     fn render_rename(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let rename = self.rename.as_ref()?;
+        let rename = self.rename.as_ref().filter(|r| !r.target.is_inline())?;
         let danger = cx.theme().danger;
-        let (title, ok_label) = match rename.target {
-            RenameTarget::Note(_) => (tr("rename_note"), tr("rename")),
-            RenameTarget::Folder(_) => (tr("rename_folder"), tr("rename")),
-            RenameTarget::NewFolder(_) => (tr("new_folder"), tr("create")),
-        };
+        let (title, ok_label) = (tr("new_folder"), tr("create"));
         let content = v_flex()
             .gap_3()
             .child(div().font_medium().child(title))
@@ -2666,6 +2866,293 @@ impl Workspace {
             self.table_menu = Some(at);
             cx.notify();
         }
+    }
+
+    fn render_callout_menu(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let (start, at) = self.callout_menu?;
+        let header = self.editor.as_ref()?.read(cx).callout_header_at(start)?;
+        let t = cx.theme();
+        let (hover, radius, muted, active_bg, border, bg, fg) = (
+            t.list_hover,
+            t.radius,
+            t.muted_foreground,
+            t.sidebar_accent,
+            t.border,
+            t.popover,
+            t.popover_foreground,
+        );
+        let dark = t.is_dark();
+
+        let color_swatches = diana_core::callout::CalloutColor::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(idx, c)| {
+                let (accent, _, _) = crate::editor::callout_colors(c, dark);
+                let selected = header.color == Some(c);
+                div()
+                    .id(("callout-color", idx))
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .rounded_full()
+                    .bg(accent)
+                    .cursor_pointer()
+                    .when(selected, |d| d.border_2().border_color(fg))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.callout_menu = None;
+                        if let Some(editor) = this.editor.clone() {
+                            editor.update(cx, |e, cx| {
+                                e.update_callout(
+                                    start,
+                                    diana_core::callout::CalloutUpdate {
+                                        color: Some(Some(c)),
+                                        ..Default::default()
+                                    },
+                                    cx,
+                                );
+                            });
+                        }
+                        cx.notify();
+                    }))
+            });
+
+        let type_buttons = diana_core::callout::BUILTIN_TYPES.iter().enumerate().map(
+            |(idx, &(kind, _, icon_str))| {
+                let active = header.kind.eq_ignore_ascii_case(kind);
+                h_flex()
+                    .id(("callout-type", idx))
+                    .px_2()
+                    .py_1()
+                    .gap_1()
+                    .items_center()
+                    .rounded(radius)
+                    .cursor_pointer()
+                    .text_xs()
+                    .when(active, |d| d.bg(active_bg))
+                    .hover(move |d| d.bg(hover))
+                    .child(icon_str)
+                    .child(kind)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.callout_menu = None;
+                        if let Some(editor) = this.editor.clone() {
+                            editor.update(cx, |e, cx| {
+                                e.update_callout(
+                                    start,
+                                    diana_core::callout::CalloutUpdate {
+                                        kind: Some(kind.to_owned()),
+                                        ..Default::default()
+                                    },
+                                    cx,
+                                );
+                            });
+                        }
+                        cx.notify();
+                    }))
+            },
+        );
+
+        let fold_buttons = [
+            (
+                diana_core::callout::CalloutFold::None,
+                tr("callout_fold_none"),
+            ),
+            (
+                diana_core::callout::CalloutFold::Expanded,
+                tr("callout_fold_expanded"),
+            ),
+            (
+                diana_core::callout::CalloutFold::Collapsed,
+                tr("callout_fold_collapsed"),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (fold, label))| {
+            let active = header.fold == fold;
+            div()
+                .id(("callout-fold", idx))
+                .px_2()
+                .py_1()
+                .rounded(radius)
+                .cursor_pointer()
+                .text_xs()
+                .when(active, |d| d.bg(active_bg))
+                .hover(move |d| d.bg(hover))
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.callout_menu = None;
+                    if let Some(editor) = this.editor.clone() {
+                        editor.update(cx, |e, cx| {
+                            e.update_callout(
+                                start,
+                                diana_core::callout::CalloutUpdate {
+                                    fold: Some(fold),
+                                    ..Default::default()
+                                },
+                                cx,
+                            );
+                        });
+                    }
+                    cx.notify();
+                }))
+        });
+
+        let menu_w = px(256.0);
+        let menu_h = px(250.0);
+        let win = window.viewport_size();
+        let left = at.x.min((win.width - menu_w - px(8.0)).max(px(8.0)));
+        let top = at.y.min((win.height - menu_h - px(8.0)).max(px(8.0)));
+
+        Some(
+            div()
+                .id("callout-menu-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.callout_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        this.callout_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    v_flex()
+                        .id("callout-menu")
+                        .absolute()
+                        .left(left)
+                        .top(top)
+                        .w(menu_w)
+                        .p_2p5()
+                        .gap_2p5()
+                        .rounded(radius)
+                        .border_1()
+                        .border_color(border)
+                        .bg(bg)
+                        .text_color(fg)
+                        .shadow_md()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(div().text_xs().text_color(muted).child(tr("callout_color")))
+                                        .when(header.color.is_some(), |d| {
+                                            d.child(
+                                                div()
+                                                    .id("callout-color-reset")
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded(radius)
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .hover(move |d| d.bg(hover))
+                                                    .child(tr("callout_default"))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.callout_menu = None;
+                                                        if let Some(editor) = this.editor.clone() {
+                                                            editor.update(cx, |e, cx| {
+                                                                e.update_callout(
+                                                                    start,
+                                                                    diana_core::callout::CalloutUpdate {
+                                                                        color: Some(None),
+                                                                        ..Default::default()
+                                                                    },
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                        }),
+                                )
+                                .child(h_flex().gap_1p5().flex_wrap().children(color_swatches)),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(div().text_xs().text_color(muted).child(tr("callout_type")))
+                                .child(h_flex().gap_1().flex_wrap().children(type_buttons)),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(div().text_xs().text_color(muted).child(tr("callout_fold")))
+                                .child(h_flex().gap_1().flex_wrap().children(fold_buttons)),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .pt_1()
+                                .border_t_1()
+                                .border_color(border)
+                                .child(
+                                    div()
+                                        .id("callout-change-icon")
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(radius)
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .hover(move |d| d.bg(hover))
+                                        .child(tr("callout_change_icon"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.callout_menu = None;
+                                            this.open_emoji_picker(
+                                                PickerTarget::CalloutIcon(start),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .when(header.icon.is_some(), |d| {
+                                    d.child(
+                                        div()
+                                            .id("callout-reset-icon")
+                                            .px_2()
+                                            .py_1()
+                                            .rounded(radius)
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .hover(move |d| d.bg(hover))
+                                            .child(tr("callout_reset_icon"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.callout_menu = None;
+                                                if let Some(editor) = this.editor.clone() {
+                                                    editor.update(cx, |e, cx| {
+                                                        e.update_callout(
+                                                            start,
+                                                            diana_core::callout::CalloutUpdate {
+                                                                icon: Some(None),
+                                                                ..Default::default()
+                                                            },
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                }),
+                        ),
+                ),
+        )
     }
 
     /// The right-click menu of a table: rows, columns, alignment, the whole table.
@@ -3242,8 +3729,16 @@ impl Workspace {
             .hover(move |d| d.bg(hover));
         match row.kind {
             TreeRowKind::Folder { expanded } => {
+                let editing = self
+                    .rename
+                    .as_ref()
+                    .filter(|r| r.target.is_folder_path(&row.path))
+                    .map(|r| r.input.clone());
                 let (path, menu_path) = (row.path.clone(), row.path);
-                base.on_click(cx.listener(move |this, _, _, cx| this.toggle_folder(&path, cx)))
+                let row_el = base
+                    .when(editing.is_none(), |d| {
+                        d.on_click(cx.listener(move |this, _, _, cx| this.toggle_folder(&path, cx)))
+                    })
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, e: &MouseDownEvent, _, cx| {
@@ -3260,11 +3755,25 @@ impl Workspace {
                         IconName::FolderOpen
                     } else {
                         IconName::Folder
-                    }))
-                    .child(div().min_w(px(0.0)).truncate().child(row.label))
+                    }));
+                match editing {
+                    Some(input) => row_el.child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(Input::new(&input).xsmall()),
+                    ),
+                    None => row_el.child(div().min_w(px(0.0)).truncate().child(row.label)),
+                }
             }
             TreeRowKind::Note => {
                 let selected = self.selected.as_ref().is_some_and(|n| n.path == row.path);
+                let editing = self
+                    .rename
+                    .as_ref()
+                    .filter(|r| r.target.is_note_path(&row.path))
+                    .map(|r| r.input.clone());
                 let note = Note {
                     path: row.path,
                     title: row.label.clone(),
@@ -3272,8 +3781,13 @@ impl Workspace {
                 let menu_note = note.clone();
                 let note_icon = self.note_icons.get(&note.path).cloned();
                 let label = row.label;
-                base.when(selected, |d| d.bg(selected_bg))
-                    .on_click(cx.listener(move |this, _, _, cx| this.select_note(note.clone(), cx)))
+                let row_el = base
+                    .when(selected, |d| d.bg(selected_bg))
+                    .when(editing.is_none(), |d| {
+                        d.on_click(
+                            cx.listener(move |this, _, _, cx| this.select_note(note.clone(), cx)),
+                        )
+                    })
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, e: &MouseDownEvent, _, cx| {
@@ -3284,8 +3798,17 @@ impl Workspace {
                     .child(match note_icon {
                         Some(emoji) => emoji_icon(emoji, cx),
                         None => icon(IconName::FileText).into_any_element(),
-                    })
-                    .child(div().min_w(px(0.0)).truncate().child(label))
+                    });
+                match editing {
+                    Some(input) => row_el.child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(Input::new(&input).xsmall()),
+                    ),
+                    None => row_el.child(div().min_w(px(0.0)).truncate().child(label)),
+                }
             }
         }
     }
@@ -3621,9 +4144,18 @@ impl Workspace {
                     .child(if self.sidebar_tab == SidebarTab::Tags {
                         self.render_tag_list(cx)
                     } else {
+                        let inline_rename_error = self
+                            .rename
+                            .as_ref()
+                            .filter(|r| r.target.is_inline())
+                            .and_then(|r| r.error.clone());
+                        let danger = t.danger;
                         v_flex()
                             .flex_1()
                             .min_h(px(0.0))
+                            .when_some(inline_rename_error, |d, err| {
+                                d.child(div().px_2().py_1().text_xs().text_color(danger).child(err))
+                            })
                             // only the rows in view are built, however big the vault is
                             .child(
                                 uniform_list(
@@ -3751,10 +4283,46 @@ impl Workspace {
             .and_then(|c| c.front.clone())
     }
 
-    /// The properties block to show above the text: the front matter in Live mode. Source mode
-    /// has the front matter itself in front of it, to edit, and shows no second copy.
+    /// The properties block to show above the text: the front matter in Live mode (or an empty
+    /// properties block while adding the first property). Source mode has the front matter itself
+    /// in front of it, to edit, and shows no second copy.
     fn visible_properties(&self) -> Option<Rc<FrontMatter>> {
-        self.front_matter().filter(|_| self.view == ViewMode::Live)
+        if self.view != ViewMode::Live {
+            return None;
+        }
+        self.front_matter().or_else(|| {
+            self.prop_edit
+                .is_some()
+                .then(|| Rc::new(FrontMatter::default()))
+        })
+    }
+
+    /// Opens the quick properties editor (from the `/` menu): in Live mode expands the properties
+    /// block at the top and focuses a new property input; in Source mode inserts or jumps to the
+    /// YAML front matter.
+    fn open_quick_properties(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.clone() else {
+            return;
+        };
+        if self.view == ViewMode::Live {
+            self.props_open = true;
+            self.scroll_velocity = 0.0;
+            self.note_scroll
+                .set_offset(gpui::point(Pixels::ZERO, Pixels::ZERO));
+            self.start_add_property(window, cx);
+            return;
+        }
+        let has_front = frontmatter::read(editor.read(cx).doc.text()).is_some();
+        editor.update(cx, |e, cx| {
+            if has_front {
+                e.go_to_line(1, cx);
+            } else {
+                e.replace_raw_range(0..0, "---\n\n---\n\n", cx);
+                e.select_range(4..4, cx);
+            }
+        });
+        self.pending_focus = true;
+        cx.notify();
     }
 
     /// Applies a round-trip front matter edit to the open editor as one undo step.
@@ -4493,6 +5061,11 @@ impl Workspace {
                 }),
             )
             .child(
+                icon_button("fmt-attachment", IconName::Paperclip)
+                    .tooltip(tr("attach_file"))
+                    .on_click(cx.listener(|this, _, window, cx| this.pick_attachments(window, cx))),
+            )
+            .child(
                 icon_button("fmt-emoji", IconName::Sticker)
                     .tooltip(tr("emoji"))
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -4922,6 +5495,9 @@ impl Render for Workspace {
             window.set_window_title(&window_title);
             self.window_title = window_title;
         }
+        if let Some(note) = self.pending_rename.take() {
+            self.start_rename_new_note(note, window, cx);
+        }
         if self.pending_focus
             && let Some(editor) = &self.editor
         {
@@ -4931,6 +5507,17 @@ impl Render for Workspace {
         if self.pending_emoji {
             self.pending_emoji = false;
             self.open_emoji_picker(PickerTarget::Insert, window, cx);
+        }
+        if self.pending_properties {
+            self.pending_properties = false;
+            self.open_quick_properties(window, cx);
+        }
+        if self.pending_attachment {
+            self.pending_attachment = false;
+            self.pick_attachments(window, cx);
+        }
+        if let Some(start) = self.pending_callout_icon.take() {
+            self.open_emoji_picker(PickerTarget::CalloutIcon(start), window, cx);
         }
         // The sidebar keeps its width and is squeezed out by its slot, which narrows to nothing as
         // minimal mode comes in.
@@ -4975,12 +5562,21 @@ impl Render for Workspace {
             .size_full()
             .items_stretch()
             .track_focus(&self.root_focus)
-            .capture_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, cx| {
-                if e.keystroke.key == "escape"
-                    && (this.block_menu.take().is_some() || this.table_handle_menu.take().is_some())
-                {
-                    cx.stop_propagation();
-                    cx.notify();
+            .capture_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
+                if e.keystroke.key == "escape" {
+                    if let Some(rename) = this.rename.take() {
+                        if rename.focus_editor_after || rename.target.is_inline() {
+                            this.focus_editor_or_root(window, cx);
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else if this.block_menu.take().is_some()
+                        || this.table_handle_menu.take().is_some()
+                        || this.callout_menu.take().is_some()
+                    {
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
                 }
             }))
             .on_action(cx.listener(|this, _: &Save, _, cx| this.flush_save(cx)))
@@ -5023,6 +5619,7 @@ impl Render for Workspace {
             .children(self.render_table_menu(cx))
             .children(self.render_block_menu(window, cx))
             .children(self.render_table_handle_menu(window, cx))
+            .children(self.render_callout_menu(window, cx))
             .children(self.render_rename(cx))
             .children(self.render_delete_folder(cx))
             .children(self.render_emoji_picker(cx))
@@ -5031,6 +5628,20 @@ impl Render for Workspace {
             .children(self.render_slash_menu(window, cx))
             .into_any_element()
     }
+}
+
+/// Opens a local attachment file with the operating system's default application.
+fn open_local_file(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "start", ""])
+        .arg(path)
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let status = std::process::Command::new("open").arg(path).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let status = std::process::Command::new("xdg-open").arg(path).spawn();
+    status.map(|_| ()).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -5126,6 +5737,31 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(f.dir.path().join("Untitled 2.md").exists());
+    }
+
+    #[gpui::test]
+    fn new_note_starts_inline_rename_and_escape_cancels(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("a.md", b"a")], cx);
+        f.ws.update(cx, |w, cx| w.new_note(cx));
+        cx.run_until_parked();
+        let created = f.dir.path().join("Untitled.md");
+        f.ws.read_with(cx, |w, cx| {
+            let rename = w
+                .rename
+                .as_ref()
+                .expect("new note should start inline rename");
+            assert!(rename.target.is_note_path(&created));
+            assert!(rename.target.is_inline());
+            assert!(!w.overlay_open());
+            assert_eq!(rename.input.read(cx).value().as_ref(), "Untitled");
+        });
+        // Escape cancels inline rename without deleting or renaming the note
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        f.ws.read_with(cx, |w, _| {
+            assert!(w.rename.is_none());
+        });
+        assert!(created.exists());
     }
 
     fn start_rename(f: &Fixture, name: &str, to: &str, cx: &mut VisualTestContext) {
@@ -5521,8 +6157,8 @@ mod tests {
                         bytes: vec![7, 7],
                     },
                     ImageSource::File(photo.clone()),
-                    // not an image: refused, and said so
-                    ImageSource::File(outside.path().join("a.txt")),
+                    // a directory: refused, and said so
+                    ImageSource::File(outside.path().to_path_buf()),
                 ],
                 cx,
             )
@@ -5562,7 +6198,7 @@ mod tests {
         assert!(f.ws.read_with(cx, |w, _| {
             w.status
                 .as_ref()
-                .is_some_and(|s| s.contains("not an image file"))
+                .is_some_and(|s| s.contains("not a regular file"))
         }));
     }
 
@@ -5632,20 +6268,43 @@ mod tests {
         // no note open: say so
         drop(&f, &[&picture], cx);
         assert!(status(&f, cx).unwrap().contains("Open a note first"));
-        // a file that is not a picture is refused, with the kinds that are fine
+        // a directory is refused with a message
         open_note(&f, "n.md", cx);
+        let subdir = outside.path().join("sub");
+        fs::create_dir(&subdir).unwrap();
         f.ws.update(cx, |w, _| w.status = None);
-        drop(&f, &[&other], cx);
-        assert!(status(&f, cx).unwrap().contains("png, jpg"));
+        drop(&f, &[&subdir], cx);
+        assert!(status(&f, cx).is_some());
         assert!(!f.dir.path().join("assets").exists());
-        // a picture is stored next to the note and linked in it
+        // both pictures and other files are stored next to the note and linked in it
         f.ws.update(cx, |w, _| w.status = None);
         drop(&f, &[&picture, &other], cx);
         assert!(f.dir.path().join("assets").join("p.png").exists());
+        assert!(f.dir.path().join("assets").join("a.pdf").exists());
         let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
         let text = editor.read_with(cx, |e, _| e.doc().text().to_owned());
         assert!(text.contains("![p](assets/p.png)"), "{text}");
+        assert!(text.contains("[a.pdf](assets/a.pdf)"), "{text}");
         assert_eq!(status(&f, cx), None);
+    }
+
+    #[gpui::test]
+    fn slash_properties_opens_quick_property_editor(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("n.md", b"hello")], cx);
+        open_note(&f, "n.md", cx);
+        let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+        editor.update(cx, |e, cx| e.insert_text("\n/prop", cx));
+        cx.run_until_parked();
+        f.ws.update(cx, |w, cx| w.on_slash_picked(SlashAction::Properties, cx));
+        cx.run_until_parked();
+        f.ws.read_with(cx, |w, _| {
+            assert!(w.props_open);
+            assert!(matches!(
+                w.prop_edit.as_ref().map(|p| &p.kind),
+                Some(PropEditKind::AddProperty { .. })
+            ));
+            assert!(w.visible_properties().is_some());
+        });
     }
 
     #[gpui::test]
