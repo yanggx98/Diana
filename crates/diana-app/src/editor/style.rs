@@ -347,6 +347,53 @@ impl Palette {
     }
 }
 
+/// Vertical rhythm and spacing parameters for Live mode, independent of the UI theme.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Typography {
+    /// Extra vertical space after a non-empty paragraph (px).
+    pub paragraph_spacing: f32,
+    /// Extra vertical space between items in a list (px).
+    pub list_item_spacing: f32,
+    /// Vertical breathing room above and below block elements (px).
+    pub block_margin: f32,
+    /// Multiplier for top spacing above headings (e.g. `1.35`).
+    pub heading_spacing: f32,
+}
+
+impl Default for Typography {
+    fn default() -> Self {
+        Self {
+            paragraph_spacing: 10.0,
+            list_item_spacing: 6.0,
+            block_margin: 14.0,
+            heading_spacing: 1.35,
+        }
+    }
+}
+
+impl Typography {
+    /// Stable bit representation for layout cache keys.
+    pub fn bits(&self) -> [u32; 4] {
+        [
+            self.paragraph_spacing.to_bits(),
+            self.list_item_spacing.to_bits(),
+            self.block_margin.to_bits(),
+            self.heading_spacing.to_bits(),
+        ]
+    }
+}
+
+/// Platform default monospace font family name for code and Source mode.
+pub const fn default_mono_font_family() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Menlo"
+    } else if cfg!(target_os = "windows") {
+        "Cascadia Mono"
+    } else {
+        "monospace"
+    }
+}
+
 /// Sizes of the block elements, derived from the body font size so they follow it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BlockMetrics {
@@ -409,6 +456,15 @@ impl BlockMetrics {
             callout_radius: px(8.0),
         }
     }
+
+    pub fn with_typography(font_size: Pixels, typography: &Typography) -> Self {
+        let mut metrics = Self::new(font_size);
+        let bm = px(typography.block_margin.max(0.0));
+        metrics.code_margin = bm;
+        metrics.callout_margin = bm;
+        metrics.image_padding = (bm * 0.75).max(px(4.0));
+        metrics
+    }
 }
 
 /// `(accent, background, border)` colors for a callout card in light or dark theme.
@@ -458,15 +514,31 @@ pub fn heading_scale(level: u8) -> f32 {
     }
 }
 
+/// Compact line height for a heading of `level`, so wrapped multi-line headings stay cohesive
+/// instead of inheriting the body's looser line height.
+pub fn heading_line_height(level: u8, font_size: Pixels, body_line_height: Pixels) -> Pixels {
+    let scale = heading_scale(level);
+    let compact_mult = match level {
+        1 => 1.26,
+        2 => 1.30,
+        3 => 1.35,
+        4..=6 => 1.40,
+        _ => return body_line_height,
+    };
+    let compact = (font_size * scale * compact_mult).round();
+    compact.min(body_line_height * scale)
+}
+
 /// Extra vertical breathing room `(pad_top, pad_bottom)` around a heading of `level`, scaled
-/// from the body `font_size` so headings stand apart from surrounding paragraphs without
-/// inflating the gap between wrapped lines of the same heading.
-pub fn heading_padding(level: u8, font_size: Pixels) -> (Pixels, Pixels) {
+/// from the body `font_size` and `heading_spacing` so headings clearly separate sections while
+/// staying visually anchored to the paragraph below them.
+pub fn heading_padding(level: u8, font_size: Pixels, heading_spacing: f32) -> (Pixels, Pixels) {
+    let s = heading_spacing.max(0.0);
     match level {
-        1 => (font_size * 0.75, font_size * 0.35),
-        2 => (font_size * 0.65, font_size * 0.30),
-        3 => (font_size * 0.50, font_size * 0.25),
-        4..=6 => (font_size * 0.35, font_size * 0.20),
+        1 => (font_size * 1.10 * s, font_size * 0.45),
+        2 => (font_size * 0.92 * s, font_size * 0.35),
+        3 => (font_size * 0.70 * s, font_size * 0.28),
+        4..=6 => (font_size * 0.45 * s, font_size * 0.20),
         _ => (Pixels::ZERO, Pixels::ZERO),
     }
 }
@@ -483,8 +555,14 @@ pub fn run_for(
 ) -> TextRun {
     let fixed = style.code || style.block_code || style.front_matter;
     let mut font = if fixed { mono.clone() } else { base.clone() };
-    if style.bold || style.heading > 0 {
+    if style.bold {
         font.weight = FontWeight::BOLD;
+    } else if style.heading > 0 {
+        font.weight = match style.heading {
+            1 | 2 => FontWeight::BOLD,
+            3 | 4 => FontWeight::SEMIBOLD,
+            _ => FontWeight::MEDIUM,
+        };
     }
     // revealed markers stay upright so they do not lean with the text they surround
     if (style.italic && !style.marker) || style.token == Some(Token::Comment) {
@@ -517,6 +595,9 @@ pub fn run_for(
             Token::Punctuation => palette.syntax_punctuation,
         };
     }
+    if style.strike && !style.marker {
+        color = hsla(color.h, color.s, color.l, color.a * 0.55);
+    }
     if style.front_matter || style.marker {
         color = palette.marker;
     }
@@ -524,9 +605,8 @@ pub fn run_for(
     if style.checkbox.is_some() {
         color = hsla(0.0, 0.0, 0.0, 0.0);
     }
-    let background_color = if style.code && !style.marker {
-        Some(palette.code_background)
-    } else if style.tag {
+    // Inline code (`code`) is painted as a rounded pill in `element.rs` instead of a flat run fill.
+    let background_color = if style.tag {
         Some(palette.tag_background)
     } else if let Some(tones) = hl_tones
         && palette.highlight_style == HighlightStyle::Flat
@@ -537,7 +617,7 @@ pub fn run_for(
     };
     let underline = if style.link {
         Some(UnderlineStyle {
-            color: Some(color),
+            color: Some(hsla(color.h, color.s, color.l, color.a * 0.38)),
             thickness: px(1.0),
             wavy: false,
         })
@@ -726,13 +806,13 @@ mod tests {
     }
 
     #[test]
-    fn code_uses_mono_and_background() {
+    fn code_uses_mono_and_element_pill() {
         let r = run(RunStyle {
             code: true,
             ..RunStyle::default()
         });
         assert_eq!(r.font.family, font("Mono").family);
-        assert_eq!(r.background_color, Some(palette().code_background));
+        assert_eq!(r.background_color, None);
         let block = run(RunStyle {
             block_code: true,
             ..RunStyle::default()

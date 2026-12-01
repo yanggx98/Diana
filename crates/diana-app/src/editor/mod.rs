@@ -10,7 +10,10 @@ mod layout;
 mod style;
 mod table;
 
-pub use style::{HighlightColor, HighlightStyle, Palette, callout_colors};
+pub use element::HighlightPreview;
+pub use style::{
+    HighlightColor, HighlightStyle, Palette, Typography, callout_colors, default_mono_font_family,
+};
 
 use crate::diagram;
 
@@ -241,6 +244,8 @@ pub struct Editor {
     live: bool,
     /// Colors for links, code, markers, caret and selection.
     palette: Palette,
+    /// Vertical rhythm and spacing parameters for Live mode.
+    typography: Typography,
     /// The images of the note (loaded from local files, never from the network).
     images: Rc<RefCell<image::ImageStore>>,
     diagrams: diagram::Diagrams,
@@ -447,6 +452,7 @@ impl Editor {
             version: 0,
             live: false,
             palette: Palette::default(),
+            typography: Typography::default(),
             images: Rc::default(),
             diagrams: diagram::Diagrams::default(),
             blocks_cache: RefCell::new(None),
@@ -817,6 +823,15 @@ impl Editor {
     pub fn set_palette(&mut self, palette: Palette, cx: &mut Context<Self>) {
         if self.palette != palette {
             self.palette = palette;
+            self.version += 1;
+            cx.notify();
+        }
+    }
+
+    /// Sets the vertical rhythm and spacing parameters for Live mode (see [`Typography`]).
+    pub fn set_typography(&mut self, typography: Typography, cx: &mut Context<Self>) {
+        if self.typography != typography {
+            self.typography = typography;
             self.version += 1;
             cx.notify();
         }
@@ -2903,9 +2918,22 @@ body", cx,
         editor.read_with(cx, |e, _| {
             let lines = &e.layout.as_ref().unwrap().lines;
             let base = lines[1].line_height;
-            assert_eq!(lines[0].line_height, base * 1.75);
+            assert!(lines[0].line_height > base);
+            assert!(lines[0].line_height <= base * 1.75);
             let total = e.layout.as_ref().unwrap().total_height;
             assert_eq!(total, lines[0].height + lines[1].height);
+        });
+    }
+
+    #[gpui::test]
+    fn typography_spacing_applies_to_paragraphs_and_lists(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("para one\npara two\n- item 1\n- item 2", cx);
+        editor.read_with(cx, |e, _| {
+            let lines = &e.layout.as_ref().unwrap().lines;
+            let t = Typography::default();
+            assert_eq!(lines[0].pad_bottom, px(t.paragraph_spacing));
+            assert_eq!(lines[2].pad_bottom, px(t.list_item_spacing));
+            assert_eq!(lines[2].pad_top, px(t.block_margin) * 0.5);
         });
     }
 

@@ -1,8 +1,8 @@
 //! The element that measures, paints and registers input for an [`Editor`].
 
-use std::{rc::Rc, sync::Arc, time::Instant};
+use std::{ops::Range, rc::Rc, sync::Arc, time::Instant};
 
-use diana_core::display::{LineDisplay, reveal_signature};
+use diana_core::display::{LineDisplay, RunStyle, reveal_signature};
 use gpui::{
     AvailableSpace, BorderStyle, Bounds, BoxShadow, ContentMask, Corners, DispatchPhase, Edges,
     Element, ElementId, ElementInputHandler, Entity, GlobalElementId, InspectorElementId, LayoutId,
@@ -16,7 +16,9 @@ use super::{
     drag::{DragMotion, card_offset},
     image::{self, ImageState, ImageStore},
     layout::{DragGeometry, EditorLayout, LayoutInput, TextSetup, Visible},
-    style::{BlockMetrics, HighlightStyle, Palette},
+    style::{
+        BlockMetrics, HighlightColor, HighlightStyle, Palette, default_mono_font_family, run_for,
+    },
 };
 
 pub(crate) struct EditorElement {
@@ -245,6 +247,85 @@ fn paint_copy_button(window: &mut Window, button: Bounds<Pixels>, copied: bool, 
     }
 }
 
+/// Paints rounded pill backgrounds behind inline `` `code` `` spans.
+fn paint_line_inline_code(
+    window: &mut Window,
+    display: &LineDisplay,
+    shaped: &WrappedLine,
+    origin: Point<Pixels>,
+    line_height: Pixels,
+    wrap_width: Pixels,
+    palette: &Palette,
+) {
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    for run in &display.runs {
+        if !run.style.code || run.style.marker || run.style.block_code || run.range.is_empty() {
+            continue;
+        }
+        if let Some(last) = ranges.last_mut()
+            && last.end == run.range.start
+        {
+            last.end = run.range.end;
+        } else {
+            ranges.push(run.range.clone());
+        }
+    }
+    if ranges.is_empty() {
+        return;
+    }
+    let lh = line_height;
+    let lh_f = f32::from(lh).max(1.0);
+    let inset_y = (lh_f * 0.13).clamp(1.5, 4.0);
+    let pad_x = 2.5_f32;
+    let border = hsla(
+        palette.code_block_border.h,
+        palette.code_block_border.s,
+        palette.code_block_border.l,
+        palette.code_block_border.a * 0.55,
+    );
+    let paint_pill = |window: &mut Window, x: Pixels, y: Pixels, w: Pixels| {
+        let rect = Bounds::new(
+            point(x - px(pad_x), y + px(inset_y)),
+            size(w + px(pad_x * 2.0), px((lh_f - inset_y * 2.0).max(2.0))),
+        );
+        window.paint_quad(quad(
+            rect,
+            px(4.5),
+            palette.code_background,
+            Edges::all(px(1.0)),
+            border,
+            BorderStyle::Solid,
+        ));
+    };
+    for range in &ranges {
+        let Some(p0) = shaped.position_for_index(range.start, lh) else {
+            continue;
+        };
+        let Some(p1) = shaped.position_for_index(range.end, lh) else {
+            continue;
+        };
+        if (p0.y - p1.y).abs() < px(0.5) {
+            let w = (p1.x - p0.x).max(px(2.0));
+            paint_pill(window, origin.x + p0.x, origin.y + p0.y, w);
+        } else {
+            let rows = ((f32::from(p1.y - p0.y) / lh_f).round() as usize) + 1;
+            let row_right = wrap_width.max(p0.x + px(2.0));
+            for row in 0..rows {
+                let y = origin.y + p0.y + lh * row as f32;
+                let left = if row == 0 { origin.x + p0.x } else { origin.x };
+                let right = if row + 1 == rows {
+                    origin.x + p1.x
+                } else {
+                    origin.x + row_right
+                };
+                if right > left + px(1.0) {
+                    paint_pill(window, left, y, right - left);
+                }
+            }
+        }
+    }
+}
+
 /// Paints custom `==highlight==` decorations behind one shaped line (or table cell).
 /// Styles `Flat` and `Wavy` are rendered natively via `TextRun` and skipped here.
 fn paint_line_highlights(
@@ -280,6 +361,33 @@ fn paint_line_highlights(
         }
     }
     if ranges.is_empty() {
+        return;
+    }
+    paint_highlight_ranges(
+        window,
+        &ranges,
+        shaped,
+        origin,
+        line_height,
+        wrap_width,
+        palette,
+    );
+}
+
+fn paint_highlight_ranges(
+    window: &mut Window,
+    ranges: &[Range<usize>],
+    shaped: &WrappedLine,
+    origin: Point<Pixels>,
+    line_height: Pixels,
+    wrap_width: Pixels,
+    palette: &Palette,
+) {
+    if matches!(
+        palette.highlight_style,
+        HighlightStyle::Flat | HighlightStyle::Wavy
+    ) || ranges.is_empty()
+    {
         return;
     }
     let lh = line_height;
@@ -569,11 +677,12 @@ fn text_setup(window: &Window, editor: &Editor) -> TextSetup {
     let style = window.text_style();
     TextSetup {
         font: style.font(),
-        mono_font: gpui::font("Consolas"),
+        mono_font: gpui::font(default_mono_font_family()),
         font_size: style.font_size.to_pixels(window.rem_size()),
         color: style.color,
         line_height: window.line_height(),
         palette: editor.palette,
+        typography: editor.typography,
     }
 }
 
@@ -1326,8 +1435,12 @@ impl Prepaint {
                 let x = bounds.origin.x
                     + metrics.quote_indent * f32::from(depth)
                     + metrics.quote_indent * 0.25;
+                let bar_height = (line.height - line.pad_top - line.pad_bottom).max(Pixels::ZERO);
                 window.paint_quad(fill(
-                    Bounds::new(point(x, top), size(metrics.quote_bar_width, line.height)),
+                    Bounds::new(
+                        point(x, top + line.pad_top),
+                        size(metrics.quote_bar_width, bar_height),
+                    ),
                     palette.quote_bar,
                 ));
             }
@@ -1385,6 +1498,15 @@ impl Prepaint {
                         bounds.origin.x + cell.x + dx,
                         top + line.pad_top - line.table_handle_band,
                     );
+                    paint_line_inline_code(
+                        window,
+                        &cell.display,
+                        &cell.shaped,
+                        cell_origin,
+                        line.line_height,
+                        cell.width,
+                        &self.palette,
+                    );
                     paint_line_highlights(
                         window,
                         &cell.display,
@@ -1413,11 +1535,21 @@ impl Prepaint {
                 continue;
             }
             if let (Some(display), Some(shaped)) = (&line.display, &line.shaped) {
+                let text_origin = point(bounds.origin.x + line.x, top + line.pad_top);
+                paint_line_inline_code(
+                    window,
+                    display,
+                    shaped,
+                    text_origin,
+                    line.line_height,
+                    line.wrap_width,
+                    &self.palette,
+                );
                 paint_line_highlights(
                     window,
                     display,
                     shaped,
-                    point(bounds.origin.x + line.x, top + line.pad_top),
+                    text_origin,
                     line.line_height,
                     line.wrap_width,
                     &self.palette,
@@ -1537,5 +1669,265 @@ impl Prepaint {
                 }
             }
         }
+    }
+}
+
+/// A read-only preview of a sample sentence containing `==highlighted==` spans, rendered with
+/// the exact same [`run_for`] and [`paint_highlight_segment`] logic as the editor.
+pub struct HighlightPreview {
+    text: SharedString,
+    highlights: Vec<Range<usize>>,
+    palette: Palette,
+    line_height_multiplier: f32,
+}
+
+impl HighlightPreview {
+    /// Builds a preview from a sample string where `==...==` marks highlighted spans.
+    pub fn new(
+        sample: &str,
+        style: HighlightStyle,
+        color: HighlightColor,
+        dark: bool,
+        line_height_multiplier: f32,
+    ) -> Self {
+        let (text, highlights) = parse_highlight_sample(sample);
+        Self {
+            text: SharedString::from(text),
+            highlights,
+            palette: Palette {
+                dark,
+                highlight_style: style,
+                highlight_color: color,
+                ..Palette::default()
+            },
+            line_height_multiplier,
+        }
+    }
+
+    fn build_runs(&self, window: &Window) -> Vec<TextRun> {
+        let text_style = window.text_style();
+        let font = text_style.font();
+        let color = text_style.color;
+        let len = self.text.len();
+        let mut runs = Vec::new();
+        let mut cursor = 0;
+        for range in &self.highlights {
+            if range.start > cursor {
+                runs.push(run_for(
+                    RunStyle::default(),
+                    range.start - cursor,
+                    &font,
+                    &font,
+                    color,
+                    &self.palette,
+                ));
+            }
+            if !range.is_empty() {
+                runs.push(run_for(
+                    RunStyle {
+                        highlight: true,
+                        ..RunStyle::default()
+                    },
+                    range.len(),
+                    &font,
+                    &font,
+                    color,
+                    &self.palette,
+                ));
+            }
+            cursor = range.end;
+        }
+        if cursor < len {
+            runs.push(run_for(
+                RunStyle::default(),
+                len - cursor,
+                &font,
+                &font,
+                color,
+                &self.palette,
+            ));
+        }
+        if runs.is_empty() {
+            runs.push(run_for(
+                RunStyle::default(),
+                len,
+                &font,
+                &font,
+                color,
+                &self.palette,
+            ));
+        }
+        runs
+    }
+
+    fn shape(&self, wrap_width: Option<Pixels>, window: &mut Window) -> (WrappedLine, Pixels) {
+        let text_style = window.text_style();
+        let font_size = text_style.font_size.to_pixels(window.rem_size());
+        let line_height = (font_size * self.line_height_multiplier).max(font_size * 1.4);
+        let runs = self.build_runs(window);
+        let shaped = window
+            .text_system()
+            .shape_text(self.text.clone(), font_size, &runs, wrap_width, None)
+            .ok()
+            .and_then(|lines| lines.into_iter().next())
+            .unwrap_or_default();
+        (shaped, line_height)
+    }
+}
+
+/// Strips `==...==` delimiters from `sample` and returns the plain text plus the byte ranges
+/// of each highlighted span.
+fn parse_highlight_sample(sample: &str) -> (String, Vec<Range<usize>>) {
+    let mut out = String::with_capacity(sample.len());
+    let mut ranges = Vec::new();
+    let mut rest = sample;
+    while let Some(open) = rest.find("==") {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 2..];
+        if let Some(close) = after_open.find("==") {
+            let start = out.len();
+            out.push_str(&after_open[..close]);
+            let end = out.len();
+            if end > start {
+                ranges.push(start..end);
+            }
+            rest = &after_open[close + 2..];
+        } else {
+            out.push_str("==");
+            rest = after_open;
+        }
+    }
+    out.push_str(rest);
+    (out, ranges)
+}
+
+pub struct HighlightPreviewPrepaint {
+    shaped: WrappedLine,
+    line_height: Pixels,
+}
+
+impl Element for HighlightPreview {
+    type RequestLayoutState = ();
+    type PrepaintState = HighlightPreviewPrepaint;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        _: &mut gpui::App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let text = self.text.clone();
+        let highlights = self.highlights.clone();
+        let palette = self.palette;
+        let line_height_multiplier = self.line_height_multiplier;
+        let mut style = Style::default();
+        style.size.width = relative(1.).into();
+        let id = window.request_measured_layout(style, move |known, available, window, _| {
+            let width = known.width.or(match available.width {
+                AvailableSpace::Definite(w) => Some(w),
+                _ => None,
+            });
+            let preview = HighlightPreview {
+                text: text.clone(),
+                highlights: highlights.clone(),
+                palette,
+                line_height_multiplier,
+            };
+            let (shaped, line_height) = preview.shape(width, window);
+            let measured = shaped.size(line_height);
+            Size {
+                width: width.unwrap_or(measured.width),
+                height: measured.height.max(line_height),
+            }
+        });
+        (id, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        _: &mut gpui::App,
+    ) -> Self::PrepaintState {
+        let (shaped, line_height) = self.shape(Some(bounds.size.width), window);
+        HighlightPreviewPrepaint {
+            shaped,
+            line_height,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        paint_highlight_ranges(
+            window,
+            &self.highlights,
+            &prepaint.shaped,
+            bounds.origin,
+            prepaint.line_height,
+            bounds.size.width,
+            &self.palette,
+        );
+        prepaint
+            .shaped
+            .paint(
+                bounds.origin,
+                prepaint.line_height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            )
+            .ok();
+    }
+}
+
+#[cfg(test)]
+mod highlight_preview_tests {
+    use super::parse_highlight_sample;
+
+    #[test]
+    fn parses_multiple_highlight_spans() {
+        let (text, ranges) = parse_highlight_sample("Use ==highlighted== and ==key== words.");
+        assert_eq!(text, "Use highlighted and key words.");
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(&text[ranges[0].clone()], "highlighted");
+        assert_eq!(&text[ranges[1].clone()], "key");
+    }
+
+    #[test]
+    fn parses_utf8_highlight_spans() {
+        let (text, ranges) =
+            parse_highlight_sample("在笔记中使用 ==高亮文字== 来突出显示 ==关键信息==。");
+        assert_eq!(text, "在笔记中使用 高亮文字 来突出显示 关键信息。");
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(&text[ranges[0].clone()], "高亮文字");
+        assert_eq!(&text[ranges[1].clone()], "关键信息");
+    }
+
+    #[test]
+    fn preserves_unclosed_delimiters() {
+        let (text, ranges) = parse_highlight_sample("Plain ==unclosed");
+        assert_eq!(text, "Plain ==unclosed");
+        assert!(ranges.is_empty());
     }
 }

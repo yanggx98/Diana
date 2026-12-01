@@ -91,7 +91,10 @@ actions!(
         FindInVault,
         FindInNote,
         ToggleMinimal,
-        ToggleView
+        ToggleView,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset
     ]
 );
 
@@ -130,6 +133,10 @@ pub fn init(cx: &mut App) {
         KeyBinding::new(command!("f"), FindInNote, None),
         KeyBinding::new(command!("shift-m"), ToggleMinimal, None),
         KeyBinding::new(command!("shift-l"), ToggleView, None),
+        KeyBinding::new(command!("="), ZoomIn, None),
+        KeyBinding::new(command!("+"), ZoomIn, None),
+        KeyBinding::new(command!("-"), ZoomOut, None),
+        KeyBinding::new(command!("0"), ZoomReset, None),
     ]);
 }
 
@@ -1756,6 +1763,7 @@ impl Workspace {
             editor.set_scroll_handle(handle);
             editor.set_live(live, cx);
             editor.set_palette(palette, cx);
+            editor.set_typography(crate::settings::typography(cx), cx);
             editor
         });
         self.slash_menu = None;
@@ -5241,7 +5249,9 @@ impl Workspace {
             .child(
                 div()
                     .w_full()
-                    .max_w(px(680.0))
+                    .when_some(crate::settings::editor_width(cx).max_width_px(), |d, w| {
+                        d.max_w(px(w))
+                    })
                     .mx_auto()
                     .when(show_title, |d| {
                         d.child(
@@ -5268,18 +5278,22 @@ impl Workspace {
                     })
                     .when_some(self.editor.clone(), |d, editor| {
                         let lh = crate::settings::line_height(cx);
+                        let body_size = crate::settings::font_size(cx);
+                        let source_size = (body_size - 2.0).max(11.0);
+                        let body_font = crate::settings::editor_font(cx).font_family();
                         d.child(
                             div()
                                 .mt_3()
                                 .text_color(t.foreground)
                                 .map(|d| match self.view {
                                     ViewMode::Source => d
-                                        .font_family("Consolas")
-                                        .text_size(px(13.0))
-                                        .line_height(px((13.0 * lh).round())),
-                                    ViewMode::Live => {
-                                        d.text_size(px(16.0)).line_height(px((16.0 * lh).round()))
-                                    }
+                                        .font_family(crate::editor::default_mono_font_family())
+                                        .text_size(px(source_size))
+                                        .line_height(px((source_size * lh).round())),
+                                    ViewMode::Live => d
+                                        .when_some(body_font, |d, family| d.font_family(family))
+                                        .text_size(px(body_size))
+                                        .line_height(px((body_size * lh).round())),
                                 })
                                 .child(editor),
                         )
@@ -5517,8 +5531,10 @@ impl Render for Workspace {
         let palette = editor_palette(cx);
         let highlighted_block = self.block_menu.map(|(index, _)| index);
         if let Some(editor) = &self.editor {
+            let typography = crate::settings::typography(cx);
             editor.update(cx, |e, cx| {
                 e.set_palette(palette, cx);
+                e.set_typography(typography, cx);
                 e.set_highlighted_block(highlighted_block, cx);
             });
         }
@@ -5641,6 +5657,11 @@ impl Render for Workspace {
                 cx.listener(|this, _: &ToggleMinimal, window, cx| this.toggle_minimal(window, cx)),
             )
             .on_action(cx.listener(|this, _: &ToggleView, _, cx| this.toggle_view(cx)))
+            .on_action(cx.listener(|_, _: &ZoomIn, _, cx| crate::settings::step_font_size(1.0, cx)))
+            .on_action(
+                cx.listener(|_, _: &ZoomOut, _, cx| crate::settings::step_font_size(-1.0, cx)),
+            )
+            .on_action(cx.listener(|_, _: &ZoomReset, _, cx| crate::settings::reset_font_size(cx)))
             .bg(t.background)
             .text_color(t.foreground)
             .child(sidebar)

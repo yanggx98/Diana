@@ -22,6 +22,7 @@ may change behaviour).
 - Add `/properties` to the slash menu to quickly open the inline properties editor or insert front matter.
 - Add a Line spacing (`line_height`) setting under Settings > Editor (saved in `config.toml`) to adjust vertical line spacing in Live and Source modes.
 - Support `==highlight==` syntax in Live mode with toolbar button, `Ctrl/Cmd+Shift+H` shortcut, and 11 highlight styles (including hand-drawn brush, double underline, and circle) across 7 theme-aware colors in Settings > Editor.
+- Add configurable editor typography and reading rhythm settings in Settings > Editor (font style preset, font size with `Ctrl/Cmd + =/-/0` zoom shortcuts, reading width, paragraph spacing, list item spacing, block margin, and heading top space), persisted in `config.toml`.
 
 ### Changed
 
@@ -32,6 +33,7 @@ may change behaviour).
 - Rename notes and folders inline in the sidebar instead of in a modal dialog, and start newly created notes in inline filename edit mode.
 - Balance code block vertical padding, add vertical breathing room around headings, highlight the entire block when its handle menu is open, and slide the block menu out to the left of the handle.
 - Move the word count to the title bar to the left of the note name, let the note content and outline extend to the bottom edge of the window, and float the update notice at the bottom left only when an update is available.
+- Improve Live-mode reading rhythm with tighter wrapped heading line heights, stronger asymmetric heading spacing, tiered heading weights, rounded inline code pills, softer link underlines, dimmed strikethrough and completed task items, and tiered nested list bullets.
 
 ### Fixed
 
