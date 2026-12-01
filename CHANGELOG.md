@@ -33,6 +33,7 @@ may change behaviour).
 - Rename notes and folders inline in the sidebar instead of in a modal dialog, and start newly created notes in inline filename edit mode.
 - Balance code block vertical padding, add vertical breathing room around headings, highlight the entire block when its handle menu is open, and slide the block menu out to the left of the handle.
 - Move the word count to the title bar to the left of the note name, let the note content and outline extend to the bottom edge of the window, and float the update notice at the bottom left only when an update is available.
+- Store `config.toml` and downloaded `emoji/` packs in the application's installation root directory (next to the executable / `.app` bundle) instead of OS config/data directories.
 - Improve Live-mode reading rhythm with tighter wrapped heading line heights, stronger asymmetric heading spacing, tiered heading weights, rounded inline code pills, softer link underlines, dimmed strikethrough and completed task items, and tiered nested list bullets.
 
 ### Fixed

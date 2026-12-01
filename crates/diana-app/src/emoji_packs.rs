@@ -105,11 +105,14 @@ impl Default for EmojiPackState {
     }
 }
 
-/// Directory where downloaded packs are stored: `<data_local_dir>/Diana/emoji`.
+/// Directory where downloaded packs are stored: `<install root>/emoji` (falling back to
+/// `<data_local_dir>/Diana/emoji` only if the executable path cannot be determined).
 pub fn emoji_dir() -> Option<PathBuf> {
-    dirs::data_local_dir()
-        .or_else(dirs::config_dir)
-        .map(|d| d.join("Diana").join("emoji"))
+    config::install_root().map(|d| d.join("emoji")).or_else(|| {
+        dirs::data_local_dir()
+            .or_else(dirs::config_dir)
+            .map(|d| d.join("Diana").join("emoji"))
+    })
 }
 
 fn pack_path(id: &str) -> Option<PathBuf> {

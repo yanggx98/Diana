@@ -57,9 +57,33 @@ pub struct Config {
 /// How many recent emojis are kept.
 pub const RECENT_EMOJI_LIMIT: usize = 24;
 
-/// Where the settings file lives: `<config dir>/Diana/config.toml`.
+/// The directory that holds the Diana installation: the executable's folder (or, on macOS when
+/// launched from an `.app` bundle, the folder containing the bundle).
+pub fn install_root() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    install_root_for(&exe)
+}
+
+fn install_root_for(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    if dir.file_name().is_some_and(|n| n == "MacOS")
+        && let Some(contents) = dir.parent()
+        && contents.file_name().is_some_and(|n| n == "Contents")
+        && let Some(bundle) = contents.parent()
+        && bundle.extension().is_some_and(|ext| ext == "app")
+        && let Some(parent) = bundle.parent()
+    {
+        return Some(parent.to_path_buf());
+    }
+    Some(dir.to_path_buf())
+}
+
+/// Where the settings file lives: `<install root>/config.toml` (falling back to
+/// `<config dir>/Diana/config.toml` only if the executable path cannot be determined).
 pub fn default_path() -> Option<PathBuf> {
-    dirs::config_dir().map(|dir| dir.join("Diana").join("config.toml"))
+    install_root()
+        .map(|dir| dir.join("config.toml"))
+        .or_else(|| dirs::config_dir().map(|dir| dir.join("Diana").join("config.toml")))
 }
 
 impl Config {
@@ -210,6 +234,18 @@ mod tests {
         assert_eq!(
             Config::load_from(&path).last_vault,
             Some(PathBuf::from("/a"))
+        );
+    }
+
+    #[test]
+    fn install_root_resolves_exe_dir_and_macos_bundle_parent() {
+        assert_eq!(
+            install_root_for(Path::new("/opt/Diana/diana")),
+            Some(PathBuf::from("/opt/Diana"))
+        );
+        assert_eq!(
+            install_root_for(Path::new("/Applications/Diana.app/Contents/MacOS/Diana")),
+            Some(PathBuf::from("/Applications"))
         );
     }
 }
