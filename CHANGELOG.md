@@ -23,6 +23,7 @@ may change behaviour).
 - Add a Line spacing (`line_height`) setting under Settings > Editor (saved in `config.toml`) to adjust vertical line spacing in Live and Source modes.
 - Support `==highlight==` syntax in Live mode with toolbar button, `Ctrl/Cmd+Shift+H` shortcut, and 11 highlight styles (including hand-drawn brush, double underline, and circle) across 7 theme-aware colors in Settings > Editor.
 - Add configurable editor typography and reading rhythm settings in Settings > Editor (font style preset, font size with `Ctrl/Cmd + =/-/0` zoom shortcuts, reading width, paragraph spacing, list item spacing, block margin, and heading top space), persisted in `config.toml`.
+- Bundle open-source `LXGW WenKai Lite` (for CJK + Latin serif/book reading) and `JetBrains Mono` (for code blocks, inline code, and Source mode) so font presets work offline across platforms including Chinese text.
 
 ### Changed
 

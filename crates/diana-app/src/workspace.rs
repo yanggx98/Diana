@@ -5280,7 +5280,7 @@ impl Workspace {
                         let lh = crate::settings::line_height(cx);
                         let body_size = crate::settings::font_size(cx);
                         let source_size = (body_size - 2.0).max(11.0);
-                        let body_font = crate::settings::editor_font(cx).font_family();
+                        let body_font = crate::settings::editor_font_family(cx);
                         d.child(
                             div()
                                 .mt_3()

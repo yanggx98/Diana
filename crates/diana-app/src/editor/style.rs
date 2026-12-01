@@ -383,15 +383,9 @@ impl Typography {
     }
 }
 
-/// Platform default monospace font family name for code and Source mode.
+/// Default monospace font family name for code and Source mode (bundled at start-up).
 pub const fn default_mono_font_family() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "Menlo"
-    } else if cfg!(target_os = "windows") {
-        "Cascadia Mono"
-    } else {
-        "monospace"
-    }
+    "JetBrains Mono"
 }
 
 /// Sizes of the block elements, derived from the body font size so they follow it.
