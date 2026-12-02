@@ -4,6 +4,7 @@ pub mod attachment;
 pub mod block_edit;
 mod buffer;
 pub mod callout;
+pub mod card;
 pub mod db;
 pub mod display;
 mod document;
@@ -29,7 +30,7 @@ mod vault;
 pub mod watch;
 
 pub use buffer::{Buffer, Edit, Selection};
-pub use db::{DbError, VaultDb};
+pub use db::{CachedLinkPreview, DbError, VaultDb};
 pub use document::{Document, DocumentError, Eol, content_hash};
 pub use emoji_pack::EmojiPack;
 pub use format::{Format, FormatEdit, apply_format, toggle_task};

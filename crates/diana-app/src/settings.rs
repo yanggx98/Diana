@@ -435,6 +435,40 @@ pub fn highlight_color(cx: &App) -> HighlightColor {
         .map_or_else(HighlightColor::default, |h| h.color)
 }
 
+/// Global settings for ` ```card ` link cards.
+#[derive(Clone, Copy)]
+pub struct CardAppearance {
+    pub style: diana_core::card::CardStyle,
+    pub fetch_enabled: bool,
+    pub cache_rev: u64,
+}
+
+impl Default for CardAppearance {
+    fn default() -> Self {
+        Self {
+            style: diana_core::card::CardStyle::default(),
+            fetch_enabled: true,
+            cache_rev: 0,
+        }
+    }
+}
+
+impl Global for CardAppearance {}
+
+pub fn card_style(cx: &App) -> diana_core::card::CardStyle {
+    cx.try_global::<CardAppearance>()
+        .map_or_else(diana_core::card::CardStyle::default, |c| c.style)
+}
+
+pub fn card_fetch_enabled(cx: &App) -> bool {
+    cx.try_global::<CardAppearance>()
+        .is_none_or(|c| c.fetch_enabled)
+}
+
+pub fn card_cache_rev(cx: &App) -> u64 {
+    cx.try_global::<CardAppearance>().map_or(0, |c| c.cache_rev)
+}
+
 /// Loads the saved settings into their globals.
 pub fn init(cx: &mut App) {
     let config = Config::load();
@@ -514,6 +548,17 @@ pub fn init(cx: &mut App) {
         .and_then(HighlightColor::from_id)
         .unwrap_or_default();
     cx.set_global(HighlightAppearance { style, color });
+    let c_style = config
+        .card_style
+        .as_deref()
+        .and_then(diana_core::card::CardStyle::from_id)
+        .unwrap_or_default();
+    let c_fetch = config.card_fetch_enabled.unwrap_or(true);
+    cx.set_global(CardAppearance {
+        style: c_style,
+        fetch_enabled: c_fetch,
+        cache_rev: 0,
+    });
     install_themes(cx);
 }
 
@@ -776,6 +821,54 @@ fn set_highlight_color(color: HighlightColor, cx: &mut App) {
             eprintln!("cannot save the highlight color: {e}");
         }
     }
+    cx.refresh_windows();
+}
+
+fn set_card_style(style: diana_core::card::CardStyle, cx: &mut App) {
+    let mut cur = cx
+        .try_global::<CardAppearance>()
+        .copied()
+        .unwrap_or_default();
+    cur.style = style;
+    cx.set_global(cur);
+    if let Some(path) = config::default_path() {
+        let mut saved = Config::load_from(&path);
+        saved.card_style = Some(style.id().to_owned());
+        if let Err(e) = saved.save_to(&path) {
+            eprintln!("cannot save the card style: {e}");
+        }
+    }
+    cx.refresh_windows();
+}
+
+fn set_card_fetch_enabled(enabled: bool, cx: &mut App) {
+    let mut cur = cx
+        .try_global::<CardAppearance>()
+        .copied()
+        .unwrap_or_default();
+    cur.fetch_enabled = enabled;
+    cx.set_global(cur);
+    if let Some(path) = config::default_path() {
+        let mut saved = Config::load_from(&path);
+        saved.card_fetch_enabled = Some(enabled);
+        if let Err(e) = saved.save_to(&path) {
+            eprintln!("cannot save card_fetch_enabled: {e}");
+        }
+    }
+    cx.refresh_windows();
+}
+
+fn clear_active_card_cache(cx: &mut App) {
+    if let Some(root) = cx.try_global::<ActiveVault>().and_then(|v| v.root.clone()) {
+        let db = diana_core::VaultDb::open(&root).ok();
+        crate::link_card::clear_cache(&root, db.as_ref());
+    }
+    let mut cur = cx
+        .try_global::<CardAppearance>()
+        .copied()
+        .unwrap_or_default();
+    cur.cache_rev = cur.cache_rev.wrapping_add(1);
+    cx.set_global(cur);
     cx.refresh_windows();
 }
 
@@ -1920,6 +2013,98 @@ impl SettingsView {
             .child(style_buttons)
     }
 
+    fn link_card_row(cx: &App) -> impl IntoElement {
+        let t = cx.theme();
+        let active_style = card_style(cx);
+        let fetch_on = card_fetch_enabled(cx);
+
+        let style_buttons = div().flex().flex_wrap().gap_1().children(
+            diana_core::card::CardStyle::ALL
+                .iter()
+                .copied()
+                .map(|style| {
+                    let label = tr(match style {
+                        diana_core::card::CardStyle::Classic => "card_style_classic",
+                        diana_core::card::CardStyle::Compact => "card_style_compact",
+                        diana_core::card::CardStyle::Banner => "card_style_banner",
+                        diana_core::card::CardStyle::Media => "card_style_media",
+                        diana_core::card::CardStyle::Minimal => "card_style_minimal",
+                    });
+                    Button::new(format!("card-style-{}", style.id()))
+                        .ghost()
+                        .xsmall()
+                        .label(label)
+                        .selected(active_style == style)
+                        .on_click(move |_, _, cx| set_card_style(style, cx))
+                }),
+        );
+
+        v_flex()
+            .gap_3()
+            .py_3()
+            .child(
+                v_flex()
+                    .gap_0p5()
+                    .child(div().text_sm().font_medium().child(tr("card_style_title")))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(t.muted_foreground)
+                            .child(tr("card_style_hint")),
+                    ),
+            )
+            .child(style_buttons)
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(t.border)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap_0p5()
+                            .child(div().text_sm().font_medium().child(tr("card_fetch_label")))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.muted_foreground)
+                                    .child(tr("card_fetch_hint")),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .flex_none()
+                            .child(
+                                Button::new("card-fetch-toggle")
+                                    .outline()
+                                    .xsmall()
+                                    .selected(fetch_on)
+                                    .label(if fetch_on {
+                                        tr("card_fetch_on")
+                                    } else {
+                                        tr("card_fetch_off")
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        set_card_fetch_enabled(!fetch_on, cx)
+                                    }),
+                            )
+                            .child(
+                                Button::new("card-clear-cache")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(tr("card_clear_cache"))
+                                    .on_click(|_, _, cx| clear_active_card_cache(cx)),
+                            ),
+                    ),
+            )
+    }
+
     fn row(
         title: &'static str,
         hint: &'static str,
@@ -2728,11 +2913,17 @@ impl Render for SettingsView {
                     ));
             }
             SettingsTab::Highlight => {
-                content = content.child(Self::section(
-                    None,
-                    vec![Self::highlight_row(dark, lh, cx).into_any_element()],
-                    cx,
-                ));
+                content = content
+                    .child(Self::section(
+                        None,
+                        vec![Self::highlight_row(dark, lh, cx).into_any_element()],
+                        cx,
+                    ))
+                    .child(Self::section(
+                        None,
+                        vec![Self::link_card_row(cx).into_any_element()],
+                        cx,
+                    ));
             }
             SettingsTab::Emoji => {
                 let fluent = self

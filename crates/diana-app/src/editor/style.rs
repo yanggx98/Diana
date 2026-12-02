@@ -1,6 +1,7 @@
 //! How a display run looks: fonts, colors and decorations for live rendering.
 
 use diana_core::callout::CalloutColor;
+use diana_core::card::CardStyle;
 use diana_core::display::RunStyle;
 use diana_core::highlight::Token;
 use gpui::{
@@ -176,6 +177,7 @@ pub struct Palette {
     pub dark: bool,
     pub highlight_style: HighlightStyle,
     pub highlight_color: HighlightColor,
+    pub card_style: CardStyle,
     pub link: Hsla,
     pub code_background: Hsla,
     /// Revealed markers and frontmatter.
@@ -231,6 +233,7 @@ impl Default for Palette {
             dark: false,
             highlight_style: HighlightStyle::default(),
             highlight_color: HighlightColor::default(),
+            card_style: CardStyle::default(),
             link: hsla(0.6, 0.8, 0.45, 1.0),
             code_background: hsla(0.0, 0.0, 0.5, 0.15),
             marker: hsla(0.0, 0.0, 0.5, 1.0),
@@ -302,8 +305,8 @@ impl Palette {
     }
 
     /// The colors as bits, for cache keys.
-    pub fn bits(&self) -> [u32; 115] {
-        let mut out = [0u32; 115];
+    pub fn bits(&self) -> [u32; 116] {
+        let mut out = [0u32; 116];
         let colors = [
             self.link,
             self.code_background,
@@ -343,6 +346,7 @@ impl Palette {
         out[112] = u32::from(self.dark);
         out[113] = self.highlight_style as u32;
         out[114] = self.highlight_color as u32;
+        out[115] = self.card_style as u32;
         out
     }
 }

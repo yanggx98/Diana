@@ -9,7 +9,7 @@
 //! All coordinates are in *content* space: `(0, 0)` is the top-left of the first line.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
     rc::Rc,
@@ -17,6 +17,7 @@ use std::{
 };
 
 use diana_core::{
+    card::{self, CardData, CardStyle},
     display::{CodeLine, LineBlock, LineDisplay, RunStyle, display_line_for},
     markdown::{Align, Span, SpanKind, table_alignments},
 };
@@ -152,6 +153,10 @@ pub struct LineLayout {
     /// `(block_start_offset, active_view_mode)` for every line belonging to a diagram/math block.
     pub(super) diagram_block: Option<(usize, DiagramView)>,
     diagram_hidden: bool,
+    /// Rendered link card on the opening line of a collapsed ` ```card ` block.
+    pub card: Option<CardSlot>,
+    /// True for lines inside a collapsed ` ```card ` block after its opening line.
+    card_hidden: bool,
     pub(super) front_matter_hidden: bool,
     /// True when this line is a body line of a currently collapsed callout (takes no height).
     pub(super) callout_folded: bool,
@@ -178,6 +183,94 @@ pub struct ImageSlot {
     pub data: Arc<RenderImage>,
     pub width: Pixels,
     pub height: Pixels,
+}
+
+/// A rendered link card on the first line of a ` ```card ` fenced block.
+#[derive(Clone)]
+pub struct CardSlot {
+    /// Byte offset where the ` ```card ` block starts in the note.
+    pub start: usize,
+    pub data: CardData,
+    pub style: CardStyle,
+    pub fetch_state: crate::link_card::FetchState,
+    pub cover: Option<crate::link_card::CardImage>,
+    pub favicon: Option<crate::link_card::CardImage>,
+    pub width: Pixels,
+    pub height: Pixels,
+}
+
+/// Hover action buttons on the top-right corner of a rendered link card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardAction {
+    Edit,
+    Refresh,
+    Copy,
+}
+
+pub const CARD_ACTION_BAR_WIDTH: f32 = 126.0;
+pub const CARD_ACTION_BAR_HEIGHT: f32 = 24.0;
+const CARD_ACTION_BAR_INSET: f32 = 6.0;
+
+/// Content-space geometry of one rendered link card.
+#[derive(Clone, Debug)]
+pub struct CardBox {
+    pub start: usize,
+    pub line: usize,
+    pub rect: Bounds<Pixels>,
+}
+
+impl CardBox {
+    pub fn action_bar_rect(&self) -> Bounds<Pixels> {
+        let w = px(CARD_ACTION_BAR_WIDTH);
+        let h = px(CARD_ACTION_BAR_HEIGHT);
+        let x = (self.rect.origin.x + self.rect.size.width - w - px(CARD_ACTION_BAR_INSET))
+            .max(self.rect.origin.x);
+        let y = self.rect.origin.y + px(CARD_ACTION_BAR_INSET);
+        Bounds::new(point(x, y), size(w, h))
+    }
+
+    pub fn hit_action(&self, at: Point<Pixels>) -> Option<CardAction> {
+        let bar = self.action_bar_rect();
+        if !bar.contains(&at) {
+            return None;
+        }
+        let rel = f32::from(at.x - bar.origin.x);
+        let third = CARD_ACTION_BAR_WIDTH / 3.0;
+        if rel < third {
+            Some(CardAction::Edit)
+        } else if rel < third * 2.0 {
+            Some(CardAction::Refresh)
+        } else {
+            Some(CardAction::Copy)
+        }
+    }
+}
+
+/// Computes `(width, height)` for a link card based on its [`CardStyle`] and content.
+pub fn card_dimensions(
+    style: CardStyle,
+    avail_width: Pixels,
+    has_desc: bool,
+    has_cover: bool,
+) -> (Pixels, Pixels) {
+    let w = avail_width.max(px(160.0));
+    match style {
+        CardStyle::Classic => {
+            let h = if has_desc || has_cover { 104.0 } else { 80.0 };
+            (w, px(h))
+        }
+        CardStyle::Compact => (w, px(44.0)),
+        CardStyle::Banner => {
+            let bw = w.min(px(520.0));
+            let h = if has_cover { 224.0 } else { 96.0 };
+            (bw, px(h))
+        }
+        CardStyle::Media => (w, px(88.0)),
+        CardStyle::Minimal => {
+            let h = if has_desc { 66.0 } else { 46.0 };
+            (w, px(h))
+        }
+    }
 }
 
 /// What a table row needs to be drawn: the column widths of its table and its role.
@@ -330,6 +423,8 @@ pub struct EditorLayout {
     pub callout_boxes: Vec<CalloutBox>,
     /// The Mermaid / PlantUML / Math blocks, top to bottom.
     pub diagram_boxes: Vec<DiagramBox>,
+    /// One box per rendered link card block.
+    pub card_boxes: Vec<CardBox>,
     pub block_boxes: Vec<BlockBox>,
     pub table_boxes: Vec<TableBox>,
 }
@@ -447,6 +542,11 @@ pub struct LayoutInput<'a> {
     /// User-selected view mode per diagram/math block start offset (`Source` / `Both` / `Rendered`).
     pub diagram_views: &'a HashMap<usize, DiagramView>,
     pub diagram_view_rev: u64,
+    /// Link card runtime store (metadata fetch state + decoded cached images).
+    pub cards: &'a crate::link_card::CardStore,
+    /// Start offsets of ` ```card ` blocks currently expanded for source editing.
+    pub card_editing: &'a HashSet<usize>,
+    pub card_edit_rev: u64,
     pub visible: Visible,
     /// Offsets whose lines must be shaped (the caret and the other end of the selection).
     pub force: &'a [usize],
@@ -507,6 +607,8 @@ impl LayoutCache {
         input.diagrams.revision.hash(&mut h);
         input.callout_fold_rev.hash(&mut h);
         input.diagram_view_rev.hash(&mut h);
+        input.cards.revision.hash(&mut h);
+        input.card_edit_rev.hash(&mut h);
         input.images.map_or(0, |s| s.revision).hash(&mut h);
         input.setup.key(input.width).hash(&mut h);
         h.finish()
@@ -551,6 +653,7 @@ impl LayoutCache {
         // spans sorted by start: those that may touch the current line
         let (mut next, mut active): (usize, Vec<&Span>) = (0, Vec::new());
         let mut preview_block = None;
+        let mut active_card: Option<card::CardBlock> = None;
         for raw in input.text.split('\n') {
             let len = raw.len();
             let end = start + len;
@@ -564,6 +667,26 @@ impl LayoutCache {
             if preview_block.is_some_and(|(end, _, _, _, _)| end <= start) {
                 preview_block = None;
             }
+            if active_card.as_ref().is_some_and(|c| c.range.end <= start) {
+                active_card = None;
+            }
+            if !front_matter_hidden && active_card.is_none() {
+                active_card = active.iter().find_map(|span| {
+                    if span.range.start < start || span.range.end <= start {
+                        return None;
+                    }
+                    let c = card::extract(input.text, span, input.blocks)?;
+                    if input.card_editing.contains(&c.range.start) {
+                        return None;
+                    }
+                    Some(c)
+                });
+            }
+            let card_start = active_card
+                .as_ref()
+                .filter(|c| c.range.start >= start)
+                .map(|c| c.range.start);
+            let card_hidden = active_card.as_ref().is_some_and(|c| c.range.start < start);
             if !front_matter_hidden && preview_block.is_none() {
                 preview_block = active.iter().find_map(|span| {
                     if span.range.start < start || span.range.end <= start {
@@ -619,6 +742,8 @@ impl LayoutCache {
                 && !front_matter_hidden
                 && diagram_start.is_none()
                 && !diagram_hidden
+                && card_start.is_none()
+                && !card_hidden
             {
                 if composing {
                     // Keep callout card membership while composing with IME so the composing line
@@ -698,9 +823,50 @@ impl LayoutCache {
                     height,
                 });
             }
+            let card_slot = active_card
+                .as_ref()
+                .filter(|_| card_start.is_some())
+                .map(|c| {
+                    let style = c.data.style.unwrap_or(setup.palette.card_style);
+                    let cover = c
+                        .data
+                        .image
+                        .as_deref()
+                        .and_then(|u| input.cards.image(u))
+                        .cloned();
+                    let favicon = c
+                        .data
+                        .favicon
+                        .as_deref()
+                        .and_then(|u| input.cards.image(u))
+                        .cloned();
+                    let has_desc = c
+                        .data
+                        .desc
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty());
+                    let avail = input.width - px(2.0 * super::image::INSET);
+                    let (width, height) = card_dimensions(style, avail, has_desc, cover.is_some());
+                    CardSlot {
+                        start: c.range.start,
+                        data: c.data.clone(),
+                        style,
+                        fetch_state: input.cards.fetch_state(&c.data.url),
+                        cover,
+                        favicon,
+                        width,
+                        height,
+                    }
+                });
             let shaped = if composing {
                 None // shaped with its underline when it is needed
-            } else if image.is_some() || diagram_hidden || front_matter_hidden {
+            } else if image.is_some()
+                || card_slot.is_some()
+                || diagram_hidden
+                || card_hidden
+                || front_matter_hidden
+            {
                 Some(Rc::new(WrappedLine::default()))
             } else if placeholder.is_some() {
                 placeholder
@@ -740,6 +906,8 @@ impl LayoutCache {
                 diagram_start,
                 diagram_block,
                 diagram_hidden,
+                card: card_slot,
+                card_hidden,
                 front_matter_hidden,
                 callout_folded: false,
                 display,
@@ -754,6 +922,7 @@ impl LayoutCache {
             code_boxes: Vec::new(),
             callout_boxes: Vec::new(),
             diagram_boxes: Vec::new(),
+            card_boxes: Vec::new(),
             block_boxes: Vec::new(),
             table_boxes: Vec::new(),
         }
@@ -978,6 +1147,7 @@ impl LayoutCache {
                 code_boxes: Vec::new(),
                 callout_boxes: Vec::new(),
                 diagram_boxes: Vec::new(),
+                card_boxes: Vec::new(),
                 block_boxes: Vec::new(),
                 table_boxes: Vec::new(),
             }
@@ -1408,6 +1578,7 @@ impl EditorLayout {
             .map(|l| {
                 l.front_matter_hidden
                     || l.diagram_hidden
+                    || l.card_hidden
                     || l.callout_folded
                     || l.code == CodeLine::HiddenFence
                     || l.table.as_ref().is_some_and(|t| t.delimiter)
@@ -1422,6 +1593,7 @@ impl EditorLayout {
                     && !is_hidden[idx]
                     && !l.rule
                     && l.image.is_none()
+                    && l.card.is_none()
                     && l.table.is_none()
                     && !codes[idx]
                     && callout_starts[idx].is_none()
@@ -1442,6 +1614,7 @@ impl EditorLayout {
                     && !is_quote[idx]
                     && l.table.is_none()
                     && l.image.is_none()
+                    && l.card.is_none()
                     && !l.rule
                     && l.display.as_ref().is_none_or(|d| d.heading == 0)
             })
@@ -1454,36 +1627,39 @@ impl EditorLayout {
         for (i, line) in self.lines.iter_mut().enumerate() {
             let table = line.table.as_ref().map(|t| t.delimiter);
             let image_height = line.image.as_ref().map(|s| s.height);
+            let card_height = line.card.as_ref().map(|s| s.height);
             let callout_rendered_header = line
                 .display
                 .as_ref()
                 .and_then(|d| d.block.callout.as_ref())
                 .is_some_and(|c| c.header && !c.revealed);
-            let rows_height = match (table, image_height) {
+            let rows_height = match (table, image_height, card_height) {
                 _ if line.callout_folded => Pixels::ZERO,
-                (_, Some(h)) => h,
+                (_, Some(h), _) => h,
+                (_, _, Some(h)) => h,
                 // the `|---|` row is not drawn: the header's bottom border stands for it
-                (Some(true), _) => Pixels::ZERO,
-                (Some(false), _) => line
+                (Some(true), _, _) => Pixels::ZERO,
+                (Some(false), _, _) => line
                     .cells
                     .iter()
                     .map(|c| c.shaped.size(line.line_height).height)
                     .fold(line.line_height, Pixels::max),
                 // a hidden fence or hidden front matter takes no vertical space
-                (None, None)
+                (None, None, None)
                     if line.front_matter_hidden
                         || line.diagram_hidden
+                        || line.card_hidden
                         || line.code == CodeLine::HiddenFence =>
                 {
                     Pixels::ZERO
                 }
-                (None, None) if callout_rendered_header => line.line_height,
+                (None, None, None) if callout_rendered_header => line.line_height,
                 // Compact blank lines in Live mode when paragraph spacing is active so manual
                 // blank lines do not create overly wide gaps.
-                (None, None) if live && is_empty[i] && typography.paragraph_spacing > 0.0 => {
+                (None, None, None) if live && is_empty[i] && typography.paragraph_spacing > 0.0 => {
                     (line.line_height * 0.55).round().max(px(10.0))
                 }
-                (None, None) => line
+                (None, None, None) => line
                     .shaped
                     .as_ref()
                     .map_or(line.height - line.pad_top - line.pad_bottom, |s| {
@@ -1504,7 +1680,7 @@ impl EditorLayout {
                 Pixels::ZERO
             } else if callout_is_header[i] {
                 metrics.callout_margin + metrics.callout_padding_y
-            } else if image_height.is_some() {
+            } else if image_height.is_some() || card_height.is_some() {
                 metrics.image_padding
             } else if table.is_some() {
                 table_pad
@@ -1540,7 +1716,7 @@ impl EditorLayout {
             } else if callout_is_header[i] {
                 // small breathing room between callout title bar and its first body line
                 metrics.callout_padding_y * 0.45
-            } else if image_height.is_some() {
+            } else if image_height.is_some() || card_height.is_some() {
                 metrics.image_padding
             } else if table.is_some() {
                 table_pad
@@ -1598,6 +1774,7 @@ impl EditorLayout {
         self.code_boxes = self.find_code_boxes(metrics);
         self.callout_boxes = self.find_callout_boxes(metrics);
         self.diagram_boxes = self.find_diagram_boxes();
+        self.card_boxes = self.find_card_boxes();
         self.block_boxes = blocks
             .iter()
             .enumerate()
@@ -1855,6 +2032,39 @@ impl EditorLayout {
         self.diagram_boxes
             .iter()
             .find_map(|b| b.hit_mode(editor_width, at).map(|mode| (b.start, mode)))
+    }
+
+    fn find_card_boxes(&self) -> Vec<CardBox> {
+        self.lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, line)| {
+                let slot = line.card.as_ref()?;
+                let origin = point(line.x + px(super::image::INSET), line.y + line.pad_top);
+                Some(CardBox {
+                    start: slot.start,
+                    line: i,
+                    rect: Bounds::new(origin, size(slot.width, slot.height)),
+                })
+            })
+            .collect()
+    }
+
+    /// The rendered link card containing `at` (editor coordinates), if any.
+    pub fn card_box_at(&self, at: Point<Pixels>) -> Option<&CardBox> {
+        self.card_boxes.iter().find(|b| b.rect.contains(&at))
+    }
+
+    /// Which link card hover action button was hit at `at`, if any.
+    pub fn card_action_at(&self, at: Point<Pixels>) -> Option<(usize, CardAction)> {
+        self.card_boxes
+            .iter()
+            .find_map(|b| b.hit_action(at).map(|action| (b.start, action)))
+    }
+
+    /// The rendered link card slot whose block starts at `offset`, if any.
+    pub fn card_at_start(&self, offset: usize) -> Option<&CardBox> {
+        self.card_boxes.iter().find(|b| b.start == offset)
     }
 
     /// The line holding source offset `index` when that line is a picture (shown as one, never
