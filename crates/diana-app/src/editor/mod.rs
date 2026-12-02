@@ -10,7 +10,10 @@ mod layout;
 mod style;
 mod table;
 
-pub use style::Palette;
+pub use element::HighlightPreview;
+pub use style::{
+    HighlightColor, HighlightStyle, Palette, Typography, callout_colors, default_mono_font_family,
+};
 
 use crate::diagram;
 
@@ -88,6 +91,7 @@ actions!(
         FormatBold,
         FormatItalic,
         FormatStrike,
+        FormatHighlight,
         FormatCode,
         FormatLink,
     ]
@@ -175,6 +179,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new(command!("b"), FormatBold, c),
         KeyBinding::new(command!("i"), FormatItalic, c),
         KeyBinding::new(command!("shift-x"), FormatStrike, c),
+        KeyBinding::new(command!("shift-h"), FormatHighlight, c),
         KeyBinding::new(command!("e"), FormatCode, c),
         KeyBinding::new(command!("k"), FormatLink, c),
     ]);
@@ -205,6 +210,12 @@ pub enum EditorEvent {
     BlockMenu,
     /// A table row or column handle requested its menu.
     TableHandleMenu,
+    /// A callout's icon was clicked: open the emoji picker for it (`take_callout_icon`).
+    CalloutIcon,
+    /// A callout's style button (or header right-click) requested the style menu (`take_callout_menu`).
+    CalloutMenu,
+    /// The selection menu eligibility or range changed; query [`Editor::selection_anchor`].
+    SelectionChanged,
 }
 
 /// A key pressed while the slash menu is open.
@@ -235,6 +246,8 @@ pub struct Editor {
     live: bool,
     /// Colors for links, code, markers, caret and selection.
     palette: Palette,
+    /// Vertical rhythm and spacing parameters for Live mode.
+    typography: Typography,
     /// The images of the note (loaded from local files, never from the network).
     images: Rc<RefCell<image::ImageStore>>,
     diagrams: diagram::Diagrams,
@@ -264,6 +277,8 @@ pub struct Editor {
     last_mouse: Point<Pixels>,
     /// The code block the mouse is over, by the index of its first line: its copy button shows.
     hovered_block: Option<(usize, bool)>,
+    /// Block currently highlighted because its handle menu is open.
+    pub(crate) highlighted_block: Option<usize>,
     hovered_table: Option<(usize, Option<TableHandle>)>,
     table_handle_menu_at: Option<(usize, TableHandle, Point<Pixels>)>,
     block_menu_at: Option<(usize, Point<Pixels>)>,
@@ -274,6 +289,13 @@ pub struct Editor {
     pub(crate) hovered_code: Option<usize>,
     /// The block whose code was just copied (first line) and when: its button shows a tick.
     pub(crate) copied_code: Option<(usize, Instant)>,
+    /// User-toggled callout fold state, keyed by the callout header line's start byte offset.
+    pub(crate) callout_folds: std::collections::HashMap<usize, bool>,
+    pub(crate) callout_fold_rev: u64,
+    /// The callout the mouse is over (header start offset), for its top-right style button.
+    pub(crate) hovered_callout: Option<usize>,
+    callout_icon_at: Option<usize>,
+    callout_menu_at: Option<(usize, Point<Pixels>)>,
     /// In-note search matches (sorted, non-overlapping byte ranges).
     search_matches: Vec<Range<usize>>,
     /// Index of the active in-note search match in `search_matches`.
@@ -283,14 +305,21 @@ pub struct Editor {
     slash_has_matches: fn(&SlashTrigger) -> bool,
     /// The `/` (byte offset) the user closed the menu for with Escape.
     slash_dismissed: Option<usize>,
+    /// Window position when the slash menu was opened by a right-click instead of typing `/`.
+    slash_at_mouse: Option<Point<Pixels>>,
+    /// Last non-empty selection range for which the selection menu was eligible.
+    selection_menu_sig: Option<Range<usize>>,
     /// The address of a clicked note link, until the owner has taken it.
     note_link: Option<String>,
     /// The name of a clicked tag, until the owner has taken it.
     tag_click: Option<String>,
     /// Images pasted or dropped, until the owner has taken them.
     incoming_images: Vec<diana_core::attachment::ImageSource>,
-    /// The picture that was clicked, until the owner has taken it.
+    /// The picture or diagram that was double-clicked, until the owner has taken it.
     enlarged: Option<Enlarged>,
+    /// The diagram hit on the first click of a potential double-click (the first click reveals
+    /// the source, so the second click uses this to open the lightbox and restore the selection).
+    last_diagram_click: Option<(Instant, Enlarged, Selection)>,
     /// Where the table menu was asked for (window coordinates), until the owner has taken it.
     table_menu_at: Option<Point<Pixels>>,
 }
@@ -429,6 +458,7 @@ impl Editor {
             version: 0,
             live: false,
             palette: Palette::default(),
+            typography: Typography::default(),
             images: Rc::default(),
             diagrams: diagram::Diagrams::default(),
             blocks_cache: RefCell::new(None),
@@ -446,6 +476,7 @@ impl Editor {
             drag: None,
             last_mouse: point(Pixels::ZERO, Pixels::ZERO),
             hovered_block: None,
+            highlighted_block: None,
             hovered_table: None,
             table_handle_menu_at: None,
             block_menu_at: None,
@@ -455,15 +486,23 @@ impl Editor {
             drag_motion: Rc::default(),
             hovered_code: None,
             copied_code: None,
+            callout_folds: std::collections::HashMap::new(),
+            callout_fold_rev: 0,
+            hovered_callout: None,
+            callout_icon_at: None,
+            callout_menu_at: None,
             search_matches: Vec::new(),
             active_match: None,
             slash: None,
             slash_has_matches: |trigger| !slash::filter_for(trigger).is_empty(),
             slash_dismissed: None,
+            slash_at_mouse: None,
+            selection_menu_sig: None,
             note_link: None,
             tag_click: None,
             incoming_images: Vec::new(),
             enlarged: None,
+            last_diagram_click: None,
             table_menu_at: None,
         }
     }
@@ -477,6 +516,9 @@ impl Editor {
     /// and the scroll movement since); the menu goes just below it.
     pub fn slash_anchor(&self) -> Option<gpui::Bounds<Pixels>> {
         let trigger = self.slash.as_ref()?;
+        if let Some(pos) = self.slash_at_mouse {
+            return Some(gpui::Bounds::new(pos, gpui::size(px(1.0), px(1.0))));
+        }
         let layout = self.layout.as_ref()?;
         let bounds = self.last_bounds?;
         let moved = self
@@ -488,6 +530,93 @@ impl Editor {
             point(bounds.origin.x + at.x, bounds.origin.y + moved + at.y),
             gpui::size(px(1.0), layout.line_height_at(trigger.start)),
         ))
+    }
+
+    /// Window coordinates of the current caret, for anchoring floating popovers such as the emoji
+    /// picker right beside the cursor.
+    pub fn caret_anchor(&self) -> Option<gpui::Bounds<Pixels>> {
+        let layout = self.layout.as_ref()?;
+        let bounds = self.last_bounds?;
+        let moved = self
+            .scroll
+            .as_ref()
+            .map_or(Pixels::ZERO, |s| s.offset().y - self.last_scroll_y);
+        let head = self.doc.selection().head;
+        let at = layout.position_for_index(head);
+        Some(gpui::Bounds::new(
+            point(bounds.origin.x + at.x, bounds.origin.y + moved + at.y),
+            gpui::size(px(1.0), layout.line_height_at(head)),
+        ))
+    }
+
+    /// Window coordinates of the current non-empty selection's first line in Live mode, for
+    /// anchoring the Notion-style selection formatting menu. Returns `None` while dragging,
+    /// composing with an IME, showing the slash menu, or when scrolled out of view.
+    pub fn selection_anchor(&self) -> Option<gpui::Bounds<Pixels>> {
+        if !self.live
+            || self.marked_range.is_some()
+            || self.slash.is_some()
+            || self.drag.is_some()
+            || self.block_drag.is_some()
+        {
+            return None;
+        }
+        let sel = self.doc.selection();
+        if sel.is_empty() {
+            return None;
+        }
+        let layout = self.layout.as_ref()?;
+        let bounds = self.last_bounds?;
+        let moved = self
+            .scroll
+            .as_ref()
+            .map_or(Pixels::ZERO, |s| s.offset().y - self.last_scroll_y);
+        let range = sel.range();
+        let p_start = layout.position_for_index(range.start);
+        let p_end = layout.position_for_index(range.end);
+        let line_h = layout.line_height_at(range.start);
+        let (left, width) = if (p_start.y - p_end.y).abs() < px(1.0) {
+            (
+                p_start.x.min(p_end.x),
+                (p_end.x - p_start.x).abs().max(px(1.0)),
+            )
+        } else {
+            let right = bounds.size.width.max(p_start.x + px(1.0));
+            (p_start.x, (right - p_start.x).max(px(1.0)))
+        };
+        let top = bounds.origin.y + moved + p_start.y;
+        if let Some(scroll) = &self.scroll {
+            let view = scroll.bounds();
+            if view.size.height > Pixels::ZERO && (top + line_h < view.top() || top > view.bottom())
+            {
+                return None;
+            }
+        }
+        Some(gpui::Bounds::new(
+            point(bounds.origin.x + left, top),
+            gpui::size(width, line_h),
+        ))
+    }
+
+    /// Emits [`EditorEvent::SelectionChanged`] whenever the selection menu should appear, move,
+    /// or disappear, without notifying on ordinary caret blinks.
+    fn sync_selection_menu(&mut self, cx: &mut Context<Self>) {
+        let sel = self.doc.selection();
+        let next = if self.live
+            && !sel.is_empty()
+            && self.marked_range.is_none()
+            && self.slash.is_none()
+            && self.drag.is_none()
+            && self.block_drag.is_none()
+        {
+            Some(sel.range())
+        } else {
+            None
+        };
+        if next != self.selection_menu_sig {
+            self.selection_menu_sig = next;
+            cx.emit(EditorEvent::SelectionChanged);
+        }
     }
 
     /// Recomputes the slash menu from the text and caret; tells listeners when it changed.
@@ -518,8 +647,10 @@ impl Editor {
         }
         if next != self.slash {
             self.slash = next;
+            self.slash_at_mouse = None;
             cx.emit(EditorEvent::Slash);
         }
+        self.sync_selection_menu(cx);
     }
 
     /// Closes the slash menu for its `/` (as Escape does), e.g. when the window loses the focus.
@@ -533,8 +664,13 @@ impl Editor {
             return false;
         }
         if key == SlashKey::Close {
-            self.slash_dismissed = self.slash.as_ref().map(|t| t.start);
+            self.slash_dismissed = if self.slash_at_mouse.is_some() {
+                None
+            } else {
+                self.slash.as_ref().map(|t| t.start)
+            };
             self.slash = None;
+            self.slash_at_mouse = None;
             cx.emit(EditorEvent::Slash);
             cx.notify();
         } else {
@@ -551,10 +687,21 @@ impl Editor {
             return false;
         };
         let caret = self.doc.selection().head;
-        if action == SlashAction::Emoji {
-            self.edit(cx, |d, now| {
-                d.replace(trigger.start..caret, "", diana_core::EditKind::Other, now)
-            });
+        if matches!(
+            action,
+            SlashAction::Emoji | SlashAction::Attachment | SlashAction::Properties
+        ) {
+            if trigger.start < caret {
+                self.edit(cx, |d, now| {
+                    d.replace(trigger.start..caret, "", diana_core::EditKind::Other, now)
+                });
+            } else {
+                self.slash = None;
+                self.slash_at_mouse = None;
+                cx.emit(EditorEvent::Slash);
+                self.sync_selection_menu(cx);
+                cx.notify();
+            }
             return true;
         }
         let Some(edit) = slash::apply(self.doc.text(), &trigger, caret, action) else {
@@ -666,8 +813,17 @@ impl Editor {
         if self.blocks()?.get(block.index)?.kind == BlockKind::FrontMatter {
             return None;
         }
-        let on_handle = local.x < Pixels::ZERO && local.y < block.top + layout.handle_height(block);
+        let (h_top, h_bottom) = layout.handle_band(block);
+        let on_handle = local.x < Pixels::ZERO && local.y >= h_top && local.y < h_bottom;
         (local.x >= Pixels::ZERO || on_handle).then_some((block.index, on_handle))
+    }
+
+    /// Highlights (or clears the highlight of) a top-level block while its handle menu is open.
+    pub fn set_highlighted_block(&mut self, block: Option<usize>, cx: &mut Context<Self>) {
+        if self.highlighted_block != block {
+            self.highlighted_block = block;
+            cx.notify();
+        }
     }
 
     /// Takes the block index and window position of a handle click.
@@ -716,6 +872,25 @@ impl Editor {
         true
     }
 
+    /// Whether top-level block `index` can be converted via "Turn into".
+    pub fn block_can_turn_into(&self, index: usize) -> bool {
+        self.blocks()
+            .and_then(|blocks| blocks.get(index).map(|b| block_edit::can_turn_into(b.kind)))
+            .unwrap_or(false)
+    }
+
+    /// Converts top-level block `index` into `target` as one undo step.
+    pub fn turn_block_into(
+        &mut self,
+        index: usize,
+        target: block_edit::TurnInto,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_block(cx, |text, spans| {
+            block_edit::turn_into(text, spans, index, target)
+        });
+    }
+
     /// Deletes a block as one undo step.
     pub fn delete_block(&mut self, index: usize, cx: &mut Context<Self>) {
         self.edit_block(cx, |text, spans| {
@@ -761,6 +936,15 @@ impl Editor {
     pub fn set_palette(&mut self, palette: Palette, cx: &mut Context<Self>) {
         if self.palette != palette {
             self.palette = palette;
+            self.version += 1;
+            cx.notify();
+        }
+    }
+
+    /// Sets the vertical rhythm and spacing parameters for Live mode (see [`Typography`]).
+    pub fn set_typography(&mut self, typography: Typography, cx: &mut Context<Self>) {
+        if self.typography != typography {
+            self.typography = typography;
             self.version += 1;
             cx.notify();
         }
@@ -926,6 +1110,40 @@ impl Editor {
         self.goal_x = None;
         self.refresh_slash(cx);
         cx.notify();
+    }
+
+    /// Replaces a raw byte range (such as a front matter edit) as one undo step while keeping the
+    /// caret anchored to the same spot in the visible body.
+    pub fn replace_raw_range(
+        &mut self,
+        range: Range<usize>,
+        replacement: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let sel = self.doc.selection();
+        let old_end = range.end;
+        let delta = replacement.len() as isize - (range.end - range.start) as isize;
+        self.marked_range = None;
+        self.doc.replace(
+            range,
+            replacement,
+            diana_core::EditKind::Other,
+            Instant::now(),
+        );
+        let len = self.doc.text().len();
+        let shift = |pos: usize| {
+            if pos >= old_end {
+                ((pos as isize) + delta).clamp(0, len as isize) as usize
+            } else {
+                pos.min(len)
+            }
+        };
+        self.doc.set_selection(Selection {
+            anchor: shift(sel.anchor),
+            head: shift(sel.head),
+        });
+        self.clamp_selection_to_visible();
+        self.changed(cx);
     }
 
     /// Runs an edit on the document.
@@ -1155,10 +1373,21 @@ impl Editor {
         }
     }
 
-    /// The picture drawn at `at` (editor coordinates), as it would be shown larger.
+    /// The picture or rendered diagram drawn at `at` (editor coordinates), as it would be shown
+    /// larger.
     pub(crate) fn picture_at_local(&self, at: Point<Pixels>) -> Option<Enlarged> {
         let layout = self.layout.as_ref()?;
         let line = &layout.lines[layout.image_at(at)?];
+        if line.diagram_start.is_some() {
+            let slot = line.image.as_ref()?;
+            let natural = slot.data.size(0);
+            return Some(Enlarged {
+                data: slot.data.clone(),
+                size: (natural.width.0 as f32, natural.height.0 as f32),
+                alt: String::new(),
+                surface: true,
+            });
+        }
         let image = line.display.as_ref()?.block.image.as_ref()?;
         let image::ImageState::Ready { data, size } =
             self.images.borrow().get(&image.source).cloned()?
@@ -1169,6 +1398,7 @@ impl Editor {
             data,
             size,
             alt: image.alt.clone(),
+            surface: false,
         })
     }
 
@@ -1302,28 +1532,28 @@ impl Editor {
         std::mem::take(&mut self.incoming_images)
     }
 
-    /// Image files were dropped on the note (the owner receives the drop over the whole note
-    /// area, see `Workspace::on_files_dropped`): the caret goes where they were let go, and the
-    /// owner is asked to store them. Other files are left alone.
+    /// Files were dropped on the note (the owner receives the drop over the whole note area,
+    /// see `Workspace::on_files_dropped`): the caret goes where they were let go, and the owner
+    /// is asked to store them. Directories are left alone.
     pub(crate) fn drop_files(
         &mut self,
         files: &ExternalPaths,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let images: Vec<_> = files
+        let sources: Vec<_> = files
             .paths()
             .iter()
-            .filter(|p| diana_core::attachment::image_extension(p).is_some())
+            .filter(|p| !p.is_dir())
             .map(|p| diana_core::attachment::ImageSource::File(p.clone()))
             .collect();
-        if images.is_empty() {
+        if sources.is_empty() {
             return;
         }
         let index = self.index_for_mouse(window.mouse_position());
         self.doc.set_selection(Selection::caret(index));
         self.moved(cx);
-        self.request_images(images, cx);
+        self.request_images(sources, cx);
     }
 
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
@@ -1349,32 +1579,129 @@ impl Editor {
         layout.index_for_position(position - bounds.origin)
     }
 
-    /// A right click in a table cell puts the caret there and asks the owner for the table menu.
-    /// Elsewhere it does nothing.
+    /// A right click in a table cell opens the table menu; on a callout header opens the callout
+    /// style menu; elsewhere in Live mode opens the slash command menu at the pointer.
     pub(crate) fn on_right_mouse_down(
         &mut self,
         event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let (Some(bounds), Some(layout)) = (self.last_bounds, self.layout.as_ref()) {
+            let local = event.position - bounds.origin;
+            if let Some(callout) = layout
+                .callout_box_at(local, bounds.size.width)
+                .filter(|b| local.y >= b.top && local.y <= b.header_bottom)
+            {
+                window.focus(&self.focus, cx);
+                self.callout_menu_at = Some((callout.start, event.position));
+                cx.emit(EditorEvent::CalloutMenu);
+                return;
+            }
+        }
         let index = self.index_for_mouse(event.position);
-        if !self.layout.as_ref().is_some_and(|l| l.on_table_cell(index)) {
+        if self.layout.as_ref().is_some_and(|l| l.on_table_cell(index)) {
+            window.focus(&self.focus, cx);
+            self.unmark();
+            // a selection that holds the click stays, as in any menu
+            if !self.doc.selection().range().contains(&index) || self.doc.selection().is_empty() {
+                self.doc.set_selection(Selection::caret(index));
+            }
+            self.moved(cx);
+            self.table_menu_at = Some(event.position);
+            cx.emit(EditorEvent::TableMenu);
+            return;
+        }
+        if !self.live {
             return;
         }
         window.focus(&self.focus, cx);
         self.unmark();
-        // a selection that holds the click stays, as in any menu
-        if !self.doc.selection().range().contains(&index) || self.doc.selection().is_empty() {
-            self.doc.set_selection(Selection::caret(index));
-        }
+        self.doc.set_selection(Selection::caret(index));
         self.moved(cx);
-        self.table_menu_at = Some(event.position);
-        cx.emit(EditorEvent::TableMenu);
+        if let Some(trigger) = self
+            .spans()
+            .and_then(|spans| slash::trigger_at(self.doc.text(), index, &spans))
+            .filter(self.slash_has_matches)
+        {
+            self.slash_dismissed = None;
+            self.slash = Some(trigger);
+            self.slash_at_mouse = Some(event.position);
+            cx.emit(EditorEvent::Slash);
+            self.sync_selection_menu(cx);
+            cx.notify();
+        }
     }
 
     /// Where the table menu was asked for (see [`EditorEvent::TableMenu`]).
     pub fn take_table_menu(&mut self) -> Option<Point<Pixels>> {
         self.table_menu_at.take()
+    }
+
+    /// The callout header offset whose icon was clicked (see [`EditorEvent::CalloutIcon`]).
+    pub fn take_callout_icon(&mut self) -> Option<usize> {
+        self.callout_icon_at.take()
+    }
+
+    /// The callout header offset and window position for the style menu (`EditorEvent::CalloutMenu`).
+    pub fn take_callout_menu(&mut self) -> Option<(usize, Point<Pixels>)> {
+        self.callout_menu_at.take()
+    }
+
+    /// Parsed callout header at `line_start`, if that line is a callout header.
+    pub fn callout_header_at(
+        &self,
+        line_start: usize,
+    ) -> Option<diana_core::callout::CalloutHeader> {
+        let text = self.doc.text();
+        if line_start > text.len() || !text.is_char_boundary(line_start) {
+            return None;
+        }
+        let range = motion::line_range(text, line_start);
+        diana_core::callout::parse_header_line(&text[range])
+    }
+
+    /// Rewrites a callout's header line (`color=`, `icon=`, type, fold) as one undo step.
+    pub fn update_callout(
+        &mut self,
+        line_start: usize,
+        update: diana_core::callout::CalloutUpdate,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(edit) = diana_core::callout::update_header(self.doc.text(), line_start, update)
+        else {
+            return false;
+        };
+        let prev_sel = self.doc.selection();
+        self.edit(cx, |d, now| d.apply_edit(edit, now));
+        // Keep the user's caret out of the header if it was elsewhere, so the card stays rendered.
+        if prev_sel.range().start != line_start {
+            let clamped = prev_sel.head.min(self.doc.text().len());
+            let mut at = clamped;
+            while at > 0 && !self.doc.text().is_char_boundary(at) {
+                at -= 1;
+            }
+            self.doc.set_selection(Selection::caret(at));
+            self.moved(cx);
+        }
+        true
+    }
+
+    /// Toggles the collapsed/expanded state of the callout starting at `line_start`.
+    pub fn toggle_callout_fold(
+        &mut self,
+        line_start: usize,
+        default_folded: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self
+            .callout_folds
+            .get(&line_start)
+            .copied()
+            .unwrap_or(default_folded);
+        self.callout_folds.insert(line_start, !current);
+        self.callout_fold_rev = self.callout_fold_rev.wrapping_add(1);
+        cx.notify();
     }
 
     fn on_mouse_down(
@@ -1406,17 +1733,36 @@ impl Editor {
             return;
         }
         self.unmark();
-        if self.press_copy_button(event.position, cx) {
-            return;
-        }
-        // a double click on a picture shows it larger (a single click selects it, see
-        // `picture_line`)
-        if event.click_count == 2
-            && !event.modifiers.shift
-            && self.enlarge_picture_at(event.position, cx)
+        if self.press_copy_button(event.position, cx)
+            || self.press_callout_control(event.position, window, cx)
         {
             return;
         }
+        // a double click on a picture or diagram shows it larger
+        if event.click_count == 2 && !event.modifiers.shift {
+            if self.enlarge_picture_at(event.position, cx) {
+                self.last_diagram_click = None;
+                return;
+            }
+            if let Some((at_time, enlarged, prev_selection)) = self.last_diagram_click.take()
+                && at_time.elapsed() <= Duration::from_millis(500)
+            {
+                self.doc.set_selection(prev_selection);
+                self.enlarged = Some(enlarged);
+                self.moved(cx);
+                cx.emit(EditorEvent::ImageClick);
+                return;
+            }
+        }
+        self.last_diagram_click = if event.click_count == 1 && !event.modifiers.shift {
+            self.last_bounds.and_then(|bounds| {
+                let local = event.position - bounds.origin;
+                let enlarged = self.picture_at_local(local).filter(|e| e.surface)?;
+                Some((Instant::now(), enlarged, self.doc.selection()))
+            })
+        } else {
+            None
+        };
         let index = self.index_for_mouse(event.position);
         let press = self.press(
             index,
@@ -1595,6 +1941,7 @@ impl Editor {
     fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.finish_block_drag(event.position, cx);
         self.drag = None;
+        self.sync_selection_menu(cx);
         cx.notify();
     }
 
@@ -1755,6 +2102,45 @@ impl Editor {
         });
     }
 
+    /// A press at `position` (window coordinates) on a callout's icon, fold chevron or style
+    /// button. Returns whether the press was consumed.
+    fn press_callout_control(
+        &mut self,
+        position: Point<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (Some(bounds), Some(layout)) = (self.last_bounds, self.layout.as_ref()) else {
+            return false;
+        };
+        let local = position - bounds.origin;
+        let width = bounds.size.width;
+        let Some(callout) = layout.callout_box_at(local, width) else {
+            return false;
+        };
+        let start = callout.start;
+        let style_btn = callout.style_button(width);
+        let fold_btn = callout.fold_button(width);
+        let metrics = BlockMetrics::new(window.text_style().font_size.to_pixels(window.rem_size()));
+        let icon_btn = (!callout.header_revealed).then(|| callout.icon_button(&metrics));
+        let default_folded = callout.fold == diana_core::callout::CalloutFold::Collapsed;
+        if style_btn.contains(&local) {
+            self.callout_menu_at = Some((start, position));
+            cx.emit(EditorEvent::CalloutMenu);
+            return true;
+        }
+        if fold_btn.is_some_and(|b| b.contains(&local)) {
+            self.toggle_callout_fold(start, default_folded, cx);
+            return true;
+        }
+        if icon_btn.is_some_and(|b| b.contains(&local)) {
+            self.callout_icon_at = Some(start);
+            cx.emit(EditorEvent::CalloutIcon);
+            return true;
+        }
+        false
+    }
+
     /// A press at `position` (window coordinates) on a code block's copy button. Returns whether
     /// it was one (the press is then used up: no caret is placed).
     fn press_copy_button(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) -> bool {
@@ -1822,8 +2208,18 @@ impl Editor {
             self.hovered_block = block;
             cx.notify();
         }
+        let hovered_callout = match (self.last_bounds, self.layout.as_ref()) {
+            (Some(bounds), Some(layout)) => layout
+                .callout_box_at(position - bounds.origin, bounds.size.width)
+                .map(|b| b.start),
+            _ => None,
+        };
         if hovered != self.hovered_code {
             self.hovered_code = hovered;
+            cx.notify();
+        }
+        if hovered_callout != self.hovered_callout {
+            self.hovered_callout = hovered_callout;
             cx.notify();
         }
     }
@@ -1851,6 +2247,7 @@ impl Editor {
         };
         if event.pressed_button != Some(MouseButton::Left) {
             self.drag = None;
+            self.sync_selection_menu(cx);
             return;
         }
         self.last_mouse = event.position;
@@ -2091,6 +2488,9 @@ impl Render for Editor {
             .on_action(cx.listener(|t, _: &FormatBold, _, cx| t.apply_format(Format::Bold, cx)))
             .on_action(cx.listener(|t, _: &FormatItalic, _, cx| t.apply_format(Format::Italic, cx)))
             .on_action(cx.listener(|t, _: &FormatStrike, _, cx| t.apply_format(Format::Strike, cx)))
+            .on_action(
+                cx.listener(|t, _: &FormatHighlight, _, cx| t.apply_format(Format::Highlight, cx)),
+            )
             .on_action(cx.listener(|t, _: &FormatCode, _, cx| t.apply_format(Format::Code, cx)))
             .on_action(cx.listener(|t, _: &FormatLink, _, cx| t.apply_format(Format::Link, cx)))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
@@ -2506,14 +2906,24 @@ mod gpui_tests {
         let (editor, cx) = setup_live(original, cx);
         settle(cx);
         redraw(cx);
-        let target = editor.read_with(cx, |editor, _| {
+        let (target, inside) = editor.read_with(cx, |editor, _| {
             let layout = editor.layout.as_ref().unwrap();
             let line = &layout.lines[2];
             assert!(line.image.is_some());
             assert_eq!(layout.lines[3].height, Pixels::ZERO);
             assert_eq!(layout.lines[4].height, Pixels::ZERO);
-            layout.index_for_position(point(line.x + px(10.0), line.y + px(10.0)))
+            let inside = point(
+                line.x + px(image::INSET) + px(10.0),
+                line.y + line.pad_top + px(10.0),
+            );
+            (
+                layout.index_for_position(point(line.x + px(10.0), line.y + px(10.0))),
+                inside,
+            )
         });
+        assert!(editor.update(cx, |e, cx| e.enlarge_picture_at_local(inside, cx)));
+        let enlarged = editor.update(cx, |e, _| e.take_enlarged()).unwrap();
+        assert!(enlarged.surface);
         caret_to(&editor, target, cx);
         assert_eq!(shown(&editor, cx)[3], "Alice -> Bob: Hi");
         editor.read_with(cx, |editor, _| {
@@ -2642,9 +3052,22 @@ body", cx,
         editor.read_with(cx, |e, _| {
             let lines = &e.layout.as_ref().unwrap().lines;
             let base = lines[1].line_height;
-            assert_eq!(lines[0].line_height, base * 1.75);
+            assert!(lines[0].line_height > base);
+            assert!(lines[0].line_height <= base * 1.75);
             let total = e.layout.as_ref().unwrap().total_height;
             assert_eq!(total, lines[0].height + lines[1].height);
+        });
+    }
+
+    #[gpui::test]
+    fn typography_spacing_applies_to_paragraphs_and_lists(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("para one\npara two\n- item 1\n- item 2", cx);
+        editor.read_with(cx, |e, _| {
+            let lines = &e.layout.as_ref().unwrap().lines;
+            let t = Typography::default();
+            assert_eq!(lines[0].pad_bottom, px(t.paragraph_spacing));
+            assert_eq!(lines[2].pad_bottom, px(t.list_item_spacing));
+            assert_eq!(lines[2].pad_top, px(t.block_margin) * 0.5);
         });
     }
 
@@ -2885,6 +3308,145 @@ body", cx,
             assert!(lines[2].height > lines[2].pad_top + lines[2].pad_bottom);
         });
         assert_eq!(shown(&editor, cx)[2], "```rust");
+    }
+
+    #[gpui::test]
+    fn up_and_down_leave_a_code_block_across_its_padding(cx: &mut TestAppContext) {
+        let src = "before\n```rust\nlet x = 1;\n```\nafter";
+        let (editor, cx) = setup_live(src, cx);
+        let code_pos = src.find("let").unwrap();
+        let close_fence = src.rfind("```").unwrap();
+        let after_pos = src.find("after").unwrap();
+        let open_fence = src.find("```rust").unwrap();
+
+        // Down from code -> closing fence -> line after the code block
+        caret_to(&editor, code_pos, cx);
+        cx.dispatch_action(Down);
+        cx.run_until_parked();
+        let head = editor.read_with(cx, |e, _| e.doc.selection().head);
+        assert!(
+            head >= close_fence && head < after_pos,
+            "expected caret on closing fence, got {head}"
+        );
+        cx.dispatch_action(Down);
+        cx.run_until_parked();
+        let head = editor.read_with(cx, |e, _| e.doc.selection().head);
+        assert!(
+            head >= after_pos,
+            "expected caret to leave code block onto 'after', got {head}"
+        );
+
+        // Up from code -> opening fence -> line before the code block
+        caret_to(&editor, code_pos, cx);
+        cx.dispatch_action(Up);
+        cx.run_until_parked();
+        let head = editor.read_with(cx, |e, _| e.doc.selection().head);
+        assert!(
+            head >= open_fence && head < code_pos,
+            "expected caret on opening fence, got {head}"
+        );
+        cx.dispatch_action(Up);
+        cx.run_until_parked();
+        let head = editor.read_with(cx, |e, _| e.doc.selection().head);
+        assert!(
+            head < open_fence,
+            "expected caret to leave code block onto 'before', got {head}"
+        );
+
+        // A code block that starts at 0 and ends at EOF reaches both ends
+        let only = "```rust\nlet x = 1;\n```";
+        let (editor, cx) = setup_live(only, cx);
+        caret_to(&editor, only.rfind("```").unwrap(), cx);
+        cx.dispatch_action(Down);
+        cx.run_until_parked();
+        assert_eq!(
+            editor.read_with(cx, |e, _| e.doc.selection().head),
+            only.len()
+        );
+
+        caret_to(&editor, 3, cx);
+        cx.dispatch_action(Up);
+        cx.run_until_parked();
+        assert_eq!(editor.read_with(cx, |e, _| e.doc.selection().head), 0);
+    }
+
+    #[gpui::test]
+    fn callout_renders_card_folds_and_updates_color_and_icon(cx: &mut TestAppContext) {
+        use diana_core::callout::{CalloutColor, CalloutFold, CalloutUpdate};
+        let src = "intro\n\n> [!tip|color=blue icon=🚀]- Title\n> body line\n\nafter";
+        let (editor, cx) = setup_live(src, cx);
+        caret_to(&editor, 0, cx);
+        editor.read_with(cx, |e, _| {
+            let layout = e.layout.as_ref().unwrap();
+            assert_eq!(layout.callout_boxes.len(), 1);
+            let card = &layout.callout_boxes[0];
+            assert_eq!(card.color, CalloutColor::Blue);
+            assert_eq!(card.icon, "🚀");
+            assert_eq!(card.title, "Title");
+            assert!(card.folded);
+            assert!(!card.header_revealed);
+            // folded body line takes zero height
+            assert_eq!(layout.lines[card.first + 1].height, Pixels::ZERO);
+        });
+
+        // Toggle fold expands the body line
+        let callout_start = src.find("> [!tip").unwrap();
+        editor.update(cx, |e, cx| e.toggle_callout_fold(callout_start, true, cx));
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        editor.read_with(cx, |e, _| {
+            let layout = e.layout.as_ref().unwrap();
+            let card = &layout.callout_boxes[0];
+            assert!(!card.folded);
+            assert!(layout.lines[card.first + 1].height > Pixels::ZERO);
+        });
+
+        // In-card editing: caret inside body keeps the card rendered
+        let body_pos = src.find("body line").unwrap();
+        caret_to(&editor, body_pos, cx);
+        editor.read_with(cx, |e, _| {
+            let layout = e.layout.as_ref().unwrap();
+            assert_eq!(layout.callout_boxes.len(), 1);
+            assert!(!layout.callout_boxes[0].header_revealed);
+        });
+
+        // Updating color and icon rewrites the header with canonical `color=` / `icon=`
+        assert!(editor.update(cx, |e, cx| {
+            e.update_callout(
+                callout_start,
+                CalloutUpdate {
+                    color: Some(Some(CalloutColor::Purple)),
+                    icon: Some(Some("✨".to_owned())),
+                    fold: Some(CalloutFold::Expanded),
+                    ..Default::default()
+                },
+                cx,
+            )
+        }));
+        assert!(
+            text(&editor, cx).contains("> [!tip|color=purple icon=✨]+ Title"),
+            "{}",
+            text(&editor, cx)
+        );
+
+        // IME composition on either the header or a body line keeps all lines inside one card
+        let cur = text(&editor, cx);
+        let title_at = cur.find("Title").unwrap();
+        editor.update(cx, |e, cx| {
+            e.marked_range = Some(title_at..title_at + 2);
+            e.version += 1;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        editor.read_with(cx, |e, _| {
+            let layout = e.layout.as_ref().unwrap();
+            assert_eq!(layout.callout_boxes.len(), 1);
+            let card = &layout.callout_boxes[0];
+            assert_eq!(card.last, card.first + 1);
+            assert!(card.header_revealed);
+            assert!(layout.lines[card.first].x > Pixels::ZERO);
+        });
     }
 
     #[gpui::test]
@@ -3805,13 +4367,15 @@ body", cx,
     }
 
     #[gpui::test]
-    fn dropped_image_files_ask_for_storing_and_other_files_are_ignored(cx: &mut TestAppContext) {
+    fn dropped_files_ask_for_storing_and_directories_are_ignored(cx: &mut TestAppContext) {
         use diana_core::attachment::ImageSource;
         let (editor, cx) = setup("abc", cx);
+        let dir = tempfile::tempdir().unwrap();
         let files = ExternalPaths(
             [
                 std::path::PathBuf::from("a.png"),
                 std::path::PathBuf::from("notes.txt"),
+                dir.path().to_path_buf(),
                 std::path::PathBuf::from("b.JPG"),
             ]
             .into_iter()
@@ -3823,11 +4387,12 @@ body", cx,
             taken,
             [
                 ImageSource::File("a.png".into()),
+                ImageSource::File("notes.txt".into()),
                 ImageSource::File("b.JPG".into())
             ]
         );
-        let none = ExternalPaths([std::path::PathBuf::from("c.pdf")].into_iter().collect());
-        cx.update(|window, cx| editor.update(cx, |e, cx| e.drop_files(&none, window, cx)));
+        let only_dir = ExternalPaths([dir.path().to_path_buf()].into_iter().collect());
+        cx.update(|window, cx| editor.update(cx, |e, cx| e.drop_files(&only_dir, window, cx)));
         assert!(editor.update(cx, |e, _| e.take_images()).is_empty());
     }
 

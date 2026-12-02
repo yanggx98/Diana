@@ -1,13 +1,13 @@
 //! The element that measures, paints and registers input for an [`Editor`].
 
-use std::{rc::Rc, sync::Arc, time::Instant};
+use std::{ops::Range, rc::Rc, sync::Arc, time::Instant};
 
-use diana_core::display::reveal_signature;
+use diana_core::display::{LineDisplay, RunStyle, reveal_signature};
 use gpui::{
     AvailableSpace, BorderStyle, Bounds, BoxShadow, ContentMask, Corners, DispatchPhase, Edges,
     Element, ElementId, ElementInputHandler, Entity, GlobalElementId, InspectorElementId, LayoutId,
     MouseMoveEvent, PaintQuad, PathBuilder, Pixels, Point, SharedString, Size, Style, TextAlign,
-    TextRun, Window, fill, hsla, point, px, quad, relative, size,
+    TextRun, Window, WrappedLine, fill, hsla, point, px, quad, relative, size,
 };
 use gpui::{ImageAssetLoader, Resource};
 
@@ -16,7 +16,9 @@ use super::{
     drag::{DragMotion, card_offset},
     image::{self, ImageState, ImageStore},
     layout::{DragGeometry, EditorLayout, LayoutInput, TextSetup, Visible},
-    style::{BlockMetrics, Palette},
+    style::{
+        BlockMetrics, HighlightColor, HighlightStyle, Palette, default_mono_font_family, run_for,
+    },
 };
 
 pub(crate) struct EditorElement {
@@ -245,6 +247,344 @@ fn paint_copy_button(window: &mut Window, button: Bounds<Pixels>, copied: bool, 
     }
 }
 
+/// Paints rounded pill backgrounds behind inline `` `code` `` spans.
+fn paint_line_inline_code(
+    window: &mut Window,
+    display: &LineDisplay,
+    shaped: &WrappedLine,
+    origin: Point<Pixels>,
+    line_height: Pixels,
+    wrap_width: Pixels,
+    palette: &Palette,
+) {
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    for run in &display.runs {
+        if !run.style.code || run.style.marker || run.style.block_code || run.range.is_empty() {
+            continue;
+        }
+        if let Some(last) = ranges.last_mut()
+            && last.end == run.range.start
+        {
+            last.end = run.range.end;
+        } else {
+            ranges.push(run.range.clone());
+        }
+    }
+    if ranges.is_empty() {
+        return;
+    }
+    let lh = line_height;
+    let lh_f = f32::from(lh).max(1.0);
+    let inset_y = (lh_f * 0.13).clamp(1.5, 4.0);
+    let pad_x = 2.5_f32;
+    let border = hsla(
+        palette.code_block_border.h,
+        palette.code_block_border.s,
+        palette.code_block_border.l,
+        palette.code_block_border.a * 0.55,
+    );
+    let paint_pill = |window: &mut Window, x: Pixels, y: Pixels, w: Pixels| {
+        let rect = Bounds::new(
+            point(x - px(pad_x), y + px(inset_y)),
+            size(w + px(pad_x * 2.0), px((lh_f - inset_y * 2.0).max(2.0))),
+        );
+        window.paint_quad(quad(
+            rect,
+            px(4.5),
+            palette.code_background,
+            Edges::all(px(1.0)),
+            border,
+            BorderStyle::Solid,
+        ));
+    };
+    for range in &ranges {
+        let Some(p0) = shaped.position_for_index(range.start, lh) else {
+            continue;
+        };
+        let Some(p1) = shaped.position_for_index(range.end, lh) else {
+            continue;
+        };
+        if (p0.y - p1.y).abs() < px(0.5) {
+            let w = (p1.x - p0.x).max(px(2.0));
+            paint_pill(window, origin.x + p0.x, origin.y + p0.y, w);
+        } else {
+            let rows = ((f32::from(p1.y - p0.y) / lh_f).round() as usize) + 1;
+            let row_right = wrap_width.max(p0.x + px(2.0));
+            for row in 0..rows {
+                let y = origin.y + p0.y + lh * row as f32;
+                let left = if row == 0 { origin.x + p0.x } else { origin.x };
+                let right = if row + 1 == rows {
+                    origin.x + p1.x
+                } else {
+                    origin.x + row_right
+                };
+                if right > left + px(1.0) {
+                    paint_pill(window, left, y, right - left);
+                }
+            }
+        }
+    }
+}
+
+/// Paints custom `==highlight==` decorations behind one shaped line (or table cell).
+/// Styles `Flat` and `Wavy` are rendered natively via `TextRun` and skipped here.
+fn paint_line_highlights(
+    window: &mut Window,
+    display: &LineDisplay,
+    shaped: &WrappedLine,
+    origin: Point<Pixels>,
+    line_height: Pixels,
+    wrap_width: Pixels,
+    palette: &Palette,
+) {
+    if matches!(
+        palette.highlight_style,
+        HighlightStyle::Flat | HighlightStyle::Wavy
+    ) {
+        return;
+    }
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    for run in &display.runs {
+        let active = run.style.highlight
+            && !run.style.marker
+            && !run.style.block_code
+            && !run.style.front_matter;
+        if !active || run.range.is_empty() {
+            continue;
+        }
+        if let Some(last) = ranges.last_mut()
+            && last.end == run.range.start
+        {
+            last.end = run.range.end;
+        } else {
+            ranges.push(run.range.clone());
+        }
+    }
+    if ranges.is_empty() {
+        return;
+    }
+    paint_highlight_ranges(
+        window,
+        &ranges,
+        shaped,
+        origin,
+        line_height,
+        wrap_width,
+        palette,
+    );
+}
+
+fn paint_highlight_ranges(
+    window: &mut Window,
+    ranges: &[Range<usize>],
+    shaped: &WrappedLine,
+    origin: Point<Pixels>,
+    line_height: Pixels,
+    wrap_width: Pixels,
+    palette: &Palette,
+) {
+    if matches!(
+        palette.highlight_style,
+        HighlightStyle::Flat | HighlightStyle::Wavy
+    ) || ranges.is_empty()
+    {
+        return;
+    }
+    let lh = line_height;
+    let lh_f = f32::from(lh).max(1.0);
+    for range in ranges {
+        let Some(p0) = shaped.position_for_index(range.start, lh) else {
+            continue;
+        };
+        let Some(p1) = shaped.position_for_index(range.end, lh) else {
+            continue;
+        };
+        if (p0.y - p1.y).abs() < px(0.5) {
+            let w = (p1.x - p0.x).max(px(2.0));
+            let rect = Bounds::new(origin + p0, size(w, lh));
+            paint_highlight_segment(window, rect, palette);
+        } else {
+            let rows = ((f32::from(p1.y - p0.y) / lh_f).round() as usize) + 1;
+            let row_right = wrap_width.max(p0.x + px(2.0));
+            for row in 0..rows {
+                let y = origin.y + p0.y + lh * row as f32;
+                let left = if row == 0 { origin.x + p0.x } else { origin.x };
+                let right = if row + 1 == rows {
+                    origin.x + p1.x
+                } else {
+                    origin.x + row_right
+                };
+                if right > left + px(1.0) {
+                    let rect = Bounds::new(point(left, y), size(right - left, lh));
+                    paint_highlight_segment(window, rect, palette);
+                }
+            }
+        }
+    }
+}
+
+fn paint_highlight_segment(window: &mut Window, rect: Bounds<Pixels>, palette: &Palette) {
+    let tones = palette.highlight_color.tones(palette.dark);
+    let x = f32::from(rect.origin.x);
+    let y = f32::from(rect.origin.y);
+    let w = f32::from(rect.size.width);
+    let h = f32::from(rect.size.height);
+    let accent = hsla(
+        tones.strong.h,
+        tones.strong.s,
+        tones.strong.l,
+        if palette.dark { 0.76 } else { 0.72 },
+    );
+
+    match palette.highlight_style {
+        HighlightStyle::Flat | HighlightStyle::Wavy => {}
+        HighlightStyle::Pill => {
+            let b = Bounds::new(
+                point(px(x - 2.0), px(y + h * 0.08)),
+                size(px(w + 4.0), px(h * 0.84)),
+            );
+            window.paint_quad(fill(b, tones.mid_bg).corner_radii(Corners::all(px(4.0))));
+        }
+        HighlightStyle::HalfStroke => {
+            let b = Bounds::new(
+                point(px(x - 1.5), px(y + h * 0.54)),
+                size(px(w + 3.0), px(h * 0.36)),
+            );
+            window.paint_quad(fill(b, tones.strong).corner_radii(Corners::all(px(2.5))));
+        }
+        HighlightStyle::TintUnderline => {
+            let top = Bounds::new(
+                point(px(x - 2.0), px(y + h * 0.08)),
+                size(px(w + 4.0), px(h * 0.82)),
+            );
+            window.paint_quad(fill(top, tones.soft_bg).corner_radii(Corners {
+                top_left: px(3.0),
+                top_right: px(3.0),
+                bottom_left: px(1.0),
+                bottom_right: px(1.0),
+            }));
+            let bar = Bounds::new(
+                point(px(x - 2.0), px(y + h * 0.86)),
+                size(px(w + 4.0), px(2.0)),
+            );
+            window.paint_quad(fill(bar, accent).corner_radii(Corners::all(px(1.0))));
+        }
+        HighlightStyle::Underline => {
+            let bar = Bounds::new(
+                point(px(x - 1.0), px(y + h * 0.84)),
+                size(px(w + 2.0), px(2.5)),
+            );
+            window.paint_quad(fill(bar, accent).corner_radii(Corners::all(px(1.25))));
+        }
+        HighlightStyle::Badge => {
+            let b = Bounds::new(
+                point(px(x - 2.5), px(y + h * 0.08)),
+                size(px(w + 5.0), px(h * 0.84)),
+            );
+            window.paint_quad(fill(b, tones.soft_bg).corner_radii(Corners::all(px(4.0))));
+        }
+        HighlightStyle::DualStroke => {
+            let wash = Bounds::new(
+                point(px(x - 2.0), px(y + h * 0.12)),
+                size(px(w + 4.0), px(h * 0.78)),
+            );
+            window.paint_quad(fill(wash, tones.soft_bg).corner_radii(Corners::all(px(3.0))));
+            let band = Bounds::new(
+                point(px(x - 2.0), px(y + h * 0.56)),
+                size(px(w + 4.0), px(h * 0.34)),
+            );
+            window.paint_quad(fill(band, tones.strong).corner_radii(Corners {
+                top_left: px(1.5),
+                top_right: px(1.5),
+                bottom_left: px(3.0),
+                bottom_right: px(3.0),
+            }));
+        }
+        HighlightStyle::SketchBrush => {
+            let pt = |fx: f32, fy: f32| point(px(x - 2.0 + (w + 4.0) * fx), px(y + h * fy));
+            // Softer upper brush pass
+            let mut soft = PathBuilder::fill();
+            soft.move_to(pt(0.01, 0.36));
+            soft.curve_to(pt(0.99, 0.28), pt(0.50, 0.26));
+            soft.line_to(pt(0.98, 0.64));
+            soft.curve_to(pt(0.02, 0.70), pt(0.50, 0.68));
+            soft.close();
+            if let Ok(path) = soft.build() {
+                window.paint_path(path, tones.soft_bg);
+            }
+            // Stronger lower chisel-tip marker stroke
+            let mut bold = PathBuilder::fill();
+            bold.move_to(pt(0.02, 0.64));
+            bold.curve_to(pt(0.98, 0.52), pt(0.48, 0.58));
+            bold.line_to(pt(1.00, 0.84));
+            bold.curve_to(pt(0.00, 0.90), pt(0.52, 0.89));
+            bold.close();
+            if let Ok(path) = bold.build() {
+                window.paint_path(path, tones.strong);
+            }
+        }
+        HighlightStyle::SketchDouble => {
+            let pt = |fx: f32, fy: f32| point(px(x - 1.5 + (w + 3.0) * fx), px(y + h * fy));
+            let mut line1 = PathBuilder::stroke(px(2.0));
+            line1.move_to(pt(0.00, 0.86));
+            line1.curve_to(pt(1.00, 0.82), pt(0.48, 0.80));
+            if let Ok(path) = line1.build() {
+                window.paint_path(path, accent);
+            }
+            let soft_stroke = hsla(
+                tones.strong.h,
+                tones.strong.s,
+                tones.strong.l,
+                if palette.dark { 0.45 } else { 0.42 },
+            );
+            let mut line2 = PathBuilder::stroke(px(1.4));
+            line2.move_to(pt(0.03, 0.95));
+            line2.curve_to(pt(0.97, 0.92), pt(0.54, 0.98));
+            if let Ok(path) = line2.build() {
+                window.paint_path(path, soft_stroke);
+            }
+        }
+        HighlightStyle::SketchCircle => {
+            let pad_x = 4.5_f32;
+            let l = x - pad_x;
+            let r = x + w + pad_x;
+            let t = y + h * 0.08;
+            let b = y + h * 0.94;
+            let mid_x = (l + r) * 0.5;
+            let mid_y = (t + b) * 0.5;
+            let mut loop_path = PathBuilder::stroke(px(1.7));
+            loop_path.move_to(point(px(l + (r - l) * 0.08), px(t + 1.5)));
+            // Top arch
+            loop_path.curve_to(
+                point(px(r - 2.0), px(t + 3.0)),
+                point(px(mid_x), px(t - 2.5)),
+            );
+            // Right curve
+            loop_path.curve_to(
+                point(px(r - 3.0), px(b - 1.5)),
+                point(px(r + 3.0), px(mid_y)),
+            );
+            // Bottom arch
+            loop_path.curve_to(
+                point(px(l + 3.0), px(b - 2.0)),
+                point(px(mid_x), px(b + 2.5)),
+            );
+            // Left curve + slight organic overshoot at the top-left
+            loop_path.curve_to(
+                point(px(l + 2.5), px(t + 2.5)),
+                point(px(l - 3.0), px(mid_y)),
+            );
+            loop_path.curve_to(
+                point(px(l + (r - l) * 0.30), px(t + 0.5)),
+                point(px(l + (r - l) * 0.16), px(t - 1.5)),
+            );
+            if let Ok(path) = loop_path.build() {
+                window.paint_path(path, accent);
+            }
+        }
+    }
+}
+
 fn paint_checkbox(
     window: &mut Window,
     origin: Point<Pixels>,
@@ -337,11 +677,12 @@ fn text_setup(window: &Window, editor: &Editor) -> TextSetup {
     let style = window.text_style();
     TextSetup {
         font: style.font(),
-        mono_font: gpui::font("Consolas"),
+        mono_font: gpui::font(default_mono_font_family()),
         font_size: style.font_size.to_pixels(window.rem_size()),
         color: style.color,
         line_height: window.line_height(),
         palette: editor.palette,
+        typography: editor.typography,
     }
 }
 
@@ -373,6 +714,8 @@ fn layout_for(
         reveal,
         images: Some(&images),
         diagrams: &editor.diagrams,
+        callout_folds: &editor.callout_folds,
+        callout_fold_rev: editor.callout_fold_rev,
         visible,
         force,
     };
@@ -642,15 +985,28 @@ impl Element for EditorElement {
         let palette = prepaint.palette;
         let editor = self.editor.read(cx);
         let preview = DragPreview::new(editor, &prepaint.layout, bounds);
+        let active_handle = editor
+            .highlighted_block
+            .map(|i| (i, true))
+            .or(editor.hovered_block);
         if preview.is_none()
             && editor.handles_visible()
-            && let Some((index, hover)) = editor.hovered_block
+            && let Some((index, hover)) = active_handle
             && let Some(block) = prepaint.layout.block_boxes.get(index)
         {
+            let (h_top, h_bottom) = prepaint.layout.handle_band(block);
             let center = point(
-                bounds.origin.x - px(BlockMetrics::HANDLE_WIDTH / 2.0),
-                bounds.origin.y + block.top + prepaint.layout.handle_height(block) / 2.0,
+                bounds.origin.x - px(BlockMetrics::HANDLE_WIDTH * 0.5 + 3.0),
+                bounds.origin.y + (h_top + h_bottom) * 0.5,
             );
+            if editor.highlighted_block == Some(index) || hover {
+                let mut pill = fill(
+                    Bounds::new(center - point(px(7.0), px(9.0)), size(px(14.0), px(18.0))),
+                    palette.code_block_background,
+                );
+                pill.corner_radii = Corners::all(px(4.0));
+                window.paint_quad(pill);
+            }
             paint_handle(
                 window,
                 center,
@@ -696,7 +1052,9 @@ impl Element for EditorElement {
         let code_state = (
             editor.hovered_code,
             editor.copied_code.map(|(line, _)| line),
+            editor.hovered_callout,
         );
+        let highlighted_block = editor.highlighted_block;
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             prepaint.paint_document(
                 bounds,
@@ -734,6 +1092,26 @@ impl Element for EditorElement {
                 }
             }
         });
+        if preview.is_none()
+            && let Some(index) = highlighted_block
+            && let Some(block) = prepaint.layout.block_boxes.get(index)
+        {
+            let mut highlight = fill(
+                Bounds::new(
+                    point(
+                        bounds.origin.x - px(6.0),
+                        bounds.origin.y + block.top - px(2.0),
+                    ),
+                    size(
+                        bounds.size.width + px(12.0),
+                        (block.bottom - block.top).max(px(1.0)) + px(4.0),
+                    ),
+                ),
+                palette.selection,
+            );
+            highlight.corner_radii = Corners::all(px(8.0));
+            window.paint_quad(highlight);
+        }
 
         if let Some(preview) = &preview {
             let geometry = preview.geometry.bounds;
@@ -747,10 +1125,11 @@ impl Element for EditorElement {
             match preview.source {
                 Handle::Block(from) => {
                     if let Some(block) = prepaint.layout.block_boxes.get(from) {
+                        let (h_top, h_bottom) = prepaint.layout.handle_band(block);
                         handle = Some((
                             point(
                                 bounds.origin.x - handle_width / 2.0,
-                                inner.origin.y + prepaint.layout.handle_height(block) / 2.0,
+                                inner.origin.y + (h_top + h_bottom) * 0.5 - block.top,
                             ),
                             2,
                             3,
@@ -811,7 +1190,7 @@ impl Element for EditorElement {
                         preview: Some(preview),
                         floating: true,
                     },
-                    (None, None),
+                    (None, None, None),
                     window,
                     cx,
                 );
@@ -834,7 +1213,7 @@ impl Prepaint {
         &self,
         bounds: Bounds<Pixels>,
         pass: PaintPass<'_>,
-        (hovered, copied): (Option<usize>, Option<usize>),
+        (hovered, copied, hovered_callout): (Option<usize>, Option<usize>, Option<usize>),
         window: &mut Window,
         cx: &mut gpui::App,
     ) {
@@ -891,10 +1270,10 @@ impl Prepaint {
                     &[run],
                     None,
                 );
-                // in line with the code's left edge; the top right is the copy button's
+                // in line with the code's left edge; balanced top inset matching the bottom padding
                 let at = point(
                     bounds.origin.x + metrics.code_padding_x,
-                    top + metrics.code_padding_y * 0.3,
+                    top + metrics.code_padding_y * 0.7,
                 );
                 shaped
                     .paint(at, size * 1.3, TextAlign::Left, None, window, cx)
@@ -907,14 +1286,161 @@ impl Prepaint {
                 paint_copy_button(window, button, shows_check, &palette);
             }
         }
+        // callout cards
+        for callout in &self.layout.callout_boxes {
+            let Some(dy) = pass.dy(callout.first) else {
+                continue;
+            };
+            let (top, bottom) = (
+                bounds.origin.y + callout.top + dy,
+                bounds.origin.y + callout.bottom + dy,
+            );
+            if bottom < visible.top() || top > visible.bottom() {
+                continue;
+            }
+            let (accent, bg, border) = super::style::callout_colors(callout.color, palette.dark);
+            let card = Bounds::new(
+                point(bounds.origin.x, top),
+                size(bounds.size.width, (bottom - top).max(px(1.0))),
+            );
+            let mut box_quad = fill(card, bg);
+            box_quad.corner_radii = Corners::all(metrics.callout_radius);
+            box_quad.border_widths = Edges::all(px(1.0));
+            box_quad.border_color = border;
+            window.paint_quad(box_quad);
+            // left accent bar inside the card (pill-rounded with radius <= width/2 so it never
+            // spikes past the card's rounded corners)
+            let bar_inset = px(4.0);
+            let bar_h = (bottom - top - bar_inset * 2.0).max(px(4.0));
+            let mut bar = fill(
+                Bounds::new(
+                    point(bounds.origin.x + px(1.0), top + bar_inset),
+                    size(metrics.callout_bar_width, bar_h),
+                ),
+                accent,
+            );
+            bar.corner_radii = Corners::all(metrics.callout_bar_width * 0.5);
+            window.paint_quad(bar);
+
+            if !callout.header_revealed {
+                let style = window.text_style();
+                let font_size = style.font_size.to_pixels(window.rem_size());
+                let header_h = (callout.header_bottom - callout.header_top).max(font_size * 1.4);
+                let header_y = bounds.origin.y + callout.header_top + dy;
+                // emoji / icon on the left
+                let icon_run = TextRun {
+                    len: callout.icon.len(),
+                    font: style.font(),
+                    color: accent,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped_icon = window.text_system().shape_line(
+                    SharedString::from(callout.icon.clone()),
+                    font_size,
+                    &[icon_run],
+                    None,
+                );
+                shaped_icon
+                    .paint(
+                        point(bounds.origin.x + metrics.callout_padding_x, header_y),
+                        header_h,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    )
+                    .ok();
+                // bold title in the callout's accent color
+                let mut bold_font = style.font();
+                bold_font.weight = gpui::FontWeight::SEMIBOLD;
+                let title_run = TextRun {
+                    len: callout.title.len(),
+                    font: bold_font,
+                    color: accent,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped_title = window.text_system().shape_line(
+                    SharedString::from(callout.title.clone()),
+                    font_size,
+                    &[title_run],
+                    None,
+                );
+                shaped_title
+                    .paint(
+                        point(
+                            bounds.origin.x + metrics.callout_padding_x + px(24.0),
+                            header_y,
+                        ),
+                        header_h,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    )
+                    .ok();
+            }
+            // fold chevron when foldable
+            if let Some(fold_btn) = callout.fold_button(bounds.size.width) {
+                let btn = Bounds::new(
+                    bounds.origin + fold_btn.origin + point(Pixels::ZERO, dy),
+                    fold_btn.size,
+                );
+                let cx_pt = btn.origin.x + btn.size.width * 0.5;
+                let cy_pt = btn.origin.y + btn.size.height * 0.5;
+                let mut chev = PathBuilder::stroke(px(1.6));
+                if callout.folded {
+                    chev.move_to(point(cx_pt - px(2.5), cy_pt - px(4.5)));
+                    chev.line_to(point(cx_pt + px(2.5), cy_pt));
+                    chev.line_to(point(cx_pt - px(2.5), cy_pt + px(4.5)));
+                } else {
+                    chev.move_to(point(cx_pt - px(4.5), cy_pt - px(2.5)));
+                    chev.line_to(point(cx_pt, cy_pt + px(2.5)));
+                    chev.line_to(point(cx_pt + px(4.5), cy_pt - px(2.5)));
+                }
+                if let Ok(path) = chev.build() {
+                    window.paint_path(path, accent);
+                }
+            }
+            // hover style/color button on top-right
+            if pass.preview.is_none() && hovered_callout == Some(callout.start) {
+                let style_btn = callout.style_button(bounds.size.width);
+                let btn = Bounds::new(
+                    bounds.origin + style_btn.origin + point(Pixels::ZERO, dy),
+                    style_btn.size,
+                );
+                let mut sq = fill(btn, bg);
+                sq.corner_radii = Corners::all(px(6.0));
+                sq.border_widths = Edges::all(px(1.0));
+                sq.border_color = border;
+                window.paint_quad(sq);
+                paint_handle(
+                    window,
+                    point(
+                        btn.origin.x + btn.size.width * 0.5,
+                        btn.origin.y + btn.size.height * 0.5,
+                    ),
+                    3,
+                    1,
+                    accent,
+                );
+            }
+        }
         // quote bars and rules
         for (line, top) in visible_lines.clone().map(|(_, line, top)| (line, top)) {
             for depth in 0..line.quote {
                 let x = bounds.origin.x
                     + metrics.quote_indent * f32::from(depth)
                     + metrics.quote_indent * 0.25;
+                let bar_height = (line.height - line.pad_top - line.pad_bottom).max(Pixels::ZERO);
                 window.paint_quad(fill(
-                    Bounds::new(point(x, top), size(metrics.quote_bar_width, line.height)),
+                    Bounds::new(
+                        point(x, top + line.pad_top),
+                        size(metrics.quote_bar_width, bar_height),
+                    ),
                     palette.quote_bar,
                 ));
             }
@@ -968,12 +1494,31 @@ impl Prepaint {
                     border(window, x + width - px(1.0), top, px(1.0), row_height);
                 }
                 if let Some(cell) = line.cells.get(column) {
+                    let cell_origin = point(
+                        bounds.origin.x + cell.x + dx,
+                        top + line.pad_top - line.table_handle_band,
+                    );
+                    paint_line_inline_code(
+                        window,
+                        &cell.display,
+                        &cell.shaped,
+                        cell_origin,
+                        line.line_height,
+                        cell.width,
+                        &self.palette,
+                    );
+                    paint_line_highlights(
+                        window,
+                        &cell.display,
+                        &cell.shaped,
+                        cell_origin,
+                        line.line_height,
+                        cell.width,
+                        &self.palette,
+                    );
                     cell.shaped
                         .paint(
-                            point(
-                                bounds.origin.x + cell.x + dx,
-                                top + line.pad_top - line.table_handle_band,
-                            ),
+                            cell_origin,
                             line.line_height,
                             TextAlign::Left,
                             None,
@@ -982,6 +1527,33 @@ impl Prepaint {
                         )
                         .ok();
                 }
+            }
+        }
+        // Custom `==highlight==` backgrounds/strokes behind selection, search matches, and text.
+        for (_, line, top) in visible_lines.clone() {
+            if line.callout_folded || line.table.is_some() {
+                continue;
+            }
+            if let (Some(display), Some(shaped)) = (&line.display, &line.shaped) {
+                let text_origin = point(bounds.origin.x + line.x, top + line.pad_top);
+                paint_line_inline_code(
+                    window,
+                    display,
+                    shaped,
+                    text_origin,
+                    line.line_height,
+                    line.wrap_width,
+                    &self.palette,
+                );
+                paint_line_highlights(
+                    window,
+                    display,
+                    shaped,
+                    text_origin,
+                    line.line_height,
+                    line.wrap_width,
+                    &self.palette,
+                );
             }
         }
         for quad in self.search_matches.iter().chain(&self.selection) {
@@ -1055,6 +1627,9 @@ impl Prepaint {
         }
         // text and list gutters
         for (_, line, top) in visible_lines {
+            if line.callout_folded {
+                continue;
+            }
             let top = top + line.pad_top;
             if let Some(shaped) = &line.shaped {
                 let at = point(bounds.origin.x + line.x, top);
@@ -1094,5 +1669,265 @@ impl Prepaint {
                 }
             }
         }
+    }
+}
+
+/// A read-only preview of a sample sentence containing `==highlighted==` spans, rendered with
+/// the exact same [`run_for`] and [`paint_highlight_segment`] logic as the editor.
+pub struct HighlightPreview {
+    text: SharedString,
+    highlights: Vec<Range<usize>>,
+    palette: Palette,
+    line_height_multiplier: f32,
+}
+
+impl HighlightPreview {
+    /// Builds a preview from a sample string where `==...==` marks highlighted spans.
+    pub fn new(
+        sample: &str,
+        style: HighlightStyle,
+        color: HighlightColor,
+        dark: bool,
+        line_height_multiplier: f32,
+    ) -> Self {
+        let (text, highlights) = parse_highlight_sample(sample);
+        Self {
+            text: SharedString::from(text),
+            highlights,
+            palette: Palette {
+                dark,
+                highlight_style: style,
+                highlight_color: color,
+                ..Palette::default()
+            },
+            line_height_multiplier,
+        }
+    }
+
+    fn build_runs(&self, window: &Window) -> Vec<TextRun> {
+        let text_style = window.text_style();
+        let font = text_style.font();
+        let color = text_style.color;
+        let len = self.text.len();
+        let mut runs = Vec::new();
+        let mut cursor = 0;
+        for range in &self.highlights {
+            if range.start > cursor {
+                runs.push(run_for(
+                    RunStyle::default(),
+                    range.start - cursor,
+                    &font,
+                    &font,
+                    color,
+                    &self.palette,
+                ));
+            }
+            if !range.is_empty() {
+                runs.push(run_for(
+                    RunStyle {
+                        highlight: true,
+                        ..RunStyle::default()
+                    },
+                    range.len(),
+                    &font,
+                    &font,
+                    color,
+                    &self.palette,
+                ));
+            }
+            cursor = range.end;
+        }
+        if cursor < len {
+            runs.push(run_for(
+                RunStyle::default(),
+                len - cursor,
+                &font,
+                &font,
+                color,
+                &self.palette,
+            ));
+        }
+        if runs.is_empty() {
+            runs.push(run_for(
+                RunStyle::default(),
+                len,
+                &font,
+                &font,
+                color,
+                &self.palette,
+            ));
+        }
+        runs
+    }
+
+    fn shape(&self, wrap_width: Option<Pixels>, window: &mut Window) -> (WrappedLine, Pixels) {
+        let text_style = window.text_style();
+        let font_size = text_style.font_size.to_pixels(window.rem_size());
+        let line_height = (font_size * self.line_height_multiplier).max(font_size * 1.4);
+        let runs = self.build_runs(window);
+        let shaped = window
+            .text_system()
+            .shape_text(self.text.clone(), font_size, &runs, wrap_width, None)
+            .ok()
+            .and_then(|lines| lines.into_iter().next())
+            .unwrap_or_default();
+        (shaped, line_height)
+    }
+}
+
+/// Strips `==...==` delimiters from `sample` and returns the plain text plus the byte ranges
+/// of each highlighted span.
+fn parse_highlight_sample(sample: &str) -> (String, Vec<Range<usize>>) {
+    let mut out = String::with_capacity(sample.len());
+    let mut ranges = Vec::new();
+    let mut rest = sample;
+    while let Some(open) = rest.find("==") {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 2..];
+        if let Some(close) = after_open.find("==") {
+            let start = out.len();
+            out.push_str(&after_open[..close]);
+            let end = out.len();
+            if end > start {
+                ranges.push(start..end);
+            }
+            rest = &after_open[close + 2..];
+        } else {
+            out.push_str("==");
+            rest = after_open;
+        }
+    }
+    out.push_str(rest);
+    (out, ranges)
+}
+
+pub struct HighlightPreviewPrepaint {
+    shaped: WrappedLine,
+    line_height: Pixels,
+}
+
+impl Element for HighlightPreview {
+    type RequestLayoutState = ();
+    type PrepaintState = HighlightPreviewPrepaint;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        _: &mut gpui::App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let text = self.text.clone();
+        let highlights = self.highlights.clone();
+        let palette = self.palette;
+        let line_height_multiplier = self.line_height_multiplier;
+        let mut style = Style::default();
+        style.size.width = relative(1.).into();
+        let id = window.request_measured_layout(style, move |known, available, window, _| {
+            let width = known.width.or(match available.width {
+                AvailableSpace::Definite(w) => Some(w),
+                _ => None,
+            });
+            let preview = HighlightPreview {
+                text: text.clone(),
+                highlights: highlights.clone(),
+                palette,
+                line_height_multiplier,
+            };
+            let (shaped, line_height) = preview.shape(width, window);
+            let measured = shaped.size(line_height);
+            Size {
+                width: width.unwrap_or(measured.width),
+                height: measured.height.max(line_height),
+            }
+        });
+        (id, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        _: &mut gpui::App,
+    ) -> Self::PrepaintState {
+        let (shaped, line_height) = self.shape(Some(bounds.size.width), window);
+        HighlightPreviewPrepaint {
+            shaped,
+            line_height,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        paint_highlight_ranges(
+            window,
+            &self.highlights,
+            &prepaint.shaped,
+            bounds.origin,
+            prepaint.line_height,
+            bounds.size.width,
+            &self.palette,
+        );
+        prepaint
+            .shaped
+            .paint(
+                bounds.origin,
+                prepaint.line_height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            )
+            .ok();
+    }
+}
+
+#[cfg(test)]
+mod highlight_preview_tests {
+    use super::parse_highlight_sample;
+
+    #[test]
+    fn parses_multiple_highlight_spans() {
+        let (text, ranges) = parse_highlight_sample("Use ==highlighted== and ==key== words.");
+        assert_eq!(text, "Use highlighted and key words.");
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(&text[ranges[0].clone()], "highlighted");
+        assert_eq!(&text[ranges[1].clone()], "key");
+    }
+
+    #[test]
+    fn parses_utf8_highlight_spans() {
+        let (text, ranges) =
+            parse_highlight_sample("在笔记中使用 ==高亮文字== 来突出显示 ==关键信息==。");
+        assert_eq!(text, "在笔记中使用 高亮文字 来突出显示 关键信息。");
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(&text[ranges[0].clone()], "高亮文字");
+        assert_eq!(&text[ranges[1].clone()], "关键信息");
+    }
+
+    #[test]
+    fn preserves_unclosed_delimiters() {
+        let (text, ranges) = parse_highlight_sample("Plain ==unclosed");
+        assert_eq!(text, "Plain ==unclosed");
+        assert!(ranges.is_empty());
     }
 }

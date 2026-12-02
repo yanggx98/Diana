@@ -7,16 +7,47 @@ may change behaviour).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-02
+
 ### Added
 
 - Preview Mermaid flowcharts and sequence diagrams offline in Live mode and insert a starter diagram from the slash menu.
 - Preview PlantUML (`plantuml`, `puml`, `uml`) diagrams offline in Live mode with light/dark theme styling and insert a starter diagram via `/plantuml`.
+- Double-click rendered Mermaid or PlantUML diagrams to enlarge them in the lightbox, and render additional Mermaid diagram types (class, state, ER, Gantt, mindmap, pie).
+- Edit front matter properties and tags inline from the Live-mode properties header without touching unrelated YAML keys or comments.
+- Download, SHA-256 verify, and install Diana updates directly from Settings > About, with one-click restart.
+- Convert blocks via a Turn into section in the block handle menu (paragraph, headings, lists, tasks, quote, code block).
+- Jump to `#heading` and `note.md#heading` anchors on Ctrl/Cmd+click and browse Backlinks in the outline panel.
+- Render `math`/`latex`/`tex`/`katex` fenced blocks offline in Live mode via `latex-rust`, with `/math` in the slash menu.
+- Add Callout blocks (`> [!type|color=... icon=...][+-] title`) with theme-aware colors, custom emojis, folding, in-card Live editing, visual style/icon pickers, and `/callout` in the slash menu.
+- Support uploading, dropping, linking, and opening non-image file attachments (`[name](assets/...)`) via drag-and-drop, toolbar button, or `/attachment`.
+- Add `/properties` to the slash menu to quickly open the inline properties editor or insert front matter.
+- Add a Line spacing (`line_height`) setting under Settings > Editor (saved in `config.toml`) to adjust vertical line spacing in Live and Source modes.
+- Support `==highlight==` syntax in Live mode with toolbar button, `Ctrl/Cmd+Shift+H` shortcut, and 11 highlight styles (including hand-drawn brush, double underline, and circle) across 7 theme-aware colors in Settings > Editor.
+- Add configurable editor typography and reading rhythm settings in Settings > Editor (font style preset, font size with `Ctrl/Cmd + =/-/0` zoom shortcuts, reading width, paragraph spacing, list item spacing, block margin, and heading top space), persisted in `config.toml`.
+- Bundle open-source `LXGW WenKai Lite` (for CJK + Latin serif/book reading) and `JetBrains Mono` (for code blocks, inline code, and Source mode) so font presets work offline across platforms including Chinese text.
+- Add a Notion-style horizontal selection formatting menu on non-empty Live selections and allow right-clicking in the note body to open the `/` command menu at the pointer without modifying the document.
 
 ### Changed
 
+- Remove the horizontal divider line below the note title in minimal mode.
 - Redesign the app icon with a minimalist flat warm-cream and fountain-pen nib mark.
 - Give Mermaid previews softly rounded nodes, thin outlines and neutral light and dark palettes.
 - Hide front matter source lines in Live mode when the properties header renders them (still editable in Source mode).
+- Rename notes and folders inline in the sidebar instead of in a modal dialog, and start newly created notes in inline filename edit mode.
+- Balance code block vertical padding, add vertical breathing room around headings, highlight the entire block when its handle menu is open, and slide the block menu out to the left of the handle.
+- Move the word count to the title bar to the left of the note name, let the note content and outline extend to the bottom edge of the window, and float the update notice at the bottom left only when an update is available.
+- Store `config.toml` and downloaded `emoji/` packs in the application's installation root directory (next to the executable / `.app` bundle) instead of OS config/data directories.
+- Improve Live-mode reading rhythm with tighter wrapped heading line heights, stronger asymmetric heading spacing, tiered heading weights, rounded inline code pills, softer link underlines, dimmed strikethrough and completed task items, and tiered nested list bullets.
+- Remove the fixed 40 px formatting toolbar (moving Find in Note to the title bar), unify floating menu and dialog surfaces with consistent rounded corners and multi-layer soft shadows, and redesign the emoji picker in a Notion-style anchored popover without a dimmed backdrop.
+- Soften dark mode from near-black (`#0a0a0a`) to a layered charcoal palette (`#1b1b1e` sidebar, `#212124` editor, `#29292e` popovers) with matching borders, interactive fills, and dark Mermaid diagram tones.
+
+### Fixed
+
+- Allow Up and Down arrow keys to move the caret out of code blocks (and other padded lines) instead of getting trapped in block padding.
+- Map clicks at the leftmost edge of an unrevealed heading in Live mode to the start of the line (before `#`) instead of after `# `.
+- Align block handles vertically with the first line of text (past top padding) and align checked and unchecked task checkboxes consistently across fallback fonts.
+- Fix duplicate accessibility node ID panics in the emoji picker when an emoji appeared in both Recent and category rows, and allow mouse-wheel scrolling inside the slash command menu.
 
 ## [0.2.1] - 2026-11-28
 
@@ -90,7 +121,8 @@ built on gpui and gpui-kit.
 - Two fenced code blocks with nothing between them are drawn as two boxes.
 - The border and shadow of a picture as wide as the editor are no longer clipped at its edges.
 
-[Unreleased]: https://github.com/yanggx98/Diana/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/yanggx98/Diana/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/yanggx98/Diana/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/yanggx98/Diana/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/yanggx98/Diana/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/yanggx98/Diana/compare/v0.1.0...v0.1.1

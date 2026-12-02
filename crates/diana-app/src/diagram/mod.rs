@@ -1,3 +1,4 @@
+mod math;
 mod mermaid;
 mod plantuml;
 
@@ -18,6 +19,7 @@ pub(crate) type Preview = Result<Arc<RenderImage>, &'static str>;
 pub(crate) enum DiagramKind {
     Mermaid,
     PlantUml,
+    Math,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,6 +112,12 @@ pub(crate) fn extract<'a>(text: &'a str, span: &Span, blocks: &[Block]) -> Optio
         || language.eq_ignore_ascii_case("uml")
     {
         DiagramKind::PlantUml
+    } else if language.eq_ignore_ascii_case("math")
+        || language.eq_ignore_ascii_case("latex")
+        || language.eq_ignore_ascii_case("tex")
+        || language.eq_ignore_ascii_case("katex")
+    {
+        DiagramKind::Math
     } else {
         return None;
     };
@@ -127,6 +135,7 @@ pub(crate) fn failure(diagram: DiagramRef<'_>) -> Option<&'static str> {
     match diagram.kind {
         DiagramKind::Mermaid => mermaid::failure(diagram.source),
         DiagramKind::PlantUml => plantuml::failure(diagram.source),
+        DiagramKind::Math => math::failure(diagram.source),
     }
 }
 
@@ -134,6 +143,7 @@ pub(crate) fn render(kind: DiagramKind, source: &str, dark: bool, svg: &SvgRende
     match kind {
         DiagramKind::Mermaid => mermaid::render(source, dark, svg),
         DiagramKind::PlantUml => plantuml::render(source, dark, svg),
+        DiagramKind::Math => math::render(source, dark, svg),
     }
 }
 

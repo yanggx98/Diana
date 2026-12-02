@@ -3,6 +3,7 @@
 pub mod attachment;
 pub mod block_edit;
 mod buffer;
+pub mod callout;
 pub mod db;
 pub mod display;
 mod document;

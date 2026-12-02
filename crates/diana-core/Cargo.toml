@@ -2,6 +2,7 @@
 name = "diana-core"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "UI-free core of Diana: vault and notes"
 
 [dependencies]
@@ -21,6 +22,10 @@ notify = "8"
 # local date and time for the name of a pasted image (already in the build through gpui)
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
+# SHA-256 verification and archive extraction for in-app updates (already in Cargo.lock)
+sha2 = "0.10"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 tempfile.workspace = true

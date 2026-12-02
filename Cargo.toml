@@ -3,8 +3,9 @@ resolver = "3"
 members = ["crates/diana-core", "crates/diana-app"]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
+license = "GPL-3.0-only"
 
 [workspace.dependencies]
 gpui = { package = "gpui-pre", version = "=0.3.14" }

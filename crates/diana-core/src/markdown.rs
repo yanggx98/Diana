@@ -13,6 +13,7 @@ pub enum SpanKind {
     Strong,
     Emphasis,
     Strikethrough,
+    Highlight,
     Code,
     Link,
     CodeBlock,
@@ -70,6 +71,8 @@ pub struct Span {
     /// The highlighted ranges of a fenced code block's code (sorted, absolute offsets); empty
     /// for everything else and for blocks without a known language.
     pub tokens: Vec<(Range<usize>, Token)>,
+    /// Parsed callout header when this `BlockQuote` starts with `> [!type] ...`.
+    pub callout: Option<crate::callout::CalloutHeader>,
 }
 
 impl Span {
@@ -80,6 +83,7 @@ impl Span {
             markers,
             cells: Vec::new(),
             tokens: Vec::new(),
+            callout: None,
         }
     }
 
@@ -241,16 +245,159 @@ pub fn parse(text: &str) -> Vec<Span> {
         spans = parse_once(&next);
         masked = Some(next);
     }
-    // `#tag`s are found from the other spans (not in code, links or the front matter)
+    // `#tag`s and `==highlight==`s are found from the other spans (not in code, links or the
+    // front matter)
     let tags = crate::tags::inline_tag_ranges(text, &spans);
-    if !tags.is_empty() {
+    let highlights = inline_highlight_spans(text, &spans);
+    if !tags.is_empty() || !highlights.is_empty() {
         spans.extend(
             tags.into_iter()
                 .map(|range| Span::new(SpanKind::Tag, range, Vec::new())),
         );
+        spans.extend(highlights);
         spans.sort_by_key(|s| (s.range.start, Reverse(s.range.end)));
     }
     spans
+}
+
+/// Finds `==highlight==` spans in `text`, skipping code, front matter, image/link syntax,
+/// HTML comments, escaped `\==`, runs of 3+ `=`, inner whitespace (`== a ==`), and paragraph
+/// breaks.
+fn inline_highlight_spans(text: &str, spans: &[Span]) -> Vec<Span> {
+    if !text.contains("==") {
+        return Vec::new();
+    }
+    // Ranges where `==` cannot open or close a highlight.
+    let mut skipped: Vec<Range<usize>> = Vec::new();
+    // Block boundaries that also cancel any currently open `==`.
+    let mut blocks: Vec<Range<usize>> = Vec::new();
+    for s in spans {
+        match s.kind {
+            SpanKind::CodeBlock
+            | SpanKind::FrontMatter
+            | SpanKind::TableDelimiter
+            | SpanKind::Rule => {
+                skipped.push(s.range.clone());
+                blocks.push(s.range.clone());
+            }
+            SpanKind::Code | SpanKind::Image => {
+                skipped.push(s.range.clone());
+            }
+            SpanKind::Link => {
+                for m in &s.markers {
+                    skipped.push(m.range.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    // Exclude HTML comments (`<!-- ... -->`).
+    let mut scan = 0;
+    while let Some(rel) = text[scan..].find("<!--") {
+        let start = scan + rel;
+        if let Some(end_rel) = text[start + 4..].find("-->") {
+            let end = start + 4 + end_rel + 3;
+            skipped.push(start..end);
+            scan = end;
+        } else {
+            break;
+        }
+    }
+    let in_ranges = |ranges: &[Range<usize>], pos: usize| -> Option<usize> {
+        ranges
+            .iter()
+            .filter(|r| r.start <= pos && pos < r.end)
+            .map(|r| r.end)
+            .max()
+    };
+
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut out = Vec::new();
+    let mut open: Option<usize> = None;
+    let mut i = 0;
+    while i < len {
+        if let Some(end) = in_ranges(&blocks, i) {
+            open = None;
+            i = end;
+            continue;
+        }
+        if let Some(end) = in_ranges(&skipped, i) {
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'\n' {
+            // Blank line (paragraph break) cancels any unclosed highlight.
+            let mut j = i + 1;
+            while j < len && matches!(bytes[j], b' ' | b'\t' | b'\r') {
+                j += 1;
+            }
+            if j < len && bytes[j] == b'\n' {
+                open = None;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'|' {
+            // Do not span across a table cell pipe.
+            if spans.iter().any(|s| {
+                matches!(s.kind, SpanKind::TableRow { .. }) && s.range.start <= i && i < s.range.end
+            }) {
+                open = None;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'=' {
+            let run_start = i;
+            while i < len && bytes[i] == b'=' {
+                i += 1;
+            }
+            let run_len = i - run_start;
+            if run_len != 2 {
+                continue;
+            }
+            // Count preceding backslashes to honor `\==`.
+            let mut bs = 0;
+            let mut k = run_start;
+            while k > 0 && bytes[k - 1] == b'\\' {
+                bs += 1;
+                k -= 1;
+            }
+            if bs % 2 == 1 {
+                continue;
+            }
+            if let Some(open_start) = open {
+                let prev_char = text[open_start + 2..run_start].chars().next_back();
+                if prev_char.is_some_and(|c| !c.is_whitespace()) {
+                    out.push(Span::new(
+                        SpanKind::Highlight,
+                        open_start..run_start + 2,
+                        vec![
+                            Marker {
+                                range: open_start..open_start + 2,
+                                replacement: None,
+                            },
+                            Marker {
+                                range: run_start..run_start + 2,
+                                replacement: None,
+                            },
+                        ],
+                    ));
+                    open = None;
+                    continue;
+                }
+            }
+            // Try opening a new highlight here (no leading whitespace).
+            let next_char = text[run_start + 2..].chars().next();
+            if next_char.is_some_and(|c| !c.is_whitespace()) {
+                open = Some(run_start);
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out
 }
 
 fn parse_once(text: &str) -> Vec<Span> {
@@ -523,11 +670,11 @@ fn finish(body: &str, kind: SpanKind, open: &Open, out: &mut Vec<Span>) {
                 pos = line_end + 1;
             }
             let depth = deepest.max(open.max_quote) as u8;
-            out.push(Span::new(
-                SpanKind::BlockQuote { depth },
-                start..end,
-                markers,
-            ));
+            let first_end = line_end(body, start).min(end);
+            let callout = crate::callout::parse_header_line(&body[start..first_end]);
+            let mut span = Span::new(SpanKind::BlockQuote { depth }, start..end, markers);
+            span.callout = callout;
+            out.push(span);
         }
         SpanKind::TableRow { header } => {
             let (start, end) = (line_start(body, range.start), line_end(body, range.start));
@@ -1038,5 +1185,37 @@ mod block_tests {
         assert_eq!(indent_unit("- a"), 2);
         assert_eq!(indent_unit("- a\n\t- b"), 4);
         assert_eq!(indent_unit("- a\n  - b\n      - c"), 2);
+    }
+
+    #[test]
+    fn highlight_spans_and_edge_cases() {
+        let text = "a ==key== and ==**bold** `c`== end";
+        let spans = parse(text);
+        let hls: Vec<&Span> = spans
+            .iter()
+            .filter(|s| s.kind == SpanKind::Highlight)
+            .collect();
+        assert_eq!(hls.len(), 2);
+        assert_eq!(&text[hls[0].range.clone()], "==key==");
+        assert_eq!(markers(hls[0]), [2..4, 7..9]);
+        assert_eq!(&text[hls[1].range.clone()], "==**bold** `c`==");
+
+        // Rejected cases: inner spaces, escaped, 3+ equals, code, link URL, comment, blank line
+        for nope in [
+            "== spaced ==",
+            "\\==escaped==",
+            "===not===",
+            "`==code==`",
+            "```\n==block==\n```",
+            "[text](https://example.com/?a==b==c)",
+            "<!-- ==comment== -->",
+            "==para1\n\npara2==",
+        ] {
+            let s = parse(nope);
+            assert!(
+                !s.iter().any(|sp| sp.kind == SpanKind::Highlight),
+                "{nope:?} unexpectedly matched highlight: {s:?}"
+            );
+        }
     }
 }

@@ -1,5 +1,8 @@
 //! The settings window: a window of its own, opened from the sidebar.
 
+use std::borrow::Cow;
+use std::rc::Rc;
+
 use crate::i18n::{self, Language, message, tr};
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, Global, IntoElement, Render, Window,
@@ -16,7 +19,10 @@ use gpui_kit::component::{
 };
 
 use crate::config::{self, Config};
-use crate::editor::CaretBlink;
+use crate::editor::{
+    CaretBlink, HighlightColor, HighlightPreview, HighlightStyle, Typography,
+    default_mono_font_family,
+};
 use crate::emoji_packs::{self, DownloadState};
 use crate::update::{self, UpdateState};
 
@@ -35,26 +41,437 @@ pub fn scroll_speed(cx: &App) -> f32 {
     cx.try_global::<ScrollSpeed>().map_or(1.0, |s| s.0)
 }
 
-/// Loads the saved settings into their globals.
-pub fn init(cx: &mut App) {
-    let saved = Config::load().scroll_speed.unwrap_or(1.0);
-    cx.set_global(ScrollSpeed(saved.clamp(SCROLL_SPEED_MIN, SCROLL_SPEED_MAX)));
-    apply_foreground(cx);
+/// Editor line height multiplier relative to the font size (1.75 by default).
+#[derive(Clone, Copy)]
+pub struct LineHeight(pub f32);
+
+impl Global for LineHeight {}
+
+const LINE_HEIGHT_DEFAULT: f32 = 1.75;
+const LINE_HEIGHT_MIN: f32 = 1.2;
+const LINE_HEIGHT_MAX: f32 = 2.4;
+const LINE_HEIGHT_STEP: f32 = 0.05;
+
+/// The editor line height multiplier in force.
+pub fn line_height(cx: &App) -> f32 {
+    cx.try_global::<LineHeight>()
+        .map_or(LINE_HEIGHT_DEFAULT, |h| h.0)
 }
 
-/// Softens the theme's foreground colors so light mode isn't harsh black and dark mode isn't
-/// blinding white.
-pub fn apply_foreground(cx: &mut App) {
-    Theme::update(cx, |theme| {
-        let fg = if theme.is_dark() {
-            gpui::hsla(0.0, 0.0, 0.84, 1.0)
-        } else {
-            gpui::hsla(0.0, 0.0, 0.18, 1.0)
+/// Editor typeface style preset for Live mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EditorFont {
+    #[default]
+    Sans,
+    Serif,
+    Mono,
+}
+
+impl EditorFont {
+    pub const ALL: &'static [Self] = &[Self::Sans, Self::Serif, Self::Mono];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Sans => "sans",
+            Self::Serif => "serif",
+            Self::Mono => "mono",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|f| f.id() == id)
+    }
+}
+
+const BUNDLED_WENKAI_LITE: &[u8] =
+    include_bytes!("../../../assets/fonts/LXGWWenKaiLite-Regular.ttf");
+const BUNDLED_JETBRAINS_MONO: &[u8] =
+    include_bytes!("../../../assets/fonts/JetBrainsMono-Variable.ttf");
+
+/// Registers Diana's bundled open-source fonts with GPUI's text system so they work offline on
+/// every platform without system installation.
+fn register_bundled_fonts(cx: &App) {
+    if let Err(e) = cx.text_system().add_fonts(vec![
+        Cow::Borrowed(BUNDLED_WENKAI_LITE),
+        Cow::Borrowed(BUNDLED_JETBRAINS_MONO),
+    ]) {
+        eprintln!("cannot register bundled fonts: {e}");
+    }
+}
+
+/// Candidate font families ordered by preference (bundled & CJK-capable fonts first so Chinese
+/// text visibly changes along with Latin text).
+impl EditorFont {
+    const fn candidates(self) -> &'static [&'static str] {
+        match self {
+            Self::Sans => &[],
+            Self::Serif => &[
+                "LXGW WenKai Lite",
+                "Noto Serif SC",
+                "Source Han Serif SC",
+                "Songti SC",
+                "LXGW WenKai",
+                "STSong",
+                "FangSong",
+                "SimSun",
+                "KaiTi",
+                "Georgia",
+                "serif",
+            ],
+            Self::Mono => &[
+                "Sarasa Mono SC",
+                "Sarasa Term SC",
+                "Maple Mono NF CN",
+                "Maple Mono SC NF",
+                "Noto Sans Mono CJK SC",
+                "LXGW WenKai Mono",
+                "NSimSun",
+                "FangSong",
+                "JetBrains Mono",
+                "Cascadia Mono",
+                "Menlo",
+                "Consolas",
+                "monospace",
+            ],
+        }
+    }
+
+    /// Fallback font family when the platform font list is unavailable (e.g. headless tests).
+    const fn fallback_family(self) -> Option<&'static str> {
+        match self {
+            Self::Sans => None,
+            Self::Serif => Some("LXGW WenKai Lite"),
+            Self::Mono => Some(if cfg!(target_os = "windows") {
+                "NSimSun"
+            } else {
+                default_mono_font_family()
+            }),
+        }
+    }
+}
+
+/// Cached concrete font families resolved from the host's installed fonts at start-up.
+#[derive(Clone, Debug, Default)]
+struct ResolvedFonts {
+    serif: Option<gpui::SharedString>,
+    mono: Option<gpui::SharedString>,
+}
+
+impl Global for ResolvedFonts {}
+
+impl ResolvedFonts {
+    fn detect(cx: &App) -> Self {
+        let installed = cx.text_system().all_font_names();
+        let pick = |preset: EditorFont| -> Option<gpui::SharedString> {
+            preset
+                .candidates()
+                .iter()
+                .find_map(|candidate| {
+                    installed
+                        .iter()
+                        .find(|name| name.eq_ignore_ascii_case(candidate))
+                        .cloned()
+                })
+                .map(gpui::SharedString::from)
+                .or_else(|| preset.fallback_family().map(gpui::SharedString::from))
         };
-        theme.colors.foreground = fg;
-        theme.colors.popover_foreground = fg;
-        theme.colors.sidebar_foreground = fg;
+        Self {
+            serif: pick(EditorFont::Serif),
+            mono: pick(EditorFont::Mono),
+        }
+    }
+}
+
+/// Concrete font family to apply to the Live editor for the active [`EditorFont`] preset.
+pub fn editor_font_family(cx: &App) -> Option<gpui::SharedString> {
+    let preset = editor_font(cx);
+    if preset == EditorFont::Sans {
+        return None;
+    }
+    if let Some(resolved) = cx.try_global::<ResolvedFonts>() {
+        return match preset {
+            EditorFont::Sans => None,
+            EditorFont::Serif => resolved.serif.clone(),
+            EditorFont::Mono => resolved.mono.clone(),
+        };
+    }
+    preset.fallback_family().map(gpui::SharedString::from)
+}
+
+/// Maximum reading column width preset for the note pane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EditorWidth {
+    Narrow,
+    #[default]
+    Normal,
+    Wide,
+    Full,
+}
+
+impl EditorWidth {
+    pub const ALL: &'static [Self] = &[Self::Narrow, Self::Normal, Self::Wide, Self::Full];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Narrow => "narrow",
+            Self::Normal => "normal",
+            Self::Wide => "wide",
+            Self::Full => "full",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|w| w.id() == id)
+    }
+
+    /// Maximum column width in pixels, or `None` for full width.
+    pub const fn max_width_px(self) -> Option<f32> {
+        match self {
+            Self::Narrow => Some(640.0),
+            Self::Normal => Some(720.0),
+            Self::Wide => Some(880.0),
+            Self::Full => None,
+        }
+    }
+}
+
+const FONT_SIZE_DEFAULT: f32 = 16.0;
+const FONT_SIZE_MIN: f32 = 13.0;
+const FONT_SIZE_MAX: f32 = 22.0;
+const FONT_SIZE_STEP: f32 = 1.0;
+
+const PARAGRAPH_SPACING_MIN: f32 = 0.0;
+const PARAGRAPH_SPACING_MAX: f32 = 24.0;
+const PARAGRAPH_SPACING_STEP: f32 = 2.0;
+
+const LIST_ITEM_SPACING_MIN: f32 = 0.0;
+const LIST_ITEM_SPACING_MAX: f32 = 16.0;
+const LIST_ITEM_SPACING_STEP: f32 = 1.0;
+
+const BLOCK_MARGIN_MIN: f32 = 0.0;
+const BLOCK_MARGIN_MAX: f32 = 28.0;
+const BLOCK_MARGIN_STEP: f32 = 2.0;
+
+const HEADING_SPACING_MIN: f32 = 0.75;
+const HEADING_SPACING_MAX: f32 = 1.80;
+const HEADING_SPACING_STEP: f32 = 0.15;
+
+/// Global typography preferences shared by the workspace and editor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EditorTypography {
+    pub font: EditorFont,
+    pub font_size: f32,
+    pub width: EditorWidth,
+    pub rhythm: Typography,
+}
+
+impl Default for EditorTypography {
+    fn default() -> Self {
+        Self {
+            font: EditorFont::default(),
+            font_size: FONT_SIZE_DEFAULT,
+            width: EditorWidth::default(),
+            rhythm: Typography::default(),
+        }
+    }
+}
+
+impl Global for EditorTypography {}
+
+pub fn editor_typography(cx: &App) -> EditorTypography {
+    cx.try_global::<EditorTypography>()
+        .copied()
+        .unwrap_or_default()
+}
+
+pub fn editor_font(cx: &App) -> EditorFont {
+    editor_typography(cx).font
+}
+
+pub fn font_size(cx: &App) -> f32 {
+    editor_typography(cx).font_size
+}
+
+pub fn editor_width(cx: &App) -> EditorWidth {
+    editor_typography(cx).width
+}
+
+pub fn typography(cx: &App) -> Typography {
+    editor_typography(cx).rhythm
+}
+
+/// Steps the editor body font size by `delta` (for keyboard zoom shortcuts).
+pub fn step_font_size(delta: f32, cx: &mut App) {
+    set_font_size(font_size(cx) + delta, cx);
+}
+
+/// Resets the editor body font size to the default (`16px`).
+pub fn reset_font_size(cx: &mut App) {
+    set_font_size(FONT_SIZE_DEFAULT, cx);
+}
+
+/// Visual style and color of `==highlight==` spans in Live mode.
+#[derive(Clone, Copy, Default)]
+pub struct HighlightAppearance {
+    pub style: HighlightStyle,
+    pub color: HighlightColor,
+}
+
+impl Global for HighlightAppearance {}
+
+pub fn highlight_style(cx: &App) -> HighlightStyle {
+    cx.try_global::<HighlightAppearance>()
+        .map_or_else(HighlightStyle::default, |h| h.style)
+}
+
+pub fn highlight_color(cx: &App) -> HighlightColor {
+    cx.try_global::<HighlightAppearance>()
+        .map_or_else(HighlightColor::default, |h| h.color)
+}
+
+/// Loads the saved settings into their globals.
+pub fn init(cx: &mut App) {
+    let config = Config::load();
+    let saved_speed = config.scroll_speed.unwrap_or(1.0);
+    cx.set_global(ScrollSpeed(
+        saved_speed.clamp(SCROLL_SPEED_MIN, SCROLL_SPEED_MAX),
+    ));
+    let saved_lh = config.line_height.unwrap_or(LINE_HEIGHT_DEFAULT);
+    cx.set_global(LineHeight(
+        ((saved_lh * 20.0).round() / 20.0).clamp(LINE_HEIGHT_MIN, LINE_HEIGHT_MAX),
+    ));
+    let default_rhythm = Typography::default();
+    let font = config
+        .font_family
+        .as_deref()
+        .and_then(EditorFont::from_id)
+        .unwrap_or_default();
+    let font_size = config
+        .font_size
+        .unwrap_or(FONT_SIZE_DEFAULT)
+        .round()
+        .clamp(FONT_SIZE_MIN, FONT_SIZE_MAX);
+    let width = config
+        .editor_width
+        .as_deref()
+        .and_then(EditorWidth::from_id)
+        .unwrap_or_default();
+    let paragraph_spacing = config
+        .paragraph_spacing
+        .unwrap_or(default_rhythm.paragraph_spacing)
+        .round()
+        .clamp(PARAGRAPH_SPACING_MIN, PARAGRAPH_SPACING_MAX);
+    let list_item_spacing = config
+        .list_item_spacing
+        .unwrap_or(default_rhythm.list_item_spacing)
+        .round()
+        .clamp(LIST_ITEM_SPACING_MIN, LIST_ITEM_SPACING_MAX);
+    let block_margin = config
+        .block_margin
+        .unwrap_or(default_rhythm.block_margin)
+        .round()
+        .clamp(BLOCK_MARGIN_MIN, BLOCK_MARGIN_MAX);
+    let heading_spacing = ((config
+        .heading_spacing
+        .unwrap_or(default_rhythm.heading_spacing)
+        * 20.0)
+        .round()
+        / 20.0)
+        .clamp(HEADING_SPACING_MIN, HEADING_SPACING_MAX);
+    cx.set_global(EditorTypography {
+        font,
+        font_size,
+        width,
+        rhythm: Typography {
+            paragraph_spacing,
+            list_item_spacing,
+            block_margin,
+            heading_spacing,
+        },
     });
+    register_bundled_fonts(cx);
+    cx.set_global(ResolvedFonts::detect(cx));
+    let style = config
+        .highlight_style
+        .as_deref()
+        .and_then(HighlightStyle::from_id)
+        .unwrap_or_default();
+    let color = config
+        .highlight_color
+        .as_deref()
+        .and_then(HighlightColor::from_id)
+        .unwrap_or_default();
+    cx.set_global(HighlightAppearance { style, color });
+    install_themes(cx);
+}
+
+/// Customizes the built-in light and dark themes: softens text foregrounds in both modes and lifts
+/// dark mode from near-black (`#0a0a0a`) into a calmer, layered charcoal palette.
+pub fn install_themes(cx: &mut App) {
+    let mode = Theme::update(cx, |theme| {
+        let light = Rc::make_mut(&mut theme.light_theme);
+        let light_fg = Some("#2e2e2e".into());
+        light.colors.foreground = light_fg.clone();
+        light.colors.popover_foreground = light_fg.clone();
+        light.colors.sidebar_foreground = light_fg;
+
+        let dark = Rc::make_mut(&mut theme.dark_theme);
+        let c = &mut dark.colors;
+        // Layered charcoal surfaces: recessed sidebar < main canvas < elevated popover.
+        c.background = Some("#212124".into());
+        c.sidebar = Some("#1b1b1e".into());
+        c.title_bar = Some("#1c1c1f".into());
+        c.status_bar = Some("#1c1c1f".into());
+        c.popover = Some("#29292e".into());
+        c.accordion = Some("#212124".into());
+        c.group_box = Some("#212124".into());
+        c.list = Some("#212124".into());
+        c.list_even = Some("#27272c".into());
+        c.list_head = Some("#27272c".into());
+        c.list_hover = Some("#2b2b30".into());
+        c.table = Some("#212124".into());
+        c.table_even = Some("#27272c".into());
+        c.table_head = Some("#27272c".into());
+        c.table_head_foreground = Some("#9a9aa2".into());
+        c.table_hover = Some("#2b2b30".into());
+        c.tab_active = Some("#212124".into());
+        c.tab_bar = Some("#1b1b1e".into());
+        c.tab_bar_segmented = Some("#1b1b1e".into());
+        c.skeleton = Some("#27272c".into());
+        c.description_list_label = Some("#27272c".into());
+        c.slider_thumb = Some("#212124".into());
+        c.sidebar_primary_foreground = Some("#1b1b1e".into());
+
+        // Interactive fills and borders tuned to read clearly on `#212124` and `#1b1b1e`.
+        c.muted = Some("#2a2a2f".into());
+        c.accent = Some("#313137".into());
+        c.sidebar_accent = Some("#313137".into());
+        c.secondary = Some("#2e2e34".into());
+        c.secondary_hover = Some("#36363d".into());
+        c.secondary_active = Some("#3e3e46".into());
+        c.border = Some("#34343a".into());
+        c.sidebar_border = Some("#2e2e34".into());
+        c.title_bar_border = Some("#34343a".into());
+        c.status_bar_border = Some("#34343a".into());
+        c.window_border = Some("#34343a".into());
+        c.table_row_border = Some("#34343ab3".into());
+        c.input = Some("#3f3f46".into());
+        c.switch = Some("#484850".into());
+        c.scrollbar = Some("#21212400".into());
+        c.scrollbar_thumb = Some("#5e5e66e6".into());
+        c.scrollbar_thumb_hover = Some("#75757e".into());
+
+        // Softened off-white text so dark mode reads comfortably without glare.
+        let dark_fg = Some("#d8d8dc".into());
+        c.foreground = dark_fg.clone();
+        c.popover_foreground = dark_fg.clone();
+        c.sidebar_foreground = dark_fg;
+        c.muted_foreground = Some("#9a9aa2".into());
+        c.primary_foreground = Some("#1b1b1e".into());
+
+        theme.mode
+    });
+    Theme::change(mode, None, cx);
 }
 
 /// Applies a new scroll speed and remembers it.
@@ -66,6 +483,131 @@ fn set_scroll_speed(speed: f32, cx: &mut App) {
         saved.scroll_speed = Some(speed);
         if let Err(e) = saved.save_to(&path) {
             eprintln!("cannot save the scroll speed: {e}");
+        }
+    }
+    cx.refresh_windows();
+}
+
+/// Applies a new editor line height multiplier and remembers it.
+fn set_line_height(value: f32, cx: &mut App) {
+    let value = ((value * 20.0).round() / 20.0).clamp(LINE_HEIGHT_MIN, LINE_HEIGHT_MAX);
+    cx.set_global(LineHeight(value));
+    if let Some(path) = config::default_path() {
+        let mut saved = Config::load_from(&path);
+        saved.line_height = Some(value);
+        if let Err(e) = saved.save_to(&path) {
+            eprintln!("cannot save the line height: {e}");
+        }
+    }
+    cx.refresh_windows();
+}
+
+fn update_typography(
+    cx: &mut App,
+    mutate: impl FnOnce(&mut EditorTypography),
+    persist: impl FnOnce(&mut Config, &EditorTypography),
+) {
+    let mut current = editor_typography(cx);
+    mutate(&mut current);
+    cx.set_global(current);
+    if let Some(path) = config::default_path() {
+        let mut saved = Config::load_from(&path);
+        persist(&mut saved, &current);
+        if let Err(e) = saved.save_to(&path) {
+            eprintln!("cannot save typography settings: {e}");
+        }
+    }
+    cx.refresh_windows();
+}
+
+fn set_editor_font(font: EditorFont, cx: &mut App) {
+    update_typography(
+        cx,
+        |t| t.font = font,
+        |c, t| c.font_family = Some(t.font.id().to_owned()),
+    );
+}
+
+fn set_font_size(value: f32, cx: &mut App) {
+    let value = value.round().clamp(FONT_SIZE_MIN, FONT_SIZE_MAX);
+    update_typography(
+        cx,
+        |t| t.font_size = value,
+        |c, t| c.font_size = Some(t.font_size),
+    );
+}
+
+fn set_editor_width(width: EditorWidth, cx: &mut App) {
+    update_typography(
+        cx,
+        |t| t.width = width,
+        |c, t| c.editor_width = Some(t.width.id().to_owned()),
+    );
+}
+
+fn set_paragraph_spacing(value: f32, cx: &mut App) {
+    let value = value
+        .round()
+        .clamp(PARAGRAPH_SPACING_MIN, PARAGRAPH_SPACING_MAX);
+    update_typography(
+        cx,
+        |t| t.rhythm.paragraph_spacing = value,
+        |c, t| c.paragraph_spacing = Some(t.rhythm.paragraph_spacing),
+    );
+}
+
+fn set_list_item_spacing(value: f32, cx: &mut App) {
+    let value = value
+        .round()
+        .clamp(LIST_ITEM_SPACING_MIN, LIST_ITEM_SPACING_MAX);
+    update_typography(
+        cx,
+        |t| t.rhythm.list_item_spacing = value,
+        |c, t| c.list_item_spacing = Some(t.rhythm.list_item_spacing),
+    );
+}
+
+fn set_block_margin(value: f32, cx: &mut App) {
+    let value = value.round().clamp(BLOCK_MARGIN_MIN, BLOCK_MARGIN_MAX);
+    update_typography(
+        cx,
+        |t| t.rhythm.block_margin = value,
+        |c, t| c.block_margin = Some(t.rhythm.block_margin),
+    );
+}
+
+fn set_heading_spacing(value: f32, cx: &mut App) {
+    let value = ((value * 20.0).round() / 20.0).clamp(HEADING_SPACING_MIN, HEADING_SPACING_MAX);
+    update_typography(
+        cx,
+        |t| t.rhythm.heading_spacing = value,
+        |c, t| c.heading_spacing = Some(t.rhythm.heading_spacing),
+    );
+}
+
+/// Applies a new highlight style and remembers it.
+fn set_highlight_style(style: HighlightStyle, cx: &mut App) {
+    let color = highlight_color(cx);
+    cx.set_global(HighlightAppearance { style, color });
+    if let Some(path) = config::default_path() {
+        let mut saved = Config::load_from(&path);
+        saved.highlight_style = Some(style.id().to_owned());
+        if let Err(e) = saved.save_to(&path) {
+            eprintln!("cannot save the highlight style: {e}");
+        }
+    }
+    cx.refresh_windows();
+}
+
+/// Applies a new highlight color and remembers it.
+fn set_highlight_color(color: HighlightColor, cx: &mut App) {
+    let style = highlight_style(cx);
+    cx.set_global(HighlightAppearance { style, color });
+    if let Some(path) = config::default_path() {
+        let mut saved = Config::load_from(&path);
+        saved.highlight_color = Some(color.id().to_owned());
+        if let Err(e) = saved.save_to(&path) {
+            eprintln!("cannot save the highlight color: {e}");
         }
     }
     cx.refresh_windows();
@@ -139,6 +681,122 @@ impl SettingsView {
             fluent_tab,
             google_tab,
         }
+    }
+
+    fn highlight_row(dark: bool, lh: f32, cx: &App) -> impl IntoElement {
+        let t = cx.theme();
+        let active_style = highlight_style(cx);
+        let active_color = highlight_color(cx);
+
+        let color_dots = h_flex().items_center().gap_1().flex_none().children(
+            HighlightColor::ALL.iter().copied().map(|color| {
+                let label = tr(match color {
+                    HighlightColor::Mint => "hl_color_mint",
+                    HighlightColor::Teal => "hl_color_teal",
+                    HighlightColor::Rose => "hl_color_rose",
+                    HighlightColor::Lavender => "hl_color_lavender",
+                    HighlightColor::Sky => "hl_color_sky",
+                    HighlightColor::Warm => "hl_color_warm",
+                    HighlightColor::Peach => "hl_color_peach",
+                });
+                let swatch = color.swatch();
+                let ring = if active_color == color {
+                    swatch
+                } else {
+                    gpui::hsla(0.0, 0.0, 0.0, 0.0)
+                };
+                Button::new(format!("hl-color-{}", color.id()))
+                    .ghost()
+                    .xsmall()
+                    .rounded_full()
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .p_0()
+                    .tooltip(label)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(20.0))
+                            .rounded_full()
+                            .border_2()
+                            .border_color(ring)
+                            .child(div().size(px(12.0)).rounded_full().bg(swatch)),
+                    )
+                    .on_click(move |_, _, cx| set_highlight_color(color, cx))
+            }),
+        );
+
+        let preview = div()
+            .px_3p5()
+            .py_2p5()
+            .rounded(t.radius)
+            .border_1()
+            .border_color(t.border)
+            .bg(t.background)
+            .text_sm()
+            .text_color(t.foreground)
+            .child(HighlightPreview::new(
+                tr("highlight_preview_sample"),
+                active_style,
+                active_color,
+                dark,
+                lh,
+            ));
+
+        let style_buttons =
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .children(HighlightStyle::ALL.iter().copied().map(|style| {
+                    let label = tr(match style {
+                        HighlightStyle::Flat => "hl_style_flat",
+                        HighlightStyle::Pill => "hl_style_pill",
+                        HighlightStyle::HalfStroke => "hl_style_half_stroke",
+                        HighlightStyle::TintUnderline => "hl_style_tint_underline",
+                        HighlightStyle::Underline => "hl_style_underline",
+                        HighlightStyle::Wavy => "hl_style_wavy",
+                        HighlightStyle::Badge => "hl_style_badge",
+                        HighlightStyle::DualStroke => "hl_style_dual_stroke",
+                        HighlightStyle::SketchBrush => "hl_style_sketch_brush",
+                        HighlightStyle::SketchDouble => "hl_style_sketch_double",
+                        HighlightStyle::SketchCircle => "hl_style_sketch_circle",
+                    });
+                    Button::new(format!("hl-style-{}", style.id()))
+                        .ghost()
+                        .xsmall()
+                        .label(label)
+                        .selected(active_style == style)
+                        .on_click(move |_, _, cx| set_highlight_style(style, cx))
+                }));
+
+        v_flex()
+            .gap_2p5()
+            .py_3()
+            .border_b_1()
+            .border_color(t.border)
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .min_w(px(0.0))
+                            .child(div().text_sm().font_medium().child(tr("highlight")))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.muted_foreground)
+                                    .child(tr("highlight_hint")),
+                            ),
+                    )
+                    .child(color_dots),
+            )
+            .child(preview)
+            .child(style_buttons)
     }
 
     fn row(
@@ -242,57 +900,145 @@ impl SettingsView {
                 "version_available",
                 &[("version", &version), ("available", &release.version)],
             ),
+            UpdateState::Downloading {
+                release,
+                done,
+                total,
+            } => {
+                let done_mb = format!("{:.1}", *done as f64 / (1024.0 * 1024.0));
+                let total_mb = format!("{:.1}", (*total).max(*done) as f64 / (1024.0 * 1024.0));
+                message(
+                    "downloading_update",
+                    &[
+                        ("available", &release.version),
+                        ("done", &done_mb),
+                        ("total", &total_mb),
+                    ],
+                )
+            }
+            UpdateState::Installing(release) => {
+                message("installing_update", &[("available", &release.version)])
+            }
+            UpdateState::ReadyToRestart(release) => {
+                message("update_ready", &[("available", &release.version)])
+            }
             UpdateState::Failed(error) => message(
                 "check_updates_failed",
                 &[("version", &version), ("error", error)],
             ),
         };
         let status_color = match &state {
-            UpdateState::Available(_) => t.primary,
+            UpdateState::Available(_) | UpdateState::ReadyToRestart(_) => t.primary,
             UpdateState::Failed(_) => t.danger,
             _ => t.muted_foreground,
         };
-        let mut buttons = h_flex().items_center().gap_1().flex_none();
-        if let UpdateState::Available(release) = &state {
-            let (page, skipped) = (release.url.clone(), release.clone());
-            buttons = buttons
-                .child(
-                    Button::new("update-view")
-                        .ghost()
-                        .small()
-                        .label(tr("view_release"))
-                        .on_click(move |_, _, cx| cx.open_url(&page)),
+        let progress_bar = match &state {
+            UpdateState::Downloading { done, total, .. } => {
+                let pct = if *total > 0 {
+                    (*done as f32 / *total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                Some(
+                    div()
+                        .mt_2()
+                        .h(px(4.0))
+                        .w_full()
+                        .rounded_full()
+                        .bg(t.muted)
+                        .overflow_hidden()
+                        .child(div().h_full().w(relative(pct)).bg(t.primary)),
                 )
-                .child(
-                    Button::new("update-skip")
+            }
+            _ => None,
+        };
+        let mut buttons = h_flex().items_center().gap_1().flex_none();
+        match &state {
+            UpdateState::Available(release) => {
+                if update::can_install(release) {
+                    let to_install = release.clone();
+                    buttons = buttons.child(
+                        Button::new("update-install")
+                            .primary()
+                            .small()
+                            .label(tr("install_update"))
+                            .on_click(move |_, _, cx| update::install(to_install.clone(), cx)),
+                    );
+                }
+                let (page, skipped) = (release.url.clone(), release.clone());
+                buttons = buttons
+                    .child(
+                        Button::new("update-view")
+                            .ghost()
+                            .small()
+                            .label(tr("view_release"))
+                            .on_click(move |_, _, cx| cx.open_url(&page)),
+                    )
+                    .child(
+                        Button::new("update-skip")
+                            .ghost()
+                            .small()
+                            .label(tr("skip_version"))
+                            .on_click(move |_, _, cx| update::skip(&skipped, cx)),
+                    );
+            }
+            UpdateState::Downloading { .. } => {
+                buttons = buttons.child(
+                    Button::new("update-cancel")
                         .ghost()
                         .small()
-                        .label(tr("skip_version"))
-                        .on_click(move |_, _, cx| update::skip(&skipped, cx)),
+                        .label(tr("cancel"))
+                        .on_click(|_, _, cx| update::cancel_install(cx)),
                 );
+            }
+            UpdateState::ReadyToRestart(_) => {
+                buttons = buttons.child(
+                    Button::new("update-restart")
+                        .primary()
+                        .small()
+                        .label(tr("restart_now"))
+                        .on_click(|_, _, cx| update::restart(cx)),
+                );
+            }
+            _ => {}
         }
-        buttons = buttons.child(
-            Button::new("update-check")
-                .ghost()
-                .small()
-                .label(tr("check_updates"))
-                .disabled(state == UpdateState::Checking)
-                .on_click(|_, _, cx| update::check_now(cx)),
+        let busy = matches!(
+            state,
+            UpdateState::Checking | UpdateState::Downloading { .. } | UpdateState::Installing(_)
         );
-        h_flex()
-            .items_center()
-            .justify_between()
-            .gap_4()
+        if !matches!(
+            state,
+            UpdateState::Downloading { .. }
+                | UpdateState::Installing(_)
+                | UpdateState::ReadyToRestart(_)
+        ) {
+            buttons = buttons.child(
+                Button::new("update-check")
+                    .ghost()
+                    .small()
+                    .label(tr("check_updates"))
+                    .disabled(busy)
+                    .on_click(|_, _, cx| update::check_now(cx)),
+            );
+        }
+        v_flex()
             .py_3()
             .border_b_1()
             .border_color(t.border)
             .child(
-                v_flex()
-                    .min_w(px(0.0))
-                    .child(div().text_sm().font_medium().child(tr("version")))
-                    .child(div().text_xs().text_color(status_color).child(status)),
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        v_flex()
+                            .min_w(px(0.0))
+                            .child(div().text_sm().font_medium().child(tr("version")))
+                            .child(div().text_xs().text_color(status_color).child(status)),
+                    )
+                    .child(buttons),
             )
-            .child(buttons)
+            .children(progress_bar)
     }
 
     fn pack_info(id: &str) -> Option<&'static emoji_packs::PackInfo> {
@@ -508,7 +1254,6 @@ impl Render for SettingsView {
                 .selected((mode == ThemeMode::Dark) == dark)
                 .on_click(move |_, window, cx| {
                     Theme::change(mode, Some(window), cx);
-                    apply_foreground(cx);
                 })
         };
 
@@ -556,6 +1301,138 @@ impl Render for SettingsView {
                 IconName::Plus,
                 SCROLL_SPEED_STEP,
             ));
+
+        let lh = line_height(cx);
+        let typo = editor_typography(cx);
+
+        let font_control = h_flex()
+            .p_0p5()
+            .gap_0p5()
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(cx.theme().border)
+            .children(EditorFont::ALL.iter().copied().map(|font| {
+                let label = tr(match font {
+                    EditorFont::Sans => "font_sans",
+                    EditorFont::Serif => "font_serif",
+                    EditorFont::Mono => "font_mono",
+                });
+                Button::new(format!("editor-font-{}", font.id()))
+                    .ghost()
+                    .small()
+                    .label(label)
+                    .selected(typo.font == font)
+                    .on_click(move |_, _, cx| set_editor_font(font, cx))
+            }));
+
+        let width_control = h_flex()
+            .p_0p5()
+            .gap_0p5()
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(cx.theme().border)
+            .children(EditorWidth::ALL.iter().copied().map(|width| {
+                let label = tr(match width {
+                    EditorWidth::Narrow => "width_narrow",
+                    EditorWidth::Normal => "width_normal",
+                    EditorWidth::Wide => "width_wide",
+                    EditorWidth::Full => "width_full",
+                });
+                Button::new(format!("editor-width-{}", width.id()))
+                    .ghost()
+                    .small()
+                    .label(label)
+                    .selected(typo.width == width)
+                    .on_click(move |_, _, cx| set_editor_width(width, cx))
+            }));
+
+        let stepper = |minus_id: &'static str,
+                       plus_id: &'static str,
+                       value_label: String,
+                       on_minus: fn(&mut App),
+                       on_plus: fn(&mut App)| {
+            h_flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    Button::new(minus_id)
+                        .ghost()
+                        .small()
+                        .icon(IconName::Minus)
+                        .on_click(move |_, _, cx| on_minus(cx)),
+                )
+                .child(div().w(px(52.0)).text_sm().text_center().child(value_label))
+                .child(
+                    Button::new(plus_id)
+                        .ghost()
+                        .small()
+                        .icon(IconName::Plus)
+                        .on_click(move |_, _, cx| on_plus(cx)),
+                )
+        };
+
+        let font_size_control = stepper(
+            "font-size-smaller",
+            "font-size-larger",
+            format!("{}px", typo.font_size.round() as i32),
+            |cx| set_font_size(font_size(cx) - FONT_SIZE_STEP, cx),
+            |cx| set_font_size(font_size(cx) + FONT_SIZE_STEP, cx),
+        );
+        let line_height_control = stepper(
+            "line-height-tighter",
+            "line-height-looser",
+            format!("{lh:.2}"),
+            |cx| set_line_height(line_height(cx) - LINE_HEIGHT_STEP, cx),
+            |cx| set_line_height(line_height(cx) + LINE_HEIGHT_STEP, cx),
+        );
+        let para_spacing_control = stepper(
+            "para-spacing-less",
+            "para-spacing-more",
+            format!("{}px", typo.rhythm.paragraph_spacing.round() as i32),
+            |cx| {
+                set_paragraph_spacing(
+                    typography(cx).paragraph_spacing - PARAGRAPH_SPACING_STEP,
+                    cx,
+                )
+            },
+            |cx| {
+                set_paragraph_spacing(
+                    typography(cx).paragraph_spacing + PARAGRAPH_SPACING_STEP,
+                    cx,
+                )
+            },
+        );
+        let list_spacing_control = stepper(
+            "list-spacing-less",
+            "list-spacing-more",
+            format!("{}px", typo.rhythm.list_item_spacing.round() as i32),
+            |cx| {
+                set_list_item_spacing(
+                    typography(cx).list_item_spacing - LIST_ITEM_SPACING_STEP,
+                    cx,
+                )
+            },
+            |cx| {
+                set_list_item_spacing(
+                    typography(cx).list_item_spacing + LIST_ITEM_SPACING_STEP,
+                    cx,
+                )
+            },
+        );
+        let block_margin_control = stepper(
+            "block-margin-less",
+            "block-margin-more",
+            format!("{}px", typo.rhythm.block_margin.round() as i32),
+            |cx| set_block_margin(typography(cx).block_margin - BLOCK_MARGIN_STEP, cx),
+            |cx| set_block_margin(typography(cx).block_margin + BLOCK_MARGIN_STEP, cx),
+        );
+        let heading_spacing_control = stepper(
+            "heading-spacing-less",
+            "heading-spacing-more",
+            format!("{:.2}x", typo.rhythm.heading_spacing),
+            |cx| set_heading_spacing(typography(cx).heading_spacing - HEADING_SPACING_STEP, cx),
+            |cx| set_heading_spacing(typography(cx).heading_spacing + HEADING_SPACING_STEP, cx),
+        );
 
         let auto_control = Switch::new("update-auto")
             .checked(update::auto_enabled(cx))
@@ -617,6 +1494,55 @@ impl Render for SettingsView {
                         speed_control,
                         cx,
                     ))
+                    .child(Self::row(
+                        tr("font_family"),
+                        tr("font_family_hint"),
+                        font_control,
+                        cx,
+                    ))
+                    .child(Self::row(
+                        tr("font_size"),
+                        tr("font_size_hint"),
+                        font_size_control,
+                        cx,
+                    ))
+                    .child(Self::row(
+                        tr("editor_width"),
+                        tr("editor_width_hint"),
+                        width_control,
+                        cx,
+                    ))
+                    .child(Self::row(
+                        tr("line_height"),
+                        tr("line_height_hint"),
+                        line_height_control,
+                        cx,
+                    ))
+                    .child(Self::row(
+                        tr("paragraph_spacing"),
+                        tr("paragraph_spacing_hint"),
+                        para_spacing_control,
+                        cx,
+                    ))
+                    .child(Self::row(
+                        tr("list_item_spacing"),
+                        tr("list_item_spacing_hint"),
+                        list_spacing_control,
+                        cx,
+                    ))
+                    .child(Self::row(
+                        tr("block_margin"),
+                        tr("block_margin_hint"),
+                        block_margin_control,
+                        cx,
+                    ))
+                    .child(Self::row(
+                        tr("heading_spacing"),
+                        tr("heading_spacing_hint"),
+                        heading_spacing_control,
+                        cx,
+                    ))
+                    .child(Self::highlight_row(dark, lh, cx))
                     .child(
                         div()
                             .pt_4()
@@ -653,5 +1579,31 @@ impl Render for SettingsView {
                         cx,
                     )),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn dark_theme_uses_layered_charcoal_surfaces(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            install_themes(cx);
+
+            // Light mode keeps softened near-black text.
+            Theme::change(ThemeMode::Light, None, cx);
+            assert!(cx.theme().foreground.l > 0.15 && cx.theme().foreground.l < 0.25);
+
+            // Dark mode lifts surfaces off pitch black with sidebar < background < popover.
+            Theme::change(ThemeMode::Dark, None, cx);
+            let t = cx.theme();
+            assert!(t.background.l > 0.11 && t.background.l < 0.18);
+            assert!(t.sidebar.l < t.background.l);
+            assert!(t.popover.l > t.background.l);
+            assert!(t.border.l > t.background.l);
+            assert!(t.foreground.l > 0.80 && t.foreground.l < 0.90);
+        });
     }
 }

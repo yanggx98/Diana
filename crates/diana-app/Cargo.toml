@@ -2,6 +2,7 @@
 name = "diana-app"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Diana: Markdown notes app (gpui + gpui-kit)"
 build = "build.rs"
 
@@ -18,8 +19,9 @@ sys-locale = "0.3"
 tempfile.workspace = true
 toml = "1"
 ureq = "2"
-merman = { version = "0.11", default-features = false, features = ["svg", "diagram-flowchart", "diagram-sequence", "system-timing"] }
+merman = { version = "0.11", default-features = false, features = ["svg", "diagram-flowchart", "diagram-sequence", "diagram-class", "diagram-state", "diagram-er", "diagram-gantt", "diagram-mindmap", "diagram-pie", "system-timing"] }
 plantuml-core = "0.5"
+latex-rust = "3"
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

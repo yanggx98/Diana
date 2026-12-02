@@ -13,20 +13,20 @@ use gpui::{
 
 use crate::emoji_packs;
 use gpui_kit::component::{
-    ActiveTheme, Selectable, Sizable,
+    ActiveTheme, Sizable, StyledExt,
     button::{Button, ButtonVariants},
     h_flex,
     input::{Input, InputEvent, InputState},
     v_flex,
 };
 
-/// Emojis per grid row.
-const COLUMNS: usize = 8;
+/// Emojis per grid row (Notion-style 9-column grid).
+const COLUMNS: usize = 9;
 /// Side of one grid cell, and the height of every list row (headings included).
 const CELL: f32 = 32.0;
 /// Width and height of the whole picker.
 pub const WIDTH: f32 = COLUMNS as f32 * CELL + 28.0;
-pub const HEIGHT: f32 = 360.0;
+pub const HEIGHT: f32 = 368.0;
 
 /// What the picker reports.
 pub enum PickerEvent {
@@ -333,12 +333,16 @@ impl EmojiPicker {
 
     fn cell(
         &self,
+        cell_id: (&'static str, usize),
         emoji: &'static Emoji,
         highlighted: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let id = SharedString::from(format!("emoji-{}", emoji.as_str()));
         let has_variants = emoji.skin_tones().is_some();
+        let (hover_bg, active_bg) = {
+            let t = cx.theme();
+            (t.list_hover, t.sidebar_accent)
+        };
         let content = match emoji_packs::image_for(emoji.as_str(), cx) {
             Some(image) => img(image).size(px(20.0)).into_any_element(),
             None => div()
@@ -346,19 +350,30 @@ impl EmojiPicker {
                 .child(emoji.as_str().to_owned())
                 .into_any_element(),
         };
-        Button::new(id)
-            .ghost()
+        div()
+            .id(cell_id)
+            .flex()
+            .items_center()
+            .justify_center()
             .w(px(CELL))
             .h(px(CELL))
-            .px_0()
-            .selected(highlighted)
-            .tooltip(emoji.name().to_owned())
+            .rounded(px(crate::popover::ITEM_RADIUS))
+            .cursor_pointer()
+            .when(highlighted, |d| d.bg(active_bg))
+            .hover(move |d| d.bg(hover_bg))
             .child(content)
-            .on_click(cx.listener(move |this, _, _, cx| this.pick(emoji, cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.pick(emoji, cx);
+                }),
+            )
             // right-click: the skin tones of this emoji
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
                     this.variants_of = has_variants.then_some(emoji);
                     cx.notify();
                 }),
@@ -374,17 +389,20 @@ impl EmojiPicker {
                 .pb_1()
                 .px_1()
                 .text_xs()
+                .font_medium()
                 .text_color(cx.theme().muted_foreground)
                 .child(SharedString::from(section_label(title.as_ref()).to_owned()))
                 .into_any_element(),
             Row::Cells(cells) => h_flex()
                 .h(px(CELL))
-                .children(
-                    cells
-                        .iter()
-                        .enumerate()
-                        .map(|(col, e)| self.cell(e, self.cursor == Some((index, col)), cx)),
-                )
+                .children(cells.iter().enumerate().map(|(col, e)| {
+                    self.cell(
+                        ("emoji-cell", index * COLUMNS + col),
+                        e,
+                        self.cursor == Some((index, col)),
+                        cx,
+                    )
+                }))
                 .into_any_element(),
         }
     }
@@ -396,118 +414,162 @@ impl Render for EmojiPicker {
         let count = rows.len();
         let variants: Vec<&'static Emoji> =
             self.variants_of.map(emoji::variants).unwrap_or_default();
-        let (border, bg, fg, muted) = {
+        let (muted, border, hover_bg, active_accent, soft_bg) = {
             let t = cx.theme();
             (
-                t.border,
-                t.popover,
-                t.popover_foreground,
                 t.muted_foreground,
+                t.border,
+                t.list_hover,
+                t.primary,
+                t.muted.opacity(0.55),
             )
         };
-        let radius = cx.theme().radius;
-        v_flex()
-            .w(px(WIDTH))
-            .h(px(HEIGHT))
-            .p_2()
-            .gap_2()
-            .rounded(radius)
-            .border_1()
-            .border_color(border)
-            .bg(bg)
-            .text_color(fg)
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(|_, e: &gpui::KeyDownEvent, _, cx| {
-                if e.keystroke.key == "escape" {
-                    cx.emit(PickerEvent::Closed);
-                }
-            }))
-            // arrows move the highlight; the search box would take them first, so this listens in
-            // the capture phase. Left and right keep editing the query while there is one.
-            .capture_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, cx| {
-                let m = &e.keystroke.modifiers;
-                if m.control || m.alt || m.shift || m.platform {
-                    return;
-                }
-                let typing = !this.search.read(cx).value().is_empty();
-                let dir = match e.keystroke.key.as_str() {
-                    "up" => Step::Up,
-                    "down" => Step::Down,
-                    "left" if !typing => Step::Left,
-                    "right" if !typing => Step::Right,
-                    _ => return,
+        crate::popover::surface(
+            v_flex()
+                .w(px(WIDTH))
+                .h(px(HEIGHT))
+                .p_2()
+                .gap_1p5()
+                .occlude(),
+            cx,
+        )
+        .track_focus(&self.focus)
+        .on_key_down(cx.listener(|_, e: &gpui::KeyDownEvent, _, cx| {
+            if e.keystroke.key == "escape" {
+                cx.emit(PickerEvent::Closed);
+            }
+        }))
+        // arrows move the highlight; the search box would take them first, so this listens in
+        // the capture phase. Left and right keep editing the query while there is one.
+        .capture_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, cx| {
+            let m = &e.keystroke.modifiers;
+            if m.control || m.alt || m.shift || m.platform {
+                return;
+            }
+            let typing = !this.search.read(cx).value().is_empty();
+            let dir = match e.keystroke.key.as_str() {
+                "up" => Step::Up,
+                "down" => Step::Down,
+                "left" if !typing => Step::Left,
+                "right" if !typing => Step::Right,
+                _ => return,
+            };
+            this.step_cursor(dir, cx);
+            cx.stop_propagation();
+        }))
+        // Notion-style top search bar with optional Remove action on the right
+        .child(
+            h_flex()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(Input::new(&self.search).small()),
+                )
+                .when(self.allow_remove, |d| {
+                    d.child(
+                        Button::new("emoji-remove")
+                            .ghost()
+                            .xsmall()
+                            .label(tr("remove_icon"))
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(PickerEvent::Removed))),
+                    )
+                }),
+        )
+        .when(!variants.is_empty(), |d| {
+            d.child(
+                h_flex()
+                    .h(px(CELL + 4.0))
+                    .flex_none()
+                    .px_1p5()
+                    .rounded(px(crate::popover::ITEM_RADIUS))
+                    .bg(soft_bg)
+                    .items_center()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .pr_1()
+                            .text_color(muted)
+                            .child(tr("skin_tone")),
+                    )
+                    .children(
+                        variants
+                            .iter()
+                            .enumerate()
+                            .map(|(i, e)| self.cell(("emoji-variant", i), e, false, cx)),
+                    ),
+            )
+        })
+        .child(
+            uniform_list(
+                "emoji-grid",
+                count,
+                cx.processor(move |this, range: Range<usize>, _, cx| {
+                    range
+                        .filter_map(|i| rows.get(i).map(|row| (i, row)))
+                        .map(|(i, row)| this.render_row(i, row, cx))
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .track_scroll(&self.scroll)
+            .flex_1()
+            .min_h(px(0.0)),
+        )
+        // Notion-style bottom category strip with thin active indicator bar
+        .when(!self.tabs.is_empty(), |d| {
+            let tabs = self.tabs.iter().enumerate().map(|(idx, tab)| {
+                let row_index = tab.row_index;
+                let selected = self.active_tab == idx;
+                let icon = match emoji_packs::image_for(tab.icon, cx) {
+                    Some(image) => img(image).size(px(15.0)).into_any_element(),
+                    None => div().text_sm().child(tab.icon).into_any_element(),
                 };
-                this.step_cursor(dir, cx);
-                cx.stop_propagation();
-            }))
-            .child(Input::new(&self.search).small())
-            .when(!self.tabs.is_empty(), |d| {
-                let border = cx.theme().border;
-                let tabs = self.tabs.iter().enumerate().map(|(idx, tab)| {
-                    let row_index = tab.row_index;
-                    let icon = match emoji_packs::image_for(tab.icon, cx) {
-                        Some(image) => img(image).size(px(14.0)).into_any_element(),
-                        None => div().text_sm().child(tab.icon).into_any_element(),
-                    };
-                    Button::new(format!("emoji-cat-{idx}"))
-                        .ghost()
-                        .w(px(24.0))
-                        .h(px(24.0))
-                        .px_0()
-                        .selected(self.active_tab == idx)
-                        .tooltip(section_label(tab.title.as_ref()).to_owned())
-                        .child(icon)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                v_flex()
+                    .id(("emoji-cat", idx))
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .items_center()
+                    .justify_center()
+                    .relative()
+                    .rounded(px(crate::popover::ITEM_RADIUS))
+                    .cursor_pointer()
+                    .when(!selected, |d| d.opacity(0.65))
+                    .hover(move |d| d.bg(hover_bg).opacity(1.0))
+                    .child(icon)
+                    .when(selected, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .w(px(14.0))
+                                .h(px(2.0))
+                                .rounded_full()
+                                .bg(active_accent),
+                        )
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
                             this.active_tab = idx;
                             this.scroll.scroll_to_item(row_index, ScrollStrategy::Top);
                             cx.notify();
-                        }))
-                });
-                d.child(
-                    h_flex()
-                        .w_full()
-                        .justify_between()
-                        .py_1()
-                        .border_b_1()
-                        .border_color(border)
-                        .children(tabs),
-                )
-            })
-            .when(!variants.is_empty(), |d| {
-                d.child(
-                    h_flex()
-                        .h(px(CELL))
-                        .flex_none()
-                        .items_center()
-                        .gap_1()
-                        .child(div().text_xs().text_color(muted).child(tr("skin_tone")))
-                        .children(variants.iter().map(|e| self.cell(e, false, cx))),
-                )
-            })
-            .child(
-                uniform_list(
-                    "emoji-grid",
-                    count,
-                    cx.processor(move |this, range: Range<usize>, _, cx| {
-                        range
-                            .filter_map(|i| rows.get(i).map(|row| (i, row)))
-                            .map(|(i, row)| this.render_row(i, row, cx))
-                            .collect::<Vec<_>>()
-                    }),
-                )
-                .track_scroll(&self.scroll)
-                .flex_1()
-                .min_h(px(0.0)),
+                        }),
+                    )
+            });
+            d.child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .pt_1()
+                    .border_t_1()
+                    .border_color(border)
+                    .children(tabs),
             )
-            .when(self.allow_remove, |d| {
-                d.child(
-                    Button::new("emoji-remove")
-                        .ghost()
-                        .small()
-                        .label(tr("remove_icon"))
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(PickerEvent::Removed))),
-                )
-            })
+        })
     }
 }
 
@@ -587,7 +649,10 @@ mod tests {
         // down keeps the column up to the end of the shorter row; up from row 3 skips the heading
         assert_eq!(step(&rows, Some((3, 5)), Step::Up), Some((1, 0)));
         assert_eq!(step(&rows, Some((3, 0)), Step::Left), Some((1, 0)));
-        assert_eq!(step(&rows, Some((3, 7)), Step::Right), Some((4, 0)));
+        assert_eq!(
+            step(&rows, Some((3, COLUMNS - 1)), Step::Right),
+            Some((4, 0))
+        );
         assert_eq!(step(&rows, Some((3, 3)), Step::Left), Some((3, 2)));
         assert_eq!(step(&rows, Some((3, 3)), Step::Right), Some((3, 4)));
         assert_eq!(first_pos(&[]), None);

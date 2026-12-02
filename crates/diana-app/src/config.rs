@@ -24,6 +24,26 @@ pub struct Config {
     pub recent_emoji: Vec<String>,
     /// How far a mouse wheel step scrolls a note, 1.0 being the usual; `None` means 1.0.
     pub scroll_speed: Option<f32>,
+    /// Editor line height multiplier (e.g. 1.75); `None` means the default (1.75).
+    pub line_height: Option<f32>,
+    /// Editor font style preset (`"sans"`, `"serif"`, or `"mono"`); `None` means default (`"sans"`).
+    pub font_family: Option<String>,
+    /// Editor body font size in px (e.g. 16.0); `None` means the default (16.0).
+    pub font_size: Option<f32>,
+    /// Editor reading width preset (`"narrow"`, `"normal"`, `"wide"`, `"full"`); `None` means `"normal"`.
+    pub editor_width: Option<String>,
+    /// Extra vertical space after paragraphs in Live mode (px); `None` means default (10.0).
+    pub paragraph_spacing: Option<f32>,
+    /// Extra vertical space between list items in Live mode (px); `None` means default (6.0).
+    pub list_item_spacing: Option<f32>,
+    /// Vertical outer margin above and below blocks in Live mode (px); `None` means default (14.0).
+    pub block_margin: Option<f32>,
+    /// Heading top-padding scale multiplier in Live mode; `None` means default (1.35).
+    pub heading_spacing: Option<f32>,
+    /// Visual style of `==highlight==` spans (e.g. `"half_stroke"`); `None` means default.
+    pub highlight_style: Option<String>,
+    /// Color palette of `==highlight==` spans (e.g. `"mint"`); `None` means default.
+    pub highlight_color: Option<String>,
     /// Selected emoji pack ID (e.g. `"noto"`), or `None` for the system font.
     pub emoji_pack: Option<String>,
     /// Whether to look for a newer release in the background; `None` means yes.
@@ -37,9 +57,33 @@ pub struct Config {
 /// How many recent emojis are kept.
 pub const RECENT_EMOJI_LIMIT: usize = 24;
 
-/// Where the settings file lives: `<config dir>/Diana/config.toml`.
+/// The directory that holds the Diana installation: the executable's folder (or, on macOS when
+/// launched from an `.app` bundle, the folder containing the bundle).
+pub fn install_root() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    install_root_for(&exe)
+}
+
+fn install_root_for(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    if dir.file_name().is_some_and(|n| n == "MacOS")
+        && let Some(contents) = dir.parent()
+        && contents.file_name().is_some_and(|n| n == "Contents")
+        && let Some(bundle) = contents.parent()
+        && bundle.extension().is_some_and(|ext| ext == "app")
+        && let Some(parent) = bundle.parent()
+    {
+        return Some(parent.to_path_buf());
+    }
+    Some(dir.to_path_buf())
+}
+
+/// Where the settings file lives: `<install root>/config.toml` (falling back to
+/// `<config dir>/Diana/config.toml` only if the executable path cannot be determined).
 pub fn default_path() -> Option<PathBuf> {
-    dirs::config_dir().map(|dir| dir.join("Diana").join("config.toml"))
+    install_root()
+        .map(|dir| dir.join("config.toml"))
+        .or_else(|| dirs::config_dir().map(|dir| dir.join("Diana").join("config.toml")))
 }
 
 impl Config {
@@ -115,6 +159,16 @@ mod tests {
             last_note: Some(PathBuf::from("/notes/a.md")),
             recent_emoji: vec!["😀".into()],
             scroll_speed: Some(0.75),
+            line_height: Some(1.8),
+            font_family: Some("serif".into()),
+            font_size: Some(17.0),
+            editor_width: Some("wide".into()),
+            paragraph_spacing: Some(12.0),
+            list_item_spacing: Some(6.0),
+            block_margin: Some(16.0),
+            heading_spacing: Some(1.4),
+            highlight_style: Some("sketch_brush".into()),
+            highlight_color: Some("rose".into()),
             emoji_pack: Some("noto".into()),
             auto_check_updates: Some(false),
             last_update_check: Some(1_700_000_000),
@@ -180,6 +234,18 @@ mod tests {
         assert_eq!(
             Config::load_from(&path).last_vault,
             Some(PathBuf::from("/a"))
+        );
+    }
+
+    #[test]
+    fn install_root_resolves_exe_dir_and_macos_bundle_parent() {
+        assert_eq!(
+            install_root_for(Path::new("/opt/Diana/diana")),
+            Some(PathBuf::from("/opt/Diana"))
+        );
+        assert_eq!(
+            install_root_for(Path::new("/Applications/Diana.app/Contents/MacOS/Diana")),
+            Some(PathBuf::from("/Applications"))
         );
     }
 }

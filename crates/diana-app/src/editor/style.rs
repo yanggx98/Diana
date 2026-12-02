@@ -1,5 +1,6 @@
 //! How a display run looks: fonts, colors and decorations for live rendering.
 
+use diana_core::callout::CalloutColor;
 use diana_core::display::RunStyle;
 use diana_core::highlight::Token;
 use gpui::{
@@ -7,12 +8,174 @@ use gpui::{
     px,
 };
 
+/// Visual style of `==highlight==` spans in Live mode (A through K).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HighlightStyle {
+    /// A: Flat full-height `TextRun` background.
+    Flat,
+    /// B: Rounded highlighter pill behind the text.
+    Pill,
+    /// C: Half-height bottom highlighter stroke.
+    #[default]
+    HalfStroke,
+    /// D: Faint full-height tint with a crisp bottom accent line.
+    TintUnderline,
+    /// E: Solid thick bottom underline without background fill.
+    Underline,
+    /// F: Native GPUI wavy underline.
+    Wavy,
+    /// G: Soft rounded pill with tinted foreground text.
+    Badge,
+    /// H: Dual-layered highlighter (faint wash + stronger bottom band).
+    DualStroke,
+    /// I: Hand-drawn chisel-tip marker brush stroke.
+    SketchBrush,
+    /// J: Hand-drawn double freehand underline.
+    SketchDouble,
+    /// K: Hand-drawn open-ended pen circle around the phrase.
+    SketchCircle,
+}
+
+impl HighlightStyle {
+    pub const ALL: &'static [Self] = &[
+        Self::Flat,
+        Self::Pill,
+        Self::HalfStroke,
+        Self::TintUnderline,
+        Self::Underline,
+        Self::Wavy,
+        Self::Badge,
+        Self::DualStroke,
+        Self::SketchBrush,
+        Self::SketchDouble,
+        Self::SketchCircle,
+    ];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Flat => "flat",
+            Self::Pill => "pill",
+            Self::HalfStroke => "half_stroke",
+            Self::TintUnderline => "tint_underline",
+            Self::Underline => "underline",
+            Self::Wavy => "wavy",
+            Self::Badge => "badge",
+            Self::DualStroke => "dual_stroke",
+            Self::SketchBrush => "sketch_brush",
+            Self::SketchDouble => "sketch_double",
+            Self::SketchCircle => "sketch_circle",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|s| s.id() == id)
+    }
+}
+
+/// Color palette for `==highlight==` spans in Live mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HighlightColor {
+    #[default]
+    Mint,
+    Teal,
+    Rose,
+    Lavender,
+    Sky,
+    Warm,
+    Peach,
+}
+
+/// Derived RGBA/HSLA tones for one [`HighlightColor`] in light or dark mode.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HighlightTones {
+    /// Very faint wash (used for style D, G, H upper half, I soft pass).
+    pub soft_bg: Hsla,
+    /// Standard highlighter fill (used for style A, B).
+    pub mid_bg: Hsla,
+    /// Stronger band / stroke (used for style C, D/E/F/J/K strokes, H/I lower band).
+    pub strong: Hsla,
+    /// Tinted foreground text color (used for style G).
+    pub badge_fg: Hsla,
+}
+
+impl HighlightColor {
+    pub const ALL: &'static [Self] = &[
+        Self::Mint,
+        Self::Teal,
+        Self::Rose,
+        Self::Lavender,
+        Self::Sky,
+        Self::Warm,
+        Self::Peach,
+    ];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Mint => "mint",
+            Self::Teal => "teal",
+            Self::Rose => "rose",
+            Self::Lavender => "lavender",
+            Self::Sky => "sky",
+            Self::Warm => "warm",
+            Self::Peach => "peach",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|c| c.id() == id)
+    }
+
+    /// Solid color dot for pickers and settings UI.
+    pub fn swatch(self) -> Hsla {
+        match self {
+            Self::Mint => hsla(0.435, 0.72, 0.48, 1.0),
+            Self::Teal => hsla(0.480, 0.72, 0.45, 1.0),
+            Self::Rose => hsla(0.972, 0.88, 0.62, 1.0),
+            Self::Lavender => hsla(0.717, 0.85, 0.68, 1.0),
+            Self::Sky => hsla(0.550, 0.90, 0.56, 1.0),
+            Self::Warm => hsla(0.130, 0.92, 0.52, 1.0),
+            Self::Peach => hsla(0.075, 0.94, 0.62, 1.0),
+        }
+    }
+
+    /// Theme-adapted tones for light or dark backgrounds.
+    pub fn tones(self, dark: bool) -> HighlightTones {
+        let (h, s, light_l, dark_l, badge_light_l, badge_dark_l) = match self {
+            Self::Mint => (0.435, 0.72, 0.48, 0.52, 0.28, 0.74),
+            Self::Teal => (0.480, 0.70, 0.46, 0.52, 0.27, 0.72),
+            Self::Rose => (0.972, 0.86, 0.60, 0.62, 0.40, 0.78),
+            Self::Lavender => (0.717, 0.82, 0.64, 0.66, 0.42, 0.80),
+            Self::Sky => (0.550, 0.86, 0.56, 0.58, 0.34, 0.76),
+            Self::Warm => (0.130, 0.92, 0.52, 0.50, 0.34, 0.74),
+            Self::Peach => (0.075, 0.92, 0.58, 0.58, 0.38, 0.76),
+        };
+        if dark {
+            HighlightTones {
+                soft_bg: hsla(h, s, dark_l, 0.16),
+                mid_bg: hsla(h, s, dark_l, 0.26),
+                strong: hsla(h, s, dark_l, 0.44),
+                badge_fg: hsla(h, s * 0.85, badge_dark_l, 1.0),
+            }
+        } else {
+            let strong_a = if self == Self::Warm { 0.48 } else { 0.40 };
+            HighlightTones {
+                soft_bg: hsla(h, s, light_l, 0.13),
+                mid_bg: hsla(h, s, light_l, 0.28),
+                strong: hsla(h, s, light_l, strong_a),
+                badge_fg: hsla(h, s * 0.88, badge_light_l, 1.0),
+            }
+        }
+    }
+}
+
 /// The colors the editor draws with besides the text color (which it takes from the text style
 /// it is placed in). The code that hosts the editor builds this from whatever theme or UI
 /// library it uses; the editor itself knows nothing about them.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Palette {
     pub dark: bool,
+    pub highlight_style: HighlightStyle,
+    pub highlight_color: HighlightColor,
     pub link: Hsla,
     pub code_background: Hsla,
     /// Revealed markers and frontmatter.
@@ -66,6 +229,8 @@ impl Default for Palette {
     fn default() -> Self {
         Self {
             dark: false,
+            highlight_style: HighlightStyle::default(),
+            highlight_color: HighlightColor::default(),
             link: hsla(0.6, 0.8, 0.45, 1.0),
             code_background: hsla(0.0, 0.0, 0.5, 0.15),
             marker: hsla(0.0, 0.0, 0.5, 1.0),
@@ -137,8 +302,8 @@ impl Palette {
     }
 
     /// The colors as bits, for cache keys.
-    pub fn bits(&self) -> [u32; 112] {
-        let mut out = [0u32; 112];
+    pub fn bits(&self) -> [u32; 115] {
+        let mut out = [0u32; 115];
         let colors = [
             self.link,
             self.code_background,
@@ -175,8 +340,52 @@ impl Palette {
             out[i * 4 + 2] = c.l.to_bits();
             out[i * 4 + 3] = c.a.to_bits();
         }
+        out[112] = u32::from(self.dark);
+        out[113] = self.highlight_style as u32;
+        out[114] = self.highlight_color as u32;
         out
     }
+}
+
+/// Vertical rhythm and spacing parameters for Live mode, independent of the UI theme.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Typography {
+    /// Extra vertical space after a non-empty paragraph (px).
+    pub paragraph_spacing: f32,
+    /// Extra vertical space between items in a list (px).
+    pub list_item_spacing: f32,
+    /// Vertical breathing room above and below block elements (px).
+    pub block_margin: f32,
+    /// Multiplier for top spacing above headings (e.g. `1.35`).
+    pub heading_spacing: f32,
+}
+
+impl Default for Typography {
+    fn default() -> Self {
+        Self {
+            paragraph_spacing: 10.0,
+            list_item_spacing: 6.0,
+            block_margin: 14.0,
+            heading_spacing: 1.35,
+        }
+    }
+}
+
+impl Typography {
+    /// Stable bit representation for layout cache keys.
+    pub fn bits(&self) -> [u32; 4] {
+        [
+            self.paragraph_spacing.to_bits(),
+            self.list_item_spacing.to_bits(),
+            self.block_margin.to_bits(),
+            self.heading_spacing.to_bits(),
+        ]
+    }
+}
+
+/// Default monospace font family name for code and Source mode (bundled at start-up).
+pub const fn default_mono_font_family() -> &'static str {
+    "JetBrains Mono"
 }
 
 /// Sizes of the block elements, derived from the body font size so they follow it.
@@ -204,13 +413,19 @@ pub struct BlockMetrics {
     pub rule_thickness: Pixels,
     pub table_cell_padding: Pixels,
     pub image_max_height: Pixels,
+    /// Padding and border geometry for callout cards.
+    pub callout_padding_x: Pixels,
+    pub callout_padding_y: Pixels,
+    pub callout_margin: Pixels,
+    pub callout_bar_width: Pixels,
+    pub callout_radius: Pixels,
 }
 
 /// The size of a code block's text, and its line height, relative to the body text.
 pub const CODE_SCALE: f32 = 0.9;
 
 impl BlockMetrics {
-    pub const HANDLE_WIDTH: f32 = 20.0;
+    pub const HANDLE_WIDTH: f32 = 26.0;
     pub const TABLE_HANDLE_BAND: f32 = 16.0;
     pub fn new(font_size: Pixels) -> Self {
         Self {
@@ -220,15 +435,65 @@ impl BlockMetrics {
             quote_indent: font_size * 1.0,
             quote_bar_width: px(3.0),
             code_padding_x: font_size * 1.0,
-            code_padding_y: font_size * 0.75,
+            code_padding_y: font_size * 0.65,
             code_margin: font_size * 0.4,
-            code_label_band: font_size * 0.85,
+            code_label_band: font_size * 1.15,
             code_radius: px(8.0),
             image_padding: font_size * 0.25,
             rule_thickness: px(1.0),
             table_cell_padding: font_size * 0.6,
             image_max_height: font_size * 28.0,
+            callout_padding_x: font_size * 1.0,
+            callout_padding_y: font_size * 0.65,
+            callout_margin: font_size * 0.4,
+            callout_bar_width: px(3.5),
+            callout_radius: px(8.0),
         }
+    }
+
+    pub fn with_typography(font_size: Pixels, typography: &Typography) -> Self {
+        let mut metrics = Self::new(font_size);
+        let bm = px(typography.block_margin.max(0.0));
+        metrics.code_margin = bm;
+        metrics.callout_margin = bm;
+        metrics.image_padding = (bm * 0.75).max(px(4.0));
+        metrics
+    }
+}
+
+/// `(accent, background, border)` colors for a callout card in light or dark theme.
+pub fn callout_colors(color: CalloutColor, dark: bool) -> (Hsla, Hsla, Hsla) {
+    let (h, s) = match color {
+        CalloutColor::Red => (0.00, 0.76),
+        CalloutColor::Orange => (0.07, 0.85),
+        CalloutColor::Yellow => (0.12, 0.85),
+        CalloutColor::Green => (0.38, 0.62),
+        CalloutColor::Teal => (0.49, 0.65),
+        CalloutColor::Blue => (0.59, 0.78),
+        CalloutColor::Purple => (0.75, 0.65),
+        CalloutColor::Pink => (0.92, 0.70),
+        CalloutColor::Gray => (0.00, 0.00),
+    };
+    if dark {
+        let accent_l = if color == CalloutColor::Gray {
+            0.68
+        } else {
+            0.66
+        };
+        let accent = hsla(h, s, accent_l, 1.0);
+        let bg = hsla(h, s * 0.7, 0.55, 0.11);
+        let border = hsla(h, s * 0.7, 0.60, 0.26);
+        (accent, bg, border)
+    } else {
+        let accent_l = match color {
+            CalloutColor::Yellow => 0.36,
+            CalloutColor::Gray => 0.42,
+            _ => 0.43,
+        };
+        let accent = hsla(h, s, accent_l, 1.0);
+        let bg = hsla(h, s * 0.85, 0.50, 0.08);
+        let border = hsla(h, s * 0.7, 0.48, 0.24);
+        (accent, bg, border)
     }
 }
 
@@ -240,6 +505,35 @@ pub fn heading_scale(level: u8) -> f32 {
         3 => 1.25,
         4 => 1.1,
         _ => 1.0,
+    }
+}
+
+/// Compact line height for a heading of `level`, so wrapped multi-line headings stay cohesive
+/// instead of inheriting the body's looser line height.
+pub fn heading_line_height(level: u8, font_size: Pixels, body_line_height: Pixels) -> Pixels {
+    let scale = heading_scale(level);
+    let compact_mult = match level {
+        1 => 1.26,
+        2 => 1.30,
+        3 => 1.35,
+        4..=6 => 1.40,
+        _ => return body_line_height,
+    };
+    let compact = (font_size * scale * compact_mult).round();
+    compact.min(body_line_height * scale)
+}
+
+/// Extra vertical breathing room `(pad_top, pad_bottom)` around a heading of `level`, scaled
+/// from the body `font_size` and `heading_spacing` so headings clearly separate sections while
+/// staying visually anchored to the paragraph below them.
+pub fn heading_padding(level: u8, font_size: Pixels, heading_spacing: f32) -> (Pixels, Pixels) {
+    let s = heading_spacing.max(0.0);
+    match level {
+        1 => (font_size * 1.10 * s, font_size * 0.45),
+        2 => (font_size * 0.92 * s, font_size * 0.35),
+        3 => (font_size * 0.70 * s, font_size * 0.28),
+        4..=6 => (font_size * 0.45 * s, font_size * 0.20),
+        _ => (Pixels::ZERO, Pixels::ZERO),
     }
 }
 
@@ -255,14 +549,27 @@ pub fn run_for(
 ) -> TextRun {
     let fixed = style.code || style.block_code || style.front_matter;
     let mut font = if fixed { mono.clone() } else { base.clone() };
-    if style.bold || style.heading > 0 {
+    if style.bold {
         font.weight = FontWeight::BOLD;
+    } else if style.heading > 0 {
+        font.weight = match style.heading {
+            1 | 2 => FontWeight::BOLD,
+            3 | 4 => FontWeight::SEMIBOLD,
+            _ => FontWeight::MEDIUM,
+        };
     }
     // revealed markers stay upright so they do not lean with the text they surround
     if (style.italic && !style.marker) || style.token == Some(Token::Comment) {
         font.style = FontStyle::Italic;
     }
+    let highlighted = style.highlight && !style.marker && !style.block_code && !style.front_matter;
+    let hl_tones = highlighted.then(|| palette.highlight_color.tones(palette.dark));
     let mut color = color;
+    if let Some(tones) = hl_tones
+        && palette.highlight_style == HighlightStyle::Badge
+    {
+        color = tones.badge_fg;
+    }
     if style.link {
         color = palette.link;
     }
@@ -282,6 +589,9 @@ pub fn run_for(
             Token::Punctuation => palette.syntax_punctuation,
         };
     }
+    if style.strike && !style.marker {
+        color = hsla(color.h, color.s, color.l, color.a * 0.55);
+    }
     if style.front_matter || style.marker {
         color = palette.marker;
     }
@@ -289,20 +599,39 @@ pub fn run_for(
     if style.checkbox.is_some() {
         color = hsla(0.0, 0.0, 0.0, 0.0);
     }
+    // Inline code (`code`) is painted as a rounded pill in `element.rs` instead of a flat run fill.
+    let background_color = if style.tag {
+        Some(palette.tag_background)
+    } else if let Some(tones) = hl_tones
+        && palette.highlight_style == HighlightStyle::Flat
+    {
+        Some(tones.mid_bg)
+    } else {
+        None
+    };
+    let underline = if style.link {
+        Some(UnderlineStyle {
+            color: Some(hsla(color.h, color.s, color.l, color.a * 0.38)),
+            thickness: px(1.0),
+            wavy: false,
+        })
+    } else if let Some(tones) = hl_tones
+        && palette.highlight_style == HighlightStyle::Wavy
+    {
+        Some(UnderlineStyle {
+            color: Some(hsla(tones.strong.h, tones.strong.s, tones.strong.l, 0.85)),
+            thickness: px(1.5),
+            wavy: true,
+        })
+    } else {
+        None
+    };
     TextRun {
         len,
         font,
         color,
-        background_color: if style.code && !style.marker {
-            Some(palette.code_background)
-        } else {
-            style.tag.then_some(palette.tag_background)
-        },
-        underline: style.link.then_some(UnderlineStyle {
-            color: Some(color),
-            thickness: px(1.0),
-            wavy: false,
-        }),
+        background_color,
+        underline,
         strikethrough: style.strike.then_some(StrikethroughStyle {
             color: Some(color),
             thickness: px(1.0),
@@ -471,13 +800,13 @@ mod tests {
     }
 
     #[test]
-    fn code_uses_mono_and_background() {
+    fn code_uses_mono_and_element_pill() {
         let r = run(RunStyle {
             code: true,
             ..RunStyle::default()
         });
         assert_eq!(r.font.family, font("Mono").family);
-        assert_eq!(r.background_color, Some(palette().code_background));
+        assert_eq!(r.background_color, None);
         let block = run(RunStyle {
             block_code: true,
             ..RunStyle::default()
@@ -565,5 +894,59 @@ mod tests {
     #[test]
     fn run_length_is_kept() {
         assert_eq!(run(RunStyle::default()).len, 4);
+    }
+
+    #[test]
+    fn highlight_enums_roundtrip_and_affect_runs_and_cache_bits() {
+        for &s in HighlightStyle::ALL {
+            assert_eq!(HighlightStyle::from_id(s.id()), Some(s));
+        }
+        assert_eq!(HighlightStyle::from_id("unknown"), None);
+        for &c in HighlightColor::ALL {
+            assert_eq!(HighlightColor::from_id(c.id()), Some(c));
+        }
+        assert_eq!(HighlightColor::from_id("unknown"), None);
+
+        let base = Palette::default();
+        let mut flat = base;
+        flat.highlight_style = HighlightStyle::Flat;
+        let mut wavy = base;
+        wavy.highlight_style = HighlightStyle::Wavy;
+        let mut badge = base;
+        badge.highlight_style = HighlightStyle::Badge;
+        assert_ne!(base.bits(), flat.bits());
+        assert_ne!(flat.bits(), wavy.bits());
+
+        let hl = RunStyle {
+            highlight: true,
+            ..RunStyle::default()
+        };
+        let r_flat = run_for(
+            hl,
+            4,
+            &font("A"),
+            &font("B"),
+            hsla(0.0, 0.0, 0.0, 1.0),
+            &flat,
+        );
+        assert!(r_flat.background_color.is_some());
+        let r_wavy = run_for(
+            hl,
+            4,
+            &font("A"),
+            &font("B"),
+            hsla(0.0, 0.0, 0.0, 1.0),
+            &wavy,
+        );
+        assert!(r_wavy.underline.is_some_and(|u| u.wavy));
+        let r_badge = run_for(
+            hl,
+            4,
+            &font("A"),
+            &font("B"),
+            hsla(0.0, 0.0, 0.0, 1.0),
+            &badge,
+        );
+        assert_eq!(r_badge.color, badge.highlight_color.tones(false).badge_fg);
     }
 }

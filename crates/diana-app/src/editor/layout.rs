@@ -26,7 +26,9 @@ use gpui::{
 };
 
 use super::image::{ImageState, ImageStore, fit};
-use super::style::{BlockMetrics, CODE_SCALE, Palette, heading_scale, run_for};
+use super::style::{
+    BlockMetrics, CODE_SCALE, Palette, Typography, heading_line_height, heading_scale, run_for,
+};
 use super::table::{MAX_TABLE_ROWS, column_at, column_widths, fit_columns, text_x};
 
 /// A shaped line, shared between the cache and the layout (`WrappedLine` is not `Clone`).
@@ -41,6 +43,7 @@ pub struct TextSetup {
     pub color: Hsla,
     pub line_height: Pixels,
     pub palette: Palette,
+    pub typography: Typography,
 }
 
 impl TextSetup {
@@ -49,28 +52,35 @@ impl TextSetup {
         self.font.hash(&mut h);
         self.mono_font.hash(&mut h);
         f32::from(self.font_size).to_bits().hash(&mut h);
+        f32::from(self.line_height).to_bits().hash(&mut h);
         f32::from(width).to_bits().hash(&mut h);
         for v in [self.color.h, self.color.s, self.color.l, self.color.a] {
             v.to_bits().hash(&mut h);
         }
         self.palette.bits().hash(&mut h);
+        self.typography.bits().hash(&mut h);
         h.finish()
     }
 
-    /// Font size and line height of a line (headings are scaled).
+    /// Font size and line height of a line (headings use a tighter line height when wrapped).
     fn metrics(&self, display: Option<&LineDisplay>) -> (Pixels, Pixels) {
         let heading = display.map_or(0, |d| d.heading);
         let code = display.is_some_and(|d| d.block.code != CodeLine::None);
-        let scale = if code {
-            CODE_SCALE
+        if code {
+            (self.font_size * CODE_SCALE, self.line_height * CODE_SCALE)
+        } else if heading > 0 {
+            let scale = heading_scale(heading);
+            (
+                self.font_size * scale,
+                heading_line_height(heading, self.font_size, self.line_height),
+            )
         } else {
-            heading_scale(heading)
-        };
-        (self.font_size * scale, self.line_height * scale)
+            (self.font_size, self.line_height)
+        }
     }
 
     pub fn block_metrics(&self) -> BlockMetrics {
-        BlockMetrics::new(self.font_size)
+        BlockMetrics::with_typography(self.font_size, &self.typography)
     }
 }
 
@@ -137,6 +147,8 @@ pub struct LineLayout {
     pub(super) diagram_start: Option<usize>,
     diagram_hidden: bool,
     pub(super) front_matter_hidden: bool,
+    /// True when this line is a body line of a currently collapsed callout (takes no height).
+    pub(super) callout_folded: bool,
 }
 
 /// One cell of a table row, shaped.
@@ -256,6 +268,8 @@ pub struct EditorLayout {
     pub total_height: Pixels,
     /// The boxes behind the code blocks, top to bottom.
     pub code_boxes: Vec<CodeBox>,
+    /// The cards behind callout blocks, top to bottom.
+    pub callout_boxes: Vec<CalloutBox>,
     pub block_boxes: Vec<BlockBox>,
     pub table_boxes: Vec<TableBox>,
 }
@@ -263,6 +277,62 @@ pub struct EditorLayout {
 /// Side of a code block's copy button, and its distance from the box's top and right edges.
 pub const COPY_BUTTON_SIZE: f32 = 24.0;
 const COPY_BUTTON_INSET: f32 = 6.0;
+
+/// The rounded card behind one callout block, in content space (outer margin excluded).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalloutBox {
+    /// Byte offset of the callout's opening line in the document.
+    pub start: usize,
+    pub top: Pixels,
+    pub bottom: Pixels,
+    pub header_top: Pixels,
+    pub header_bottom: Pixels,
+    pub first: usize,
+    pub last: usize,
+    pub color: diana_core::callout::CalloutColor,
+    pub icon: String,
+    pub title: String,
+    pub fold: diana_core::callout::CalloutFold,
+    pub folded: bool,
+    pub header_revealed: bool,
+}
+
+impl CalloutBox {
+    /// Clickable icon area on the left of the rendered header bar.
+    pub fn icon_button(&self, metrics: &BlockMetrics) -> Bounds<Pixels> {
+        let side = px(24.0);
+        let y = self.header_top + ((self.header_bottom - self.header_top) - side) * 0.5;
+        Bounds::new(
+            point(metrics.callout_padding_x - px(2.0), y),
+            size(side, side),
+        )
+    }
+
+    /// Style/color menu button at the top-right of the callout card.
+    pub fn style_button(&self, width: Pixels) -> Bounds<Pixels> {
+        let side = px(22.0);
+        let centered = self.header_top + ((self.header_bottom - self.header_top) - side) * 0.5;
+        let y = centered.max(self.top + px(6.0));
+        Bounds::new(
+            point(width - px(COPY_BUTTON_INSET) - side, y),
+            size(side, side),
+        )
+    }
+
+    /// Fold toggle chevron button (left of the style button) when the callout is foldable.
+    pub fn fold_button(&self, width: Pixels) -> Option<Bounds<Pixels>> {
+        if self.fold == diana_core::callout::CalloutFold::None {
+            return None;
+        }
+        let side = px(22.0);
+        let centered = self.header_top + ((self.header_bottom - self.header_top) - side) * 0.5;
+        let y = centered.max(self.top + px(6.0));
+        Some(Bounds::new(
+            point(width - px(COPY_BUTTON_INSET + 4.0) - side * 2.0, y),
+            size(side, side),
+        ))
+    }
+}
 
 /// The rounded box behind one code block, in content space (the empty margin around the block
 /// is left out).
@@ -311,6 +381,9 @@ pub struct LayoutInput<'a> {
     /// What is known about the images of the note.
     pub images: Option<&'a ImageStore>,
     pub diagrams: &'a super::diagram::Diagrams,
+    /// User-toggled fold state per callout header start offset, and a revision counter for caching.
+    pub callout_folds: &'a HashMap<usize, bool>,
+    pub callout_fold_rev: u64,
     pub visible: Visible,
     /// Offsets whose lines must be shaped (the caret and the other end of the selection).
     pub force: &'a [usize],
@@ -321,20 +394,17 @@ fn line_box(block: Option<&LineBlock>, width: Pixels, m: &BlockMetrics) -> (Pixe
     let Some(b) = block else {
         return (Pixels::ZERO, width);
     };
-    let x = if b.code != CodeLine::None {
-        m.code_padding_x
-    } else {
-        let list = if b.indent > 0 {
-            m.indent_per_level * f32::from(b.indent - 1) + m.gutter_width
-        } else {
-            Pixels::ZERO
-        };
-        m.quote_indent * f32::from(b.quote) + list
-    };
-    let right = if b.code != CodeLine::None {
-        m.code_padding_x
+    let list = if b.indent > 0 {
+        m.indent_per_level * f32::from(b.indent - 1) + m.gutter_width
     } else {
         Pixels::ZERO
+    };
+    let (x, right) = if b.code != CodeLine::None {
+        (m.code_padding_x, m.code_padding_x)
+    } else if b.callout.is_some() {
+        (m.callout_padding_x + list, m.callout_padding_x)
+    } else {
+        (m.quote_indent * f32::from(b.quote) + list, Pixels::ZERO)
     };
     (x, (width - x - right).max(px(20.0)))
 }
@@ -372,6 +442,7 @@ impl LayoutCache {
         input.reveal.hash(&mut h);
         input.marked.hash(&mut h);
         input.diagrams.revision.hash(&mut h);
+        input.callout_fold_rev.hash(&mut h);
         input.images.map_or(0, |s| s.revision).hash(&mut h);
         input.setup.key(input.width).hash(&mut h);
         h.finish()
@@ -446,12 +517,33 @@ impl LayoutCache {
                 .map(|(at, _, _)| at);
             let diagram_hidden =
                 diagram.is_some_and(|(at, image, _)| at < start && image.is_some());
-            let display = (!active.is_empty()
-                && !composing
+            let display = if !active.is_empty()
                 && !front_matter_hidden
                 && diagram_start.is_none()
-                && !diagram_hidden)
-                .then(|| {
+                && !diagram_hidden
+            {
+                if composing {
+                    // Keep callout card membership while composing with IME so the composing line
+                    // stays inside the card and indented, while text/offsets stay 1:1 with source.
+                    let callout = active.iter().find_map(|s| {
+                        let c = s.callout.as_ref()?;
+                        Some(diana_core::display::CalloutLine {
+                            start: s.range.start,
+                            header: s.range.start == start,
+                            revealed: true,
+                            color: c.effective_color(),
+                            icon: c.effective_icon().to_owned(),
+                            title: c.display_title(),
+                            fold: c.fold,
+                            has_body: s.range.end > end,
+                        })
+                    });
+                    callout.map(|callout| {
+                        let mut d = LineDisplay::plain(raw);
+                        d.block.callout = Some(callout);
+                        Rc::new(d)
+                    })
+                } else {
                     let mut display = display_line_for(raw, start, &active, &input.selection);
                     if let Some((at, _, Some(failure))) = diagram
                         && at >= start
@@ -459,8 +551,11 @@ impl LayoutCache {
                     {
                         display.block.code_label = Some(failure.to_owned());
                     }
-                    Rc::new(display)
-                });
+                    Some(Rc::new(display))
+                }
+            } else {
+                None
+            };
             let block = display.as_ref().map(|d| &d.block);
             let (x, wrap_width) = line_box(block, input.width, &metrics);
             let style_key = *style_keys
@@ -516,8 +611,9 @@ impl LayoutCache {
             };
             let (_, line_height) = setup.metrics(display.as_deref());
             let code = block.map_or(CodeLine::None, |b| b.code);
+            let indent = block.map_or(0, |b| b.indent);
             let gutter = match (&shaped, block.and_then(|b| b.gutter.as_deref())) {
-                (Some(_), Some(g)) => Some(self.gutter(g, setup, window)),
+                (Some(_), Some(g)) => Some(self.gutter(list_gutter_text(g, indent), setup, window)),
                 _ => None,
             };
             lines.push(LineLayout {
@@ -545,6 +641,7 @@ impl LayoutCache {
                 diagram_start,
                 diagram_hidden,
                 front_matter_hidden,
+                callout_folded: false,
                 display,
             });
             start += len + 1;
@@ -555,10 +652,17 @@ impl LayoutCache {
             line_height: setup.line_height,
             total_height: Pixels::ZERO,
             code_boxes: Vec::new(),
+            callout_boxes: Vec::new(),
             block_boxes: Vec::new(),
             table_boxes: Vec::new(),
         }
-        .arranged(&metrics, input.blocks)
+        .arranged(
+            &metrics,
+            &setup.typography,
+            input.spans.is_some(),
+            input.blocks,
+            input.callout_folds,
+        )
     }
 
     /// Lays out every run of table rows: shapes their cells and sizes the columns. A table
@@ -754,10 +858,11 @@ impl LayoutCache {
                 ),
             };
             lines[i].shaped = Some(shaped);
+            let indent = display.as_deref().map_or(0, |d| d.block.indent);
             lines[i].gutter = display
                 .as_deref()
                 .and_then(|d| d.block.gutter.as_deref())
-                .map(|g| self.gutter(g, setup, window));
+                .map(|g| self.gutter(list_gutter_text(g, indent), setup, window));
         }
         Rc::new(
             EditorLayout {
@@ -765,10 +870,17 @@ impl LayoutCache {
                 line_height: setup.line_height,
                 total_height: Pixels::ZERO,
                 code_boxes: Vec::new(),
+                callout_boxes: Vec::new(),
                 block_boxes: Vec::new(),
                 table_boxes: Vec::new(),
             }
-            .arranged(&setup.block_metrics(), input.blocks),
+            .arranged(
+                &setup.block_metrics(),
+                &setup.typography,
+                input.spans.is_some(),
+                input.blocks,
+                input.callout_folds,
+            ),
         )
     }
 
@@ -854,6 +966,19 @@ fn estimate_height(
     line_height * rows as f32
 }
 
+/// Maps nested unordered list bullets (`•`) to distinct glyphs by indentation level.
+fn list_gutter_text(gutter: &str, indent: u8) -> &str {
+    if gutter == "•" {
+        match indent {
+            0 | 1 => "•",
+            2 => "◦",
+            _ => "▪",
+        }
+    } else {
+        gutter
+    }
+}
+
 /// Shapes the bullet or number of a list item.
 fn shape_gutter(text: &str, setup: &TextSetup, window: &mut Window) -> Shaped {
     let run = run_for(
@@ -923,7 +1048,23 @@ fn shape(
     window: &mut Window,
 ) -> Shaped {
     let (font_size, _) = setup.metrics(display);
-    let shown = display.map_or(raw, |d| d.text.as_str());
+    // Checked (`☑`, U+2611) and unchecked (`☐`, U+2610) resolve to different fallback fonts on
+    // Windows (Segoe UI Emoji vs. Segoe UI Symbol) with different advance widths. Shape every
+    // checkbox run with the same 3-byte 1em placeholder (`\u{3000}`) so byte offsets are
+    // unchanged and checked/unchecked task items align to the pixel.
+    let shown_owned: String = match display {
+        Some(d) if d.runs.iter().any(|r| r.style.checkbox.is_some()) => {
+            let mut out = d.text.clone();
+            for r in d.runs.iter().filter(|r| r.style.checkbox.is_some()) {
+                if r.range.len() == '\u{3000}'.len_utf8() {
+                    out.replace_range(r.range.clone(), "\u{3000}");
+                }
+            }
+            out
+        }
+        Some(d) => d.text.clone(),
+        None => raw.to_owned(),
+    };
     let plain = |len: usize| {
         run_for(
             RunStyle::default(),
@@ -934,13 +1075,19 @@ fn shape(
             &setup.palette,
         )
     };
+    let completed_task =
+        display.is_some_and(|d| d.runs.iter().any(|r| r.style.checkbox == Some(true)));
     let runs: Vec<TextRun> = match (display, marked) {
         (Some(d), _) => d
             .runs
             .iter()
             .map(|r| {
+                let mut style = r.style;
+                if completed_task && style.checkbox.is_none() && !style.marker {
+                    style.strike = true;
+                }
                 run_for(
-                    r.style,
+                    style,
                     r.range.len(),
                     &setup.font,
                     &setup.mono_font,
@@ -969,7 +1116,7 @@ fn shape(
     window
         .text_system()
         .shape_text(
-            SharedString::from(shown.to_owned()),
+            SharedString::from(shown_owned),
             font_size,
             &runs,
             Some(wrap_width),
@@ -982,13 +1129,71 @@ fn shape(
 }
 
 impl EditorLayout {
-    /// Sets each line's padding (the first and last line of a code block) and heights, and
-    /// stacks the lines from the top.
+    /// Sets each line's padding (blocks, headings, paragraphs and list items) and heights,
+    /// and stacks the lines from the top.
     fn arranged(
         mut self,
         metrics: &BlockMetrics,
+        typography: &Typography,
+        live: bool,
         blocks: &[diana_core::block_edit::Block],
+        callout_folds: &HashMap<usize, bool>,
     ) -> EditorLayout {
+        // Compute callout fold state per run so folded body lines take zero height.
+        let n = self.lines.len();
+        let mut callout_starts: Vec<Option<usize>> = Vec::with_capacity(n);
+        let mut callout_is_header: Vec<bool> = Vec::with_capacity(n);
+        for line in &self.lines {
+            let c = line.display.as_ref().and_then(|d| d.block.callout.as_ref());
+            callout_starts.push(c.map(|c| c.start));
+            callout_is_header.push(c.is_some_and(|c| c.header));
+        }
+        let mut callout_folded = vec![false; n];
+        let mut callout_last_visible = vec![false; n];
+        let mut idx = 0;
+        while idx < n {
+            let Some(c_start) = callout_starts[idx] else {
+                idx += 1;
+                continue;
+            };
+            let first = idx;
+            while idx + 1 < n && callout_starts[idx + 1] == Some(c_start) {
+                idx += 1;
+            }
+            let last = idx;
+            let header = self.lines[first]
+                .display
+                .as_ref()
+                .and_then(|d| d.block.callout.as_ref());
+            let default_folded =
+                header.is_some_and(|c| c.fold == diana_core::callout::CalloutFold::Collapsed);
+            let any_body_revealed = (first + 1..=last).any(|j| {
+                self.lines[j]
+                    .display
+                    .as_ref()
+                    .and_then(|d| d.block.callout.as_ref())
+                    .is_some_and(|c| c.revealed)
+            });
+            let folded = last > first
+                && !any_body_revealed
+                && callout_folds
+                    .get(&c_start)
+                    .copied()
+                    .unwrap_or(default_folded);
+            if folded {
+                for slot in &mut callout_folded[first + 1..=last] {
+                    *slot = true;
+                }
+                callout_last_visible[first] = true;
+            } else {
+                callout_last_visible[last] = true;
+            }
+            idx += 1;
+        }
+        for (line, &folded) in self.lines.iter_mut().zip(&callout_folded) {
+            line.callout_folded = folded;
+        }
+
         let codes: Vec<bool> = self
             .lines
             .iter()
@@ -999,11 +1204,81 @@ impl EditorLayout {
             .iter()
             .map(|l| l.display.as_ref().is_some_and(|d| d.block.code_start))
             .collect();
+        let is_list: Vec<bool> = self
+            .lines
+            .iter()
+            .enumerate()
+            .map(|(idx, l)| {
+                !codes[idx]
+                    && callout_starts[idx].is_none()
+                    && l.display.as_ref().is_some_and(|d| d.block.indent > 0)
+            })
+            .collect();
+        let is_quote: Vec<bool> = self
+            .lines
+            .iter()
+            .enumerate()
+            .map(|(idx, l)| l.quote > 0 && !codes[idx] && callout_starts[idx].is_none())
+            .collect();
+        let is_hidden: Vec<bool> = self
+            .lines
+            .iter()
+            .map(|l| {
+                l.front_matter_hidden
+                    || l.diagram_hidden
+                    || l.callout_folded
+                    || l.code == CodeLine::HiddenFence
+                    || l.table.as_ref().is_some_and(|t| t.delimiter)
+            })
+            .collect();
+        let is_empty: Vec<bool> = self
+            .lines
+            .iter()
+            .enumerate()
+            .map(|(idx, l)| {
+                l.len == 0
+                    && !is_hidden[idx]
+                    && !l.rule
+                    && l.image.is_none()
+                    && l.table.is_none()
+                    && !codes[idx]
+                    && callout_starts[idx].is_none()
+                    && !is_quote[idx]
+                    && !is_list[idx]
+            })
+            .collect();
+        let is_plain_para: Vec<bool> = self
+            .lines
+            .iter()
+            .enumerate()
+            .map(|(idx, l)| {
+                !is_hidden[idx]
+                    && !is_empty[idx]
+                    && !codes[idx]
+                    && callout_starts[idx].is_none()
+                    && !is_list[idx]
+                    && !is_quote[idx]
+                    && l.table.is_none()
+                    && l.image.is_none()
+                    && !l.rule
+                    && l.display.as_ref().is_none_or(|d| d.heading == 0)
+            })
+            .collect();
+        let bm = px(typography.block_margin.max(0.0));
+        let para_gap = px(typography.paragraph_spacing.max(0.0));
+        let list_gap = px(typography.list_item_spacing.max(0.0));
         let mut y = Pixels::ZERO;
+        let mut seen_content = false;
         for (i, line) in self.lines.iter_mut().enumerate() {
             let table = line.table.as_ref().map(|t| t.delimiter);
             let image_height = line.image.as_ref().map(|s| s.height);
+            let callout_rendered_header = line
+                .display
+                .as_ref()
+                .and_then(|d| d.block.callout.as_ref())
+                .is_some_and(|c| c.header && !c.revealed);
             let rows_height = match (table, image_height) {
+                _ if line.callout_folded => Pixels::ZERO,
                 (_, Some(h)) => h,
                 // the `|---|` row is not drawn: the header's bottom border stands for it
                 (Some(true), _) => Pixels::ZERO,
@@ -1020,6 +1295,12 @@ impl EditorLayout {
                 {
                     Pixels::ZERO
                 }
+                (None, None) if callout_rendered_header => line.line_height,
+                // Compact blank lines in Live mode when paragraph spacing is active so manual
+                // blank lines do not create overly wide gaps.
+                (None, None) if live && is_empty[i] && typography.paragraph_spacing > 0.0 => {
+                    (line.line_height * 0.55).round().max(px(10.0))
+                }
                 (None, None) => line
                     .shaped
                     .as_ref()
@@ -1031,7 +1312,17 @@ impl EditorLayout {
                 Some(false) => metrics.table_cell_padding * 0.4,
                 _ => Pixels::ZERO,
             };
-            line.pad_top = if image_height.is_some() {
+            let heading_level = line.display.as_ref().map_or(0, |d| d.heading);
+            let (heading_top, heading_bottom) = super::style::heading_padding(
+                heading_level,
+                metrics.code_padding_x,
+                typography.heading_spacing,
+            );
+            line.pad_top = if line.callout_folded {
+                Pixels::ZERO
+            } else if callout_is_header[i] {
+                metrics.callout_margin + metrics.callout_padding_y
+            } else if image_height.is_some() {
                 metrics.image_padding
             } else if table.is_some() {
                 table_pad
@@ -1047,15 +1338,56 @@ impl EditorLayout {
                     } else {
                         Pixels::ZERO
                     }
+            } else if heading_level > 0 && seen_content {
+                heading_top
+            } else if live && line.rule && seen_content {
+                bm * 0.6
+            } else if live
+                && y > Pixels::ZERO
+                && ((is_list[i] && (i == 0 || (!is_list[i - 1] && !is_empty[i - 1])))
+                    || (is_quote[i] && (i == 0 || (!is_quote[i - 1] && !is_empty[i - 1]))))
+            {
+                bm * 0.5
             } else {
                 Pixels::ZERO
             };
-            line.pad_bottom = if image_height.is_some() {
+            line.pad_bottom = if line.callout_folded {
+                Pixels::ZERO
+            } else if callout_last_visible[i] {
+                metrics.callout_margin + metrics.callout_padding_y
+            } else if callout_is_header[i] {
+                // small breathing room between callout title bar and its first body line
+                metrics.callout_padding_y * 0.45
+            } else if image_height.is_some() {
                 metrics.image_padding
             } else if table.is_some() {
                 table_pad
             } else if codes[i] && (i + 1 == codes.len() || !codes[i + 1] || starts[i + 1]) {
                 metrics.code_margin + metrics.code_padding_y
+            } else if heading_level > 0 {
+                heading_bottom
+            } else if live && line.rule {
+                bm * 0.6
+            } else if live && is_list[i] {
+                if i + 1 < n && is_list[i + 1] {
+                    list_gap
+                } else if i + 1 < n && !is_empty[i + 1] {
+                    bm * 0.6
+                } else {
+                    Pixels::ZERO
+                }
+            } else if live && is_quote[i] {
+                if i + 1 < n && !is_quote[i + 1] && !is_empty[i + 1] {
+                    bm * 0.6
+                } else {
+                    Pixels::ZERO
+                }
+            } else if live && is_plain_para[i] {
+                if i + 1 < n && !is_empty[i + 1] && !is_hidden[i + 1] {
+                    para_gap
+                } else {
+                    Pixels::ZERO
+                }
             } else {
                 Pixels::ZERO
             };
@@ -1073,9 +1405,13 @@ impl EditorLayout {
             line.height = rows_height + line.pad_top + line.pad_bottom;
             line.y = y;
             y += line.height;
+            if !is_hidden[i] && !is_empty[i] {
+                seen_content = true;
+            }
         }
         self.total_height = y;
         self.code_boxes = self.find_code_boxes(metrics);
+        self.callout_boxes = self.find_callout_boxes(metrics);
         self.block_boxes = blocks
             .iter()
             .enumerate()
@@ -1226,13 +1562,26 @@ impl EditorLayout {
         }
     }
 
-    pub fn handle_height(&self, block: &BlockBox) -> Pixels {
-        self.lines[block.first..=block.last]
+    /// Vertical `(top, bottom)` band of a block's drag/menu handle in content coordinates,
+    /// aligned with the first line of text (past any top padding such as heading spacing).
+    pub fn handle_band(&self, block: &BlockBox) -> (Pixels, Pixels) {
+        let Some(line) = self.lines[block.first..=block.last]
             .iter()
             .find(|line| line.height > Pixels::ZERO)
-            .map_or(self.line_height, |line| {
-                line.height.min(self.line_height).max(px(12.0))
-            })
+        else {
+            return (block.top, block.top + self.line_height);
+        };
+        if line.code == CodeLine::HiddenFence {
+            let top = line.y + px(6.0);
+            return (top, top + self.line_height.max(px(16.0)));
+        }
+        let top = line.y + line.pad_top;
+        let h = if line.image.is_some() {
+            self.line_height.max(px(16.0))
+        } else {
+            line.line_height.max(px(12.0))
+        };
+        (top, top + h)
     }
 
     /// One box per run of code lines, inset by the block's outer margin.
@@ -1289,6 +1638,71 @@ impl EditorLayout {
                     && at.y <= top + slot.height
             })
         })
+    }
+
+    /// One card per callout block, inset by its outer margin.
+    fn find_callout_boxes(&self, metrics: &BlockMetrics) -> Vec<CalloutBox> {
+        let mut boxes = Vec::new();
+        let n = self.lines.len();
+        let mut i = 0;
+        while i < n {
+            let Some(c) = self.lines[i]
+                .display
+                .as_ref()
+                .and_then(|d| d.block.callout.as_ref())
+            else {
+                i += 1;
+                continue;
+            };
+            let first = i;
+            let start = c.start;
+            while i + 1 < n
+                && self.lines[i + 1]
+                    .display
+                    .as_ref()
+                    .and_then(|d| d.block.callout.as_ref())
+                    .is_some_and(|next| next.start == start)
+            {
+                i += 1;
+            }
+            let last = i;
+            let header_line = &self.lines[first];
+            let folded = last > first && self.lines[first + 1].callout_folded;
+            let bottom_line = if folded {
+                header_line
+            } else {
+                &self.lines[last]
+            };
+            boxes.push(CalloutBox {
+                start,
+                top: header_line.y + metrics.callout_margin,
+                bottom: bottom_line.y + bottom_line.height - metrics.callout_margin,
+                header_top: header_line.y + header_line.pad_top,
+                header_bottom: header_line.y + header_line.height - header_line.pad_bottom,
+                first,
+                last,
+                color: c.color,
+                icon: c.icon.clone(),
+                title: c.title.clone(),
+                fold: c.fold,
+                folded,
+                // If the opening line is composing (IME) its display is None, so `first` is a
+                // body line; never paint a duplicate rendered header onto a body line.
+                header_revealed: !c.header || c.revealed,
+            });
+            i += 1;
+        }
+        boxes
+    }
+
+    /// The callout box under `at` (content space) in an editor `width` wide.
+    pub fn callout_box_at(&self, at: Point<Pixels>, width: Pixels) -> Option<&CalloutBox> {
+        if at.x < Pixels::ZERO || at.x > width {
+            return None;
+        }
+        self.callout_boxes
+            .iter()
+            .find(|b| b.top <= at.y && at.y <= b.bottom)
     }
 
     /// The code box under `at` (content space) in an editor `width` wide.
@@ -1440,9 +1854,17 @@ impl EditorLayout {
         if at.y <= Pixels::ZERO {
             return self.first_visible_offset();
         }
-        // a table row is one step; its padding must not be mistaken for the next row
+        // A table row, picture, or the first visual row of a line with top padding (e.g. a code
+        // block) steps directly above the line's box so its padding never traps the caret.
         let above = match self.line_for_index(index).map(|i| &self.lines[i]) {
-            Some(l) if l.table.is_some() => l.y - px(1.0),
+            Some(l)
+                if l.table.is_some() || l.image.is_some() || at.y <= l.y + l.pad_top + px(0.5) =>
+            {
+                if l.y <= Pixels::ZERO {
+                    return self.first_visible_offset();
+                }
+                l.y - px(1.0)
+            }
             _ => at.y - px(1.0),
         };
         let y = self.past_delimiter(above.max(Pixels::ZERO), true);
@@ -1456,8 +1878,19 @@ impl EditorLayout {
         if at.y + row >= self.total_height {
             return text_len;
         }
+        // A table row, picture, or the last visual row of a line with bottom padding (e.g. a code
+        // block) steps directly below the line's box so its padding never traps the caret.
         let below = match self.line_for_index(index).map(|i| &self.lines[i]) {
-            Some(l) if l.table.is_some() => l.y + l.height + px(1.0),
+            Some(l)
+                if l.table.is_some()
+                    || l.image.is_some()
+                    || at.y + row >= l.y + l.height - l.pad_bottom - px(0.5) =>
+            {
+                if l.y + l.height >= self.total_height {
+                    return text_len;
+                }
+                l.y + l.height + px(1.0)
+            }
             _ => at.y + row + px(1.0),
         };
         let y = self.past_delimiter(below, false);
