@@ -26,7 +26,9 @@ use std::{
 };
 
 use diana_core::{
-    Document, Format, Selection, markdown,
+    Document, Format, Selection, link,
+    link::LinkTrigger,
+    markdown,
     markdown::Span,
     motion, slash,
     slash::{SlashAction, SlashTrigger},
@@ -41,7 +43,7 @@ use gpui::{
 };
 
 use self::element::EditorElement;
-use self::layout::{EditorLayout, LayoutCache};
+use self::layout::{DIAGRAM_SWITCHER_WIDTH, DiagramView, EditorLayout, LayoutCache};
 use self::style::BlockMetrics;
 use diana_core::block_edit::{self, Block, BlockKind};
 
@@ -194,6 +196,11 @@ pub enum EditorEvent {
     Slash,
     /// A key the open slash menu takes over (the editor does not act on it).
     SlashKey(SlashKey),
+    /// The note-link completion trigger (`[[query` or `[label](query`) changed; read it with
+    /// [`Editor::link_trigger`].
+    LinkSuggest,
+    /// A key the open note-link completion menu takes over.
+    LinkSuggestKey(SlashKey),
     /// A link to a note was Ctrl/Cmd-clicked; read its address with [`Editor::take_note_link`].
     NoteLink,
     /// A `#tag` was Ctrl/Cmd-clicked; read its name with [`Editor::take_tag`].
@@ -296,6 +303,11 @@ pub struct Editor {
     pub(crate) callout_fold_rev: u64,
     /// The callout the mouse is over (header start offset), for its top-right style button.
     pub(crate) hovered_callout: Option<usize>,
+    /// User-selected display mode (`Source` / `Both` / `Rendered`) per diagram/math block start.
+    pub(crate) diagram_views: std::collections::HashMap<usize, DiagramView>,
+    pub(crate) diagram_view_rev: u64,
+    /// The diagram/math block the mouse is over (fence start offset), for its top-right switcher.
+    pub(crate) hovered_diagram: Option<usize>,
     callout_icon_at: Option<usize>,
     callout_menu_at: Option<(usize, Point<Pixels>)>,
     /// In-note search matches (sorted, non-overlapping byte ranges).
@@ -309,6 +321,12 @@ pub struct Editor {
     slash_dismissed: Option<usize>,
     /// Window position when the slash menu was opened by a right-click instead of typing `/`.
     slash_at_mouse: Option<Point<Pixels>>,
+    /// Active note-link completion trigger at the caret (`[[query` or `[label](query`).
+    link_suggest: Option<LinkTrigger>,
+    /// Start offset of a link trigger dismissed with Escape.
+    link_dismissed: Option<usize>,
+    /// Whether the host currently has a visible link-completion popup for `link_suggest`.
+    link_suggest_active: bool,
     /// Last non-empty selection range for which the selection menu was eligible.
     selection_menu_sig: Option<Range<usize>>,
     /// The address of a clicked note link, until the owner has taken it.
@@ -492,6 +510,9 @@ impl Editor {
             callout_folds: std::collections::HashMap::new(),
             callout_fold_rev: 0,
             hovered_callout: None,
+            diagram_views: std::collections::HashMap::new(),
+            diagram_view_rev: 0,
+            hovered_diagram: None,
             callout_icon_at: None,
             callout_menu_at: None,
             search_matches: Vec::new(),
@@ -500,6 +521,9 @@ impl Editor {
             slash_has_matches: |trigger| !slash::filter_for(trigger).is_empty(),
             slash_dismissed: None,
             slash_at_mouse: None,
+            link_suggest: None,
+            link_dismissed: None,
+            link_suggest_active: false,
             selection_menu_sig: None,
             note_link: None,
             tag_click: None,
@@ -653,7 +677,97 @@ impl Editor {
             self.slash_at_mouse = None;
             cx.emit(EditorEvent::Slash);
         }
+        self.refresh_link_suggest(cx);
         self.sync_selection_menu(cx);
+    }
+
+    /// Recomputes whether the caret is inside a `[[query` or `[label](query` link completion.
+    pub fn refresh_link_suggest(&mut self, cx: &mut Context<Self>) {
+        let sel = self.doc.selection();
+        let mut next = if self.slash.is_some() || self.marked_range.is_some() || !sel.is_empty() {
+            None
+        } else {
+            let spans = self.spans();
+            let slice = spans.as_deref().map_or(&[][..], Vec::as_slice);
+            link::link_trigger(self.doc.text(), slice, sel.head)
+        };
+        match (self.link_dismissed, &next) {
+            (Some(at), Some(t)) if t.range.start == at => next = None,
+            (Some(_), _) => self.link_dismissed = None,
+            _ => {}
+        }
+        if next != self.link_suggest {
+            if next.is_none() {
+                self.link_suggest_active = false;
+            }
+            self.link_suggest = next;
+            cx.emit(EditorEvent::LinkSuggest);
+        }
+    }
+
+    /// The current note-link completion trigger, if any.
+    pub fn link_trigger(&self) -> Option<&LinkTrigger> {
+        self.link_suggest.as_ref()
+    }
+
+    /// Tells the editor whether the host currently displays a link completion popup (so navigation
+    /// keys are only intercepted while a popup is actually open).
+    pub fn set_link_suggest_active(&mut self, active: bool) {
+        self.link_suggest_active = active && self.link_suggest.is_some();
+    }
+
+    /// Window coordinates of the active link trigger's start, for anchoring the completion popup.
+    pub fn link_anchor(&self) -> Option<gpui::Bounds<Pixels>> {
+        let trigger = self.link_suggest.as_ref()?;
+        let layout = self.layout.as_ref()?;
+        let bounds = self.last_bounds?;
+        let moved = self
+            .scroll
+            .as_ref()
+            .map_or(Pixels::ZERO, |s| s.offset().y - self.last_scroll_y);
+        let at = layout.position_for_index(trigger.range.start);
+        Some(gpui::Bounds::new(
+            point(bounds.origin.x + at.x, bounds.origin.y + moved + at.y),
+            gpui::size(px(1.0), layout.line_height_at(trigger.range.start)),
+        ))
+    }
+
+    /// Closes the link completion popup for its current trigger (as Escape does).
+    pub fn close_link_suggest(&mut self, cx: &mut Context<Self>) {
+        self.link_suggest_key(SlashKey::Close, cx);
+    }
+
+    fn link_suggest_key(&mut self, key: SlashKey, cx: &mut Context<Self>) -> bool {
+        if !self.link_suggest_active || self.link_suggest.is_none() {
+            return false;
+        }
+        if key == SlashKey::Close {
+            self.link_dismissed = self.link_suggest.as_ref().map(|t| t.range.start);
+            self.link_suggest = None;
+            self.link_suggest_active = false;
+            cx.emit(EditorEvent::LinkSuggest);
+        } else {
+            cx.emit(EditorEvent::LinkSuggestKey(key));
+        }
+        true
+    }
+
+    /// Replaces the active link trigger with a standard Markdown link to `rel_path` as one undo
+    /// step.
+    pub fn apply_link_completion(
+        &mut self,
+        title: &str,
+        rel_path: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(trigger) = self.link_suggest.take() else {
+            return false;
+        };
+        self.link_suggest_active = false;
+        self.link_dismissed = None;
+        let edit = link::apply_link_completion(self.doc.text(), &trigger, title, rel_path);
+        self.edit(cx, |d, now| d.apply_edit(edit, now));
+        true
     }
 
     /// Closes the slash menu for its `/` (as Escape does), e.g. when the window loses the focus.
@@ -882,6 +996,14 @@ impl Editor {
             .unwrap_or(false)
     }
 
+    /// Window-coordinate `(top, bottom)` of top-level block `index`, if currently laid out.
+    pub fn block_vertical_bounds(&self, index: usize) -> Option<(Pixels, Pixels)> {
+        let bounds = self.last_bounds?;
+        let layout = self.layout.as_ref()?;
+        let b = layout.block_boxes.iter().find(|b| b.index == index)?;
+        Some((bounds.origin.y + b.top, bounds.origin.y + b.bottom))
+    }
+
     /// Converts top-level block `index` into `target` as one undo step.
     pub fn turn_block_into(
         &mut self,
@@ -1091,6 +1213,7 @@ impl Editor {
         self.version += 1;
         self.reveal_caret = true;
         self.slash_dismissed = None;
+        self.link_dismissed = None;
         self.refresh_slash(cx);
         cx.notify();
     }
@@ -1234,7 +1357,10 @@ impl Editor {
 
     /// Tab: next cell in a table, indents list lines, anywhere else inserts spaces.
     fn tab(&mut self, cx: &mut Context<Self>) {
-        if self.slash_key(SlashKey::Accept, cx) || self.table_tab(false, cx) {
+        if self.slash_key(SlashKey::Accept, cx)
+            || self.link_suggest_key(SlashKey::Accept, cx)
+            || self.table_tab(false, cx)
+        {
             return;
         }
         self.unmark();
@@ -1387,10 +1513,7 @@ impl Editor {
     }
 
     /// The picture or rendered diagram drawn at `at` (editor coordinates), as it would be shown
-    /// larger.
-    pub(crate) fn picture_at_local(&self, at: Point<Pixels>) -> Option<Enlarged> {
-        let layout = self.layout.as_ref()?;
-        let line = &layout.lines[layout.image_at(at)?];
+    fn enlarged_for_line(&self, line: &layout::LineLayout) -> Option<Enlarged> {
         if line.diagram_start.is_some() {
             let slot = line.image.as_ref()?;
             let natural = slot.data.size(0);
@@ -1413,6 +1536,27 @@ impl Editor {
             alt: image.alt.clone(),
             surface: false,
         })
+    }
+
+    /// The decoded picture or diagram under `at` (editor coordinates), ready to be shown
+    /// larger.
+    pub(crate) fn picture_at_local(&self, at: Point<Pixels>) -> Option<Enlarged> {
+        let layout = self.layout.as_ref()?;
+        let line = &layout.lines[layout.image_at(at)?];
+        self.enlarged_for_line(line)
+    }
+
+    /// All currently laid-out images and diagrams in the open note, in document order, for
+    /// next/previous navigation inside the lightbox.
+    pub fn enlarged_gallery(&self) -> Vec<Enlarged> {
+        let Some(layout) = self.layout.as_ref() else {
+            return Vec::new();
+        };
+        layout
+            .lines
+            .iter()
+            .filter_map(|line| self.enlarged_for_line(line))
+            .collect()
     }
 
     /// A double click at `position` (window coordinates) on a drawn picture: asks the owner to
@@ -1746,7 +1890,8 @@ impl Editor {
             return;
         }
         self.unmark();
-        if self.press_copy_button(event.position, cx)
+        if self.press_diagram_switcher(event.position, cx)
+            || self.press_copy_button(event.position, cx)
             || self.press_callout_control(event.position, window, cx)
         {
             return;
@@ -2165,6 +2310,43 @@ impl Editor {
 
     /// Copies the code of the block whose copy button is at `at` (editor coordinates) in an
     /// editor `width` wide, and shows a tick on it for a moment.
+    fn press_diagram_switcher(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) -> bool {
+        let (Some(bounds), Some(layout)) = (self.last_bounds, self.layout.as_ref()) else {
+            return false;
+        };
+        let local = position - bounds.origin;
+        let Some((start, mode)) = layout.diagram_switcher_at(bounds.size.width, local) else {
+            return false;
+        };
+        self.set_diagram_view(start, mode, cx);
+        true
+    }
+
+    /// Sets the display mode (`Source` / `Both` / `Rendered`) for the diagram or math block at
+    /// `start`.
+    pub(crate) fn set_diagram_view(
+        &mut self,
+        start: usize,
+        mode: DiagramView,
+        cx: &mut Context<Self>,
+    ) {
+        let prev = self
+            .diagram_views
+            .get(&start)
+            .copied()
+            .unwrap_or(DiagramView::Rendered);
+        if prev == mode {
+            return;
+        }
+        if mode == DiagramView::Rendered {
+            self.diagram_views.remove(&start);
+        } else {
+            self.diagram_views.insert(start, mode);
+        }
+        self.diagram_view_rev = self.diagram_view_rev.wrapping_add(1);
+        cx.notify();
+    }
+
     pub(crate) fn copy_code_at(
         &mut self,
         at: Point<Pixels>,
@@ -2174,10 +2356,13 @@ impl Editor {
         let Some(layout) = self.layout.as_ref() else {
             return false;
         };
-        let Some(code_box) = layout
-            .code_box_at(at, width)
-            .filter(|b| b.copy_button(width).contains(&at))
-        else {
+        let Some(code_box) = layout.code_box_at(at, width).filter(|b| {
+            let mut button = b.copy_button(width);
+            if layout.lines[b.first].diagram_block.is_some() {
+                button.origin.x -= px(DIAGRAM_SWITCHER_WIDTH + 6.0);
+            }
+            button.contains(&at)
+        }) else {
             return false;
         };
         let Some(code) = layout.code_text(self.doc.text(), code_box) else {
@@ -2227,12 +2412,22 @@ impl Editor {
                 .map(|b| b.start),
             _ => None,
         };
+        let hovered_diagram = match (self.last_bounds, self.layout.as_ref()) {
+            (Some(bounds), Some(layout)) => layout
+                .diagram_box_at(position - bounds.origin)
+                .map(|b| b.start),
+            _ => None,
+        };
         if hovered != self.hovered_code {
             self.hovered_code = hovered;
             cx.notify();
         }
         if hovered_callout != self.hovered_callout {
             self.hovered_callout = hovered_callout;
+            cx.notify();
+        }
+        if hovered_diagram != self.hovered_diagram {
+            self.hovered_diagram = hovered_diagram;
             cx.notify();
         }
     }
@@ -2424,7 +2619,7 @@ impl Render for Editor {
                 t.edit(cx, |d, n| d.delete_word_forward(n))
             }))
             .on_action(cx.listener(|t, _: &Enter, _, cx| {
-                if t.slash_key(SlashKey::Accept, cx) {
+                if t.slash_key(SlashKey::Accept, cx) || t.link_suggest_key(SlashKey::Accept, cx) {
                     return;
                 }
                 // Enter on a picture opens the next line (and that is all)
@@ -2436,7 +2631,10 @@ impl Render for Editor {
             }))
             .on_action(cx.listener(|t, _: &Escape, _, cx| {
                 // without a menu Escape is not ours: let the window handle it
-                if !t.cancel_block_drag(cx) && !t.slash_key(SlashKey::Close, cx) {
+                if !t.cancel_block_drag(cx)
+                    && !t.slash_key(SlashKey::Close, cx)
+                    && !t.link_suggest_key(SlashKey::Close, cx)
+                {
                     cx.propagate();
                 }
             }))
@@ -2474,12 +2672,12 @@ impl Render for Editor {
             )
             .on_action(cx.listener(|t, _: &SelectAll, _, cx| t.motion(cx, |d| d.select_all())))
             .on_action(cx.listener(|t, _: &Up, _, cx| {
-                if !t.slash_key(SlashKey::Up, cx) {
+                if !t.slash_key(SlashKey::Up, cx) && !t.link_suggest_key(SlashKey::Up, cx) {
                     t.vertical(false, false, false, cx);
                 }
             }))
             .on_action(cx.listener(|t, _: &Down, _, cx| {
-                if !t.slash_key(SlashKey::Down, cx) {
+                if !t.slash_key(SlashKey::Down, cx) && !t.link_suggest_key(SlashKey::Down, cx) {
                     t.vertical(true, false, false, cx);
                 }
             }))
@@ -2887,24 +3085,59 @@ mod gpui_tests {
     }
 
     #[gpui::test]
-    fn mermaid_preview_reveals_source_on_click_without_editing(cx: &mut TestAppContext) {
+    fn mermaid_preview_stays_rendered_on_focus_and_switches_modes(cx: &mut TestAppContext) {
         let original = "Before\n\n```mermaid\nflowchart LR\nA --> B\n```\n\nAfter";
         let (editor, cx) = setup_live(original, cx);
         settle(cx);
         redraw(cx);
-        let target = editor.read_with(cx, |editor, _| {
+        let (target, block_start) = editor.read_with(cx, |editor, _| {
             let layout = editor.layout.as_ref().unwrap();
             let line = &layout.lines[2];
             assert!(line.image.is_some());
             assert_eq!(layout.lines[3].height, Pixels::ZERO);
             assert_eq!(layout.lines[5].height, Pixels::ZERO);
-            layout.index_for_position(point(line.x + px(10.0), line.y + px(10.0)))
+            (
+                layout.index_for_position(point(line.x + px(10.0), line.y + px(10.0))),
+                line.start,
+            )
         });
+        // Focusing/placing caret on the diagram keeps it rendered instead of jumping to source.
         caret_to(&editor, target, cx);
+        editor.read_with(cx, |editor, _| {
+            assert!(editor.layout.as_ref().unwrap().lines[2].image.is_some());
+            assert!(!editor.doc.is_modified());
+        });
+        // Switching to Source reveals editable lines with no preview image.
+        editor.update(cx, |e, cx| {
+            e.set_diagram_view(block_start, DiagramView::Source, cx)
+        });
+        redraw(cx);
         assert_eq!(shown(&editor, cx)[3], "flowchart LR");
         editor.read_with(cx, |editor, _| {
-            assert!(editor.layout.as_ref().unwrap().lines[2].image.is_none());
-            assert!(!editor.doc.is_modified());
+            let layout = editor.layout.as_ref().unwrap();
+            assert!(layout.lines[2].image.is_none());
+            assert!(layout.lines[5].diagram_preview.is_none());
+        });
+        // Switching to Both shows editable source and the rendered preview beneath the closing line.
+        editor.update(cx, |e, cx| {
+            e.set_diagram_view(block_start, DiagramView::Both, cx)
+        });
+        redraw(cx);
+        assert_eq!(shown(&editor, cx)[3], "flowchart LR");
+        editor.read_with(cx, |editor, _| {
+            let layout = editor.layout.as_ref().unwrap();
+            assert!(layout.lines[2].image.is_none());
+            assert!(layout.lines[5].diagram_preview.is_some());
+        });
+        // Switching back to Rendered hides source lines again.
+        editor.update(cx, |e, cx| {
+            e.set_diagram_view(block_start, DiagramView::Rendered, cx)
+        });
+        redraw(cx);
+        editor.read_with(cx, |editor, _| {
+            let layout = editor.layout.as_ref().unwrap();
+            assert!(layout.lines[2].image.is_some());
+            assert_eq!(layout.lines[3].height, Pixels::ZERO);
         });
         caret_to(&editor, 0, cx);
         editor.update(cx, |editor, cx| editor.set_live(false, cx));
@@ -2914,12 +3147,12 @@ mod gpui_tests {
     }
 
     #[gpui::test]
-    fn plantuml_preview_reveals_source_on_click_without_editing(cx: &mut TestAppContext) {
+    fn plantuml_preview_stays_rendered_on_focus_and_enlarges(cx: &mut TestAppContext) {
         let original = "Before\n\n```plantuml\nAlice -> Bob: Hi\n```\n\nAfter";
         let (editor, cx) = setup_live(original, cx);
         settle(cx);
         redraw(cx);
-        let (target, inside) = editor.read_with(cx, |editor, _| {
+        let (target, block_start, inside) = editor.read_with(cx, |editor, _| {
             let layout = editor.layout.as_ref().unwrap();
             let line = &layout.lines[2];
             assert!(line.image.is_some());
@@ -2931,6 +3164,7 @@ mod gpui_tests {
             );
             (
                 layout.index_for_position(point(line.x + px(10.0), line.y + px(10.0))),
+                line.start,
                 inside,
             )
         });
@@ -2938,6 +3172,14 @@ mod gpui_tests {
         let enlarged = editor.update(cx, |e, _| e.take_enlarged()).unwrap();
         assert!(enlarged.surface);
         caret_to(&editor, target, cx);
+        editor.read_with(cx, |editor, _| {
+            assert!(editor.layout.as_ref().unwrap().lines[2].image.is_some());
+            assert!(!editor.doc.is_modified());
+        });
+        editor.update(cx, |e, cx| {
+            e.set_diagram_view(block_start, DiagramView::Source, cx)
+        });
+        redraw(cx);
         assert_eq!(shown(&editor, cx)[3], "Alice -> Bob: Hi");
         editor.read_with(cx, |editor, _| {
             assert!(editor.layout.as_ref().unwrap().lines[2].image.is_none());

@@ -146,7 +146,11 @@ pub struct LineLayout {
     pub table_handle_band: Pixels,
     /// The picture of a line that is one image, once it is loaded.
     pub image: Option<ImageSlot>,
+    /// Rendered preview shown below the closing line of a diagram/math block in `Both` mode.
+    pub diagram_preview: Option<ImageSlot>,
     pub(super) diagram_start: Option<usize>,
+    /// `(block_start_offset, active_view_mode)` for every line belonging to a diagram/math block.
+    pub(super) diagram_block: Option<(usize, DiagramView)>,
     diagram_hidden: bool,
     pub(super) front_matter_hidden: bool,
     /// True when this line is a body line of a currently collapsed callout (takes no height).
@@ -263,6 +267,58 @@ pub(super) struct DragGeometry {
     pub last: usize,
 }
 
+/// How a Mermaid, PlantUML or Math block is displayed in Live mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DiagramView {
+    Source,
+    Both,
+    #[default]
+    Rendered,
+}
+
+/// Width/height of the floating Source | Both | Rendered switcher pill on diagram/math blocks.
+pub const DIAGRAM_SWITCHER_WIDTH: f32 = 138.0;
+pub const DIAGRAM_SWITCHER_HEIGHT: f32 = 24.0;
+const DIAGRAM_SWITCHER_INSET: f32 = 6.0;
+
+/// Geometry of a Mermaid, PlantUML or Math block in editor coordinates, for hover/switcher hits.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiagramBox {
+    pub start: usize,
+    pub first: usize,
+    pub last: usize,
+    pub top: Pixels,
+    pub bottom: Pixels,
+    pub mode: DiagramView,
+}
+
+impl DiagramBox {
+    /// Bounds of the 3-segment switcher pill at the top-right corner of the diagram block.
+    pub fn switcher_bounds(&self, editor_width: Pixels) -> Bounds<Pixels> {
+        let w = px(DIAGRAM_SWITCHER_WIDTH);
+        let h = px(DIAGRAM_SWITCHER_HEIGHT);
+        let x = (editor_width - w - px(DIAGRAM_SWITCHER_INSET)).max(px(0.0));
+        let y = self.top + px(DIAGRAM_SWITCHER_INSET);
+        Bounds::new(point(x, y), size(w, h))
+    }
+
+    /// Which view mode segment was clicked at `at` (editor coordinates), if any.
+    pub fn hit_mode(&self, editor_width: Pixels, at: Point<Pixels>) -> Option<DiagramView> {
+        let b = self.switcher_bounds(editor_width);
+        if !b.contains(&at) {
+            return None;
+        }
+        let rel = f32::from(at.x - b.origin.x) / f32::from(b.size.width).max(1.0);
+        if rel < 1.0 / 3.0 {
+            Some(DiagramView::Source)
+        } else if rel < 2.0 / 3.0 {
+            Some(DiagramView::Both)
+        } else {
+            Some(DiagramView::Rendered)
+        }
+    }
+}
+
 pub struct EditorLayout {
     pub lines: Vec<LineLayout>,
     /// Row height of body text.
@@ -272,6 +328,8 @@ pub struct EditorLayout {
     pub code_boxes: Vec<CodeBox>,
     /// The cards behind callout blocks, top to bottom.
     pub callout_boxes: Vec<CalloutBox>,
+    /// The Mermaid / PlantUML / Math blocks, top to bottom.
+    pub diagram_boxes: Vec<DiagramBox>,
     pub block_boxes: Vec<BlockBox>,
     pub table_boxes: Vec<TableBox>,
 }
@@ -386,6 +444,9 @@ pub struct LayoutInput<'a> {
     /// User-toggled fold state per callout header start offset, and a revision counter for caching.
     pub callout_folds: &'a HashMap<usize, bool>,
     pub callout_fold_rev: u64,
+    /// User-selected view mode per diagram/math block start offset (`Source` / `Both` / `Rendered`).
+    pub diagram_views: &'a HashMap<usize, DiagramView>,
+    pub diagram_view_rev: u64,
     pub visible: Visible,
     /// Offsets whose lines must be shaped (the caret and the other end of the selection).
     pub force: &'a [usize],
@@ -445,6 +506,7 @@ impl LayoutCache {
         input.marked.hash(&mut h);
         input.diagrams.revision.hash(&mut h);
         input.callout_fold_rev.hash(&mut h);
+        input.diagram_view_rev.hash(&mut h);
         input.images.map_or(0, |s| s.revision).hash(&mut h);
         input.setup.key(input.width).hash(&mut h);
         h.finish()
@@ -499,36 +561,60 @@ impl LayoutCache {
             active.retain(|s| s.range.end >= start);
             let composing = local_marked(input.marked, start, len).is_some();
             let front_matter_hidden = start < hidden_fm;
-            if preview_block.is_some_and(|(end, _, _, _)| end <= start) {
+            if preview_block.is_some_and(|(end, _, _, _, _)| end <= start) {
                 preview_block = None;
             }
             if !front_matter_hidden && preview_block.is_none() {
                 preview_block = active.iter().find_map(|span| {
-                    if span.range.start < start
-                        || span.range.end <= start
-                        || diana_core::display::is_revealed(span, &input.selection)
-                        || super::diagram::intersects(span, input.marked)
-                    {
+                    if span.range.start < start || span.range.end <= start {
                         return None;
                     }
                     let diagram = super::diagram::extract(input.text, span, input.blocks)?;
+                    let mode = input
+                        .diagram_views
+                        .get(&span.range.start)
+                        .copied()
+                        .unwrap_or(DiagramView::Rendered);
                     let preview = input.diagrams.get(diagram);
                     let failure = super::diagram::failure(diagram)
                         .or_else(|| preview.and_then(|result| result.as_ref().err().copied()));
                     Some((
                         span.range.end,
                         span.range.start,
+                        mode,
                         preview.and_then(|result| result.as_ref().ok()),
                         failure,
                     ))
                 });
             }
-            let diagram = preview_block.map(|(_, at, image, failure)| (at, image, failure));
+            let diagram = preview_block;
+            let diagram_block = diagram.map(|(_, at, mode, _, _)| (at, mode));
+            let rendered_only = diagram.is_some_and(|(_, _, mode, image, _)| {
+                mode == DiagramView::Rendered && image.is_some()
+            });
             let diagram_start = diagram
-                .filter(|(at, image, _)| *at >= start && image.is_some())
-                .map(|(at, _, _)| at);
+                .filter(|(_, at, _, _, _)| rendered_only && *at >= start)
+                .map(|(_, at, _, _, _)| at);
             let diagram_hidden =
-                diagram.is_some_and(|(at, image, _)| at < start && image.is_some());
+                rendered_only && diagram.is_some_and(|(_, at, _, _, _)| at < start);
+            let diagram_preview = diagram.and_then(|(span_end, _, mode, image_data, _)| {
+                if mode == DiagramView::Both && end >= span_end {
+                    let data = image_data?;
+                    let natural = data.size(0);
+                    let (width, height) = fit(
+                        (natural.width.0 as f32 / 1.5, natural.height.0 as f32 / 1.5),
+                        input.width - px(2.0 * super::image::INSET),
+                        metrics.image_max_height,
+                    );
+                    Some(ImageSlot {
+                        data: data.clone(),
+                        width,
+                        height,
+                    })
+                } else {
+                    None
+                }
+            });
             let display = if !active.is_empty()
                 && !front_matter_hidden
                 && diagram_start.is_none()
@@ -557,7 +643,7 @@ impl LayoutCache {
                     })
                 } else {
                     let mut display = display_line_for(raw, start, &active, &input.selection);
-                    if let Some((at, _, Some(failure))) = diagram
+                    if let Some((_, at, _, _, Some(failure))) = diagram
                         && at >= start
                         && display.block.code_label.is_some()
                     {
@@ -599,7 +685,7 @@ impl LayoutCache {
                     }
                 }
             }
-            if let Some((_, Some(data), _)) = diagram.filter(|_| diagram_start.is_some()) {
+            if let Some((_, _, _, Some(data), _)) = diagram.filter(|_| diagram_start.is_some()) {
                 let natural = data.size(0);
                 let (width, height) = fit(
                     (natural.width.0 as f32 / 1.5, natural.height.0 as f32 / 1.5),
@@ -650,7 +736,9 @@ impl LayoutCache {
                 table: None,
                 table_handle_band: Pixels::ZERO,
                 image,
+                diagram_preview,
                 diagram_start,
+                diagram_block,
                 diagram_hidden,
                 front_matter_hidden,
                 callout_folded: false,
@@ -665,6 +753,7 @@ impl LayoutCache {
             total_height: Pixels::ZERO,
             code_boxes: Vec::new(),
             callout_boxes: Vec::new(),
+            diagram_boxes: Vec::new(),
             block_boxes: Vec::new(),
             table_boxes: Vec::new(),
         }
@@ -888,6 +977,7 @@ impl LayoutCache {
                 total_height: Pixels::ZERO,
                 code_boxes: Vec::new(),
                 callout_boxes: Vec::new(),
+                diagram_boxes: Vec::new(),
                 block_boxes: Vec::new(),
                 table_boxes: Vec::new(),
             }
@@ -1494,6 +1584,9 @@ impl EditorLayout {
                 Pixels::ZERO
             };
             line.pad_top += line.table_handle_band;
+            if let Some(slot) = &line.diagram_preview {
+                line.pad_bottom += slot.height + metrics.image_padding * 2.0;
+            }
             line.height = rows_height + line.pad_top + line.pad_bottom;
             line.y = y;
             y += line.height;
@@ -1504,6 +1597,7 @@ impl EditorLayout {
         self.total_height = y;
         self.code_boxes = self.find_code_boxes(metrics);
         self.callout_boxes = self.find_callout_boxes(metrics);
+        self.diagram_boxes = self.find_diagram_boxes();
         self.block_boxes = blocks
             .iter()
             .enumerate()
@@ -1685,7 +1779,11 @@ impl EditorLayout {
                 open = false;
                 continue;
             }
-            let bottom = line.y + line.height - metrics.code_margin;
+            let preview_extra = line
+                .diagram_preview
+                .as_ref()
+                .map_or(Pixels::ZERO, |s| s.height + metrics.image_padding * 2.0);
+            let bottom = line.y + line.height - metrics.code_margin - preview_extra;
             // a block that starts right under another one is a box of its own
             let starts = line.display.as_ref().is_some_and(|d| d.block.code_start);
             match boxes.last_mut().filter(|_| open && !starts) {
@@ -1709,6 +1807,54 @@ impl EditorLayout {
             }
         }
         boxes
+    }
+
+    /// One box per Mermaid / PlantUML / Math block (regardless of `Source` / `Both` / `Rendered`).
+    fn find_diagram_boxes(&self) -> Vec<DiagramBox> {
+        let mut boxes: Vec<DiagramBox> = Vec::new();
+        for (i, line) in self.lines.iter().enumerate() {
+            let Some((start, mode)) = line.diagram_block else {
+                continue;
+            };
+            let top = line.y;
+            let bottom = line.y + line.height;
+            match boxes.last_mut().filter(|b| b.start == start) {
+                Some(b) => {
+                    b.bottom = bottom;
+                    b.last = i;
+                }
+                None => boxes.push(DiagramBox {
+                    start,
+                    first: i,
+                    last: i,
+                    top,
+                    bottom,
+                    mode,
+                }),
+            }
+        }
+        boxes
+    }
+
+    /// The diagram/math block containing `at` (editor coordinates), if any.
+    pub fn diagram_box_at(&self, at: Point<Pixels>) -> Option<&DiagramBox> {
+        if at.x < Pixels::ZERO {
+            return None;
+        }
+        self.diagram_boxes
+            .iter()
+            .find(|b| b.top <= at.y && at.y <= b.bottom)
+    }
+
+    /// Which diagram block's switcher segment was clicked at `at`, if any.
+    pub fn diagram_switcher_at(
+        &self,
+        editor_width: Pixels,
+        at: Point<Pixels>,
+    ) -> Option<(usize, DiagramView)> {
+        self.diagram_boxes
+            .iter()
+            .find_map(|b| b.hit_mode(editor_width, at).map(|mode| (b.start, mode)))
     }
 
     /// The line holding source offset `index` when that line is a picture (shown as one, never
@@ -1835,8 +1981,15 @@ impl EditorLayout {
 
     /// Row height of the line holding source offset `index`.
     pub fn line_height_at(&self, index: usize) -> Pixels {
-        self.line_for_index(index)
-            .map_or(self.line_height, |i| self.lines[i].line_height)
+        self.line_for_index(index).map_or(self.line_height, |i| {
+            let line = &self.lines[i];
+            let content = line.height - line.pad_top - line.pad_bottom;
+            if content > Pixels::ZERO {
+                line.line_height.min(content)
+            } else {
+                line.line_height
+            }
+        })
     }
 
     /// Top-left of the caret slot for source offset `index`.

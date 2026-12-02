@@ -60,6 +60,8 @@ pub struct Config {
     pub last_update_check: Option<u64>,
     /// A release the user chose not to be told about again (`0.2.0`).
     pub skipped_update: Option<String>,
+    /// Whether minimal (folded-sidebar) mode was active when last closed; `None` means off.
+    pub minimal_mode: Option<bool>,
 }
 
 /// How many recent emojis are kept.
@@ -185,6 +187,7 @@ mod tests {
             auto_check_updates: Some(false),
             last_update_check: Some(1_700_000_000),
             skipped_update: Some("0.2.0".into()),
+            minimal_mode: Some(true),
         };
         config.save_to(&path).unwrap();
         assert_eq!(Config::load_from(&path), config);

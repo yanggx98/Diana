@@ -39,6 +39,13 @@ impl Anim {
         self.target = 0.0;
     }
 
+    /// Jumps immediately to `on` (1.0) or off (0.0) without animating.
+    pub fn snap(&mut self, on: bool) {
+        let v = if on { 1.0 } else { 0.0 };
+        self.value = v;
+        self.target = v;
+    }
+
     /// Moves `dt` seconds along. Returns whether it is still moving.
     pub fn step(&mut self, dt: f32) -> bool {
         let by = dt / self.seconds;

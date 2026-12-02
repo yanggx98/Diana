@@ -208,6 +208,7 @@ pub enum TurnInto {
     Numbered,
     Task,
     Quote,
+    Callout,
     CodeBlock,
 }
 
@@ -276,6 +277,17 @@ pub fn turn_into(text: &str, spans: &[Span], index: usize, target: TurnInto) -> 
             })
             .collect::<Vec<_>>()
             .join("\n"),
+        TurnInto::Callout => {
+            let mut out = vec!["> [!NOTE]".to_owned()];
+            for l in &inner_lines {
+                if l.is_empty() {
+                    out.push(">".to_owned());
+                } else {
+                    out.push(format!("> {l}"));
+                }
+            }
+            out.join("\n")
+        }
         TurnInto::CodeBlock => format!("```\n{}\n```", inner_lines.join("\n")),
     };
     if has_trailing_nl {
@@ -314,14 +326,27 @@ fn strip_block_syntax(kind: BlockKind, body: &str) -> Vec<String> {
                 .trim_end();
             vec![stripped.to_owned()]
         }
-        BlockKind::Quote => body
-            .split('\n')
-            .map(|l| {
+        BlockKind::Quote => {
+            let raw_lines: Vec<&str> = body.split('\n').collect();
+            let mut lines: Vec<String> = Vec::with_capacity(raw_lines.len());
+            for (idx, l) in raw_lines.iter().enumerate() {
+                if idx == 0
+                    && let Some(header) = crate::callout::parse_header_line(l)
+                {
+                    if !header.title.is_empty() {
+                        lines.push(header.title);
+                    }
+                    continue;
+                }
                 let s = l.trim_start();
                 let s = s.strip_prefix('>').unwrap_or(s);
-                s.strip_prefix(' ').unwrap_or(s).to_owned()
-            })
-            .collect(),
+                lines.push(s.strip_prefix(' ').unwrap_or(s).to_owned());
+            }
+            if lines.is_empty() {
+                lines.push(String::new());
+            }
+            lines
+        }
         BlockKind::List => body
             .split('\n')
             .map(|l| strip_list_marker(l).to_owned())
@@ -556,6 +581,18 @@ mod tests {
         assert_eq!(
             apply_turn("```rust\nlet x = 1;\n```\n", TurnInto::Paragraph),
             "let x = 1;\n"
+        );
+        assert_eq!(
+            apply_turn("Hello\nWorld\n", TurnInto::Callout),
+            "> [!NOTE]\n> Hello\n> World\n"
+        );
+        assert_eq!(
+            apply_turn("> [!TIP] Heads up\n> Read this\n", TurnInto::Paragraph),
+            "Heads up\nRead this\n"
+        );
+        assert_eq!(
+            apply_turn("> [!NOTE]\n> Body only\n", TurnInto::Bullet),
+            "- Body only\n"
         );
         let fm = "---\ntags: [a]\n---\nbody";
         assert_eq!(turn_into(fm, &parse(fm), 0, TurnInto::Paragraph), None);
