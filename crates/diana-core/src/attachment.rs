@@ -3,6 +3,7 @@
 //! the note and its pictures move together. No UI here.
 
 use std::{
+    collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
 };
@@ -23,6 +24,10 @@ pub enum AttachmentError {
     NotAFile(PathBuf),
     #[error("the note is not inside the vault")]
     OutsideVault,
+    #[error("refusing to remove file outside an assets folder: {0}")]
+    NotInAssets(PathBuf),
+    #[error("cannot move {path} to trash: {message}")]
+    Trash { path: PathBuf, message: String },
     #[error("io error at {path}: {source}")]
     Io {
         path: PathBuf,
@@ -225,6 +230,196 @@ pub fn store_all(
         .collect()
 }
 
+/// An image file inside an `assets/` folder that no Markdown note in the vault references.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnusedAttachment {
+    /// Absolute path on disk.
+    pub path: PathBuf,
+    /// Display path relative to the vault root (forward-slash separated).
+    pub relative: String,
+    /// Size in bytes.
+    pub bytes: u64,
+}
+
+fn canonical_key(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    if cfg!(windows) { s.to_lowercase() } else { s }
+}
+
+fn collect_vault_files(
+    dir: &Path,
+    in_assets: bool,
+    notes: &mut Vec<PathBuf>,
+    asset_images: &mut Vec<PathBuf>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            let child_assets = in_assets || name_str.eq_ignore_ascii_case(ASSETS_FOLDER);
+            collect_vault_files(&path, child_assets, notes, asset_images);
+        } else if ft.is_file() {
+            if in_assets && image_extension(&path).is_some() {
+                asset_images.push(path);
+            } else if !in_assets
+                && path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+            {
+                notes.push(path);
+            }
+        }
+    }
+}
+
+fn extract_html_attr_urls(html: &str, out: &mut Vec<String>) {
+    for attr in ["src=", "href="] {
+        let mut rest = html;
+        while let Some(pos) = rest.find(attr) {
+            rest = &rest[pos + attr.len()..];
+            let trimmed = rest.trim_start();
+            if let Some(quote) = trimmed.chars().next().filter(|&c| c == '"' || c == '\'') {
+                let inner = &trimmed[1..];
+                if let Some(end) = inner.find(quote) {
+                    out.push(inner[..end].to_owned());
+                    rest = &inner[end + 1..];
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn collect_referenced_files(
+    vault_root: &Path,
+    note_path: &Path,
+    text: &str,
+    referenced: &mut HashSet<String>,
+) {
+    let Some(note_dir) = note_path.parent() else {
+        return;
+    };
+    let mut urls: Vec<String> = Vec::new();
+    for event in pulldown_cmark::Parser::new(text) {
+        match event {
+            pulldown_cmark::Event::Start(
+                pulldown_cmark::Tag::Image { dest_url, .. }
+                | pulldown_cmark::Tag::Link { dest_url, .. },
+            ) => urls.push(dest_url.into_string()),
+            pulldown_cmark::Event::Html(html) | pulldown_cmark::Event::InlineHtml(html) => {
+                extract_html_attr_urls(&html, &mut urls);
+            }
+            _ => {}
+        }
+    }
+    for url in urls {
+        if let Some(resolved) = crate::link::resolve_local_file(vault_root, note_dir, &url) {
+            referenced.insert(canonical_key(&resolved));
+        }
+    }
+}
+
+/// Scans every `assets/` directory in `vault_root` for image files not referenced by any `.md`
+/// note. `unsaved` supplies in-memory text for open notes with unsaved edits so newly pasted
+/// images are never flagged as unused.
+pub fn find_unused_images(
+    vault_root: &Path,
+    unsaved: &HashMap<PathBuf, String>,
+) -> Vec<UnusedAttachment> {
+    let mut notes = Vec::new();
+    let mut asset_images = Vec::new();
+    collect_vault_files(vault_root, false, &mut notes, &mut asset_images);
+    if asset_images.is_empty() {
+        return Vec::new();
+    }
+
+    let mut referenced = HashSet::new();
+    for note_path in &notes {
+        if let Some(text) = unsaved.get(note_path) {
+            collect_referenced_files(vault_root, note_path, text, &mut referenced);
+        } else if let Ok(text) = fs::read_to_string(note_path) {
+            collect_referenced_files(vault_root, note_path, &text, &mut referenced);
+        }
+    }
+    // Also scan any unsaved note whose path may not have been discovered yet.
+    for (note_path, text) in unsaved {
+        collect_referenced_files(vault_root, note_path, text, &mut referenced);
+    }
+
+    let mut unused: Vec<UnusedAttachment> = asset_images
+        .into_iter()
+        .filter(|path| !referenced.contains(&canonical_key(path)))
+        .map(|path| {
+            let relative = path
+                .strip_prefix(vault_root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let bytes = fs::metadata(&path).map_or(0, |m| m.len());
+            UnusedAttachment {
+                path,
+                relative,
+                bytes,
+            }
+        })
+        .collect();
+    unused.sort_by_key(|a| a.relative.to_lowercase());
+    unused
+}
+
+/// Moves `paths` into the system trash. Every path must be a regular file inside an `assets/`
+/// folder under `vault_root`; anything else is refused without touching disk.
+pub fn trash_attachments(vault_root: &Path, paths: &[PathBuf]) -> Result<usize, AttachmentError> {
+    for path in paths {
+        if !path.starts_with(vault_root) {
+            return Err(AttachmentError::OutsideVault);
+        }
+        let in_assets = path
+            .strip_prefix(vault_root)
+            .ok()
+            .and_then(Path::parent)
+            .is_some_and(|p| {
+                p.components().any(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::Normal(s)
+                            if s.to_string_lossy().eq_ignore_ascii_case(ASSETS_FOLDER)
+                    )
+                })
+            });
+        if !in_assets {
+            return Err(AttachmentError::NotInAssets(path.clone()));
+        }
+        let meta = fs::metadata(path).map_err(|source| AttachmentError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        if !meta.is_file() {
+            return Err(AttachmentError::NotAFile(path.clone()));
+        }
+    }
+    let mut removed = 0usize;
+    for path in paths {
+        trash::delete(path).map_err(|e| AttachmentError::Trash {
+            path: path.clone(),
+            message: e.to_string(),
+        })?;
+        removed += 1;
+    }
+    Ok(removed)
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::TimeZone;
@@ -344,5 +539,53 @@ mod tests {
             Err(AttachmentError::OutsideVault)
         ));
         assert!(!other.path().join("assets").exists());
+    }
+
+    #[test]
+    fn find_unused_images_respects_markdown_html_and_unsaved_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("assets")).unwrap();
+        fs::create_dir_all(root.join("sub/assets")).unwrap();
+        fs::create_dir_all(root.join(".git/assets")).unwrap();
+
+        let used_md = root.join("assets/used pic.png");
+        let used_html = root.join("assets/html.jpg");
+        let used_unsaved = root.join("assets/pasted.webp");
+        let unused_top = root.join("assets/orphan.png");
+        let unused_sub = root.join("sub/assets/old.gif");
+        let ignored_git = root.join(".git/assets/hidden.png");
+        let non_assets = root.join("cover.png");
+
+        for p in [
+            &used_md,
+            &used_html,
+            &used_unsaved,
+            &unused_top,
+            &unused_sub,
+            &ignored_git,
+            &non_assets,
+        ] {
+            fs::write(p, b"img").unwrap();
+        }
+        fs::write(
+            root.join("a.md"),
+            "![pic](assets/used%20pic.png)\n<img src=\"assets/html.jpg\">\n",
+        )
+        .unwrap();
+        let unsaved_note = root.join("b.md");
+        fs::write(&unsaved_note, "old disk text").unwrap();
+        let mut unsaved = HashMap::new();
+        unsaved.insert(unsaved_note, "![](assets/pasted.webp)".to_owned());
+
+        let found = find_unused_images(root, &unsaved);
+        let rels: Vec<&str> = found.iter().map(|u| u.relative.as_str()).collect();
+        assert_eq!(rels, ["assets/orphan.png", "sub/assets/old.gif"]);
+
+        // Safety checks on trash_attachments
+        assert!(matches!(
+            trash_attachments(root, &[non_assets]),
+            Err(AttachmentError::NotInAssets(_))
+        ));
     }
 }

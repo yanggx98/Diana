@@ -4361,6 +4361,17 @@ impl Workspace {
         Some(self.modal(cx, content))
     }
 
+    /// Publishes the active vault root and any unsaved open note text to settings (used by
+    /// Settings > Attachments to scan unused images safely).
+    fn sync_settings_vault(&self, cx: &mut Context<Self>) {
+        let root = self.vault.as_ref().map(|v| v.root().to_path_buf());
+        let mut unsaved = std::collections::HashMap::new();
+        if let (Some(note), Some(editor)) = (&self.editor_note, &self.editor) {
+            unsaved.insert(note.path.clone(), editor.read(cx).doc.text().to_owned());
+        }
+        crate::settings::set_active_vault(root, unsaved, cx);
+    }
+
     fn render_delete(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let note = self.delete.as_ref()?;
         let muted = cx.theme().muted_foreground;
@@ -4920,7 +4931,10 @@ impl Workspace {
                                     .child(icon(IconName::Settings))
                                     .child(tr("settings")),
                             )
-                            .on_click(|_, _, cx| crate::settings::open(cx)),
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sync_settings_vault(cx);
+                                crate::settings::open(cx);
+                            })),
                     ),
             )
     }
