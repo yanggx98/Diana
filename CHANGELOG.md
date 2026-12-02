@@ -7,6 +7,10 @@ may change behaviour).
 
 ## [Unreleased]
 
+### Added
+
+- Customize body (Live mode) and code/Source mode fonts with separate primary and fallback system font families, searchable font pickers, and live previews in Settings > Editor.
+
 ## [0.4.0] - 2026-12-02
 
 ### Added

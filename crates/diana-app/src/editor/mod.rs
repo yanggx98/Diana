@@ -248,6 +248,8 @@ pub struct Editor {
     palette: Palette,
     /// Vertical rhythm and spacing parameters for Live mode.
     typography: Typography,
+    /// Fixed-width font (with optional fallbacks) for inline code, code blocks and front matter.
+    mono_font: gpui::Font,
     /// The images of the note (loaded from local files, never from the network).
     images: Rc<RefCell<image::ImageStore>>,
     diagrams: diagram::Diagrams,
@@ -459,6 +461,7 @@ impl Editor {
             live: false,
             palette: Palette::default(),
             typography: Typography::default(),
+            mono_font: gpui::font(default_mono_font_family()),
             images: Rc::default(),
             diagrams: diagram::Diagrams::default(),
             blocks_cache: RefCell::new(None),
@@ -945,6 +948,16 @@ impl Editor {
     pub fn set_typography(&mut self, typography: Typography, cx: &mut Context<Self>) {
         if self.typography != typography {
             self.typography = typography;
+            self.version += 1;
+            cx.notify();
+        }
+    }
+
+    /// Sets the fixed-width font (and its fallbacks) used for inline code, code blocks and front
+    /// matter.
+    pub fn set_mono_font(&mut self, font: gpui::Font, cx: &mut Context<Self>) {
+        if self.mono_font != font {
+            self.mono_font = font;
             self.version += 1;
             cx.notify();
         }

@@ -16,9 +16,7 @@ use super::{
     drag::{DragMotion, card_offset},
     image::{self, ImageState, ImageStore},
     layout::{DragGeometry, EditorLayout, LayoutInput, TextSetup, Visible},
-    style::{
-        BlockMetrics, HighlightColor, HighlightStyle, Palette, default_mono_font_family, run_for,
-    },
+    style::{BlockMetrics, HighlightColor, HighlightStyle, Palette, run_for},
 };
 
 pub(crate) struct EditorElement {
@@ -723,7 +721,7 @@ fn text_setup(window: &Window, editor: &Editor, cx: &gpui::App) -> TextSetup {
     let style = window.text_style();
     TextSetup {
         font: style.font(),
-        mono_font: gpui::font(default_mono_font_family()),
+        mono_font: editor.mono_font.clone(),
         font_size: style.font_size.to_pixels(window.rem_size()),
         color: style.color,
         line_height: window.line_height(),

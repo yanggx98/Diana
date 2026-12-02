@@ -5,14 +5,16 @@ use std::rc::Rc;
 
 use crate::i18n::{self, Language, message, tr};
 use gpui::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Context, Global, IntoElement, Render, Window,
-    WindowBounds, WindowOptions, div, img, prelude::*, px, relative, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, Font, FontFallbacks, Global,
+    IntoElement, Render, ScrollStrategy, SharedString, Subscription, UniformListScrollHandle,
+    Window, WindowBounds, WindowOptions, div, img, prelude::*, px, relative, size, uniform_list,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Selectable, Sizable, StyledExt, Theme, TitleBar,
     button::{Button, ButtonVariants},
     h_flex,
+    input::{Input, InputEvent, InputState},
     switch::Switch,
     theme::ThemeMode,
     v_flex,
@@ -65,16 +67,18 @@ pub enum EditorFont {
     Sans,
     Serif,
     Mono,
+    Custom,
 }
 
 impl EditorFont {
-    pub const ALL: &'static [Self] = &[Self::Sans, Self::Serif, Self::Mono];
+    pub const ALL: &'static [Self] = &[Self::Sans, Self::Serif, Self::Mono, Self::Custom];
 
     pub const fn id(self) -> &'static str {
         match self {
             Self::Sans => "sans",
             Self::Serif => "serif",
             Self::Mono => "mono",
+            Self::Custom => "custom",
         }
     }
 
@@ -104,7 +108,7 @@ fn register_bundled_fonts(cx: &App) {
 impl EditorFont {
     const fn candidates(self) -> &'static [&'static str] {
         match self {
-            Self::Sans => &[],
+            Self::Sans | Self::Custom => &[],
             Self::Serif => &[
                 "LXGW WenKai Lite",
                 "Noto Serif SC",
@@ -139,7 +143,7 @@ impl EditorFont {
     /// Fallback font family when the platform font list is unavailable (e.g. headless tests).
     const fn fallback_family(self) -> Option<&'static str> {
         match self {
-            Self::Sans => None,
+            Self::Sans | Self::Custom => None,
             Self::Serif => Some("LXGW WenKai Lite"),
             Self::Mono => Some(if cfg!(target_os = "windows") {
                 "NSimSun"
@@ -150,52 +154,151 @@ impl EditorFont {
     }
 }
 
+/// User-selected primary and fallback font families for custom body mode and code/Source mode.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CustomFonts {
+    pub body_primary: Option<SharedString>,
+    pub body_fallback: Option<SharedString>,
+    pub code_primary: Option<SharedString>,
+    pub code_fallback: Option<SharedString>,
+}
+
+impl Global for CustomFonts {}
+
+pub fn custom_fonts(cx: &App) -> CustomFonts {
+    cx.try_global::<CustomFonts>().cloned().unwrap_or_default()
+}
+
+fn normalize_font_name(name: Option<String>) -> Option<SharedString> {
+    name.map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(SharedString::from)
+}
+
 /// Cached concrete font families resolved from the host's installed fonts at start-up.
 #[derive(Clone, Debug, Default)]
 struct ResolvedFonts {
-    serif: Option<gpui::SharedString>,
-    mono: Option<gpui::SharedString>,
+    serif: Option<SharedString>,
+    mono: Option<SharedString>,
+    installed: Vec<SharedString>,
 }
 
 impl Global for ResolvedFonts {}
 
 impl ResolvedFonts {
-    fn detect(cx: &App) -> Self {
-        let installed = cx.text_system().all_font_names();
-        let pick = |preset: EditorFont| -> Option<gpui::SharedString> {
+    fn from_names(raw_names: Vec<String>) -> Self {
+        let pick = |preset: EditorFont| -> Option<SharedString> {
             preset
                 .candidates()
                 .iter()
                 .find_map(|candidate| {
-                    installed
+                    raw_names
                         .iter()
                         .find(|name| name.eq_ignore_ascii_case(candidate))
                         .cloned()
                 })
-                .map(gpui::SharedString::from)
-                .or_else(|| preset.fallback_family().map(gpui::SharedString::from))
+                .map(SharedString::from)
+                .or_else(|| preset.fallback_family().map(SharedString::from))
         };
+        let mut installed: Vec<String> = raw_names
+            .iter()
+            .map(|s| s.trim())
+            // Skip platform-private hidden/vertical font entries (macOS `.SF*`, Windows `@SimSun`).
+            .filter(|s| !s.is_empty() && !s.starts_with('.') && !s.starts_with('@'))
+            .map(ToOwned::to_owned)
+            .collect();
+        installed.sort_by_key(|a| a.to_lowercase());
+        installed.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
         Self {
             serif: pick(EditorFont::Serif),
             mono: pick(EditorFont::Mono),
+            installed: installed.into_iter().map(SharedString::from).collect(),
+        }
+    }
+
+    fn detect(cx: &App) -> Self {
+        Self::from_names(cx.text_system().all_font_names())
+    }
+
+    /// Resolves `name` to its canonical installed family name (case-insensitive).
+    /// When the host font list is empty (headless test stub), accepts `name` as-is.
+    fn resolve_name(&self, name: &str) -> Option<SharedString> {
+        if self.installed.is_empty() {
+            return Some(SharedString::from(name.to_owned()));
+        }
+        self.installed
+            .iter()
+            .find(|installed| installed.eq_ignore_ascii_case(name))
+            .cloned()
+    }
+}
+
+fn installed_fonts(cx: &App) -> Vec<SharedString> {
+    cx.try_global::<ResolvedFonts>()
+        .map(|r| r.installed.clone())
+        .unwrap_or_default()
+}
+
+fn font_is_available(name: &str, cx: &App) -> bool {
+    match cx.try_global::<ResolvedFonts>() {
+        Some(resolved) => resolved.resolve_name(name).is_some(),
+        None => true,
+    }
+}
+
+fn build_font(primary: SharedString, fallback: Option<SharedString>) -> Font {
+    let mut font = gpui::font(primary);
+    if let Some(fb) = fallback
+        && !fb.eq_ignore_ascii_case(font.family.as_ref())
+    {
+        font.fallbacks = Some(FontFallbacks::from_fonts(vec![fb.to_string()]));
+    }
+    font
+}
+
+fn resolve_configured(opt: &Option<SharedString>, cx: &App) -> Option<SharedString> {
+    let name = opt.as_deref()?;
+    match cx.try_global::<ResolvedFonts>() {
+        Some(resolved) => resolved.resolve_name(name),
+        None => Some(SharedString::from(name.to_owned())),
+    }
+}
+
+/// Concrete font (with optional fallback) to apply to the Live editor.
+pub fn editor_body_font(cx: &App) -> Option<Font> {
+    let preset = editor_font(cx);
+    match preset {
+        EditorFont::Sans => None,
+        EditorFont::Serif => cx
+            .try_global::<ResolvedFonts>()
+            .and_then(|r| r.serif.clone())
+            .or_else(|| preset.fallback_family().map(SharedString::from))
+            .map(gpui::font),
+        EditorFont::Mono => cx
+            .try_global::<ResolvedFonts>()
+            .and_then(|r| r.mono.clone())
+            .or_else(|| preset.fallback_family().map(SharedString::from))
+            .map(gpui::font),
+        EditorFont::Custom => {
+            let custom = custom_fonts(cx);
+            let primary = resolve_configured(&custom.body_primary, cx);
+            let fallback = resolve_configured(&custom.body_fallback, cx);
+            match (primary, fallback) {
+                (Some(p), fb) => Some(build_font(p, fb)),
+                (None, Some(fb)) => Some(gpui::font(fb)),
+                (None, None) => None,
+            }
         }
     }
 }
 
-/// Concrete font family to apply to the Live editor for the active [`EditorFont`] preset.
-pub fn editor_font_family(cx: &App) -> Option<gpui::SharedString> {
-    let preset = editor_font(cx);
-    if preset == EditorFont::Sans {
-        return None;
-    }
-    if let Some(resolved) = cx.try_global::<ResolvedFonts>() {
-        return match preset {
-            EditorFont::Sans => None,
-            EditorFont::Serif => resolved.serif.clone(),
-            EditorFont::Mono => resolved.mono.clone(),
-        };
-    }
-    preset.fallback_family().map(gpui::SharedString::from)
+/// Concrete fixed-width font (with optional fallback) for inline code, code blocks and Source mode.
+pub fn editor_code_font(cx: &App) -> Font {
+    let custom = custom_fonts(cx);
+    let primary = resolve_configured(&custom.code_primary, cx)
+        .unwrap_or_else(|| SharedString::from(default_mono_font_family()));
+    let fallback = resolve_configured(&custom.code_fallback, cx);
+    build_font(primary, fallback)
 }
 
 /// Maximum reading column width preset for the note pane.
@@ -389,6 +492,12 @@ pub fn init(cx: &mut App) {
             heading_spacing,
         },
     });
+    cx.set_global(CustomFonts {
+        body_primary: normalize_font_name(config.custom_font_family),
+        body_fallback: normalize_font_name(config.custom_font_fallback),
+        code_primary: normalize_font_name(config.code_font_family),
+        code_fallback: normalize_font_name(config.code_font_fallback),
+    });
     register_bundled_fonts(cx);
     cx.set_global(ResolvedFonts::detect(cx));
     let style = config
@@ -528,6 +637,60 @@ fn set_editor_font(font: EditorFont, cx: &mut App) {
     );
 }
 
+fn update_custom_fonts(
+    cx: &mut App,
+    mutate: impl FnOnce(&mut CustomFonts),
+    persist: impl FnOnce(&mut Config, &CustomFonts),
+) {
+    let mut current = custom_fonts(cx);
+    mutate(&mut current);
+    cx.set_global(current.clone());
+    if let Some(path) = config::default_path() {
+        let mut saved = Config::load_from(&path);
+        persist(&mut saved, &current);
+        if let Err(e) = saved.save_to(&path) {
+            eprintln!("cannot save custom font settings: {e}");
+        }
+    }
+    cx.refresh_windows();
+}
+
+fn set_custom_body_primary(font: Option<String>, cx: &mut App) {
+    let value = normalize_font_name(font);
+    update_custom_fonts(
+        cx,
+        |f| f.body_primary = value,
+        |c, f| c.custom_font_family = f.body_primary.as_ref().map(|s| s.to_string()),
+    );
+}
+
+fn set_custom_body_fallback(font: Option<String>, cx: &mut App) {
+    let value = normalize_font_name(font);
+    update_custom_fonts(
+        cx,
+        |f| f.body_fallback = value,
+        |c, f| c.custom_font_fallback = f.body_fallback.as_ref().map(|s| s.to_string()),
+    );
+}
+
+fn set_code_primary(font: Option<String>, cx: &mut App) {
+    let value = normalize_font_name(font);
+    update_custom_fonts(
+        cx,
+        |f| f.code_primary = value,
+        |c, f| c.code_font_family = f.code_primary.as_ref().map(|s| s.to_string()),
+    );
+}
+
+fn set_code_fallback(font: Option<String>, cx: &mut App) {
+    let value = normalize_font_name(font);
+    update_custom_fonts(
+        cx,
+        |f| f.code_fallback = value,
+        |c, f| c.code_font_fallback = f.code_fallback.as_ref().map(|s| s.to_string()),
+    );
+}
+
 fn set_font_size(value: f32, cx: &mut App) {
     let value = value.round().clamp(FONT_SIZE_MIN, FONT_SIZE_MAX);
     update_typography(
@@ -634,7 +797,7 @@ pub fn open(cx: &mut App) {
             ..TitleBar::window_options()
         },
         cx,
-        |_, cx| cx.new(|cx| SettingsView::new(cx)),
+        |window, cx| cx.new(|cx| SettingsView::new(window, cx)),
     );
     match opened {
         Ok((handle, _)) => cx.set_global(SettingsWindow(handle)),
@@ -706,15 +869,56 @@ impl SettingsTab {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FontPickerTarget {
+    BodyPrimary,
+    BodyFallback,
+    CodePrimary,
+    CodeFallback,
+}
+
+impl FontPickerTarget {
+    const fn default_label_key(self) -> &'static str {
+        match self {
+            Self::BodyPrimary => "font_system_default",
+            Self::BodyFallback | Self::CodeFallback => "font_fallback_auto",
+            Self::CodePrimary => "font_code_default",
+        }
+    }
+
+    fn current(self, custom: &CustomFonts) -> Option<SharedString> {
+        match self {
+            Self::BodyPrimary => custom.body_primary.clone(),
+            Self::BodyFallback => custom.body_fallback.clone(),
+            Self::CodePrimary => custom.code_primary.clone(),
+            Self::CodeFallback => custom.code_fallback.clone(),
+        }
+    }
+
+    fn apply(self, value: Option<String>, cx: &mut App) {
+        match self {
+            Self::BodyPrimary => set_custom_body_primary(value, cx),
+            Self::BodyFallback => set_custom_body_fallback(value, cx),
+            Self::CodePrimary => set_code_primary(value, cx),
+            Self::CodeFallback => set_code_fallback(value, cx),
+        }
+    }
+}
+
 struct SettingsView {
     tab: SettingsTab,
     language_error: Option<String>,
     fluent_tab: &'static str,
     google_tab: &'static str,
+    font_picker: Option<FontPickerTarget>,
+    font_search: Entity<InputState>,
+    font_query: String,
+    font_scroll: UniformListScrollHandle,
+    _font_search_sub: Subscription,
 }
 
 impl SettingsView {
-    fn new(cx: &App) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let active = emoji_packs::active_id(cx);
         let fluent_tab = match active {
             Some("fluent-3d") => "fluent-3d",
@@ -727,12 +931,393 @@ impl SettingsView {
             Some("blobmoji") => "blobmoji",
             _ => "noto",
         };
+        let font_search = i18n::input("search_font", window, cx);
+        let font_search_sub = cx.subscribe(&font_search, |this, state, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.font_query = state.read(cx).value().to_string();
+                this.font_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                cx.notify();
+            }
+        });
         Self {
             tab: SettingsTab::General,
             language_error: None,
             fluent_tab,
             google_tab,
+            font_picker: None,
+            font_search,
+            font_query: String::new(),
+            font_scroll: UniformListScrollHandle::new(),
+            _font_search_sub: font_search_sub,
         }
+    }
+
+    fn toggle_font_picker(
+        &mut self,
+        target: FontPickerTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.font_picker == Some(target) {
+            self.font_picker = None;
+        } else {
+            self.font_picker = Some(target);
+            self.font_query.clear();
+            self.font_search.update(cx, |state, cx| {
+                state.set_value("", window, cx);
+                state.focus(window, cx);
+            });
+            self.font_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        }
+        cx.notify();
+    }
+
+    fn font_slot_row(
+        &self,
+        id_prefix: &'static str,
+        label: &'static str,
+        target: FontPickerTarget,
+        current: Option<SharedString>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = cx.theme();
+        let border = t.border;
+        let muted = t.muted_foreground;
+        let danger = t.danger;
+        let radius = t.radius;
+        let is_open = self.font_picker == Some(target);
+        let missing = current
+            .as_deref()
+            .is_some_and(|name| !font_is_available(name, cx));
+        let display = match &current {
+            Some(name) => name.clone(),
+            None => SharedString::from(tr(target.default_label_key())),
+        };
+        let has_value = current.is_some();
+
+        v_flex()
+            .gap_1()
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(div().text_xs().text_color(muted).child(label))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new(format!("{id_prefix}-pick"))
+                                    .ghost()
+                                    .xsmall()
+                                    .selected(is_open)
+                                    .border_1()
+                                    .border_color(if missing {
+                                        danger.opacity(0.6)
+                                    } else {
+                                        border.opacity(0.8)
+                                    })
+                                    .rounded(radius)
+                                    .max_w(px(230.0))
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .max_w(px(190.0))
+                                                    .text_xs()
+                                                    .when(!has_value, |d| d.text_color(muted))
+                                                    .child(display),
+                                            )
+                                            .child(
+                                                Icon::new(if is_open {
+                                                    IconName::ChevronUp
+                                                } else {
+                                                    IconName::ChevronDown
+                                                })
+                                                .size_3(),
+                                            ),
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.toggle_font_picker(target, window, cx);
+                                    })),
+                            )
+                            .when(has_value, |d| {
+                                d.child(
+                                    Button::new(format!("{id_prefix}-clear"))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::X)
+                                        .tooltip(tr("font_reset"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            target.apply(None, cx);
+                                            if this.font_picker == Some(target) {
+                                                this.font_picker = None;
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    ),
+            )
+            .when(missing, |d| {
+                let name = current.as_deref().unwrap_or("");
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(danger)
+                        .child(message("font_not_installed", &[("font", &name)])),
+                )
+            })
+            .when(is_open, |d| d.child(self.font_picker_panel(target, cx)))
+    }
+
+    fn font_picker_panel(
+        &self,
+        target: FontPickerTarget,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = cx.theme();
+        let bg = t.popover;
+        let border = t.border;
+        let fg = t.foreground;
+        let muted = t.muted_foreground;
+        let hover = t.list_hover;
+        let accent = t.primary;
+        let radius = t.radius;
+
+        let custom = custom_fonts(cx);
+        let selected = target.current(&custom);
+        let query = self.font_query.trim().to_lowercase();
+        let all = installed_fonts(cx);
+
+        // Item 0 (when search is empty) resets to default/auto; remaining items are matching fonts.
+        let mut items: Vec<Option<SharedString>> = Vec::new();
+        if query.is_empty() {
+            items.push(None);
+        }
+        for name in all {
+            if query.is_empty() || name.to_lowercase().contains(&query) {
+                items.push(Some(name));
+            }
+        }
+        let total = items.len();
+        let items = Rc::new(items);
+        let default_label = SharedString::from(tr(target.default_label_key()));
+
+        v_flex()
+            .mt_1()
+            .p_2()
+            .gap_2()
+            .rounded(radius)
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+            .child(Input::new(&self.font_search).xsmall().cleanable(true))
+            .child(if total == 0 {
+                div()
+                    .py_4()
+                    .text_xs()
+                    .text_center()
+                    .text_color(muted)
+                    .child(tr("font_no_matches"))
+                    .into_any_element()
+            } else {
+                uniform_list(
+                    "font-picker-list",
+                    total,
+                    cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                        let _ = this;
+                        range
+                            .map(|ix| {
+                                let entry = items[ix].clone();
+                                let is_selected = match (&entry, &selected) {
+                                    (None, None) => true,
+                                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                                    _ => false,
+                                };
+                                let label = entry.clone().unwrap_or_else(|| default_label.clone());
+                                let preview_family = entry.clone();
+                                h_flex()
+                                    .id(("font-opt", ix))
+                                    .h(px(28.0))
+                                    .px_2()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .rounded(radius)
+                                    .cursor_pointer()
+                                    .hover(move |d| d.bg(hover))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_sm()
+                                            .text_color(if entry.is_none() { muted } else { fg })
+                                            .when_some(preview_family, |d, fam| d.font_family(fam))
+                                            .child(label),
+                                    )
+                                    .when(is_selected, |d| {
+                                        d.child(
+                                            Icon::new(IconName::Check)
+                                                .size_3p5()
+                                                .text_color(accent),
+                                        )
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        target.apply(entry.as_ref().map(|s| s.to_string()), cx);
+                                        this.font_picker = None;
+                                        cx.notify();
+                                    }))
+                            })
+                            .collect()
+                    }),
+                )
+                .h(px(200.0))
+                .track_scroll(&self.font_scroll)
+                .into_any_element()
+            })
+    }
+
+    fn body_font_section_row(
+        &self,
+        active_font: EditorFont,
+        font_control: impl IntoElement,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = cx.theme();
+        let border = t.border;
+        let bg = t.muted.opacity(0.28);
+        let radius = t.radius;
+        let muted = t.muted_foreground;
+        let custom = custom_fonts(cx);
+        let preview_font = editor_body_font(cx);
+
+        v_flex()
+            .py_3()
+            .gap_2p5()
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        v_flex()
+                            .min_w(px(0.0))
+                            .gap_0p5()
+                            .child(div().text_sm().font_medium().child(tr("font_family")))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(tr("font_family_hint")),
+                            ),
+                    )
+                    .child(font_control),
+            )
+            .when(active_font == EditorFont::Custom, |d| {
+                d.child(
+                    v_flex()
+                        .pl_3()
+                        .border_l_2()
+                        .border_color(border.opacity(0.8))
+                        .gap_2()
+                        .child(self.font_slot_row(
+                            "body-primary",
+                            tr("font_primary"),
+                            FontPickerTarget::BodyPrimary,
+                            custom.body_primary.clone(),
+                            cx,
+                        ))
+                        .child(self.font_slot_row(
+                            "body-fallback",
+                            tr("font_fallback"),
+                            FontPickerTarget::BodyFallback,
+                            custom.body_fallback.clone(),
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded(radius)
+                                .bg(bg)
+                                .border_1()
+                                .border_color(border.opacity(0.6))
+                                .text_sm()
+                                .when_some(preview_font, |d, f| d.font(f))
+                                .child(
+                                    h_flex()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .child(tr("font_preview_sample"))
+                                        .child(div().font_bold().child(tr("font_preview_bold")))
+                                        .child(div().italic().child(tr("font_preview_italic"))),
+                                ),
+                        ),
+                )
+            })
+    }
+
+    fn code_font_section_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = cx.theme();
+        let border = t.border;
+        let bg = t.muted.opacity(0.28);
+        let radius = t.radius;
+        let muted = t.muted_foreground;
+        let custom = custom_fonts(cx);
+        let preview_font = editor_code_font(cx);
+
+        v_flex()
+            .py_3()
+            .gap_2p5()
+            .child(
+                v_flex()
+                    .min_w(px(0.0))
+                    .gap_0p5()
+                    .child(div().text_sm().font_medium().child(tr("code_font_family")))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(tr("code_font_family_hint")),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .pl_3()
+                    .border_l_2()
+                    .border_color(border.opacity(0.8))
+                    .gap_2()
+                    .child(self.font_slot_row(
+                        "code-primary",
+                        tr("font_primary"),
+                        FontPickerTarget::CodePrimary,
+                        custom.code_primary.clone(),
+                        cx,
+                    ))
+                    .child(self.font_slot_row(
+                        "code-fallback",
+                        tr("font_fallback"),
+                        FontPickerTarget::CodeFallback,
+                        custom.code_fallback.clone(),
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .rounded(radius)
+                            .bg(bg)
+                            .border_1()
+                            .border_color(border.opacity(0.6))
+                            .text_xs()
+                            .font(preview_font)
+                            .child(tr("code_font_preview_sample")),
+                    ),
+            )
     }
 
     /// Compact pill-shaped segmented container that hugs its options without stretching across the
@@ -1374,13 +1959,27 @@ impl Render for SettingsView {
                     EditorFont::Sans => "font_sans",
                     EditorFont::Serif => "font_serif",
                     EditorFont::Mono => "font_mono",
+                    EditorFont::Custom => "font_custom",
                 });
                 Button::new(format!("editor-font-{}", font.id()))
                     .ghost()
                     .xsmall()
                     .label(label)
                     .selected(typo.font == font)
-                    .on_click(move |_, _, cx| set_editor_font(font, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        set_editor_font(font, cx);
+                        if font != EditorFont::Custom
+                            && matches!(
+                                this.font_picker,
+                                Some(
+                                    FontPickerTarget::BodyPrimary | FontPickerTarget::BodyFallback
+                                )
+                            )
+                        {
+                            this.font_picker = None;
+                        }
+                        cx.notify();
+                    }))
             }));
 
         let width_control =
@@ -1551,6 +2150,7 @@ impl Render for SettingsView {
                             .child(tr(tab.label_key()))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.tab = tab;
+                                this.font_picker = None;
                                 cx.notify();
                             }))
                     })),
@@ -1605,12 +2205,16 @@ impl Render for SettingsView {
                     }));
             }
             SettingsTab::Editor => {
+                let body_font_row = self
+                    .body_font_section_row(typo.font, font_control, cx)
+                    .into_any_element();
+                let code_font_row = self.code_font_section_row(cx).into_any_element();
                 content = content
                     .child(Self::section(
                         Some(tr("settings_typography")),
                         vec![
-                            Self::row(tr("font_family"), tr("font_family_hint"), font_control, cx)
-                                .into_any_element(),
+                            body_font_row,
+                            code_font_row,
                             Self::row(tr("font_size"), tr("font_size_hint"), font_size_control, cx)
                                 .into_any_element(),
                             Self::row(
@@ -1774,6 +2378,80 @@ mod tests {
             assert!(t.popover.l > t.background.l);
             assert!(t.border.l > t.background.l);
             assert!(t.foreground.l > 0.80 && t.foreground.l < 0.90);
+        });
+    }
+
+    #[test]
+    fn resolved_fonts_dedupes_sorts_and_skips_hidden_platform_entries() {
+        let resolved = ResolvedFonts::from_names(vec![
+            ".AppleSystemUIFont".into(),
+            "@SimSun".into(),
+            "  ".into(),
+            "Inter".into(),
+            "inter".into(),
+            "LXGW WenKai Lite".into(),
+            "Cascadia Mono".into(),
+        ]);
+        let names: Vec<&str> = resolved.installed.iter().map(|s| s.as_ref()).collect();
+        assert_eq!(names, ["Cascadia Mono", "Inter", "LXGW WenKai Lite"]);
+        assert_eq!(resolved.resolve_name("INTER").as_deref(), Some("Inter"));
+        assert_eq!(resolved.resolve_name("MissingFont"), None);
+    }
+
+    #[gpui::test]
+    fn custom_body_and_code_fonts_apply_primary_fallback_and_graceful_degradation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(ResolvedFonts::from_names(vec![
+                "Inter".into(),
+                "LXGW WenKai Lite".into(),
+                "JetBrains Mono".into(),
+                "Cascadia Mono".into(),
+                "Microsoft YaHei".into(),
+            ]));
+            cx.set_global(EditorTypography {
+                font: EditorFont::Custom,
+                ..EditorTypography::default()
+            });
+            cx.set_global(CustomFonts {
+                body_primary: Some("inter".into()),
+                body_fallback: Some("LXGW WenKai Lite".into()),
+                code_primary: Some("cascadia mono".into()),
+                code_fallback: Some("Microsoft YaHei".into()),
+            });
+
+            let body = editor_body_font(cx).expect("custom body font should resolve");
+            assert_eq!(body.family.as_ref(), "Inter");
+            assert_eq!(
+                body.fallbacks.as_ref().map(|f| f.fallback_list()),
+                Some(&["LXGW WenKai Lite".to_owned()][..])
+            );
+
+            let code = editor_code_font(cx);
+            assert_eq!(code.family.as_ref(), "Cascadia Mono");
+            assert_eq!(
+                code.fallbacks.as_ref().map(|f| f.fallback_list()),
+                Some(&["Microsoft YaHei".to_owned()][..])
+            );
+
+            // Missing primary falls back cleanly: body to fallback font, code to bundled JetBrains Mono.
+            cx.set_global(CustomFonts {
+                body_primary: Some("NoSuchFont".into()),
+                body_fallback: Some("LXGW WenKai Lite".into()),
+                code_primary: Some("NoSuchMono".into()),
+                code_fallback: Some("Microsoft YaHei".into()),
+            });
+            let degraded_body = editor_body_font(cx).expect("should fall back to body_fallback");
+            assert_eq!(degraded_body.family.as_ref(), "LXGW WenKai Lite");
+            assert!(degraded_body.fallbacks.is_none());
+
+            let degraded_code = editor_code_font(cx);
+            assert_eq!(degraded_code.family.as_ref(), default_mono_font_family());
+            assert_eq!(
+                degraded_code.fallbacks.as_ref().map(|f| f.fallback_list()),
+                Some(&["Microsoft YaHei".to_owned()][..])
+            );
         });
     }
 }

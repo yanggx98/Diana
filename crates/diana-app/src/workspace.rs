@@ -1839,6 +1839,7 @@ impl Workspace {
             editor.set_live(live, cx);
             editor.set_palette(palette, cx);
             editor.set_typography(crate::settings::typography(cx), cx);
+            editor.set_mono_font(crate::settings::editor_code_font(cx), cx);
             editor
         });
         self.slash_menu = None;
@@ -5375,7 +5376,8 @@ impl Workspace {
                         let lh = crate::settings::line_height(cx);
                         let body_size = crate::settings::font_size(cx);
                         let source_size = (body_size - 2.0).max(11.0);
-                        let body_font = crate::settings::editor_font_family(cx);
+                        let body_font = crate::settings::editor_body_font(cx);
+                        let code_font = crate::settings::editor_code_font(cx);
                         let has_front = front.is_some();
                         d.child(
                             div()
@@ -5383,11 +5385,11 @@ impl Workspace {
                                 .text_color(t.foreground)
                                 .map(|d| match self.view {
                                     ViewMode::Source => d
-                                        .font_family(crate::editor::default_mono_font_family())
+                                        .font(code_font)
                                         .text_size(px(source_size))
                                         .line_height(px((source_size * lh).round())),
                                     ViewMode::Live => d
-                                        .when_some(body_font, |d, family| d.font_family(family))
+                                        .when_some(body_font, |d, font| d.font(font))
                                         .text_size(px(body_size))
                                         .line_height(px((body_size * lh).round())),
                                 })
@@ -5630,9 +5632,11 @@ impl Render for Workspace {
         let highlighted_block = self.block_menu.map(|(index, _)| index);
         if let Some(editor) = &self.editor {
             let typography = crate::settings::typography(cx);
+            let mono_font = crate::settings::editor_code_font(cx);
             editor.update(cx, |e, cx| {
                 e.set_palette(palette, cx);
                 e.set_typography(typography, cx);
+                e.set_mono_font(mono_font, cx);
                 e.set_highlighted_block(highlighted_block, cx);
             });
         }
