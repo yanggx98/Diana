@@ -1,5 +1,7 @@
 //! The settings window: a window of its own, opened from the sidebar.
 
+use std::borrow::Cow;
+
 use crate::i18n::{self, Language, message, tr};
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, Global, IntoElement, Render, Window,
@@ -78,19 +80,121 @@ impl EditorFont {
     pub fn from_id(id: &str) -> Option<Self> {
         Self::ALL.iter().copied().find(|f| f.id() == id)
     }
+}
 
-    /// Optional explicit font family override (`None` keeps the platform UI sans-serif).
-    pub const fn font_family(self) -> Option<&'static str> {
+const BUNDLED_WENKAI_LITE: &[u8] =
+    include_bytes!("../../../assets/fonts/LXGWWenKaiLite-Regular.ttf");
+const BUNDLED_JETBRAINS_MONO: &[u8] =
+    include_bytes!("../../../assets/fonts/JetBrainsMono-Variable.ttf");
+
+/// Registers Diana's bundled open-source fonts with GPUI's text system so they work offline on
+/// every platform without system installation.
+fn register_bundled_fonts(cx: &App) {
+    if let Err(e) = cx.text_system().add_fonts(vec![
+        Cow::Borrowed(BUNDLED_WENKAI_LITE),
+        Cow::Borrowed(BUNDLED_JETBRAINS_MONO),
+    ]) {
+        eprintln!("cannot register bundled fonts: {e}");
+    }
+}
+
+/// Candidate font families ordered by preference (bundled & CJK-capable fonts first so Chinese
+/// text visibly changes along with Latin text).
+impl EditorFont {
+    const fn candidates(self) -> &'static [&'static str] {
         match self {
-            Self::Sans => None,
-            Self::Serif => Some(if cfg!(any(target_os = "macos", target_os = "windows")) {
-                "Georgia"
-            } else {
-                "serif"
-            }),
-            Self::Mono => Some(default_mono_font_family()),
+            Self::Sans => &[],
+            Self::Serif => &[
+                "LXGW WenKai Lite",
+                "Noto Serif SC",
+                "Source Han Serif SC",
+                "Songti SC",
+                "LXGW WenKai",
+                "STSong",
+                "FangSong",
+                "SimSun",
+                "KaiTi",
+                "Georgia",
+                "serif",
+            ],
+            Self::Mono => &[
+                "Sarasa Mono SC",
+                "Sarasa Term SC",
+                "Maple Mono NF CN",
+                "Maple Mono SC NF",
+                "Noto Sans Mono CJK SC",
+                "LXGW WenKai Mono",
+                "NSimSun",
+                "FangSong",
+                "JetBrains Mono",
+                "Cascadia Mono",
+                "Menlo",
+                "Consolas",
+                "monospace",
+            ],
         }
     }
+
+    /// Fallback font family when the platform font list is unavailable (e.g. headless tests).
+    const fn fallback_family(self) -> Option<&'static str> {
+        match self {
+            Self::Sans => None,
+            Self::Serif => Some("LXGW WenKai Lite"),
+            Self::Mono => Some(if cfg!(target_os = "windows") {
+                "NSimSun"
+            } else {
+                default_mono_font_family()
+            }),
+        }
+    }
+}
+
+/// Cached concrete font families resolved from the host's installed fonts at start-up.
+#[derive(Clone, Debug, Default)]
+struct ResolvedFonts {
+    serif: Option<gpui::SharedString>,
+    mono: Option<gpui::SharedString>,
+}
+
+impl Global for ResolvedFonts {}
+
+impl ResolvedFonts {
+    fn detect(cx: &App) -> Self {
+        let installed = cx.text_system().all_font_names();
+        let pick = |preset: EditorFont| -> Option<gpui::SharedString> {
+            preset
+                .candidates()
+                .iter()
+                .find_map(|candidate| {
+                    installed
+                        .iter()
+                        .find(|name| name.eq_ignore_ascii_case(candidate))
+                        .cloned()
+                })
+                .map(gpui::SharedString::from)
+                .or_else(|| preset.fallback_family().map(gpui::SharedString::from))
+        };
+        Self {
+            serif: pick(EditorFont::Serif),
+            mono: pick(EditorFont::Mono),
+        }
+    }
+}
+
+/// Concrete font family to apply to the Live editor for the active [`EditorFont`] preset.
+pub fn editor_font_family(cx: &App) -> Option<gpui::SharedString> {
+    let preset = editor_font(cx);
+    if preset == EditorFont::Sans {
+        return None;
+    }
+    if let Some(resolved) = cx.try_global::<ResolvedFonts>() {
+        return match preset {
+            EditorFont::Sans => None,
+            EditorFont::Serif => resolved.serif.clone(),
+            EditorFont::Mono => resolved.mono.clone(),
+        };
+    }
+    preset.fallback_family().map(gpui::SharedString::from)
 }
 
 /// Maximum reading column width preset for the note pane.
@@ -284,6 +388,8 @@ pub fn init(cx: &mut App) {
             heading_spacing,
         },
     });
+    register_bundled_fonts(cx);
+    cx.set_global(ResolvedFonts::detect(cx));
     let style = config
         .highlight_style
         .as_deref()

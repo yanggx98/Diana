@@ -140,17 +140,9 @@ impl SlashMenu {
 
 impl Render for SlashMenu {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (border, bg, fg, muted, hover, active, radius) = {
+        let (muted, hover, active) = {
             let t = cx.theme();
-            (
-                t.border,
-                t.popover,
-                t.popover_foreground,
-                t.muted_foreground,
-                t.list_hover,
-                t.sidebar_accent,
-                t.radius,
-            )
+            (t.muted_foreground, t.list_hover, t.sidebar_accent)
         };
         let rows = self.items.iter().enumerate().map(|(i, item)| {
             let action = item.action;
@@ -161,7 +153,7 @@ impl Render for SlashMenu {
                 .px_2()
                 .gap_2()
                 .items_center()
-                .rounded(radius)
+                .rounded(px(crate::popover::ITEM_RADIUS))
                 .cursor_pointer()
                 .text_sm()
                 .when(i == self.selected, |d| d.bg(active))
@@ -186,25 +178,25 @@ impl Render for SlashMenu {
         });
         // The padding sits on the outer box and the rows scroll in an inner one: padding of a
         // scrolling box scrolls away with the rows.
-        v_flex()
-            .id("slash-menu")
-            .w(px(WIDTH))
-            .h(px(self.height()))
-            .p(px(PAD))
-            .rounded(radius)
-            .border_1()
-            .border_color(border)
-            .bg(bg)
-            .text_color(fg)
-            // the menu is over the note: its clicks and wheel are its own
-            .occlude()
-            .child(
-                v_flex()
-                    .id("slash-rows")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .children(rows),
-            )
+        crate::popover::surface(
+            v_flex()
+                .id("slash-menu")
+                .w(px(WIDTH))
+                .h(px(self.height()))
+                .p(px(PAD))
+                // the menu is over the note: its clicks and wheel are its own
+                .occlude(),
+            cx,
+        )
+        .child(
+            v_flex()
+                .id("slash-rows")
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .children(rows),
+        )
     }
 }

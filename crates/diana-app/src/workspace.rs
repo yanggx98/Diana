@@ -60,10 +60,9 @@ const SCROLL_FRICTION: f32 = 7.0;
 const SCROLL_MAX_SPEED: f32 = 15_000.0;
 const OUTLINE_COLLAPSED: f32 = 26.0;
 const OUTLINE_EXPANDED: f32 = 150.0;
-/// Heights of the title bar and the toolbar of the note pane (and of the status bar). The peek over
-/// the note in minimal mode is the title bar only: a toolbar would cover the note's name.
+/// Height of the title bar of the note pane. The peek over the note in minimal mode is the title
+/// bar only.
 const HEADER_HEIGHT: f32 = 34.0;
-const TOOLBAR_HEIGHT: f32 = 40.0;
 const PEEK_HEIGHT: f32 = HEADER_HEIGHT;
 /// How far below the peek the mouse may go before it starts to close.
 const PEEK_SLACK: f32 = 8.0;
@@ -369,6 +368,8 @@ enum PickerTarget {
 struct OpenPicker {
     view: Entity<EmojiPicker>,
     target: PickerTarget,
+    /// Anchor bounds in window coordinates (caret or trigger point); `None` centres it.
+    anchor: Option<gpui::Bounds<Pixels>>,
     _sub: Subscription,
 }
 
@@ -1516,16 +1517,34 @@ impl Workspace {
 
     // ---- emoji -------------------------------------------------------------------------
 
-    /// Opens the emoji picker for `target`.
+    /// Opens the emoji picker for `target`, anchored at `at` (or the editor caret when inserting).
     fn open_emoji_picker(
         &mut self,
         target: PickerTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_emoji_picker_at(target, None, window, cx);
+    }
+
+    fn open_emoji_picker_at(
+        &mut self,
+        target: PickerTarget,
+        at: Option<Point<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if matches!(target, PickerTarget::Insert) && self.editor.is_none() {
             return;
         }
+        let anchor = at
+            .map(|p| gpui::Bounds::new(p, gpui::size(px(1.0), px(1.0))))
+            .or_else(|| {
+                self.menu
+                    .as_ref()
+                    .map(|(_, p)| gpui::Bounds::new(*p, gpui::size(px(1.0), px(1.0))))
+            })
+            .or_else(|| self.editor.as_ref().and_then(|e| e.read(cx).caret_anchor()));
         self.menu = None;
         let recent = self
             .config_path
@@ -1548,6 +1567,7 @@ impl Workspace {
         self.emoji_picker = Some(OpenPicker {
             view,
             target,
+            anchor,
             _sub: sub,
         });
         cx.notify();
@@ -1651,28 +1671,56 @@ impl Workspace {
         .detach();
     }
 
-    fn render_emoji_picker(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+    fn render_emoji_picker(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        const GAP: f32 = 4.0;
+        const MARGIN: f32 = 8.0;
         let picker = self.emoji_picker.as_ref()?;
+        let view = window.viewport_size();
+        let (view_w, view_h) = (f32::from(view.width), f32::from(view.height));
+        let (x, y) = if let Some(anchor) = picker.anchor {
+            let (top, bottom) = (f32::from(anchor.top()), f32::from(anchor.bottom()));
+            let below = bottom + GAP;
+            let y = if below + crate::emoji_picker::HEIGHT + MARGIN > view_h
+                && top - GAP - crate::emoji_picker::HEIGHT >= MARGIN
+            {
+                top - GAP - crate::emoji_picker::HEIGHT
+            } else {
+                below.min((view_h - crate::emoji_picker::HEIGHT - MARGIN).max(MARGIN))
+            };
+            let x = f32::from(anchor.left())
+                .min((view_w - crate::emoji_picker::WIDTH - MARGIN).max(MARGIN))
+                .max(MARGIN);
+            (x, y)
+        } else {
+            (
+                ((view_w - crate::emoji_picker::WIDTH) * 0.5).max(MARGIN),
+                ((view_h - crate::emoji_picker::HEIGHT) * 0.5).max(MARGIN),
+            )
+        };
+        let close =
+            |this: &mut Self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
+                this.emoji_picker = None;
+                cx.notify();
+            };
         Some(
             div()
                 .absolute()
                 .inset_0()
                 .occlude()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(gpui::black().opacity(0.25))
-                // a click outside the picker closes it
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.emoji_picker = None;
-                        cx.notify();
-                    }),
-                )
+                // transparent backdrop consistent with other menus: clicking outside closes it
+                .on_mouse_down(MouseButton::Left, cx.listener(close))
+                .on_mouse_down(MouseButton::Right, cx.listener(close))
                 .child(
                     div()
+                        .absolute()
+                        .left(px(x))
+                        .top(px(y))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                         .child(picker.view.clone()),
                 ),
         )
@@ -1808,6 +1856,7 @@ impl Workspace {
                             .and_then(|editor| editor.update(cx, |e, _| e.take_callout_menu()));
                         cx.notify();
                     }
+                    EditorEvent::SelectionChanged => cx.notify(),
                 }),
             );
         // a search result was chosen: show the match
@@ -1933,6 +1982,100 @@ impl Workspace {
                 .top(px(y))
                 .child(open.view.clone()),
         )
+    }
+
+    /// Notion-style horizontal formatting menu anchored above (or below near the top edge) a
+    /// non-empty Live-mode selection. Never steals focus from the editor.
+    fn render_selection_menu(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        const MENU_HEIGHT: f32 = 36.0;
+        const MENU_EST_WIDTH: f32 = 312.0;
+        const GAP: f32 = 8.0;
+        const MARGIN: f32 = 8.0;
+        let editor = self.editor.as_ref()?;
+        if self.view != ViewMode::Live
+            || self.overlay_open()
+            || self.slash_menu.is_some()
+            || !editor.focus_handle(cx).is_focused(window)
+        {
+            return None;
+        }
+        let anchor = editor.read(cx).selection_anchor()?;
+        let view = window.viewport_size();
+        let (view_w, view_h) = (f32::from(view.width), f32::from(view.height));
+        let top_min = HEADER_HEIGHT + MARGIN;
+        let above = f32::from(anchor.top()) - GAP - MENU_HEIGHT;
+        let below = f32::from(anchor.bottom()) + GAP;
+        let y = if above >= top_min {
+            above
+        } else if below + MENU_HEIGHT + MARGIN <= view_h {
+            below
+        } else {
+            top_min
+        };
+        let center_x = f32::from(anchor.left()) + f32::from(anchor.size.width) * 0.5;
+        let x = (center_x - MENU_EST_WIDTH * 0.5)
+            .min(view_w - MENU_EST_WIDTH - MARGIN)
+            .max(MARGIN);
+
+        let t = cx.theme();
+        let hover_bg = t.list_hover;
+        let sep_color = t.border;
+        let fmt_item = |id: &'static str, icon_name: IconName, format: Format| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(28.0))
+                .h(px(26.0))
+                .rounded(px(crate::popover::ITEM_RADIUS))
+                .cursor_pointer()
+                .hover(move |d| d.bg(hover_bg))
+                .child(icon(icon_name))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.apply_format(format, window, cx);
+                    }),
+                )
+        };
+        let divider = || div().w(px(1.0)).h(px(16.0)).mx_1().bg(sep_color);
+
+        let bar = crate::popover::surface(
+            h_flex()
+                .id("selection-menu")
+                .h(px(MENU_HEIGHT))
+                .px_1()
+                .gap_0p5()
+                .items_center()
+                .occlude(),
+            cx,
+        )
+        .child(fmt_item("sel-bold", IconName::Bold, Format::Bold))
+        .child(fmt_item("sel-italic", IconName::Italic, Format::Italic))
+        .child(fmt_item(
+            "sel-strike",
+            IconName::Strikethrough,
+            Format::Strike,
+        ))
+        .child(fmt_item(
+            "sel-highlight",
+            IconName::Highlighter,
+            Format::Highlight,
+        ))
+        .child(fmt_item("sel-code", IconName::Code, Format::Code))
+        .child(fmt_item("sel-link", IconName::Link, Format::Link))
+        .child(divider())
+        .child(fmt_item("sel-heading", IconName::Heading, Format::Heading))
+        .child(fmt_item("sel-list", IconName::List, Format::List))
+        .child(fmt_item("sel-task", IconName::ListChecks, Format::Task));
+
+        Some(div().absolute().left(px(x)).top(px(y)).child(bar))
     }
 
     // ---- saving ------------------------------------------------------------------------
@@ -2708,14 +2851,7 @@ impl Workspace {
                 .justify_center()
                 .bg(gpui::black().opacity(0.4))
                 .child(
-                    v_flex()
-                        .w(px(380.0))
-                        .gap_3()
-                        .p_4()
-                        .rounded(t.radius)
-                        .border_1()
-                        .border_color(t.border)
-                        .bg(t.popover)
+                    crate::popover::dialog_surface(v_flex().w(px(380.0)).gap_3().p_4(), cx)
                         .child(div().font_medium().child(title))
                         .child(div().text_sm().text_color(t.muted_foreground).child(body))
                         .child(
@@ -2770,53 +2906,45 @@ impl Workspace {
                 .on_mouse_down(MouseButton::Left, cx.listener(close))
                 .on_mouse_down(MouseButton::Right, cx.listener(close))
                 .child(
-                    v_flex()
-                        .absolute()
-                        .left(at.x)
-                        .top(at.y)
-                        .w(px(160.0))
-                        .p_1()
-                        .rounded(t.radius)
-                        .border_1()
-                        .border_color(t.border)
-                        .bg(t.popover)
-                        .text_color(t.popover_foreground)
-                        // a click inside the menu must not reach the backdrop
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(
-                            item("menu-rename", IconName::Pencil, tr("rename")).on_click(
-                                cx.listener(move |this, _, window, cx| {
-                                    this.start_rename(rename_note.clone(), window, cx)
-                                }),
-                            ),
-                        )
-                        .child(
-                            item("menu-icon", IconName::Sticker, tr("set_icon_ellipsis")).on_click(
-                                cx.listener(move |this, _, window, cx| {
-                                    this.open_emoji_picker(
-                                        PickerTarget::Icon(icon_note.clone()),
-                                        window,
-                                        cx,
-                                    )
-                                }),
-                            ),
-                        )
-                        .child(
-                            item("menu-delete", IconName::Trash, tr("move_to_trash")).on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.menu = None;
-                                    this.delete = Some(delete_note.clone());
-                                    cx.notify();
-                                }),
-                            ),
+                    crate::popover::surface(
+                        v_flex().absolute().left(at.x).top(at.y).w(px(160.0)).p_1(),
+                        cx,
+                    )
+                    // a click inside the menu must not reach the backdrop
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        item("menu-rename", IconName::Pencil, tr("rename")).on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.start_rename(rename_note.clone(), window, cx)
+                            },
+                        )),
+                    )
+                    .child(
+                        item("menu-icon", IconName::Sticker, tr("set_icon_ellipsis")).on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                this.open_emoji_picker(
+                                    PickerTarget::Icon(icon_note.clone()),
+                                    window,
+                                    cx,
+                                )
+                            }),
                         ),
+                    )
+                    .child(
+                        item("menu-delete", IconName::Trash, tr("move_to_trash")).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.menu = None;
+                                this.delete = Some(delete_note.clone());
+                                cx.notify();
+                            }),
+                        ),
+                    ),
                 ),
         )
     }
 
     /// A dialog box centred over a dimmed backdrop.
     fn modal(&self, cx: &App, content: impl IntoElement) -> gpui::Div {
-        let t = cx.theme();
         div()
             .absolute()
             .inset_0()
@@ -2826,14 +2954,7 @@ impl Workspace {
             .justify_center()
             .bg(gpui::black().opacity(0.4))
             .child(
-                v_flex()
-                    .w(px(380.0))
-                    .gap_3()
-                    .p_4()
-                    .rounded(t.radius)
-                    .border_1()
-                    .border_color(t.border)
-                    .bg(t.popover)
+                crate::popover::dialog_surface(v_flex().w(px(380.0)).gap_3().p_4(), cx)
                     .child(content),
             )
     }
@@ -2892,13 +3013,12 @@ impl Workspace {
         let (start, at) = self.callout_menu?;
         let header = self.editor.as_ref()?.read(cx).callout_header_at(start)?;
         let t = cx.theme();
-        let (hover, radius, muted, active_bg, border, bg, fg) = (
+        let (hover, radius, muted, active_bg, border, fg) = (
             t.list_hover,
             t.radius,
             t.muted_foreground,
             t.sidebar_accent,
             t.border,
-            t.popover,
             t.popover_foreground,
         );
         let dark = t.is_dark();
@@ -3043,21 +3163,18 @@ impl Workspace {
                     }),
                 )
                 .child(
-                    v_flex()
-                        .id("callout-menu")
-                        .absolute()
-                        .left(left)
-                        .top(top)
-                        .w(menu_w)
-                        .p_2p5()
-                        .gap_2p5()
-                        .rounded(radius)
-                        .border_1()
-                        .border_color(border)
-                        .bg(bg)
-                        .text_color(fg)
-                        .shadow_md()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    crate::popover::surface(
+                        v_flex()
+                            .id("callout-menu")
+                            .absolute()
+                            .left(left)
+                            .top(top)
+                            .w(menu_w)
+                            .p_2p5()
+                            .gap_2p5(),
+                        cx,
+                    )
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             v_flex()
                                 .gap_1()
@@ -3129,8 +3246,9 @@ impl Workspace {
                                         .child(tr("callout_change_icon"))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.callout_menu = None;
-                                            this.open_emoji_picker(
+                                            this.open_emoji_picker_at(
                                                 PickerTarget::CalloutIcon(start),
+                                                Some(at),
                                                 window,
                                                 cx,
                                             );
@@ -3328,30 +3446,27 @@ impl Workspace {
         };
         let target_y = at.y.min((view.height - height - px(8.0)).max(px(8.0)));
         let slide_from = if pop_left { px(12.0) } else { px(-12.0) };
-        let menu = v_flex()
-            .absolute()
-            .left(target_x)
-            .top(target_y)
-            .w(width)
-            .p_1()
-            .rounded(radius)
-            .border_1()
-            .border_color(t.border)
-            .bg(t.popover)
-            .text_color(t.popover_foreground)
-            .shadow_md()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .children(items)
-            .children(turn_into_section)
-            .with_animation(
-                ("block-menu-pop", self.block_menu_seq),
-                Animation::new(Duration::from_millis(140)).with_easing(ease_in_out),
-                move |menu, delta| {
-                    menu.left(target_x + slide_from * (1.0 - delta))
-                        .opacity(delta)
-                },
-            );
+        let menu = crate::popover::surface(
+            v_flex()
+                .absolute()
+                .left(target_x)
+                .top(target_y)
+                .w(width)
+                .p_1(),
+            cx,
+        )
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .children(items)
+        .children(turn_into_section)
+        .with_animation(
+            ("block-menu-pop", self.block_menu_seq),
+            Animation::new(Duration::from_millis(140)).with_easing(ease_in_out),
+            move |menu, delta| {
+                menu.left(target_x + slide_from * (1.0 - delta))
+                    .opacity(delta)
+            },
+        );
         let close =
             |this: &mut Self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
                 this.block_menu = None;
@@ -3532,20 +3647,13 @@ impl Workspace {
                 .on_mouse_down(MouseButton::Left, cx.listener(close))
                 .on_mouse_down(MouseButton::Right, cx.listener(close))
                 .child(
-                    v_flex()
-                        .absolute()
-                        .left(at.x)
-                        .top(at.y)
-                        .w(px(200.0))
-                        .p_1()
-                        .rounded(t.radius)
-                        .border_1()
-                        .border_color(t.border)
-                        .bg(t.popover)
-                        .text_color(t.popover_foreground)
-                        // a click inside the menu must not reach the backdrop
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .children(items),
+                    crate::popover::surface(
+                        v_flex().absolute().left(at.x).top(at.y).w(px(200.0)).p_1(),
+                        cx,
+                    )
+                    // a click inside the menu must not reach the backdrop
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .children(items),
                 ),
         )
     }
@@ -3583,49 +3691,42 @@ impl Workspace {
                 .on_mouse_down(MouseButton::Left, cx.listener(close))
                 .on_mouse_down(MouseButton::Right, cx.listener(close))
                 .child(
-                    v_flex()
-                        .absolute()
-                        .left(at.x)
-                        .top(at.y)
-                        .w(px(160.0))
-                        .p_1()
-                        .rounded(t.radius)
-                        .border_1()
-                        .border_color(t.border)
-                        .bg(t.popover)
-                        .text_color(t.popover_foreground)
-                        // a click inside the menu must not reach the backdrop
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(item("fmenu-note", IconName::Plus, tr("new_note")).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.expanded.insert(note_in.clone());
-                                this.create_note_in(note_in.clone(), cx)
+                    crate::popover::surface(
+                        v_flex().absolute().left(at.x).top(at.y).w(px(160.0)).p_1(),
+                        cx,
+                    )
+                    // a click inside the menu must not reach the backdrop
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(item("fmenu-note", IconName::Plus, tr("new_note")).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.expanded.insert(note_in.clone());
+                            this.create_note_in(note_in.clone(), cx)
+                        }),
+                    ))
+                    .child(
+                        item("fmenu-folder", IconName::Folder, tr("new_folder")).on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                this.expanded.insert(folder_in.clone());
+                                this.start_new_folder(folder_in.clone(), window, cx)
                             }),
-                        ))
-                        .child(
-                            item("fmenu-folder", IconName::Folder, tr("new_folder")).on_click(
-                                cx.listener(move |this, _, window, cx| {
-                                    this.expanded.insert(folder_in.clone());
-                                    this.start_new_folder(folder_in.clone(), window, cx)
-                                }),
-                            ),
-                        )
-                        .child(
-                            item("fmenu-rename", IconName::Pencil, tr("rename")).on_click(
-                                cx.listener(move |this, _, window, cx| {
-                                    this.start_rename_folder(rename_folder.clone(), window, cx)
-                                }),
-                            ),
-                        )
-                        .child(
-                            item("fmenu-delete", IconName::Trash, tr("move_to_trash")).on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.folder_menu = None;
-                                    this.delete_folder = Some(delete_folder.clone());
-                                    cx.notify();
-                                }),
-                            ),
                         ),
+                    )
+                    .child(
+                        item("fmenu-rename", IconName::Pencil, tr("rename")).on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.start_rename_folder(rename_folder.clone(), window, cx)
+                            },
+                        )),
+                    )
+                    .child(
+                        item("fmenu-delete", IconName::Trash, tr("move_to_trash")).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.folder_menu = None;
+                                this.delete_folder = Some(delete_folder.clone());
+                                cx.notify();
+                            }),
+                        ),
+                    ),
                 ),
         )
     }
@@ -5025,6 +5126,20 @@ impl Workspace {
                 )
                 .child(
                     div().occlude().child(
+                        icon_button("find-in-note", IconName::Search)
+                            .tooltip(tr("find_in_note"))
+                            .selected(self.find_bar.is_some())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.find_bar.is_some() {
+                                    this.close_find(window, cx);
+                                } else {
+                                    this.open_find(window, cx);
+                                }
+                            })),
+                    ),
+                )
+                .child(
+                    div().occlude().child(
                         icon_button("toggle-outline", IconName::List)
                             .tooltip(tr("outline"))
                             .selected(self.outline_open)
@@ -5052,6 +5167,7 @@ impl Workspace {
             .flex_none()
             .pl_3()
             .bg(t.background)
+            .when(!peek, |d| d.border_b_1().border_color(t.border))
             .items_center()
             .child(bar);
         if cfg!(target_os = "macos") {
@@ -5076,75 +5192,6 @@ impl Workspace {
                 .pr(px(if self.git_open { 0.0 } else { 108.0 }))
                 .into_any_element()
         }
-    }
-
-    /// The formatting toolbar.
-    fn render_toolbar(&self, cx: &Context<Self>) -> gpui::AnyElement {
-        let t = cx.theme();
-        h_flex()
-            .h(px(TOOLBAR_HEIGHT))
-            .flex_none()
-            .px_2()
-            .gap_0p5()
-            .items_center()
-            .border_b_1()
-            .border_color(t.border)
-            .children(
-                [
-                    ("fmt-bold", IconName::Bold, tr("bold"), Format::Bold),
-                    ("fmt-italic", IconName::Italic, tr("italic"), Format::Italic),
-                    (
-                        "fmt-strike",
-                        IconName::Strikethrough,
-                        tr("strikethrough"),
-                        Format::Strike,
-                    ),
-                    (
-                        "fmt-highlight",
-                        IconName::Highlighter,
-                        tr("highlight"),
-                        Format::Highlight,
-                    ),
-                    ("fmt-heading", IconName::Heading, "Heading", Format::Heading),
-                    ("fmt-list", IconName::List, "List", Format::List),
-                    ("fmt-task", IconName::ListChecks, "Task list", Format::Task),
-                    ("fmt-code", IconName::Code, tr("inline_code"), Format::Code),
-                    ("fmt-link", IconName::Link, tr("link"), Format::Link),
-                ]
-                .map(|(id, icon, tip, format)| {
-                    icon_button(id, icon).tooltip(tip).on_click(
-                        cx.listener(move |this, _, window, cx| {
-                            this.apply_format(format, window, cx)
-                        }),
-                    )
-                }),
-            )
-            .child(
-                icon_button("fmt-attachment", IconName::Paperclip)
-                    .tooltip(tr("attach_file"))
-                    .on_click(cx.listener(|this, _, window, cx| this.pick_attachments(window, cx))),
-            )
-            .child(
-                icon_button("fmt-emoji", IconName::Sticker)
-                    .tooltip(tr("emoji"))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_emoji_picker(PickerTarget::Insert, window, cx)
-                    })),
-            )
-            .child(div().flex_1())
-            .child(
-                icon_button("find-in-note", IconName::Search)
-                    .tooltip(tr("find_in_note"))
-                    .selected(self.find_bar.is_some())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if this.find_bar.is_some() {
-                            this.close_find(window, cx);
-                        } else {
-                            this.open_find(window, cx);
-                        }
-                    })),
-            )
-            .into_any_element()
     }
 
     /// Floating update notice at the bottom left when a newer release is available.
@@ -5273,17 +5320,18 @@ impl Workspace {
                                 .child(tr("select_note")),
                         )
                     })
-                    .when_some(front, |d, front| {
+                    .when_some(front.clone(), |d, front| {
                         d.child(self.render_properties(&front, cx))
                     })
                     .when_some(self.editor.clone(), |d, editor| {
                         let lh = crate::settings::line_height(cx);
                         let body_size = crate::settings::font_size(cx);
                         let source_size = (body_size - 2.0).max(11.0);
-                        let body_font = crate::settings::editor_font(cx).font_family();
+                        let body_font = crate::settings::editor_font_family(cx);
+                        let has_front = front.is_some();
                         d.child(
                             div()
-                                .mt_3()
+                                .when(has_front, |d| d.mt_3())
                                 .text_color(t.foreground)
                                 .map(|d| match self.view {
                                     ViewMode::Source => d
@@ -5300,15 +5348,14 @@ impl Workspace {
                     }),
             );
 
-        // the title bar and toolbar, folded away as minimal mode comes in
+        // the title bar, folded away as minimal mode comes in
         let chrome = (m < 1.0).then(|| {
             v_flex()
                 .flex_none()
                 .overflow_hidden()
-                .h(px((HEADER_HEIGHT + TOOLBAR_HEIGHT) * rest))
+                .h(px(HEADER_HEIGHT * rest))
                 .opacity(rest)
                 .child(self.render_header(false, words, cx))
-                .child(self.render_toolbar(cx))
         });
         // the peek: the title bar and toolbar over the note, from the top edge (it is shown and
         // hidden by `on_pointer_move`, from where the mouse is, not from hover: a hover is lost
@@ -5379,7 +5426,10 @@ impl Workspace {
                                         if phase == DispatchPhase::Capture
                                             && !event.delta.precise()
                                             && bounds.contains(&event.position)
-                                            && !wheel.read(cx).overlay_open()
+                                            && {
+                                                let ws = wheel.read(cx);
+                                                !ws.overlay_open() && ws.slash_menu.is_none()
+                                            }
                                         {
                                             let dy =
                                                 event.delta.pixel_delta(window.line_height()).y;
@@ -5693,10 +5743,11 @@ impl Render for Workspace {
             .children(self.render_callout_menu(window, cx))
             .children(self.render_rename(cx))
             .children(self.render_delete_folder(cx))
-            .children(self.render_emoji_picker(cx))
+            .children(self.render_emoji_picker(window, cx))
             .children(self.render_search_panel(cx))
             .children(self.render_delete(cx))
             .children(self.render_slash_menu(window, cx))
+            .children(self.render_selection_menu(window, cx))
             .into_any_element()
     }
 }
