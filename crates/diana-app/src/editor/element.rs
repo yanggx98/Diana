@@ -36,6 +36,7 @@ pub(crate) struct Prepaint {
     scroll_y: Pixels,
     metrics: BlockMetrics,
     palette: Palette,
+    doc_text: SharedString,
 }
 
 /// A snapshot of the drag's transforms. The layout remains the hit-test geometry.
@@ -244,6 +245,51 @@ fn paint_copy_button(window: &mut Window, button: Bounds<Pixels>, copied: bool, 
     back.curve_to(icon(16.0, 4.0), icon(16.0, 2.0));
     if let Ok(path) = back.build() {
         window.paint_path(path, palette.marker);
+    }
+}
+
+/// Paints high-resolution pack images over emoji graphemes whose system glyphs were hidden during
+/// shaping.
+fn paint_line_emojis(
+    window: &mut Window,
+    text: &str,
+    shaped: &WrappedLine,
+    origin: Point<Pixels>,
+    line_height: Pixels,
+    cx: &gpui::App,
+) {
+    if text.is_ascii() {
+        return;
+    }
+    let mut pos = 0;
+    while pos < text.len() {
+        let end = diana_core::motion::next_grapheme(text, pos);
+        if end <= pos {
+            break;
+        }
+        let g = &text[pos..end];
+        if !g.is_ascii()
+            && let Some(img_data) = crate::emoji_packs::render_image_for(g, cx)
+            && let (Some(a), Some(b)) = (
+                shaped.position_for_index(pos, line_height),
+                shaped.position_for_index(end, line_height),
+            )
+            && a.y == b.y
+        {
+            let advance = (b.x - a.x).max(px(0.0));
+            let side = advance.max(line_height * 0.72).min(line_height * 0.92);
+            let rect = Bounds::new(
+                point(
+                    origin.x + a.x + (advance - side) * 0.5,
+                    origin.y + a.y + (line_height - side) * 0.5,
+                ),
+                size(side, side),
+            );
+            window
+                .paint_image(rect, rect, Corners::default(), img_data, 0, false)
+                .ok();
+        }
+        pos = end;
     }
 }
 
@@ -673,7 +719,7 @@ fn load_images(
     changed
 }
 
-fn text_setup(window: &Window, editor: &Editor) -> TextSetup {
+fn text_setup(window: &Window, editor: &Editor, cx: &gpui::App) -> TextSetup {
     let style = window.text_style();
     TextSetup {
         font: style.font(),
@@ -683,6 +729,7 @@ fn text_setup(window: &Window, editor: &Editor) -> TextSetup {
         line_height: window.line_height(),
         palette: editor.palette,
         typography: editor.typography,
+        emoji_pack_key: crate::emoji_packs::active_pack_key(cx),
     }
 }
 
@@ -694,6 +741,7 @@ fn layout_for(
     visible: Visible,
     force: &[usize],
     window: &mut Window,
+    cx: &gpui::App,
 ) -> Rc<EditorLayout> {
     let spans = editor.spans();
     let blocks = editor.blocks();
@@ -719,7 +767,7 @@ fn layout_for(
         visible,
         force,
     };
-    editor.cache.borrow_mut().layout(&input, window)
+    editor.cache.borrow_mut().layout(&input, window, cx)
 }
 
 impl Element for EditorElement {
@@ -742,7 +790,7 @@ impl Element for EditorElement {
         cx: &mut gpui::App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let entity = self.editor.clone();
-        let setup = text_setup(window, self.editor.read(cx));
+        let setup = text_setup(window, self.editor.read(cx), cx);
         let mut style = Style::default();
         style.size.width = relative(1.).into();
         let id = window.request_measured_layout(style, move |known, available, window, cx| {
@@ -753,7 +801,7 @@ impl Element for EditorElement {
             let width = width.unwrap_or(Pixels::ZERO);
             let editor = entity.read(cx);
             let visible = visible_range(editor, editor.last_bounds.map(|b| b.origin.y));
-            let layout = layout_for(editor, width, &setup, visible, &[], window);
+            let layout = layout_for(editor, width, &setup, visible, &[], window, cx);
             Size {
                 width,
                 height: layout.total_height.max(setup.line_height),
@@ -777,11 +825,19 @@ impl Element for EditorElement {
             .as_ref()
             .map_or(Pixels::ZERO, |s| s.offset().y);
         let palette = editor.palette;
-        let setup = text_setup(window, editor);
+        let setup = text_setup(window, editor, cx);
         let selection = editor.doc.selection();
         let visible = visible_range(editor, Some(bounds.origin.y));
         let mut force = vec![selection.head, selection.anchor];
-        let mut layout = layout_for(editor, bounds.size.width, &setup, visible, &force, window);
+        let mut layout = layout_for(
+            editor,
+            bounds.size.width,
+            &setup,
+            visible,
+            &force,
+            window,
+            cx,
+        );
         if let Some(preview) = DragPreview::new(editor, &layout, bounds) {
             // A lifted block can still be visible after its source has scrolled off screen.
             for (index, line) in layout
@@ -802,7 +858,15 @@ impl Element for EditorElement {
                 }
             }
             if force.len() > 2 {
-                layout = layout_for(editor, bounds.size.width, &setup, visible, &force, window);
+                layout = layout_for(
+                    editor,
+                    bounds.size.width,
+                    &setup,
+                    visible,
+                    &force,
+                    window,
+                    cx,
+                );
             }
         }
         let preview = DragPreview::new(editor, &layout, bounds);
@@ -938,6 +1002,11 @@ impl Element for EditorElement {
         if load_images(&images, wanted, window, cx) {
             window.refresh();
         }
+        let doc_text = if crate::emoji_packs::active_id(cx).is_some() {
+            SharedString::from(self.editor.read(cx).doc.text().to_owned())
+        } else {
+            SharedString::default()
+        };
         Prepaint {
             layout,
             search_matches: match_quads,
@@ -947,6 +1016,7 @@ impl Element for EditorElement {
             scroll_y,
             metrics,
             palette,
+            doc_text,
         }
     }
 
@@ -1328,30 +1398,44 @@ impl Prepaint {
                 let header_h = (callout.header_bottom - callout.header_top).max(font_size * 1.4);
                 let header_y = bounds.origin.y + callout.header_top + dy;
                 // emoji / icon on the left
-                let icon_run = TextRun {
-                    len: callout.icon.len(),
-                    font: style.font(),
-                    color: accent,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let shaped_icon = window.text_system().shape_line(
-                    SharedString::from(callout.icon.clone()),
-                    font_size,
-                    &[icon_run],
-                    None,
-                );
-                shaped_icon
-                    .paint(
-                        point(bounds.origin.x + metrics.callout_padding_x, header_y),
-                        header_h,
-                        TextAlign::Left,
+                if let Some(pack_img) = crate::emoji_packs::render_image_for(&callout.icon, cx) {
+                    let icon_side = (font_size * 1.15).min(header_h * 0.9);
+                    let icon_rect = Bounds::new(
+                        point(
+                            bounds.origin.x + metrics.callout_padding_x,
+                            header_y + (header_h - icon_side) * 0.5,
+                        ),
+                        size(icon_side, icon_side),
+                    );
+                    window
+                        .paint_image(icon_rect, icon_rect, Corners::default(), pack_img, 0, false)
+                        .ok();
+                } else {
+                    let icon_run = TextRun {
+                        len: callout.icon.len(),
+                        font: style.font(),
+                        color: accent,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let shaped_icon = window.text_system().shape_line(
+                        SharedString::from(callout.icon.clone()),
+                        font_size,
+                        &[icon_run],
                         None,
-                        window,
-                        cx,
-                    )
-                    .ok();
+                    );
+                    shaped_icon
+                        .paint(
+                            point(bounds.origin.x + metrics.callout_padding_x, header_y),
+                            header_h,
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        )
+                        .ok();
+                }
                 // bold title in the callout's accent color
                 let mut bold_font = style.font();
                 bold_font.weight = gpui::FontWeight::SEMIBOLD;
@@ -1526,6 +1610,16 @@ impl Prepaint {
                             cx,
                         )
                         .ok();
+                    if crate::emoji_packs::active_id(cx).is_some() {
+                        paint_line_emojis(
+                            window,
+                            &cell.display.text,
+                            &cell.shaped,
+                            cell_origin,
+                            line.line_height,
+                            cx,
+                        );
+                    }
                 }
             }
         }
@@ -1636,6 +1730,22 @@ impl Prepaint {
                 shaped
                     .paint(at, line.line_height, TextAlign::Left, None, window, cx)
                     .ok();
+                let is_code_line = line
+                    .display
+                    .as_ref()
+                    .is_some_and(|d| d.block.code != diana_core::display::CodeLine::None);
+                if !is_code_line && crate::emoji_packs::active_id(cx).is_some() {
+                    let line_text = line
+                        .display
+                        .as_ref()
+                        .map(|d| d.text.as_str())
+                        .unwrap_or_else(|| {
+                            self.doc_text
+                                .get(line.start..line.start + line.len)
+                                .unwrap_or("")
+                        });
+                    paint_line_emojis(window, line_text, shaped, at, line.line_height, cx);
+                }
             }
             if let Some(gutter) = &line.gutter {
                 let x = bounds.origin.x + line.x - gutter.width() - metrics.gutter_width * 0.2;

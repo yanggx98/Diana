@@ -131,25 +131,27 @@ impl VaultDb {
         Ok(())
     }
 
-    /// Moves the metadata of every note below the folder `old_rel` to `new_rel` after a folder
-    /// rename.
+    /// Moves the metadata of the folder `old_rel` itself and every item below it to `new_rel`
+    /// after a folder rename.
     pub fn rename_folder(&self, old_rel: &str, new_rel: &str) -> Result<(), DbError> {
         let conn = self.lock()?;
         // compared as plain text (not LIKE), so `%` and `_` in a folder name are not wildcards
         conn.execute(
             "UPDATE note_meta
              SET path = ?2 || substr(path, length(?1) + 1), updated_at = unixepoch()
-             WHERE substr(path, 1, length(?1) + 1) = ?1 || '/'",
+             WHERE path = ?1 OR substr(path, 1, length(?1) + 1) = ?1 || '/'",
             params![old_rel, new_rel],
         )?;
         Ok(())
     }
 
-    /// Removes the metadata of every note below the folder `rel_path` after it is deleted.
+    /// Removes the metadata of the folder `rel_path` itself and every item below it after it is
+    /// deleted.
     pub fn remove_folder(&self, rel_path: &str) -> Result<(), DbError> {
         let conn = self.lock()?;
         conn.execute(
-            "DELETE FROM note_meta WHERE substr(path, 1, length(?1) + 1) = ?1 || '/'",
+            "DELETE FROM note_meta
+             WHERE path = ?1 OR substr(path, 1, length(?1) + 1) = ?1 || '/'",
             params![rel_path],
         )?;
         Ok(())
@@ -204,20 +206,23 @@ mod tests {
     }
 
     #[test]
-    fn folder_rename_and_remove_touch_only_notes_below_it() {
+    fn folder_rename_and_remove_touch_only_folder_and_items_below_it() {
         let dir = TempDir::new().unwrap();
         let db = VaultDb::open(dir.path()).unwrap();
-        for p in ["a/x.md", "a/b/y.md", "a_b/z.md", "ab.md"] {
+        for p in ["a", "a/b", "a/x.md", "a/b/y.md", "a_b", "a_b/z.md", "ab.md"] {
             db.set_icon(p, Some("📚")).unwrap();
         }
         db.rename_folder("a", "c").unwrap();
         let mut keys: Vec<_> = db.load_icons().unwrap().into_keys().collect();
         keys.sort();
-        assert_eq!(keys, ["a_b/z.md", "ab.md", "c/b/y.md", "c/x.md"]);
+        assert_eq!(
+            keys,
+            ["a_b", "a_b/z.md", "ab.md", "c", "c/b", "c/b/y.md", "c/x.md"]
+        );
         db.remove_folder("c").unwrap();
         let mut keys: Vec<_> = db.load_icons().unwrap().into_keys().collect();
         keys.sort();
-        assert_eq!(keys, ["a_b/z.md", "ab.md"]);
+        assert_eq!(keys, ["a_b", "a_b/z.md", "ab.md"]);
     }
 
     #[test]

@@ -44,6 +44,7 @@ pub struct TextSetup {
     pub line_height: Pixels,
     pub palette: Palette,
     pub typography: Typography,
+    pub emoji_pack_key: u64,
 }
 
 impl TextSetup {
@@ -59,6 +60,7 @@ impl TextSetup {
         }
         self.palette.bits().hash(&mut h);
         self.typography.bits().hash(&mut h);
+        self.emoji_pack_key.hash(&mut h);
         h.finish()
     }
 
@@ -450,19 +452,29 @@ impl LayoutCache {
 
     /// The layout for `input`, with the lines inside `input.visible` (plus a screenful on
     /// either side) and the lines holding the `force` offsets shaped.
-    pub fn layout(&mut self, input: &LayoutInput, window: &mut Window) -> Rc<EditorLayout> {
+    pub fn layout(
+        &mut self,
+        input: &LayoutInput,
+        window: &mut Window,
+        cx: &gpui::App,
+    ) -> Rc<EditorLayout> {
         let key = Self::whole_key(input);
         let current = match &self.whole {
             Some((k, layout)) if *k == key => layout.clone(),
-            _ => Rc::new(self.skeleton(input, window)),
+            _ => Rc::new(self.skeleton(input, window, cx)),
         };
-        let filled = self.fill(current, input, window);
+        let filled = self.fill(current, input, window, cx);
         self.whole = Some((key, filled.clone()));
         filled
     }
 
     /// Every line, shaped where the cache already knows it and estimated otherwise.
-    fn skeleton(&mut self, input: &LayoutInput, window: &mut Window) -> EditorLayout {
+    fn skeleton(
+        &mut self,
+        input: &LayoutInput,
+        window: &mut Window,
+        cx: &gpui::App,
+    ) -> EditorLayout {
         let setup = input.setup;
         let metrics = setup.block_metrics();
         let spans = input.spans.unwrap_or(&[]);
@@ -646,7 +658,7 @@ impl LayoutCache {
             });
             start += len + 1;
         }
-        self.layout_tables(&mut lines, input, window);
+        self.layout_tables(&mut lines, input, window, cx);
         EditorLayout {
             lines,
             line_height: setup.line_height,
@@ -672,6 +684,7 @@ impl LayoutCache {
         lines: &mut [LineLayout],
         input: &LayoutInput,
         window: &mut Window,
+        cx: &gpui::App,
     ) {
         let setup = input.setup;
         let metrics = setup.block_metrics();
@@ -698,7 +711,7 @@ impl LayoutCache {
                     line.height = estimate_height(raw, None, line.wrap_width, setup);
                 }
             } else {
-                self.shape_table(&mut lines[i..j], input, &metrics, window);
+                self.shape_table(&mut lines[i..j], input, &metrics, window, cx);
             }
             i = j;
         }
@@ -710,6 +723,7 @@ impl LayoutCache {
         input: &LayoutInput,
         metrics: &BlockMetrics,
         window: &mut Window,
+        cx: &gpui::App,
     ) {
         let setup = input.setup;
         // cells never wrap; a wide table is clipped at the editor's edge
@@ -740,7 +754,7 @@ impl LayoutCache {
             };
             let mut cells = Vec::with_capacity(table.cells.len());
             for (cell, range) in table.cells.iter().zip(&table.ranges) {
-                let shaped = self.cached("", Some(cell), style_key, no_wrap, setup, window);
+                let shaped = self.cached("", Some(cell), style_key, no_wrap, setup, window, cx);
                 cells.push(CellLayout {
                     width: shaped.width(),
                     shaped,
@@ -771,6 +785,7 @@ impl LayoutCache {
                             wrap,
                             setup,
                             window,
+                            cx,
                         );
                         cell.width = shaped.width();
                         cell.shaped = shaped;
@@ -814,6 +829,7 @@ impl LayoutCache {
         layout: Rc<EditorLayout>,
         input: &LayoutInput,
         window: &mut Window,
+        cx: &gpui::App,
     ) -> Rc<EditorLayout> {
         let setup = input.setup;
         let visible = input.visible;
@@ -847,7 +863,7 @@ impl LayoutCache {
             let display = lines[i].display.clone();
             let style_key = setup.key(wrap_width);
             let shaped = match local_marked(input.marked, start, len) {
-                Some(local) => shape(raw, None, Some(local), wrap_width, setup, window),
+                Some(local) => shape(raw, None, Some(local), wrap_width, setup, window, cx),
                 None => self.cached(
                     raw,
                     display.as_deref(),
@@ -855,6 +871,7 @@ impl LayoutCache {
                     wrap_width,
                     setup,
                     window,
+                    cx,
                 ),
             };
             lines[i].shaped = Some(shaped);
@@ -912,6 +929,7 @@ impl LayoutCache {
             .map(|e| e.line.clone())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn cached(
         &mut self,
         raw: &str,
@@ -920,11 +938,12 @@ impl LayoutCache {
         wrap_width: Pixels,
         setup: &TextSetup,
         window: &mut Window,
+        cx: &gpui::App,
     ) -> Shaped {
         if let Some(line) = self.lookup(raw, display, style_key) {
             return line;
         }
-        let line = shape(raw, display, None, wrap_width, setup, window);
+        let line = shape(raw, display, None, wrap_width, setup, window, cx);
         if self.entries.len() >= MAX_CACHED_LINES {
             self.entries.clear();
         }
@@ -1046,6 +1065,7 @@ fn shape(
     wrap_width: Pixels,
     setup: &TextSetup,
     window: &mut Window,
+    cx: &gpui::App,
 ) -> Shaped {
     let (font_size, _) = setup.metrics(display);
     // Checked (`☑`, U+2611) and unchecked (`☐`, U+2610) resolve to different fallback fonts on
@@ -1113,6 +1133,12 @@ fn shape(
         .collect(),
         (None, None) => vec![plain(raw.len())],
     };
+    let is_code_line = display.is_some_and(|d| d.block.code != CodeLine::None);
+    let runs = if setup.emoji_pack_key != 0 && !is_code_line && !shown_owned.is_ascii() {
+        hide_pack_emoji_runs(&shown_owned, runs, cx)
+    } else {
+        runs
+    };
     window
         .text_system()
         .shape_text(
@@ -1126,6 +1152,72 @@ fn shape(
         .and_then(|lines| lines.into_iter().next())
         .map(Rc::new)
         .unwrap_or_default()
+}
+
+/// Splits `runs` so any emoji grapheme covered by the active emoji pack is shaped with a
+/// transparent foreground color. The text system preserves its advance width, wrapping, and caret
+/// geometry, while [`super::element`] paints the pack's high-resolution image in its place.
+fn hide_pack_emoji_runs(text: &str, runs: Vec<TextRun>, cx: &gpui::App) -> Vec<TextRun> {
+    let mut emoji_ranges: Vec<Range<usize>> = Vec::new();
+    let mut pos = 0;
+    while pos < text.len() {
+        let end = diana_core::motion::next_grapheme(text, pos);
+        if end <= pos {
+            break;
+        }
+        let g = &text[pos..end];
+        if !g.is_ascii() && crate::emoji_packs::pack_contains(g, cx) {
+            emoji_ranges.push(pos..end);
+        }
+        pos = end;
+    }
+    if emoji_ranges.is_empty() {
+        return runs;
+    }
+    let mut out = Vec::with_capacity(runs.len() + emoji_ranges.len() * 2);
+    let mut run_start = 0;
+    let mut emoji_idx = 0;
+    for run in runs {
+        let run_end = run_start + run.len;
+        let mut cursor = run_start;
+        while emoji_idx < emoji_ranges.len() && emoji_ranges[emoji_idx].end <= run_start {
+            emoji_idx += 1;
+        }
+        let mut i = emoji_idx;
+        while i < emoji_ranges.len() && emoji_ranges[i].start < run_end {
+            let er = &emoji_ranges[i];
+            let seg_start = er.start.max(cursor);
+            let seg_end = er.end.min(run_end);
+            if seg_start > cursor {
+                out.push(TextRun {
+                    len: seg_start - cursor,
+                    ..run.clone()
+                });
+            }
+            if seg_end > seg_start {
+                out.push(TextRun {
+                    len: seg_end - seg_start,
+                    color: gpui::transparent_black(),
+                    ..run.clone()
+                });
+            }
+            cursor = seg_end;
+            if er.end <= run_end {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if cursor < run_end {
+            out.push(TextRun {
+                len: run_end - cursor,
+                ..run
+            });
+        }
+        run_start = run_end;
+        emoji_idx = i;
+    }
+    out
 }
 
 impl EditorLayout {

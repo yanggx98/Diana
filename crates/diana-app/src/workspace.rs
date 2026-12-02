@@ -51,7 +51,7 @@ const SIDEBAR_WIDTH: f32 = 210.0;
 /// How long the sidebar takes to slide away or back.
 const SIDEBAR_SLIDE: Duration = Duration::from_millis(250);
 /// Height of the status bar and of the sidebar's bottom row, so the two line up.
-const STATUS_BAR_HEIGHT: f32 = 32.0;
+const STATUS_BAR_HEIGHT: f32 = 36.0;
 /// How fast a mouse wheel scroll slows down, per second: the speed is multiplied by `e^-7` each
 /// second, so a scroll glides for a good half second. A wheel step of `d` px always travels `d` px
 /// in the end, whatever the frame rate.
@@ -129,6 +129,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new(command!("s"), Save, None),
         KeyBinding::new(command!("shift-;"), OpenEmoji, None),
         KeyBinding::new("ctrl-space", FindInVault, None),
+        KeyBinding::new(command!("shift-f"), FindInVault, None),
+        KeyBinding::new(command!("p"), FindInVault, None),
         KeyBinding::new(command!("f"), FindInNote, None),
         KeyBinding::new(command!("shift-m"), ToggleMinimal, None),
         KeyBinding::new(command!("shift-l"), ToggleView, None),
@@ -228,7 +230,11 @@ fn emoji_icon(emoji: String, cx: &App) -> gpui::AnyElement {
 /// [`emoji_icon`] drawn in a square of `size` px.
 fn emoji_icon_sized(emoji: String, size: f32, cx: &App) -> gpui::AnyElement {
     match crate::emoji_packs::image_for(&emoji, cx) {
-        Some(image) => img(image).size(px(size)).flex_none().into_any_element(),
+        Some(image) => img(image)
+            .size(px(size))
+            .object_fit(gpui::ObjectFit::Contain)
+            .flex_none()
+            .into_any_element(),
         None => div()
             .w(px(size))
             .flex_none()
@@ -358,8 +364,10 @@ struct PropEdit {
 enum PickerTarget {
     /// Insert it into the open note.
     Insert,
-    /// Make it the icon of this note (in its file name).
+    /// Make it the icon of this note (stored in the vault database).
     Icon(Note),
+    /// Make it the icon of this folder (stored in the vault database).
+    FolderIcon(PathBuf),
     /// Set or clear `icon=...` on the callout header at this byte offset.
     CalloutIcon(usize),
 }
@@ -1171,6 +1179,11 @@ impl Workspace {
                         .drain()
                         .map(|p| moved(&p).unwrap_or(p))
                         .collect();
+                    this.note_icons = this
+                        .note_icons
+                        .drain()
+                        .map(|(p, icon)| (moved(&p).unwrap_or(p), icon))
+                        .collect();
                     this.search_collapsed.clear();
                     match open.and_then(|n| moved(&n.path).map(|path| Note { path, ..n })) {
                         Some(note) => {
@@ -1221,6 +1234,7 @@ impl Workspace {
                 match result {
                     Ok(()) => {
                         this.expanded.retain(|p| !p.starts_with(&folder));
+                        this.note_icons.retain(|p, _| !p.starts_with(&folder));
                         this.search_collapsed.clear();
                         if open {
                             this.close_note(cx);
@@ -1348,6 +1362,7 @@ impl Workspace {
             return;
         };
         self.menu = None;
+        self.folder_menu = None;
         self.emoji_picker = None;
         // an open note with edits that are not on disk yet is searched as it is in the editor
         let mut unsaved = HashMap::new();
@@ -1544,8 +1559,14 @@ impl Workspace {
                     .as_ref()
                     .map(|(_, p)| gpui::Bounds::new(*p, gpui::size(px(1.0), px(1.0))))
             })
+            .or_else(|| {
+                self.folder_menu
+                    .as_ref()
+                    .map(|(_, p)| gpui::Bounds::new(*p, gpui::size(px(1.0), px(1.0))))
+            })
             .or_else(|| self.editor.as_ref().and_then(|e| e.read(cx).caret_anchor()));
         self.menu = None;
+        self.folder_menu = None;
         let recent = self
             .config_path
             .as_deref()
@@ -1553,6 +1574,7 @@ impl Workspace {
             .unwrap_or_default();
         let has_icon = match &target {
             PickerTarget::Icon(note) => self.note_icons.contains_key(&note.path),
+            PickerTarget::FolderIcon(folder) => self.note_icons.contains_key(folder),
             PickerTarget::CalloutIcon(start) => self
                 .editor
                 .as_ref()
@@ -1598,7 +1620,13 @@ impl Workspace {
                 if let Some(emoji) = &icon {
                     self.remember(|c| c.push_recent_emoji(emoji));
                 }
-                self.set_note_icon(note, icon, cx);
+                self.set_path_icon(note.path, icon, cx);
+            }
+            (PickerTarget::FolderIcon(folder), Some(icon)) => {
+                if let Some(emoji) = &icon {
+                    self.remember(|c| c.push_recent_emoji(emoji));
+                }
+                self.set_path_icon(folder, icon, cx);
             }
             (PickerTarget::CalloutIcon(start), Some(icon)) => {
                 if let Some(emoji) = &icon {
@@ -1626,15 +1654,14 @@ impl Workspace {
         cx.notify();
     }
 
-    fn set_note_icon(&mut self, note: Note, icon: Option<String>, cx: &mut Context<Self>) {
+    fn set_path_icon(&mut self, path: PathBuf, icon: Option<String>, cx: &mut Context<Self>) {
         let Some(vault) = self.vault.clone() else {
             return;
         };
-        let Some(rel) = VaultDb::rel_key(vault.root(), &note.path) else {
+        let Some(rel) = VaultDb::rel_key(vault.root(), &path) else {
             return;
         };
         let db = self.db.clone();
-        let path = note.path;
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -3676,8 +3703,13 @@ impl Workspace {
                 .child(icon(name))
                 .child(label)
         };
-        let (note_in, folder_in, rename_folder, delete_folder) =
-            (folder.clone(), folder.clone(), folder.clone(), folder);
+        let (note_in, folder_in, rename_folder, icon_folder, delete_folder) = (
+            folder.clone(),
+            folder.clone(),
+            folder.clone(),
+            folder.clone(),
+            folder,
+        );
         let close =
             |this: &mut Self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
                 this.folder_menu = None;
@@ -3717,6 +3749,17 @@ impl Workspace {
                                 this.start_rename_folder(rename_folder.clone(), window, cx)
                             },
                         )),
+                    )
+                    .child(
+                        item("fmenu-icon", IconName::Sticker, tr("set_icon_ellipsis")).on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                this.open_emoji_picker(
+                                    PickerTarget::FolderIcon(icon_folder.clone()),
+                                    window,
+                                    cx,
+                                )
+                            }),
+                        ),
                     )
                     .child(
                         item("fmenu-delete", IconName::Trash, tr("move_to_trash")).on_click(
@@ -3864,13 +3907,14 @@ impl Workspace {
             .text_sm()
             .text_color(t.sidebar_foreground)
             .hover(move |d| d.bg(hover));
-        match row.kind {
+        let content = match row.kind {
             TreeRowKind::Folder { expanded } => {
                 let editing = self
                     .rename
                     .as_ref()
                     .filter(|r| r.target.is_folder_path(&row.path))
                     .map(|r| r.input.clone());
+                let folder_icon = self.note_icons.get(&row.path).cloned();
                 let (path, menu_path) = (row.path.clone(), row.path);
                 let row_el = base
                     .when(editing.is_none(), |d| {
@@ -3888,11 +3932,15 @@ impl Workspace {
                     } else {
                         IconName::ChevronRight
                     }))
-                    .child(icon(if expanded {
-                        IconName::FolderOpen
-                    } else {
-                        IconName::Folder
-                    }));
+                    .child(match folder_icon {
+                        Some(emoji) => emoji_icon(emoji, cx),
+                        None => icon(if expanded {
+                            IconName::FolderOpen
+                        } else {
+                            IconName::Folder
+                        })
+                        .into_any_element(),
+                    });
                 match editing {
                     Some(input) => row_el.child(
                         div()
@@ -3947,7 +3995,8 @@ impl Workspace {
                     None => row_el.child(div().min_w(px(0.0)).truncate().child(label)),
                 }
             }
-        }
+        };
+        div().w_full().py(px(1.5)).child(content)
     }
 
     /// One of the two tabs above the sidebar's list.
@@ -4058,7 +4107,7 @@ impl Workspace {
                 .text_color(t.sidebar_foreground)
                 .hover(move |d| d.bg(hover))
         };
-        match row {
+        let content = match row {
             SideRow::Tag(tag) => {
                 let name = tag.name.clone();
                 base(SharedString::from(format!("tag-{}", tag.name)))
@@ -4124,7 +4173,8 @@ impl Workspace {
                 })
                 .into_any_element()
             }
-        }
+        };
+        div().w_full().py(px(1.5)).child(content).into_any_element()
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -4318,16 +4368,14 @@ impl Workspace {
                 h_flex()
                     .h(px(STATUS_BAR_HEIGHT))
                     .flex_none()
-                    .px_2()
+                    .px_3()
                     .items_center()
                     .child(
                         Button::new("open-settings")
                             .ghost()
                             .small()
-                            .w_full()
                             .child(
                                 h_flex()
-                                    .w_full()
                                     .gap_2()
                                     .items_center()
                                     .child(icon(IconName::Settings))
@@ -6724,6 +6772,32 @@ mod tests {
     }
 
     #[gpui::test]
+    fn shift_f_and_p_open_search_while_editor_has_focus(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("a.md", b"hello world")], cx);
+        cx.update(|_, cx| {
+            crate::editor::init(cx);
+            init(cx);
+        });
+        open_note(&f, "a.md", cx);
+        let editor_focus = f.ws.read_with(cx, |w, cx| {
+            w.editor.as_ref().unwrap().read(cx).focus_handle(cx)
+        });
+        cx.update(|window, cx| editor_focus.focus(window, cx));
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes(command!("shift-f"));
+        cx.run_until_parked();
+        assert!(f.ws.read_with(cx, |w, _| w.search_panel.is_some()));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(f.ws.read_with(cx, |w, _| w.search_panel.is_none()));
+
+        cx.simulate_keystrokes(command!("p"));
+        cx.run_until_parked();
+        assert!(f.ws.read_with(cx, |w, _| w.search_panel.is_some()));
+    }
+
+    #[gpui::test]
     fn a_click_outside_closes_the_search_panel(cx: &mut TestAppContext) {
         let (f, cx) = open_vault(&[("a.md", b"one")], cx);
         open_note(&f, "a.md", cx);
@@ -6876,6 +6950,54 @@ mod tests {
         let db = VaultDb::open(f.dir.path()).unwrap();
         assert_eq!(db.icon("a.md").unwrap(), None);
         assert_eq!(db.icon("c.md").unwrap().as_deref(), Some("📚"));
+    }
+
+    #[gpui::test]
+    fn folder_icon_sets_persists_follows_rename_and_removes(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("work/a.md", b"a")], cx);
+        let work = f.dir.path().join("work");
+        pick(
+            &f,
+            PickerTarget::FolderIcon(work.clone()),
+            PickerEvent::Picked("📁".into()),
+            cx,
+        );
+        assert_eq!(
+            f.ws.read_with(cx, |w, _| w.note_icons.get(&work).cloned()),
+            Some("📁".to_owned())
+        );
+        let db = VaultDb::open(f.dir.path()).unwrap();
+        assert_eq!(db.icon("work").unwrap().as_deref(), Some("📁"));
+
+        // Renaming the folder preserves its icon in both memory and SQLite.
+        f.ws.update(cx, |w, cx| {
+            w.perform_rename_folder(work.clone(), "projects".into(), cx)
+        });
+        cx.run_until_parked();
+        let projects = f.dir.path().join("projects");
+        assert_eq!(
+            f.ws.read_with(cx, |w, _| w.note_icons.get(&work).cloned()),
+            None
+        );
+        assert_eq!(
+            f.ws.read_with(cx, |w, _| w.note_icons.get(&projects).cloned()),
+            Some("📁".to_owned())
+        );
+        assert_eq!(db.icon("work").unwrap(), None);
+        assert_eq!(db.icon("projects").unwrap().as_deref(), Some("📁"));
+
+        // Removing the folder icon clears it from memory and SQLite.
+        pick(
+            &f,
+            PickerTarget::FolderIcon(projects.clone()),
+            PickerEvent::Removed,
+            cx,
+        );
+        assert_eq!(
+            f.ws.read_with(cx, |w, _| w.note_icons.get(&projects).cloned()),
+            None
+        );
+        assert_eq!(db.icon("projects").unwrap(), None);
     }
 
     #[gpui::test]
