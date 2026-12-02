@@ -46,7 +46,7 @@ fn render_svg(source: &str, dark: bool) -> Result<merman::SvgOutput, &'static st
         return Err("mermaid — diagram directives unavailable");
     }
     let (background, surface, border, text, line) = if dark {
-        ("#18181b", "#27272a", "#71717a", "#f4f4f5", "#a1a1aa")
+        ("#212124", "#2b2b30", "#71717a", "#f4f4f5", "#a1a1aa")
     } else {
         ("#ffffff", "#f4f4f5", "#a1a1aa", "#27272a", "#71717a")
     };
@@ -131,7 +131,7 @@ mod tests {
                 dark_pixels
                     .as_chunks::<4>()
                     .0
-                    .contains(&[0x2a, 0x27, 0x27, 0xff]),
+                    .contains(&[0x30, 0x2b, 0x2b, 0xff]),
                 "{source}"
             );
             assert_eq!(&pixels[..4], &[0, 0, 0, 0]);

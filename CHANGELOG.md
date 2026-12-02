@@ -38,6 +38,7 @@ may change behaviour).
 - Store `config.toml` and downloaded `emoji/` packs in the application's installation root directory (next to the executable / `.app` bundle) instead of OS config/data directories.
 - Improve Live-mode reading rhythm with tighter wrapped heading line heights, stronger asymmetric heading spacing, tiered heading weights, rounded inline code pills, softer link underlines, dimmed strikethrough and completed task items, and tiered nested list bullets.
 - Remove the fixed 40 px formatting toolbar (moving Find in Note to the title bar), unify floating menu and dialog surfaces with consistent rounded corners and multi-layer soft shadows, and redesign the emoji picker in a Notion-style anchored popover without a dimmed backdrop.
+- Soften dark mode from near-black (`#0a0a0a`) to a layered charcoal palette (`#1b1b1e` sidebar, `#212124` editor, `#29292e` popovers) with matching borders, interactive fills, and dark Mermaid diagram tones.
 
 ### Fixed
 

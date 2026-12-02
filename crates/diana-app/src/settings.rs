@@ -1,6 +1,7 @@
 //! The settings window: a window of its own, opened from the sidebar.
 
 use std::borrow::Cow;
+use std::rc::Rc;
 
 use crate::i18n::{self, Language, message, tr};
 use gpui::{
@@ -401,22 +402,76 @@ pub fn init(cx: &mut App) {
         .and_then(HighlightColor::from_id)
         .unwrap_or_default();
     cx.set_global(HighlightAppearance { style, color });
-    apply_foreground(cx);
+    install_themes(cx);
 }
 
-/// Softens the theme's foreground colors so light mode isn't harsh black and dark mode isn't
-/// blinding white.
-pub fn apply_foreground(cx: &mut App) {
-    Theme::update(cx, |theme| {
-        let fg = if theme.is_dark() {
-            gpui::hsla(0.0, 0.0, 0.84, 1.0)
-        } else {
-            gpui::hsla(0.0, 0.0, 0.18, 1.0)
-        };
-        theme.colors.foreground = fg;
-        theme.colors.popover_foreground = fg;
-        theme.colors.sidebar_foreground = fg;
+/// Customizes the built-in light and dark themes: softens text foregrounds in both modes and lifts
+/// dark mode from near-black (`#0a0a0a`) into a calmer, layered charcoal palette.
+pub fn install_themes(cx: &mut App) {
+    let mode = Theme::update(cx, |theme| {
+        let light = Rc::make_mut(&mut theme.light_theme);
+        let light_fg = Some("#2e2e2e".into());
+        light.colors.foreground = light_fg.clone();
+        light.colors.popover_foreground = light_fg.clone();
+        light.colors.sidebar_foreground = light_fg;
+
+        let dark = Rc::make_mut(&mut theme.dark_theme);
+        let c = &mut dark.colors;
+        // Layered charcoal surfaces: recessed sidebar < main canvas < elevated popover.
+        c.background = Some("#212124".into());
+        c.sidebar = Some("#1b1b1e".into());
+        c.title_bar = Some("#1c1c1f".into());
+        c.status_bar = Some("#1c1c1f".into());
+        c.popover = Some("#29292e".into());
+        c.accordion = Some("#212124".into());
+        c.group_box = Some("#212124".into());
+        c.list = Some("#212124".into());
+        c.list_even = Some("#27272c".into());
+        c.list_head = Some("#27272c".into());
+        c.list_hover = Some("#2b2b30".into());
+        c.table = Some("#212124".into());
+        c.table_even = Some("#27272c".into());
+        c.table_head = Some("#27272c".into());
+        c.table_head_foreground = Some("#9a9aa2".into());
+        c.table_hover = Some("#2b2b30".into());
+        c.tab_active = Some("#212124".into());
+        c.tab_bar = Some("#1b1b1e".into());
+        c.tab_bar_segmented = Some("#1b1b1e".into());
+        c.skeleton = Some("#27272c".into());
+        c.description_list_label = Some("#27272c".into());
+        c.slider_thumb = Some("#212124".into());
+        c.sidebar_primary_foreground = Some("#1b1b1e".into());
+
+        // Interactive fills and borders tuned to read clearly on `#212124` and `#1b1b1e`.
+        c.muted = Some("#2a2a2f".into());
+        c.accent = Some("#313137".into());
+        c.sidebar_accent = Some("#313137".into());
+        c.secondary = Some("#2e2e34".into());
+        c.secondary_hover = Some("#36363d".into());
+        c.secondary_active = Some("#3e3e46".into());
+        c.border = Some("#34343a".into());
+        c.sidebar_border = Some("#2e2e34".into());
+        c.title_bar_border = Some("#34343a".into());
+        c.status_bar_border = Some("#34343a".into());
+        c.window_border = Some("#34343a".into());
+        c.table_row_border = Some("#34343ab3".into());
+        c.input = Some("#3f3f46".into());
+        c.switch = Some("#484850".into());
+        c.scrollbar = Some("#21212400".into());
+        c.scrollbar_thumb = Some("#5e5e66e6".into());
+        c.scrollbar_thumb_hover = Some("#75757e".into());
+
+        // Softened off-white text so dark mode reads comfortably without glare.
+        let dark_fg = Some("#d8d8dc".into());
+        c.foreground = dark_fg.clone();
+        c.popover_foreground = dark_fg.clone();
+        c.sidebar_foreground = dark_fg;
+        c.muted_foreground = Some("#9a9aa2".into());
+        c.primary_foreground = Some("#1b1b1e".into());
+
+        theme.mode
     });
+    Theme::change(mode, None, cx);
 }
 
 /// Applies a new scroll speed and remembers it.
@@ -1199,7 +1254,6 @@ impl Render for SettingsView {
                 .selected((mode == ThemeMode::Dark) == dark)
                 .on_click(move |_, window, cx| {
                     Theme::change(mode, Some(window), cx);
-                    apply_foreground(cx);
                 })
         };
 
@@ -1525,5 +1579,31 @@ impl Render for SettingsView {
                         cx,
                     )),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn dark_theme_uses_layered_charcoal_surfaces(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            install_themes(cx);
+
+            // Light mode keeps softened near-black text.
+            Theme::change(ThemeMode::Light, None, cx);
+            assert!(cx.theme().foreground.l > 0.15 && cx.theme().foreground.l < 0.25);
+
+            // Dark mode lifts surfaces off pitch black with sidebar < background < popover.
+            Theme::change(ThemeMode::Dark, None, cx);
+            let t = cx.theme();
+            assert!(t.background.l > 0.11 && t.background.l < 0.18);
+            assert!(t.sidebar.l < t.background.l);
+            assert!(t.popover.l > t.background.l);
+            assert!(t.border.l > t.background.l);
+            assert!(t.foreground.l > 0.80 && t.foreground.l < 0.90);
+        });
     }
 }
