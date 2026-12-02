@@ -1268,6 +1268,7 @@ impl EditorLayout {
         let para_gap = px(typography.paragraph_spacing.max(0.0));
         let list_gap = px(typography.list_item_spacing.max(0.0));
         let mut y = Pixels::ZERO;
+        let mut seen_content = false;
         for (i, line) in self.lines.iter_mut().enumerate() {
             let table = line.table.as_ref().map(|t| t.delimiter);
             let image_height = line.image.as_ref().map(|s| s.height);
@@ -1337,9 +1338,9 @@ impl EditorLayout {
                     } else {
                         Pixels::ZERO
                     }
-            } else if heading_level > 0 && y > Pixels::ZERO {
+            } else if heading_level > 0 && seen_content {
                 heading_top
-            } else if live && line.rule && y > Pixels::ZERO {
+            } else if live && line.rule && seen_content {
                 bm * 0.6
             } else if live
                 && y > Pixels::ZERO
@@ -1404,6 +1405,9 @@ impl EditorLayout {
             line.height = rows_height + line.pad_top + line.pad_bottom;
             line.y = y;
             y += line.height;
+            if !is_hidden[i] && !is_empty[i] {
+                seen_content = true;
+            }
         }
         self.total_height = y;
         self.code_boxes = self.find_code_boxes(metrics);

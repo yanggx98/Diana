@@ -5167,6 +5167,7 @@ impl Workspace {
             .flex_none()
             .pl_3()
             .bg(t.background)
+            .when(!peek, |d| d.border_b_1().border_color(t.border))
             .items_center()
             .child(bar);
         if cfg!(target_os = "macos") {
@@ -5319,7 +5320,7 @@ impl Workspace {
                                 .child(tr("select_note")),
                         )
                     })
-                    .when_some(front, |d, front| {
+                    .when_some(front.clone(), |d, front| {
                         d.child(self.render_properties(&front, cx))
                     })
                     .when_some(self.editor.clone(), |d, editor| {
@@ -5327,9 +5328,10 @@ impl Workspace {
                         let body_size = crate::settings::font_size(cx);
                         let source_size = (body_size - 2.0).max(11.0);
                         let body_font = crate::settings::editor_font_family(cx);
+                        let has_front = front.is_some();
                         d.child(
                             div()
-                                .mt_3()
+                                .when(has_front, |d| d.mt_3())
                                 .text_color(t.foreground)
                                 .map(|d| match self.view {
                                     ViewMode::Source => d
