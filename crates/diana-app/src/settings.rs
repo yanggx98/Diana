@@ -923,11 +923,11 @@ impl SettingsView {
             .child(div().flex_none().child(control))
     }
 
-    fn emoji_preview_row(cx: &App) -> impl IntoElement {
+    fn emoji_preview_row(scale: f32, cx: &App) -> impl IntoElement {
         let active = emoji_packs::active_id(cx);
         let mut preview = h_flex().items_center().gap_2p5();
         for sample in ["😀", "🚀", "📚", "🎉"] {
-            preview = preview.child(match emoji_packs::image_for(sample, cx) {
+            preview = preview.child(match emoji_packs::image_for_size(sample, 20.0, scale, cx) {
                 Some(image) => img(image)
                     .size(px(20.0))
                     .object_fit(gpui::ObjectFit::Contain)
@@ -1314,15 +1314,17 @@ impl SettingsView {
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let scale = window.scale_factor();
         let dark = cx.theme().is_dark();
         let blink = cx.try_global::<CaretBlink>().is_none_or(|b| b.0);
         let t = cx.theme();
         let hover = t.list_hover;
+        let selected_bg = t.sidebar_accent;
+        let sidebar_fg = t.sidebar_foreground;
         let border = t.border;
         let muted = t.muted_foreground;
         let fg = t.foreground;
-        let primary = t.primary;
         let danger = t.danger;
         let radius = t.radius;
 
@@ -1523,30 +1525,17 @@ impl Render for SettingsView {
                         let selected = tab == active_tab;
                         h_flex()
                             .id(format!("settings-nav-{}", tab.id()))
-                            .relative()
-                            .h(px(30.0))
-                            .pl_3()
-                            .pr_2()
+                            .h(px(28.0))
+                            .w_full()
+                            .px_2()
                             .gap_2()
                             .items_center()
                             .rounded(radius)
                             .cursor_pointer()
                             .text_sm()
-                            .text_color(if selected { fg } else { muted })
-                            .when(selected, |d| d.font_medium())
-                            .hover(move |d| d.bg(hover).text_color(fg))
-                            .when(selected, |d| {
-                                d.child(
-                                    div()
-                                        .absolute()
-                                        .left_0()
-                                        .top(px(6.0))
-                                        .bottom(px(6.0))
-                                        .w(px(2.5))
-                                        .rounded_full()
-                                        .bg(primary),
-                                )
-                            })
+                            .text_color(sidebar_fg)
+                            .hover(move |d| d.bg(hover))
+                            .when(selected, |d| d.bg(selected_bg))
                             .child(Icon::new(tab.icon()).size_3p5())
                             .child(tr(tab.label_key()))
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1557,7 +1546,7 @@ impl Render for SettingsView {
             )
             .child(
                 div()
-                    .pl_3()
+                    .pl_2()
                     .text_xs()
                     .text_color(muted.opacity(0.75))
                     .child(version_label),
@@ -1721,7 +1710,7 @@ impl Render for SettingsView {
                 content = content
                     .child(Self::section(
                         None,
-                        vec![Self::emoji_preview_row(cx).into_any_element()],
+                        vec![Self::emoji_preview_row(scale, cx).into_any_element()],
                         cx,
                     ))
                     .child(Self::section(

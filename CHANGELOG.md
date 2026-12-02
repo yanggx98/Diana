@@ -7,6 +7,16 @@ may change behaviour).
 
 ## [Unreleased]
 
+### Changed
+
+- Unify Settings sidebar selection styling with the file tree's rounded highlight row.
+- Enforce single-instance startup so launching Diana while it is already running focuses the existing window instead of opening a second one.
+
+### Fixed
+
+- Show only emojis actually present in the active emoji pack inside the emoji picker instead of mixing in system-font fallback glyphs.
+- Rasterize SVG emojis and Lanczos3-resize PNG emojis to their exact on-screen physical pixel size (`logical_size * scale_factor`) so sidebar, title bar, picker, and editor emojis stay smooth without GPU downsampling aliasing.
+
 ## [0.4.0] - 2026-12-02
 
 ### Added

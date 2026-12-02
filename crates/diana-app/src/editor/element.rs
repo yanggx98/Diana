@@ -261,6 +261,7 @@ fn paint_line_emojis(
     if text.is_ascii() {
         return;
     }
+    let scale = window.scale_factor();
     let mut pos = 0;
     while pos < text.len() {
         let end = diana_core::motion::next_grapheme(text, pos);
@@ -269,7 +270,6 @@ fn paint_line_emojis(
         }
         let g = &text[pos..end];
         if !g.is_ascii()
-            && let Some(img_data) = crate::emoji_packs::render_image_for(g, cx)
             && let (Some(a), Some(b)) = (
                 shaped.position_for_index(pos, line_height),
                 shaped.position_for_index(end, line_height),
@@ -278,16 +278,20 @@ fn paint_line_emojis(
         {
             let advance = (b.x - a.x).max(px(0.0));
             let side = advance.max(line_height * 0.72).min(line_height * 0.92);
-            let rect = Bounds::new(
-                point(
-                    origin.x + a.x + (advance - side) * 0.5,
-                    origin.y + a.y + (line_height - side) * 0.5,
-                ),
-                size(side, side),
-            );
-            window
-                .paint_image(rect, rect, Corners::default(), img_data, 0, false)
-                .ok();
+            if let Some(img_data) =
+                crate::emoji_packs::render_image_for_size(g, f32::from(side), scale, cx)
+            {
+                let rect = Bounds::new(
+                    point(
+                        origin.x + a.x + (advance - side) * 0.5,
+                        origin.y + a.y + (line_height - side) * 0.5,
+                    ),
+                    size(side, side),
+                );
+                window
+                    .paint_image(rect, rect, Corners::default(), img_data, 0, false)
+                    .ok();
+            }
         }
         pos = end;
     }
@@ -1398,8 +1402,13 @@ impl Prepaint {
                 let header_h = (callout.header_bottom - callout.header_top).max(font_size * 1.4);
                 let header_y = bounds.origin.y + callout.header_top + dy;
                 // emoji / icon on the left
-                if let Some(pack_img) = crate::emoji_packs::render_image_for(&callout.icon, cx) {
-                    let icon_side = (font_size * 1.15).min(header_h * 0.9);
+                let icon_side = (font_size * 1.15).min(header_h * 0.9);
+                if let Some(pack_img) = crate::emoji_packs::render_image_for_size(
+                    &callout.icon,
+                    f32::from(icon_side),
+                    window.scale_factor(),
+                    cx,
+                ) {
                     let icon_rect = Bounds::new(
                         point(
                             bounds.origin.x + metrics.callout_padding_x,

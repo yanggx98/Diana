@@ -223,13 +223,14 @@ fn editor_palette(cx: &App) -> Palette {
 const ICON_BUTTON_SIZE: f32 = 24.0;
 
 /// An emoji icon from the active pack, or the system-font glyph when none is installed.
-fn emoji_icon(emoji: String, cx: &App) -> gpui::AnyElement {
-    emoji_icon_sized(emoji, 14.0, cx)
+fn emoji_icon(emoji: String, scale: f32, cx: &App) -> gpui::AnyElement {
+    emoji_icon_sized(emoji, 16.0, scale, cx)
 }
 
-/// [`emoji_icon`] drawn in a square of `size` px.
-fn emoji_icon_sized(emoji: String, size: f32, cx: &App) -> gpui::AnyElement {
-    match crate::emoji_packs::image_for(&emoji, cx) {
+/// [`emoji_icon`] drawn in a square of `size` px, rasterized/resized at `size * scale` physical
+/// pixels so it stays crisp without GPU downsampling aliasing.
+fn emoji_icon_sized(emoji: String, size: f32, scale: f32, cx: &App) -> gpui::AnyElement {
+    match crate::emoji_packs::image_for_size(&emoji, size, scale, cx) {
         Some(image) => img(image)
             .size(px(size))
             .object_fit(gpui::ObjectFit::Contain)
@@ -238,7 +239,7 @@ fn emoji_icon_sized(emoji: String, size: f32, cx: &App) -> gpui::AnyElement {
         None => div()
             .w(px(size))
             .flex_none()
-            .text_size(px(size - 1.0))
+            .text_size(px(size - 2.0))
             .child(emoji)
             .into_any_element(),
     }
@@ -451,8 +452,10 @@ pub struct Workspace {
     delete_folder: Option<PathBuf>,
     vault: Option<Vault>,
     db: Option<VaultDb>,
-    /// Note icons keyed by full note path, loaded from `<vault>/.diana/diana.db`.
+    /// Note and folder icons keyed by full path, loaded from `<vault>/.diana/diana.db`.
     note_icons: HashMap<PathBuf, String>,
+    /// Current window DPI scale factor, updated each frame for crisp emoji rasterization.
+    display_scale: f32,
     /// `None` until the first scan finishes.
     tree: Option<Folder>,
     /// Folders the user has opened.
@@ -588,6 +591,7 @@ impl Workspace {
             vault: None,
             db: None,
             note_icons: HashMap::new(),
+            display_scale: 1.0,
             tree: None,
             expanded: HashSet::new(),
             outline_cache: RefCell::new(None),
@@ -3933,7 +3937,7 @@ impl Workspace {
                         IconName::ChevronRight
                     }))
                     .child(match folder_icon {
-                        Some(emoji) => emoji_icon(emoji, cx),
+                        Some(emoji) => emoji_icon(emoji, self.display_scale, cx),
                         None => icon(if expanded {
                             IconName::FolderOpen
                         } else {
@@ -3981,7 +3985,7 @@ impl Workspace {
                     )
                     .child(div().w(px(14.0)))
                     .child(match note_icon {
-                        Some(emoji) => emoji_icon(emoji, cx),
+                        Some(emoji) => emoji_icon(emoji, self.display_scale, cx),
                         None => icon(IconName::FileText).into_any_element(),
                     });
                 match editing {
@@ -4157,7 +4161,7 @@ impl Workspace {
                 .when(selected, |d| d.bg(selected_bg))
                 .on_click(cx.listener(move |this, _, _, cx| this.restore_note(&path, cx)))
                 .child(match note_icon {
-                    Some(emoji) => emoji_icon(emoji, cx),
+                    Some(emoji) => emoji_icon(emoji, self.display_scale, cx),
                     None => icon(IconName::FileText).into_any_element(),
                 })
                 .child(div().min_w(px(0.0)).truncate().child(note.title))
@@ -5141,7 +5145,9 @@ impl Workspace {
                                     )),
                             )
                         })
-                        .when_some(title_icon, |d, emoji| d.child(emoji_icon(emoji, cx)))
+                        .when_some(title_icon, |d, emoji| {
+                            d.child(emoji_icon(emoji, self.display_scale, cx))
+                        })
                         .child(div().text_sm().font_medium().truncate().child(title))
                         .child(
                             div()
@@ -5284,7 +5290,9 @@ impl Workspace {
                     .h(px(48.0))
                     .items_center()
                     .gap_3()
-                    .when_some(icon, |d, emoji| d.child(emoji_icon_sized(emoji, 30.0, cx)))
+                    .when_some(icon, |d, emoji| {
+                        d.child(emoji_icon_sized(emoji, 30.0, self.display_scale, cx))
+                    })
                     .child(
                         div()
                             .min_w(px(0.0))
@@ -5650,6 +5658,7 @@ impl Render for Workspace {
                 self.set_minimal(false, window, cx);
             }
         }
+        self.display_scale = window.scale_factor();
         // the window (and its taskbar entry) is named after the note, whatever is on screen
         let window_title = self
             .selected
