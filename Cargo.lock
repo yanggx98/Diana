@@ -1448,7 +1448,7 @@ dependencies = [
 
 [[package]]
 name = "diana-app"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "diana-core",
@@ -1470,7 +1470,7 @@ dependencies = [
 
 [[package]]
 name = "diana-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "emojis",

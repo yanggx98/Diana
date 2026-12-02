@@ -7,6 +7,8 @@ may change behaviour).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-02
+
 ### Added
 
 - Preview Mermaid flowcharts and sequence diagrams offline in Live mode and insert a starter diagram from the slash menu.
@@ -119,7 +121,8 @@ built on gpui and gpui-kit.
 - Two fenced code blocks with nothing between them are drawn as two boxes.
 - The border and shadow of a picture as wide as the editor are no longer clipped at its edges.
 
-[Unreleased]: https://github.com/yanggx98/Diana/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/yanggx98/Diana/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/yanggx98/Diana/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/yanggx98/Diana/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/yanggx98/Diana/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/yanggx98/Diana/compare/v0.1.0...v0.1.1
