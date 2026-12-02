@@ -2,6 +2,7 @@
 name = "diana-core"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "UI-free core of Diana: vault and notes"
 
 [dependencies]
