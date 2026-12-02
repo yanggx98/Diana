@@ -214,6 +214,8 @@ pub enum EditorEvent {
     CalloutIcon,
     /// A callout's style button (or header right-click) requested the style menu (`take_callout_menu`).
     CalloutMenu,
+    /// The selection menu eligibility or range changed; query [`Editor::selection_anchor`].
+    SelectionChanged,
 }
 
 /// A key pressed while the slash menu is open.
@@ -303,6 +305,10 @@ pub struct Editor {
     slash_has_matches: fn(&SlashTrigger) -> bool,
     /// The `/` (byte offset) the user closed the menu for with Escape.
     slash_dismissed: Option<usize>,
+    /// Window position when the slash menu was opened by a right-click instead of typing `/`.
+    slash_at_mouse: Option<Point<Pixels>>,
+    /// Last non-empty selection range for which the selection menu was eligible.
+    selection_menu_sig: Option<Range<usize>>,
     /// The address of a clicked note link, until the owner has taken it.
     note_link: Option<String>,
     /// The name of a clicked tag, until the owner has taken it.
@@ -490,6 +496,8 @@ impl Editor {
             slash: None,
             slash_has_matches: |trigger| !slash::filter_for(trigger).is_empty(),
             slash_dismissed: None,
+            slash_at_mouse: None,
+            selection_menu_sig: None,
             note_link: None,
             tag_click: None,
             incoming_images: Vec::new(),
@@ -508,6 +516,9 @@ impl Editor {
     /// and the scroll movement since); the menu goes just below it.
     pub fn slash_anchor(&self) -> Option<gpui::Bounds<Pixels>> {
         let trigger = self.slash.as_ref()?;
+        if let Some(pos) = self.slash_at_mouse {
+            return Some(gpui::Bounds::new(pos, gpui::size(px(1.0), px(1.0))));
+        }
         let layout = self.layout.as_ref()?;
         let bounds = self.last_bounds?;
         let moved = self
@@ -519,6 +530,93 @@ impl Editor {
             point(bounds.origin.x + at.x, bounds.origin.y + moved + at.y),
             gpui::size(px(1.0), layout.line_height_at(trigger.start)),
         ))
+    }
+
+    /// Window coordinates of the current caret, for anchoring floating popovers such as the emoji
+    /// picker right beside the cursor.
+    pub fn caret_anchor(&self) -> Option<gpui::Bounds<Pixels>> {
+        let layout = self.layout.as_ref()?;
+        let bounds = self.last_bounds?;
+        let moved = self
+            .scroll
+            .as_ref()
+            .map_or(Pixels::ZERO, |s| s.offset().y - self.last_scroll_y);
+        let head = self.doc.selection().head;
+        let at = layout.position_for_index(head);
+        Some(gpui::Bounds::new(
+            point(bounds.origin.x + at.x, bounds.origin.y + moved + at.y),
+            gpui::size(px(1.0), layout.line_height_at(head)),
+        ))
+    }
+
+    /// Window coordinates of the current non-empty selection's first line in Live mode, for
+    /// anchoring the Notion-style selection formatting menu. Returns `None` while dragging,
+    /// composing with an IME, showing the slash menu, or when scrolled out of view.
+    pub fn selection_anchor(&self) -> Option<gpui::Bounds<Pixels>> {
+        if !self.live
+            || self.marked_range.is_some()
+            || self.slash.is_some()
+            || self.drag.is_some()
+            || self.block_drag.is_some()
+        {
+            return None;
+        }
+        let sel = self.doc.selection();
+        if sel.is_empty() {
+            return None;
+        }
+        let layout = self.layout.as_ref()?;
+        let bounds = self.last_bounds?;
+        let moved = self
+            .scroll
+            .as_ref()
+            .map_or(Pixels::ZERO, |s| s.offset().y - self.last_scroll_y);
+        let range = sel.range();
+        let p_start = layout.position_for_index(range.start);
+        let p_end = layout.position_for_index(range.end);
+        let line_h = layout.line_height_at(range.start);
+        let (left, width) = if (p_start.y - p_end.y).abs() < px(1.0) {
+            (
+                p_start.x.min(p_end.x),
+                (p_end.x - p_start.x).abs().max(px(1.0)),
+            )
+        } else {
+            let right = bounds.size.width.max(p_start.x + px(1.0));
+            (p_start.x, (right - p_start.x).max(px(1.0)))
+        };
+        let top = bounds.origin.y + moved + p_start.y;
+        if let Some(scroll) = &self.scroll {
+            let view = scroll.bounds();
+            if view.size.height > Pixels::ZERO && (top + line_h < view.top() || top > view.bottom())
+            {
+                return None;
+            }
+        }
+        Some(gpui::Bounds::new(
+            point(bounds.origin.x + left, top),
+            gpui::size(width, line_h),
+        ))
+    }
+
+    /// Emits [`EditorEvent::SelectionChanged`] whenever the selection menu should appear, move,
+    /// or disappear, without notifying on ordinary caret blinks.
+    fn sync_selection_menu(&mut self, cx: &mut Context<Self>) {
+        let sel = self.doc.selection();
+        let next = if self.live
+            && !sel.is_empty()
+            && self.marked_range.is_none()
+            && self.slash.is_none()
+            && self.drag.is_none()
+            && self.block_drag.is_none()
+        {
+            Some(sel.range())
+        } else {
+            None
+        };
+        if next != self.selection_menu_sig {
+            self.selection_menu_sig = next;
+            cx.emit(EditorEvent::SelectionChanged);
+        }
     }
 
     /// Recomputes the slash menu from the text and caret; tells listeners when it changed.
@@ -549,8 +647,10 @@ impl Editor {
         }
         if next != self.slash {
             self.slash = next;
+            self.slash_at_mouse = None;
             cx.emit(EditorEvent::Slash);
         }
+        self.sync_selection_menu(cx);
     }
 
     /// Closes the slash menu for its `/` (as Escape does), e.g. when the window loses the focus.
@@ -564,8 +664,13 @@ impl Editor {
             return false;
         }
         if key == SlashKey::Close {
-            self.slash_dismissed = self.slash.as_ref().map(|t| t.start);
+            self.slash_dismissed = if self.slash_at_mouse.is_some() {
+                None
+            } else {
+                self.slash.as_ref().map(|t| t.start)
+            };
             self.slash = None;
+            self.slash_at_mouse = None;
             cx.emit(EditorEvent::Slash);
             cx.notify();
         } else {
@@ -586,9 +691,17 @@ impl Editor {
             action,
             SlashAction::Emoji | SlashAction::Attachment | SlashAction::Properties
         ) {
-            self.edit(cx, |d, now| {
-                d.replace(trigger.start..caret, "", diana_core::EditKind::Other, now)
-            });
+            if trigger.start < caret {
+                self.edit(cx, |d, now| {
+                    d.replace(trigger.start..caret, "", diana_core::EditKind::Other, now)
+                });
+            } else {
+                self.slash = None;
+                self.slash_at_mouse = None;
+                cx.emit(EditorEvent::Slash);
+                self.sync_selection_menu(cx);
+                cx.notify();
+            }
             return true;
         }
         let Some(edit) = slash::apply(self.doc.text(), &trigger, caret, action) else {
@@ -1466,8 +1579,8 @@ impl Editor {
         layout.index_for_position(position - bounds.origin)
     }
 
-    /// A right click in a table cell puts the caret there and asks the owner for the table menu.
-    /// Elsewhere it does nothing.
+    /// A right click in a table cell opens the table menu; on a callout header opens the callout
+    /// style menu; elsewhere in Live mode opens the slash command menu at the pointer.
     pub(crate) fn on_right_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -1487,18 +1600,37 @@ impl Editor {
             }
         }
         let index = self.index_for_mouse(event.position);
-        if !self.layout.as_ref().is_some_and(|l| l.on_table_cell(index)) {
+        if self.layout.as_ref().is_some_and(|l| l.on_table_cell(index)) {
+            window.focus(&self.focus, cx);
+            self.unmark();
+            // a selection that holds the click stays, as in any menu
+            if !self.doc.selection().range().contains(&index) || self.doc.selection().is_empty() {
+                self.doc.set_selection(Selection::caret(index));
+            }
+            self.moved(cx);
+            self.table_menu_at = Some(event.position);
+            cx.emit(EditorEvent::TableMenu);
+            return;
+        }
+        if !self.live {
             return;
         }
         window.focus(&self.focus, cx);
         self.unmark();
-        // a selection that holds the click stays, as in any menu
-        if !self.doc.selection().range().contains(&index) || self.doc.selection().is_empty() {
-            self.doc.set_selection(Selection::caret(index));
-        }
+        self.doc.set_selection(Selection::caret(index));
         self.moved(cx);
-        self.table_menu_at = Some(event.position);
-        cx.emit(EditorEvent::TableMenu);
+        if let Some(trigger) = self
+            .spans()
+            .and_then(|spans| slash::trigger_at(self.doc.text(), index, &spans))
+            .filter(self.slash_has_matches)
+        {
+            self.slash_dismissed = None;
+            self.slash = Some(trigger);
+            self.slash_at_mouse = Some(event.position);
+            cx.emit(EditorEvent::Slash);
+            self.sync_selection_menu(cx);
+            cx.notify();
+        }
     }
 
     /// Where the table menu was asked for (see [`EditorEvent::TableMenu`]).
@@ -1809,6 +1941,7 @@ impl Editor {
     fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.finish_block_drag(event.position, cx);
         self.drag = None;
+        self.sync_selection_menu(cx);
         cx.notify();
     }
 
@@ -2114,6 +2247,7 @@ impl Editor {
         };
         if event.pressed_button != Some(MouseButton::Left) {
             self.drag = None;
+            self.sync_selection_menu(cx);
             return;
         }
         self.last_mouse = event.position;

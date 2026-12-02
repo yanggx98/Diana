@@ -353,72 +353,63 @@ impl Render for SearchPanel {
         let rows = self.rows.clone();
         let count = rows.len();
         let status = self.status_text();
-        let t = cx.theme();
-        let (border, bg, fg, muted, radius) = (
-            t.border,
-            t.popover,
-            t.popover_foreground,
-            t.muted_foreground,
-            t.radius,
-        );
+        let muted = cx.theme().muted_foreground;
         // just the search box until there is something to list
         let expanded = count > 0;
-        v_flex()
-            .w(px(WIDTH))
-            .when(expanded, |d| d.h(px(HEIGHT)))
-            .p_2()
-            .gap_2()
-            .rounded(radius)
-            .border_1()
-            .border_color(border)
-            .bg(bg)
-            .text_color(fg)
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(|_, e: &gpui::KeyDownEvent, _, cx| {
-                if e.keystroke.key == "escape" {
-                    cx.emit(SearchEvent::Closed);
-                }
-            }))
-            .child(
-                h_flex()
-                    .gap_1()
-                    .items_center()
-                    .child(div().flex_1().child(Input::new(&self.input).small()))
-                    .child(self.option_button(
-                        "search-case",
-                        "Aa",
-                        tr("match_case"),
-                        self.options.case_sensitive,
-                        |o| o.case_sensitive = !o.case_sensitive,
-                        cx,
-                    ))
-                    .child(self.option_button(
-                        "search-regex",
-                        ".*",
-                        tr("regular_expression"),
-                        self.options.regex,
-                        |o| o.regex = !o.regex,
-                        cx,
-                    )),
-            )
-            .when(expanded, |d| {
-                d.child(
-                    uniform_list(
-                        "search-results",
-                        count,
-                        cx.processor(move |this, range: Range<usize>, _, cx| {
-                            range
-                                .filter_map(|i| rows.get(i).map(|r| (i, r)))
-                                .map(|(i, row)| this.render_row(i, row, cx))
-                                .collect::<Vec<_>>()
-                        }),
-                    )
-                    .flex_1()
-                    .min_h(px(0.0)),
+        crate::popover::dialog_surface(
+            v_flex()
+                .w(px(WIDTH))
+                .when(expanded, |d| d.h(px(HEIGHT)))
+                .p_2()
+                .gap_2(),
+            cx,
+        )
+        .track_focus(&self.focus)
+        .on_key_down(cx.listener(|_, e: &gpui::KeyDownEvent, _, cx| {
+            if e.keystroke.key == "escape" {
+                cx.emit(SearchEvent::Closed);
+            }
+        }))
+        .child(
+            h_flex()
+                .gap_1()
+                .items_center()
+                .child(div().flex_1().child(Input::new(&self.input).small()))
+                .child(self.option_button(
+                    "search-case",
+                    "Aa",
+                    tr("match_case"),
+                    self.options.case_sensitive,
+                    |o| o.case_sensitive = !o.case_sensitive,
+                    cx,
+                ))
+                .child(self.option_button(
+                    "search-regex",
+                    ".*",
+                    tr("regular_expression"),
+                    self.options.regex,
+                    |o| o.regex = !o.regex,
+                    cx,
+                )),
+        )
+        .when(expanded, |d| {
+            d.child(
+                uniform_list(
+                    "search-results",
+                    count,
+                    cx.processor(move |this, range: Range<usize>, _, cx| {
+                        range
+                            .filter_map(|i| rows.get(i).map(|r| (i, r)))
+                            .map(|(i, row)| this.render_row(i, row, cx))
+                            .collect::<Vec<_>>()
+                    }),
                 )
-            })
-            .when_some(status, |d, text| {
-                d.child(div().px_1().text_xs().text_color(muted).child(text))
-            })
+                .flex_1()
+                .min_h(px(0.0)),
+            )
+        })
+        .when_some(status, |d, text| {
+            d.child(div().px_1().text_xs().text_color(muted).child(text))
+        })
     }
 }

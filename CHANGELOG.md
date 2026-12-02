@@ -24,6 +24,7 @@ may change behaviour).
 - Support `==highlight==` syntax in Live mode with toolbar button, `Ctrl/Cmd+Shift+H` shortcut, and 11 highlight styles (including hand-drawn brush, double underline, and circle) across 7 theme-aware colors in Settings > Editor.
 - Add configurable editor typography and reading rhythm settings in Settings > Editor (font style preset, font size with `Ctrl/Cmd + =/-/0` zoom shortcuts, reading width, paragraph spacing, list item spacing, block margin, and heading top space), persisted in `config.toml`.
 - Bundle open-source `LXGW WenKai Lite` (for CJK + Latin serif/book reading) and `JetBrains Mono` (for code blocks, inline code, and Source mode) so font presets work offline across platforms including Chinese text.
+- Add a Notion-style horizontal selection formatting menu on non-empty Live selections and allow right-clicking in the note body to open the `/` command menu at the pointer without modifying the document.
 
 ### Changed
 
@@ -35,12 +36,14 @@ may change behaviour).
 - Balance code block vertical padding, add vertical breathing room around headings, highlight the entire block when its handle menu is open, and slide the block menu out to the left of the handle.
 - Move the word count to the title bar to the left of the note name, let the note content and outline extend to the bottom edge of the window, and float the update notice at the bottom left only when an update is available.
 - Improve Live-mode reading rhythm with tighter wrapped heading line heights, stronger asymmetric heading spacing, tiered heading weights, rounded inline code pills, softer link underlines, dimmed strikethrough and completed task items, and tiered nested list bullets.
+- Remove the fixed 40 px formatting toolbar (moving Find in Note to the title bar), unify floating menu and dialog surfaces with consistent rounded corners and multi-layer soft shadows, and redesign the emoji picker in a Notion-style anchored popover without a dimmed backdrop.
 
 ### Fixed
 
 - Allow Up and Down arrow keys to move the caret out of code blocks (and other padded lines) instead of getting trapped in block padding.
 - Map clicks at the leftmost edge of an unrevealed heading in Live mode to the start of the line (before `#`) instead of after `# `.
 - Align block handles vertically with the first line of text (past top padding) and align checked and unchecked task checkboxes consistently across fallback fonts.
+- Fix duplicate accessibility node ID panics in the emoji picker when an emoji appeared in both Recent and category rows, and allow mouse-wheel scrolling inside the slash command menu.
 
 ## [0.2.1] - 2026-11-28
 

@@ -308,6 +308,29 @@ pub fn trigger(text: &str, caret: usize, spans: &[Span]) -> Option<SlashTrigger>
     })
 }
 
+/// Opens the slash menu directly at `caret` (e.g. from a right-click in the note body) without
+/// requiring a typed `/` in the text. `apply` replaces `caret..caret`, leaving the note untouched
+/// if the user dismisses the menu.
+pub fn trigger_at(text: &str, caret: usize, spans: &[Span]) -> Option<SlashTrigger> {
+    if caret > text.len() || !text.is_char_boundary(caret) {
+        return None;
+    }
+    if spans.iter().any(|s| blocks_menu(s, caret)) {
+        return None;
+    }
+    let line = motion::line_range(text, caret);
+    let prefix = &text[line.start..caret];
+    let list = list_prefix(prefix);
+    let block_ok = list.is_some() && text[caret..line.end].trim().is_empty();
+    Some(SlashTrigger {
+        start: caret,
+        query: String::new(),
+        block_ok,
+        in_list: list.is_some_and(|l| l.marker_end.is_some()),
+        in_task: list.is_some_and(|l| l.task_box),
+    })
+}
+
 /// What the text before the `/` is, when it is only structure.
 #[derive(Clone, Copy)]
 struct ListPrefix {

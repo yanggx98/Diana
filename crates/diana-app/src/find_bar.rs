@@ -171,14 +171,7 @@ impl Render for FindBar {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.count_label(cx);
         let has_matches = !self.matches.is_empty();
-        let t = cx.theme();
-        let (border, bg, fg, muted, radius) = (
-            t.border,
-            t.popover,
-            t.popover_foreground,
-            t.muted_foreground,
-            t.radius,
-        );
+        let muted = cx.theme().muted_foreground;
 
         let nav_button = |id: &'static str, icon: IconName, tip: &'static str| {
             Button::new(id)
@@ -191,16 +184,7 @@ impl Render for FindBar {
                 .child(Icon::new(icon).size_3p5())
         };
 
-        h_flex()
-            .p_1p5()
-            .gap_1()
-            .items_center()
-            .rounded(radius)
-            .border_1()
-            .border_color(border)
-            .bg(bg)
-            .text_color(fg)
-            .shadow_md()
+        crate::popover::surface(h_flex().p_1p5().gap_1().items_center(), cx)
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, cx| {
                 if e.keystroke.key == "escape" {
