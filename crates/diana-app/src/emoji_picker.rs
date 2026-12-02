@@ -344,7 +344,10 @@ impl EmojiPicker {
             (t.list_hover, t.sidebar_accent)
         };
         let content = match emoji_packs::image_for(emoji.as_str(), cx) {
-            Some(image) => img(image).size(px(20.0)).into_any_element(),
+            Some(image) => img(image)
+                .size(px(20.0))
+                .object_fit(gpui::ObjectFit::Contain)
+                .into_any_element(),
             None => div()
                 .text_xl()
                 .child(emoji.as_str().to_owned())
@@ -524,7 +527,10 @@ impl Render for EmojiPicker {
                 let row_index = tab.row_index;
                 let selected = self.active_tab == idx;
                 let icon = match emoji_packs::image_for(tab.icon, cx) {
-                    Some(image) => img(image).size(px(15.0)).into_any_element(),
+                    Some(image) => img(image)
+                        .size(px(15.0))
+                        .object_fit(gpui::ObjectFit::Contain)
+                        .into_any_element(),
                     None => div().text_sm().child(tab.icon).into_any_element(),
                 };
                 v_flex()

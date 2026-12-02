@@ -10,7 +10,7 @@ use gpui::{
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Selectable, Sizable, StyledExt, Theme, TitleBar,
+    ActiveTheme, Disableable, Icon, Selectable, Sizable, StyledExt, Theme, TitleBar,
     button::{Button, ButtonVariants},
     h_flex,
     switch::Switch,
@@ -627,7 +627,7 @@ pub fn open(cx: &mut App) {
     {
         return;
     }
-    let bounds = Bounds::centered(None, size(px(560.0), px(580.0)), cx);
+    let bounds = Bounds::centered(None, size(px(740.0), px(560.0)), cx);
     let opened = gpui_kit::open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -656,7 +656,58 @@ pub fn only_settings_left(cx: &App) -> bool {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SettingsTab {
+    #[default]
+    General,
+    Editor,
+    Highlight,
+    Emoji,
+    About,
+}
+
+impl SettingsTab {
+    const ALL: &'static [Self] = &[
+        Self::General,
+        Self::Editor,
+        Self::Highlight,
+        Self::Emoji,
+        Self::About,
+    ];
+
+    const fn id(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Editor => "editor",
+            Self::Highlight => "highlight",
+            Self::Emoji => "emoji",
+            Self::About => "about",
+        }
+    }
+
+    const fn label_key(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Editor => "editor",
+            Self::Highlight => "highlight",
+            Self::Emoji => "emoji",
+            Self::About => "about",
+        }
+    }
+
+    const fn icon(self) -> IconName {
+        match self {
+            Self::General => IconName::Settings,
+            Self::Editor => IconName::FileText,
+            Self::Highlight => IconName::Highlighter,
+            Self::Emoji => IconName::Sticker,
+            Self::About => IconName::Info,
+        }
+    }
+}
+
 struct SettingsView {
+    tab: SettingsTab,
     language_error: Option<String>,
     fluent_tab: &'static str,
     google_tab: &'static str,
@@ -677,10 +728,60 @@ impl SettingsView {
             _ => "noto",
         };
         Self {
+            tab: SettingsTab::General,
             language_error: None,
             fluent_tab,
             google_tab,
         }
+    }
+
+    /// Compact pill-shaped segmented container that hugs its options without stretching across the
+    /// row or letting selected buttons press flush against the border.
+    fn segmented_box(cx: &App) -> gpui::Div {
+        let t = cx.theme();
+        h_flex()
+            .flex_none()
+            .items_center()
+            .p(px(2.5))
+            .gap(px(2.0))
+            .rounded(px(7.0))
+            .bg(t.muted.opacity(0.45))
+            .border_1()
+            .border_color(t.border.opacity(0.75))
+    }
+
+    /// Lightweight frameless section: a subtle uppercase-like label followed by rows separated only
+    /// by hairline horizontal dividers (no outer card border).
+    fn section(
+        title: Option<&'static str>,
+        rows: Vec<gpui::AnyElement>,
+        cx: &App,
+    ) -> impl IntoElement {
+        let t = cx.theme();
+        let divider = t.border.opacity(0.65);
+        let mut list = v_flex().w_full();
+        for (idx, row) in rows.into_iter().enumerate() {
+            list = list.child(
+                div()
+                    .w_full()
+                    .when(idx > 0, |d| d.border_t_1().border_color(divider))
+                    .child(row),
+            );
+        }
+        v_flex()
+            .w_full()
+            .gap_1()
+            .when_some(title, |d, heading| {
+                d.child(
+                    div()
+                        .pb_1()
+                        .text_xs()
+                        .font_medium()
+                        .text_color(t.muted_foreground)
+                        .child(heading),
+                )
+            })
+            .child(list)
     }
 
     fn highlight_row(dark: bool, lh: f32, cx: &App) -> impl IntoElement {
@@ -773,10 +874,8 @@ impl SettingsView {
                 }));
 
         v_flex()
-            .gap_2p5()
+            .gap_3()
             .py_3()
-            .border_b_1()
-            .border_color(t.border)
             .child(
                 h_flex()
                     .items_center()
@@ -784,7 +883,9 @@ impl SettingsView {
                     .gap_3()
                     .child(
                         v_flex()
+                            .flex_1()
                             .min_w(px(0.0))
+                            .gap_0p5()
                             .child(div().text_sm().font_medium().child(tr("highlight")))
                             .child(
                                 div()
@@ -809,44 +910,40 @@ impl SettingsView {
         h_flex()
             .items_center()
             .justify_between()
-            .gap_4()
-            .py_3()
-            .border_b_1()
-            .border_color(t.border)
+            .gap_6()
+            .py_3p5()
             .child(
                 v_flex()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .gap_0p5()
                     .child(div().text_sm().font_medium().child(title))
                     .child(div().text_xs().text_color(t.muted_foreground).child(hint)),
             )
-            .child(control)
+            .child(div().flex_none().child(control))
     }
 
     fn emoji_preview_row(cx: &App) -> impl IntoElement {
-        let t = cx.theme();
         let active = emoji_packs::active_id(cx);
-        let mut preview = h_flex().items_center().gap_1p5();
+        let mut preview = h_flex().items_center().gap_2p5();
         for sample in ["😀", "🚀", "📚", "🎉"] {
             preview = preview.child(match emoji_packs::image_for(sample, cx) {
-                Some(image) => img(image).size(px(16.0)).into_any_element(),
-                None => div().text_sm().child(sample).into_any_element(),
+                Some(image) => img(image)
+                    .size(px(20.0))
+                    .object_fit(gpui::ObjectFit::Contain)
+                    .into_any_element(),
+                None => div().text_lg().child(sample).into_any_element(),
             });
         }
 
-        let mut control = h_flex()
-            .flex_wrap()
-            .p_0p5()
-            .gap_0p5()
-            .rounded(t.radius)
-            .border_1()
-            .border_color(t.border)
-            .child(
-                Button::new("emoji-source-system")
-                    .ghost()
-                    .small()
-                    .label(tr("system_emoji"))
-                    .selected(active.is_none())
-                    .on_click(|_, _, cx| emoji_packs::select(None, cx)),
-            );
+        let mut options = div().flex().flex_wrap().items_center().gap_1p5().child(
+            Button::new("emoji-source-system")
+                .ghost()
+                .xsmall()
+                .label(tr("system_emoji"))
+                .selected(active.is_none())
+                .on_click(|_, _, cx| emoji_packs::select(None, cx)),
+        );
 
         for pack in emoji_packs::PACKS {
             if emoji_packs::is_installed(pack.id) {
@@ -860,10 +957,10 @@ impl SettingsView {
                     "twemoji" => "Twemoji",
                     _ => pack.name,
                 };
-                control = control.child(
+                options = options.child(
                     Button::new(format!("emoji-source-{id}"))
                         .ghost()
-                        .small()
+                        .xsmall()
                         .label(short)
                         .selected(active == Some(id))
                         .on_click(move |_, _, cx| emoji_packs::select(Some(id), cx)),
@@ -871,20 +968,18 @@ impl SettingsView {
             }
         }
 
-        h_flex()
-            .items_center()
-            .justify_between()
-            .gap_4()
+        v_flex()
+            .gap_3()
             .py_3()
-            .border_b_1()
-            .border_color(t.border)
             .child(
-                v_flex()
-                    .gap_1()
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
                     .child(div().text_sm().font_medium().child(tr("active_style")))
                     .child(preview),
             )
-            .child(control)
+            .child(options)
     }
 
     /// The version of this build, what the update check found, and the buttons for it.
@@ -1022,9 +1117,7 @@ impl SettingsView {
             );
         }
         v_flex()
-            .py_3()
-            .border_b_1()
-            .border_color(t.border)
+            .py_3p5()
             .child(
                 h_flex()
                     .items_center()
@@ -1032,7 +1125,9 @@ impl SettingsView {
                     .gap_4()
                     .child(
                         v_flex()
+                            .flex_1()
                             .min_w(px(0.0))
+                            .gap_0p5()
                             .child(div().text_sm().font_medium().child(tr("version")))
                             .child(div().text_xs().text_color(status_color).child(status)),
                     )
@@ -1062,12 +1157,7 @@ impl SettingsView {
         let dl = emoji_packs::download_state(selected_id, cx);
 
         let tab_bar = (!tabs.is_empty()).then(|| {
-            let mut bar = h_flex()
-                .p_0p5()
-                .gap_0p5()
-                .rounded(t.radius)
-                .border_1()
-                .border_color(t.border);
+            let mut bar = Self::segmented_box(cx);
             for &(tab_id, label) in tabs {
                 let is_sel = tab_id == selected_id;
                 let has_pack = emoji_packs::is_installed(tab_id);
@@ -1079,7 +1169,7 @@ impl SettingsView {
                 bar = bar.child(
                     Button::new(format!("emoji-tab-{tab_id}"))
                         .ghost()
-                        .small()
+                        .xsmall()
                         .label(text)
                         .selected(is_sel)
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1200,9 +1290,7 @@ impl SettingsView {
         };
 
         v_flex()
-            .py_3()
-            .border_b_1()
-            .border_color(t.border)
+            .py_3p5()
             .gap_1p5()
             .child(
                 h_flex()
@@ -1229,27 +1317,34 @@ impl Render for SettingsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dark = cx.theme().is_dark();
         let blink = cx.try_global::<CaretBlink>().is_none_or(|b| b.0);
+        let t = cx.theme();
+        let hover = t.list_hover;
+        let border = t.border;
+        let muted = t.muted_foreground;
+        let fg = t.foreground;
+        let primary = t.primary;
+        let danger = t.danger;
+        let radius = t.radius;
+
         let language_control =
-            h_flex()
-                .gap_1()
-                .flex_none()
-                .children(Language::ALL.into_iter().map(|language| {
-                    Button::new(format!("language-{}", language.code()))
-                        .ghost()
-                        .small()
-                        .label(language.label())
-                        .selected(i18n::selected(cx) == language)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.language_error = i18n::select(language, cx)
-                                .err()
-                                .map(|error| error.to_string());
-                            cx.notify();
-                        }))
-                }));
+            Self::segmented_box(cx).children(Language::ALL.into_iter().map(|language| {
+                Button::new(format!("language-{}", language.code()))
+                    .ghost()
+                    .xsmall()
+                    .label(language.label())
+                    .selected(i18n::selected(cx) == language)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.language_error = i18n::select(language, cx)
+                            .err()
+                            .map(|error| error.to_string());
+                        cx.notify();
+                    }))
+            }));
+
         let mode_button = |id: &'static str, label: &'static str, mode: ThemeMode| {
             Button::new(id)
                 .ghost()
-                .small()
+                .xsmall()
                 .label(label)
                 .selected((mode == ThemeMode::Dark) == dark)
                 .on_click(move |_, window, cx| {
@@ -1257,14 +1352,10 @@ impl Render for SettingsView {
                 })
         };
 
-        let theme_control = h_flex()
-            .p_0p5()
-            .gap_0p5()
-            .rounded(cx.theme().radius)
-            .border_1()
-            .border_color(cx.theme().border)
+        let theme_control = Self::segmented_box(cx)
             .child(mode_button("theme-light", tr("light"), ThemeMode::Light))
             .child(mode_button("theme-dark", tr("dark"), ThemeMode::Dark));
+
         let blink_control = Switch::new("caret-blink")
             .checked(blink)
             .accessibility_label(tr("cursor_blink"))
@@ -1274,44 +1365,11 @@ impl Render for SettingsView {
             });
 
         let speed = scroll_speed(cx);
-        let speed_button = |id: &'static str, icon: IconName, change: f32| {
-            Button::new(id)
-                .ghost()
-                .small()
-                .icon(icon)
-                .on_click(move |_, _, cx| set_scroll_speed(scroll_speed(cx) + change, cx))
-        };
-        let speed_control = h_flex()
-            .items_center()
-            .gap_1()
-            .child(speed_button(
-                "scroll-slower",
-                IconName::Minus,
-                -SCROLL_SPEED_STEP,
-            ))
-            .child(
-                div()
-                    .w(px(48.0))
-                    .text_sm()
-                    .text_center()
-                    .child(format!("{}%", (speed * 100.0).round())),
-            )
-            .child(speed_button(
-                "scroll-faster",
-                IconName::Plus,
-                SCROLL_SPEED_STEP,
-            ));
-
         let lh = line_height(cx);
         let typo = editor_typography(cx);
 
-        let font_control = h_flex()
-            .p_0p5()
-            .gap_0p5()
-            .rounded(cx.theme().radius)
-            .border_1()
-            .border_color(cx.theme().border)
-            .children(EditorFont::ALL.iter().copied().map(|font| {
+        let font_control =
+            Self::segmented_box(cx).children(EditorFont::ALL.iter().copied().map(|font| {
                 let label = tr(match font {
                     EditorFont::Sans => "font_sans",
                     EditorFont::Serif => "font_serif",
@@ -1319,19 +1377,14 @@ impl Render for SettingsView {
                 });
                 Button::new(format!("editor-font-{}", font.id()))
                     .ghost()
-                    .small()
+                    .xsmall()
                     .label(label)
                     .selected(typo.font == font)
                     .on_click(move |_, _, cx| set_editor_font(font, cx))
             }));
 
-        let width_control = h_flex()
-            .p_0p5()
-            .gap_0p5()
-            .rounded(cx.theme().radius)
-            .border_1()
-            .border_color(cx.theme().border)
-            .children(EditorWidth::ALL.iter().copied().map(|width| {
+        let width_control =
+            Self::segmented_box(cx).children(EditorWidth::ALL.iter().copied().map(|width| {
                 let label = tr(match width {
                     EditorWidth::Narrow => "width_narrow",
                     EditorWidth::Normal => "width_normal",
@@ -1340,7 +1393,7 @@ impl Render for SettingsView {
                 });
                 Button::new(format!("editor-width-{}", width.id()))
                     .ghost()
-                    .small()
+                    .xsmall()
                     .label(label)
                     .selected(typo.width == width)
                     .on_click(move |_, _, cx| set_editor_width(width, cx))
@@ -1350,33 +1403,41 @@ impl Render for SettingsView {
                        plus_id: &'static str,
                        value_label: String,
                        on_minus: fn(&mut App),
-                       on_plus: fn(&mut App)| {
-            h_flex()
-                .items_center()
-                .gap_1()
+                       on_plus: fn(&mut App),
+                       cx: &App| {
+            Self::segmented_box(cx)
                 .child(
                     Button::new(minus_id)
                         .ghost()
-                        .small()
+                        .xsmall()
                         .icon(IconName::Minus)
                         .on_click(move |_, _, cx| on_minus(cx)),
                 )
-                .child(div().w(px(52.0)).text_sm().text_center().child(value_label))
+                .child(div().w(px(50.0)).text_xs().text_center().child(value_label))
                 .child(
                     Button::new(plus_id)
                         .ghost()
-                        .small()
+                        .xsmall()
                         .icon(IconName::Plus)
                         .on_click(move |_, _, cx| on_plus(cx)),
                 )
         };
 
+        let speed_control = stepper(
+            "scroll-slower",
+            "scroll-faster",
+            format!("{}%", (speed * 100.0).round()),
+            |cx| set_scroll_speed(scroll_speed(cx) - SCROLL_SPEED_STEP, cx),
+            |cx| set_scroll_speed(scroll_speed(cx) + SCROLL_SPEED_STEP, cx),
+            cx,
+        );
         let font_size_control = stepper(
             "font-size-smaller",
             "font-size-larger",
             format!("{}px", typo.font_size.round() as i32),
             |cx| set_font_size(font_size(cx) - FONT_SIZE_STEP, cx),
             |cx| set_font_size(font_size(cx) + FONT_SIZE_STEP, cx),
+            cx,
         );
         let line_height_control = stepper(
             "line-height-tighter",
@@ -1384,6 +1445,7 @@ impl Render for SettingsView {
             format!("{lh:.2}"),
             |cx| set_line_height(line_height(cx) - LINE_HEIGHT_STEP, cx),
             |cx| set_line_height(line_height(cx) + LINE_HEIGHT_STEP, cx),
+            cx,
         );
         let para_spacing_control = stepper(
             "para-spacing-less",
@@ -1401,6 +1463,7 @@ impl Render for SettingsView {
                     cx,
                 )
             },
+            cx,
         );
         let list_spacing_control = stepper(
             "list-spacing-less",
@@ -1418,6 +1481,7 @@ impl Render for SettingsView {
                     cx,
                 )
             },
+            cx,
         );
         let block_margin_control = stepper(
             "block-margin-less",
@@ -1425,6 +1489,7 @@ impl Render for SettingsView {
             format!("{}px", typo.rhythm.block_margin.round() as i32),
             |cx| set_block_margin(typography(cx).block_margin - BLOCK_MARGIN_STEP, cx),
             |cx| set_block_margin(typography(cx).block_margin + BLOCK_MARGIN_STEP, cx),
+            cx,
         );
         let heading_spacing_control = stepper(
             "heading-spacing-less",
@@ -1432,6 +1497,7 @@ impl Render for SettingsView {
             format!("{:.2}x", typo.rhythm.heading_spacing),
             |cx| set_heading_spacing(typography(cx).heading_spacing - HEADING_SPACING_STEP, cx),
             |cx| set_heading_spacing(typography(cx).heading_spacing + HEADING_SPACING_STEP, cx),
+            cx,
         );
 
         let auto_control = Switch::new("update-auto")
@@ -1439,119 +1505,196 @@ impl Render for SettingsView {
             .accessibility_label(tr("auto_update_accessibility"))
             .on_click(|checked, _, cx| update::set_auto(*checked, cx));
 
-        let muted = cx.theme().muted_foreground;
-        let t = cx.theme();
-        v_flex()
-            .size_full()
-            .bg(t.background)
-            .text_color(t.foreground)
-            .child(TitleBar::new().child(div().text_sm().font_medium().child(tr("settings"))))
+        let active_tab = self.tab;
+        let version_label = format!("Diana {}", diana_core::update::Version::current());
+        let nav = v_flex()
+            .w(px(164.0))
+            .flex_none()
+            .h_full()
+            .border_r_1()
+            .border_color(border.opacity(0.65))
+            .px_3()
+            .py_4()
+            .justify_between()
             .child(
                 v_flex()
-                    .id("settings-body")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .px_6()
-                    .pt_4()
-                    .pb_6()
-                    .child(div().text_xs().text_color(muted).child(tr("general")))
-                    .child(Self::row(
-                        tr("interface_language"),
-                        tr("language_hint"),
-                        language_control,
+                    .gap_1()
+                    .children(SettingsTab::ALL.iter().copied().map(|tab| {
+                        let selected = tab == active_tab;
+                        h_flex()
+                            .id(format!("settings-nav-{}", tab.id()))
+                            .relative()
+                            .h(px(30.0))
+                            .pl_3()
+                            .pr_2()
+                            .gap_2()
+                            .items_center()
+                            .rounded(radius)
+                            .cursor_pointer()
+                            .text_sm()
+                            .text_color(if selected { fg } else { muted })
+                            .when(selected, |d| d.font_medium())
+                            .hover(move |d| d.bg(hover).text_color(fg))
+                            .when(selected, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .top(px(6.0))
+                                        .bottom(px(6.0))
+                                        .w(px(2.5))
+                                        .rounded_full()
+                                        .bg(primary),
+                                )
+                            })
+                            .child(Icon::new(tab.icon()).size_3p5())
+                            .child(tr(tab.label_key()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.tab = tab;
+                                cx.notify();
+                            }))
+                    })),
+            )
+            .child(
+                div()
+                    .pl_3()
+                    .text_xs()
+                    .text_color(muted.opacity(0.75))
+                    .child(version_label),
+            );
+
+        let mut content = v_flex()
+            .id("settings-body")
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .overflow_y_scroll()
+            .px_8()
+            .py_6()
+            .gap_6()
+            .child(
+                div()
+                    .text_lg()
+                    .font_semibold()
+                    .child(tr(active_tab.label_key())),
+            );
+
+        match active_tab {
+            SettingsTab::General => {
+                content = content
+                    .child(Self::section(
+                        None,
+                        vec![
+                            Self::row(
+                                tr("interface_language"),
+                                tr("language_hint"),
+                                language_control,
+                                cx,
+                            )
+                            .into_any_element(),
+                            Self::row(tr("theme"), tr("theme_hint"), theme_control, cx)
+                                .into_any_element(),
+                        ],
                         cx,
                     ))
                     .children(self.language_error.as_ref().map(|error| {
                         div()
                             .text_xs()
-                            .text_color(t.danger)
+                            .text_color(danger)
                             .child(message("save_settings_failed", &[("error", error)]))
-                    }))
-                    .child(
-                        div()
-                            .pt_4()
-                            .text_xs()
-                            .text_color(t.muted_foreground)
-                            .child(tr("appearance")),
-                    )
-                    .child(Self::row(tr("theme"), tr("theme_hint"), theme_control, cx))
-                    .child(
-                        div()
-                            .pt_4()
-                            .text_xs()
-                            .text_color(t.muted_foreground)
-                            .child(tr("editor")),
-                    )
-                    .child(Self::row(
-                        tr("cursor_blink"),
-                        tr("cursor_blink_hint"),
-                        blink_control,
+                    }));
+            }
+            SettingsTab::Editor => {
+                content = content
+                    .child(Self::section(
+                        Some(tr("settings_typography")),
+                        vec![
+                            Self::row(tr("font_family"), tr("font_family_hint"), font_control, cx)
+                                .into_any_element(),
+                            Self::row(tr("font_size"), tr("font_size_hint"), font_size_control, cx)
+                                .into_any_element(),
+                            Self::row(
+                                tr("editor_width"),
+                                tr("editor_width_hint"),
+                                width_control,
+                                cx,
+                            )
+                            .into_any_element(),
+                        ],
                         cx,
                     ))
-                    .child(Self::row(
-                        tr("scroll_speed"),
-                        tr("scroll_speed_hint"),
-                        speed_control,
+                    .child(Self::section(
+                        Some(tr("settings_spacing")),
+                        vec![
+                            Self::row(
+                                tr("line_height"),
+                                tr("line_height_hint"),
+                                line_height_control,
+                                cx,
+                            )
+                            .into_any_element(),
+                            Self::row(
+                                tr("paragraph_spacing"),
+                                tr("paragraph_spacing_hint"),
+                                para_spacing_control,
+                                cx,
+                            )
+                            .into_any_element(),
+                            Self::row(
+                                tr("list_item_spacing"),
+                                tr("list_item_spacing_hint"),
+                                list_spacing_control,
+                                cx,
+                            )
+                            .into_any_element(),
+                            Self::row(
+                                tr("block_margin"),
+                                tr("block_margin_hint"),
+                                block_margin_control,
+                                cx,
+                            )
+                            .into_any_element(),
+                            Self::row(
+                                tr("heading_spacing"),
+                                tr("heading_spacing_hint"),
+                                heading_spacing_control,
+                                cx,
+                            )
+                            .into_any_element(),
+                        ],
                         cx,
                     ))
-                    .child(Self::row(
-                        tr("font_family"),
-                        tr("font_family_hint"),
-                        font_control,
+                    .child(Self::section(
+                        Some(tr("settings_interaction")),
+                        vec![
+                            Self::row(
+                                tr("cursor_blink"),
+                                tr("cursor_blink_hint"),
+                                blink_control,
+                                cx,
+                            )
+                            .into_any_element(),
+                            Self::row(
+                                tr("scroll_speed"),
+                                tr("scroll_speed_hint"),
+                                speed_control,
+                                cx,
+                            )
+                            .into_any_element(),
+                        ],
                         cx,
-                    ))
-                    .child(Self::row(
-                        tr("font_size"),
-                        tr("font_size_hint"),
-                        font_size_control,
-                        cx,
-                    ))
-                    .child(Self::row(
-                        tr("editor_width"),
-                        tr("editor_width_hint"),
-                        width_control,
-                        cx,
-                    ))
-                    .child(Self::row(
-                        tr("line_height"),
-                        tr("line_height_hint"),
-                        line_height_control,
-                        cx,
-                    ))
-                    .child(Self::row(
-                        tr("paragraph_spacing"),
-                        tr("paragraph_spacing_hint"),
-                        para_spacing_control,
-                        cx,
-                    ))
-                    .child(Self::row(
-                        tr("list_item_spacing"),
-                        tr("list_item_spacing_hint"),
-                        list_spacing_control,
-                        cx,
-                    ))
-                    .child(Self::row(
-                        tr("block_margin"),
-                        tr("block_margin_hint"),
-                        block_margin_control,
-                        cx,
-                    ))
-                    .child(Self::row(
-                        tr("heading_spacing"),
-                        tr("heading_spacing_hint"),
-                        heading_spacing_control,
-                        cx,
-                    ))
-                    .child(Self::highlight_row(dark, lh, cx))
-                    .child(
-                        div()
-                            .pt_4()
-                            .text_xs()
-                            .text_color(t.muted_foreground)
-                            .child(tr("emoji")),
-                    )
-                    .child(Self::emoji_preview_row(cx))
-                    .child(self.vendor_pack_row(
+                    ));
+            }
+            SettingsTab::Highlight => {
+                content = content.child(Self::section(
+                    None,
+                    vec![Self::highlight_row(dark, lh, cx).into_any_element()],
+                    cx,
+                ));
+            }
+            SettingsTab::Emoji => {
+                let fluent = self
+                    .vendor_pack_row(
                         "Microsoft Fluent",
                         &[
                             ("fluent-3d", "3D"),
@@ -1561,24 +1704,51 @@ impl Render for SettingsView {
                         self.fluent_tab,
                         |this, id| this.fluent_tab = id,
                         cx,
-                    ))
-                    .child(self.vendor_pack_row(
+                    )
+                    .into_any_element();
+                let google = self
+                    .vendor_pack_row(
                         "Google",
                         &[("noto", "Noto"), ("blobmoji", "Blob")],
                         self.google_tab,
                         |this, id| this.google_tab = id,
                         cx,
-                    ))
-                    .child(self.vendor_pack_row("Twitter Twemoji", &[], "twemoji", |_, _| {}, cx))
-                    .child(div().pt_4().text_xs().text_color(muted).child(tr("about")))
-                    .child(Self::version_row(cx))
-                    .child(Self::row(
-                        tr("auto_update"),
-                        tr("auto_update_hint"),
-                        auto_control,
+                    )
+                    .into_any_element();
+                let twemoji = self
+                    .vendor_pack_row("Twitter Twemoji", &[], "twemoji", |_, _| {}, cx)
+                    .into_any_element();
+                content = content
+                    .child(Self::section(
+                        None,
+                        vec![Self::emoji_preview_row(cx).into_any_element()],
                         cx,
-                    )),
-            )
+                    ))
+                    .child(Self::section(
+                        Some(tr("emoji_packs")),
+                        vec![fluent, google, twemoji],
+                        cx,
+                    ));
+            }
+            SettingsTab::About => {
+                content = content.child(Self::section(
+                    None,
+                    vec![
+                        Self::version_row(cx).into_any_element(),
+                        Self::row(tr("auto_update"), tr("auto_update_hint"), auto_control, cx)
+                            .into_any_element(),
+                    ],
+                    cx,
+                ));
+            }
+        }
+
+        v_flex()
+            .size_full()
+            .bg(cx.theme().background)
+            .text_color(fg)
+            .child(TitleBar::new().child(div().text_sm().font_medium().child(tr("settings"))))
+            .child(h_flex().flex_1().min_h(px(0.0)).child(nav).child(content))
     }
 }
 

@@ -277,3 +277,7 @@
 "block_margin_hint" = "列表、引用、代码块、提示块与分隔线上下的呼吸留白。"
 "heading_spacing" = "标题上留白"
 "heading_spacing_hint" = "标题上方用于切分章节的留白倍数。"
+"settings_interaction" = "交互"
+"settings_typography" = "排版"
+"settings_spacing" = "间距与节奏"
+"emoji_packs" = "表情包"

@@ -7,6 +7,23 @@ may change behaviour).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-02
+
+### Added
+
+- Set or remove custom emoji icons on sidebar folders via the folder right-click menu, persisted in `.diana/diana.db` and preserved across folder renames.
+- Bind `Ctrl+Shift+F` (`Cmd+Shift+F`) and `Ctrl+P` (`Cmd+P`) to global vault search alongside `Ctrl+Space` so global search opens reliably while typing in the editor with Windows IME active.
+
+### Changed
+
+- Redesign the Settings window with a lightweight left category rail (with accent indicator and footer version) and frameless hairline-divided sections, with compact pill-style segmented controls and a non-stretched sidebar Settings button.
+- Add vertical breathing space between items in the sidebar file tree and tag lists.
+
+### Fixed
+
+- Rasterize SVG emoji packs at 128×128 (and fetch 128px Noto / SVG Twemoji assets) with aspect-preserving `ObjectFit::Contain` so emoji icons stay sharp on HiDPI displays.
+- Render active emoji pack images inside editor note text and callout headers instead of falling back to the system emoji font.
+
 ## [0.3.0] - 2026-12-02
 
 ### Added
@@ -121,7 +138,8 @@ built on gpui and gpui-kit.
 - Two fenced code blocks with nothing between them are drawn as two boxes.
 - The border and shadow of a picture as wide as the editor are no longer clipped at its edges.
 
-[Unreleased]: https://github.com/yanggx98/Diana/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/yanggx98/Diana/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/yanggx98/Diana/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/yanggx98/Diana/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/yanggx98/Diana/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/yanggx98/Diana/compare/v0.1.1...v0.2.0

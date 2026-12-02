@@ -4,8 +4,9 @@
 
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, hash_map::DefaultHasher},
     fs,
+    hash::{Hash, Hasher},
     io::Read,
     path::PathBuf,
     sync::{
@@ -19,7 +20,10 @@ use diana_core::{
     EmojiPack, emoji,
     emoji_pack::{noto_codepoints, twemoji_codepoints},
 };
-use gpui::{App, Global, Image, ImageFormat};
+use gpui::{App, Global, Image, ImageFormat, ImageSource, RenderImage, SvgSize};
+
+/// Pixel size used when rasterizing vector (SVG) emoji packs so icons stay sharp on HiDPI displays.
+const SVG_RASTER_PX: i32 = 128;
 
 use crate::config::{self, Config};
 
@@ -56,7 +60,7 @@ pub const PACKS: &[PackInfo] = &[
         id: "noto",
         name: "Google Noto Emoji",
         license: "Apache-2.0",
-        description: "Google's color emoji set (72px PNG)",
+        description: "Google's color emoji set (128px PNG)",
     },
     PackInfo {
         id: "blobmoji",
@@ -68,7 +72,7 @@ pub const PACKS: &[PackInfo] = &[
         id: "twemoji",
         name: "Twemoji",
         license: "CC-BY 4.0",
-        description: "Twitter's flat color emoji set (72px PNG)",
+        description: "Twitter's flat color emoji set (SVG)",
     },
 ];
 
@@ -88,7 +92,7 @@ struct ActiveDownload {
 pub struct EmojiPackState {
     active_id: Option<String>,
     active_pack: Option<Arc<EmojiPack>>,
-    images: RefCell<HashMap<String, Option<Arc<Image>>>>,
+    images: RefCell<HashMap<String, Option<Arc<RenderImage>>>>,
     downloads: HashMap<&'static str, ActiveDownload>,
 }
 
@@ -162,27 +166,56 @@ pub fn pack_contains(emoji_str: &str, cx: &App) -> bool {
         .is_some_and(|p| p.contains(emoji_str))
 }
 
-/// Returns the cached `Image` for `emoji` from the active pack, or `None` to fall back to the
-/// system font.
-pub fn image_for(emoji_str: &str, cx: &App) -> Option<Arc<Image>> {
+/// Non-zero hash identifying the active emoji pack (`0` when using the system font).
+///
+/// Used by the editor layout cache so switching packs invalidates shaped lines immediately.
+pub fn active_pack_key(cx: &App) -> u64 {
+    let Some(id) = active_id(cx) else {
+        return 0;
+    };
+    let mut h = DefaultHasher::new();
+    id.hash(&mut h);
+    h.finish().max(1)
+}
+
+/// Returns the cached `Arc<RenderImage>` for `emoji` from the active pack, or `None` to fall back
+/// to the system font.
+///
+/// SVG emoji assets are rasterized at high resolution ([`SVG_RASTER_PX`]) via GPUI's `SvgRenderer`
+/// instead of using their small intrinsic `viewBox` (e.g. 32×32), keeping them crisp on HiDPI
+/// displays, in the editor body, and in large note title headers.
+pub fn render_image_for(emoji_str: &str, cx: &App) -> Option<Arc<RenderImage>> {
     let state = cx.try_global::<EmojiPackState>()?;
     let pack = state.active_pack.as_ref()?;
     if let Some(cached) = state.images.borrow().get(emoji_str) {
         return cached.clone();
     }
-    let loaded = pack.get(emoji_str).map(|bytes| {
-        let format = if bytes.starts_with(b"\x89PNG") {
-            ImageFormat::Png
+    let svg = cx.svg_renderer();
+    let loaded = pack.get(emoji_str).and_then(|bytes| {
+        if bytes.starts_with(b"\x89PNG") {
+            Image::from_bytes(ImageFormat::Png, bytes)
+                .to_image_data(svg)
+                .ok()
         } else {
-            ImageFormat::Svg
-        };
-        Arc::new(Image::from_bytes(format, bytes))
+            let parsed = svg.parse_svg(&bytes).ok()?;
+            svg.render_parsed(
+                &parsed,
+                SvgSize::ExactSize(gpui::size(SVG_RASTER_PX.into(), SVG_RASTER_PX.into())),
+            )
+            .ok()
+        }
     });
     state
         .images
         .borrow_mut()
         .insert(emoji_str.to_owned(), loaded.clone());
     loaded
+}
+
+/// Returns the cached `ImageSource` for `emoji` from the active pack, or `None` to fall back to
+/// the system font.
+pub fn image_for(emoji_str: &str, cx: &App) -> Option<ImageSource> {
+    render_image_for(emoji_str, cx).map(ImageSource::Render)
 }
 
 /// Switches the active emoji source (`None` for the system font) and persists it.
@@ -329,7 +362,7 @@ fn upstream_url(pack_id: &str, emoji: &str) -> Option<String> {
             twemoji_codepoints(emoji)
         )),
         "noto" => Some(format!(
-            "https://fonts.gstatic.com/s/e/notoemoji/latest/{}/72.png",
+            "https://fonts.gstatic.com/s/e/notoemoji/latest/{}/128.png",
             noto_codepoints(emoji)
         )),
         "blobmoji" => Some(format!(
@@ -337,7 +370,7 @@ fn upstream_url(pack_id: &str, emoji: &str) -> Option<String> {
             noto_codepoints(emoji)
         )),
         "twemoji" => Some(format!(
-            "https://cdn.jsdelivr.net/gh/jdecked/twemoji@latest/assets/72x72/{}.png",
+            "https://cdn.jsdelivr.net/gh/jdecked/twemoji@latest/assets/svg/{}.svg",
             twemoji_codepoints(emoji)
         )),
         _ => None,
@@ -345,7 +378,10 @@ fn upstream_url(pack_id: &str, emoji: &str) -> Option<String> {
 }
 
 fn is_valid_image(pack_id: &str, buf: &[u8]) -> bool {
-    if matches!(pack_id, "fluent-color" | "fluent-flat" | "blobmoji") {
+    if matches!(
+        pack_id,
+        "fluent-color" | "fluent-flat" | "blobmoji" | "twemoji"
+    ) {
         std::str::from_utf8(buf).is_ok_and(|s| s.contains("<svg"))
     } else {
         buf.starts_with(b"\x89PNG")
