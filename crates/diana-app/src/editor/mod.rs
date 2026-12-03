@@ -122,19 +122,81 @@ pub struct CaretBlink(pub bool);
 
 impl Global for CaretBlink {}
 
+/// Whether the caret glides smoothly between nearby positions. The app sets it (see [`init`] for
+/// the default, on).
+#[derive(Clone, Copy)]
+pub struct SmoothCaret(pub bool);
+
+impl Global for SmoothCaret {}
+
 /// Paint frames a jump keeps correcting its scroll position for, while lines near the target
 /// are shaped and the estimated heights above it settle.
 const ALIGN_FRAMES: u8 = 12;
 
-/// How long the caret stays on, then off, while blinking.
-const BLINK_PERIOD: Duration = Duration::from_millis(530);
+/// How long the caret stays solid after moving or typing before starting to breathe.
+const BLINK_HOLD_INITIAL: u128 = 420;
+/// Duration of one fade-out or fade-in edge in the breathing cycle (ms).
+const BLINK_FADE_MS: u128 = 180;
+/// Duration of the dark pause in the breathing cycle (ms).
+const BLINK_OFF_MS: u128 = 340;
+/// Duration of the bright pause in the breathing cycle (ms).
+const BLINK_ON_MS: u128 = 380;
+/// Full breathing cycle duration (ms).
+const BLINK_CYCLE_MS: u128 = BLINK_FADE_MS + BLINK_OFF_MS + BLINK_FADE_MS + BLINK_ON_MS;
 /// How long a code block's copy button shows its tick.
 const COPIED_TICK: Duration = Duration::from_millis(1500);
+
+/// Paint-only micro-interaction state for an [`Editor`]. Never triggers text re-shaping.
+#[derive(Default)]
+pub(crate) struct EditorAnim {
+    pub(crate) last_frame: Option<Instant>,
+    pub(crate) frame_scheduled: bool,
+    /// Visual caret rectangle in editor-local coordinates (relative to editor `bounds.origin`).
+    pub(crate) caret_visual: Option<gpui::Bounds<Pixels>>,
+    /// Block drag handle fade: `(block_index, hovered, alpha)`.
+    pub(crate) handle: Option<(usize, bool, f32)>,
+    /// Code block copy button fade: `(first_line, alpha)`.
+    pub(crate) copy_btn: Option<(usize, f32)>,
+    /// Active task-checkbox toggle animations: `(zero_based_line, progress 0..=1, target_checked)`.
+    pub(crate) checkboxes: Vec<(usize, f32, bool)>,
+    /// Start time of the current async loading pulse (cards / diagrams), `None` when idle.
+    pub(crate) loading_epoch: Option<Instant>,
+}
+
+impl EditorAnim {
+    pub(crate) fn reset(&mut self) {
+        self.last_frame = None;
+        self.caret_visual = None;
+        self.handle = None;
+        self.copy_btn = None;
+        self.checkboxes.clear();
+        self.loading_epoch = None;
+    }
+
+    pub(crate) fn trigger_checkbox(&mut self, line: usize, target_checked: bool) {
+        let start = if target_checked { 0.0 } else { 1.0 };
+        if let Some(entry) = self.checkboxes.iter_mut().find(|(l, _, _)| *l == line) {
+            entry.2 = target_checked;
+        } else {
+            self.checkboxes.push((line, start, target_checked));
+        }
+    }
+
+    pub(crate) fn checkbox_progress(&self, line: usize, checked: bool) -> f32 {
+        self.checkboxes
+            .iter()
+            .find(|(l, _, _)| *l == line)
+            .map_or(if checked { 1.0 } else { 0.0 }, |&(_, p, _)| p)
+    }
+}
 
 /// Registers the editor's key bindings and the default preferences.
 pub fn init(cx: &mut App) {
     if !cx.has_global::<CaretBlink>() {
         cx.set_global(CaretBlink(true));
+    }
+    if !cx.has_global::<SmoothCaret>() {
+        cx.set_global(SmoothCaret(true));
     }
     let c = Some(CONTEXT);
     cx.bind_keys([
@@ -283,6 +345,8 @@ pub struct Editor {
     blink_epoch: Instant,
     /// A repaint for the next blink phase is already scheduled.
     blink_pending: Rc<Cell<bool>>,
+    /// Paint-only micro-interaction state (smooth caret, hover fades, checkbox ticks).
+    pub(crate) anim: Rc<RefCell<EditorAnim>>,
     /// Column kept across consecutive Up / Down presses.
     goal_x: Option<Pixels>,
     drag: Option<Drag>,
@@ -504,6 +568,7 @@ impl Editor {
             last_scroll_y: Pixels::ZERO,
             blink_epoch: Instant::now(),
             blink_pending: Rc::default(),
+            anim: Rc::default(),
             goal_x: None,
             drag: None,
             last_mouse: point(Pixels::ZERO, Pixels::ZERO),
@@ -1169,6 +1234,7 @@ impl Editor {
         let offset = offset.min(text.len());
         self.doc.set_selection(Selection::caret(offset));
         self.align_top.set(ALIGN_FRAMES);
+        self.anim.borrow_mut().caret_visual = None;
         self.moved(cx);
     }
 
@@ -1191,14 +1257,38 @@ impl Editor {
         self.version
     }
 
-    /// Whether the caret is drawn now, and whether it blinks at all.
-    pub(crate) fn caret_phase(&self, cx: &App) -> (bool, bool) {
+    /// Caret opacity (`0.0..=1.0`) for smooth breathing blink, and how long until the next wake:
+    /// - `None`: blinking is off (no wake needed);
+    /// - `Some(Duration::ZERO)`: currently fading (needs the next animation frame);
+    /// - `Some(d)`: holding solid on or off (sleep `d` before waking).
+    pub(crate) fn caret_blink_state(&self, cx: &App) -> (f32, Option<Duration>) {
         let blinking = cx.try_global::<CaretBlink>().is_none_or(|b| b.0);
         if !blinking {
-            return (true, false);
+            return (1.0, None);
         }
-        let phase = self.blink_epoch.elapsed().as_millis() / BLINK_PERIOD.as_millis();
-        (phase.is_multiple_of(2), true)
+        let elapsed = self.blink_epoch.elapsed().as_millis();
+        if elapsed < BLINK_HOLD_INITIAL {
+            let rem = (BLINK_HOLD_INITIAL - elapsed).max(16) as u64;
+            return (1.0, Some(Duration::from_millis(rem)));
+        }
+        let t = (elapsed - BLINK_HOLD_INITIAL) % BLINK_CYCLE_MS;
+        let off_end = BLINK_FADE_MS + BLINK_OFF_MS;
+        let fade_in_end = off_end + BLINK_FADE_MS;
+        if t < BLINK_FADE_MS {
+            let p = t as f32 / BLINK_FADE_MS as f32;
+            let alpha = 0.5 * (1.0 + (std::f32::consts::PI * p).cos());
+            (alpha, Some(Duration::ZERO))
+        } else if t < off_end {
+            let rem = (off_end - t).max(16) as u64;
+            (0.0, Some(Duration::from_millis(rem)))
+        } else if t < fade_in_end {
+            let p = (t - off_end) as f32 / BLINK_FADE_MS as f32;
+            let alpha = 0.5 * (1.0 - (std::f32::consts::PI * p).cos());
+            (alpha, Some(Duration::ZERO))
+        } else {
+            let rem = (BLINK_CYCLE_MS - t).max(16) as u64;
+            (1.0, Some(Duration::from_millis(rem)))
+        }
     }
 
     pub fn doc(&self) -> &Document {
@@ -1220,6 +1310,7 @@ impl Editor {
         self.cancel_block_drag(cx);
         self.hovered_block = None;
         self.hovered_table = None;
+        self.anim.borrow_mut().reset();
         self.doc = doc;
         let len = self.doc.text().len();
         let mut at = caret.min(len);
@@ -2022,7 +2113,11 @@ impl Editor {
             && let Some(span) = hit_span(&spans, index)
         {
             match span.kind {
-                markdown::SpanKind::Task { .. } => {
+                markdown::SpanKind::Task { checked } => {
+                    let line = self.doc.text()[..span.range.start]
+                        .bytes()
+                        .filter(|&b| b == b'\n')
+                        .count();
                     let (range, replacement) =
                         diana_core::toggle_task(self.doc.text(), span.range.clone());
                     let before = self.doc.selection();
@@ -2032,6 +2127,7 @@ impl Editor {
                     self.doc.set_selection(before);
                     // the caret did not move: do not scroll back to it
                     self.reveal_caret = false;
+                    self.anim.borrow_mut().trigger_checkbox(line, !checked);
                     return Press::Toggled;
                 }
                 markdown::SpanKind::Tag if link_click => {

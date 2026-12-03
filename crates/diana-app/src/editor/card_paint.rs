@@ -21,20 +21,23 @@ pub(super) fn paint_card(
     slot: &CardSlot,
     selected: bool,
     hovered: bool,
+    loading_pulse: f32,
     font: &Font,
     mono_font: &Font,
     palette: &Palette,
     text_color: Hsla,
     cx: &mut App,
 ) {
+    let is_loading = slot.fetch_state == FetchState::Loading;
+    let pulse = if is_loading { loading_pulse } else { 0.0 };
     let card_bg = if palette.dark {
         Hsla {
-            a: if hovered { 0.14 } else { 0.09 },
+            a: (if hovered { 0.14 } else { 0.09 }) + 0.035 * pulse,
             ..text_color
         }
     } else {
         Hsla {
-            a: if hovered { 0.055 } else { 0.03 },
+            a: (if hovered { 0.055 } else { 0.03 }) + 0.025 * pulse,
             ..text_color
         }
     };
@@ -48,7 +51,11 @@ pub(super) fn paint_card(
     } else {
         palette.code_block_border
     };
-    let muted = palette.marker;
+    let muted = if is_loading {
+        palette.marker.opacity(0.65 + 0.35 * pulse)
+    } else {
+        palette.marker
+    };
 
     match slot.style {
         CardStyle::Classic => paint_classic(
@@ -71,6 +78,19 @@ pub(super) fn paint_card(
             window, rect, slot, card_bg, hovered, selected, font, mono_font, palette, text_color,
             muted, cx,
         ),
+    }
+
+    if is_loading {
+        let bar = Bounds::new(
+            point(rect.origin.x + px(CARD_RADIUS), rect.origin.y + px(0.5)),
+            size(
+                (rect.size.width - px(CARD_RADIUS * 2.0)).max(px(0.0)),
+                px(2.0),
+            ),
+        );
+        let mut bar_quad = fill(bar, palette.caret.opacity(0.18 + 0.36 * pulse));
+        bar_quad.corner_radii = Corners::all(px(1.0));
+        window.paint_quad(bar_quad);
     }
 
     if selected {

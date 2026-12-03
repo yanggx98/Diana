@@ -25,7 +25,7 @@ use gpui_kit::component::{
 
 use crate::config::{self, Config};
 use crate::editor::{
-    CaretBlink, HighlightColor, HighlightPreview, HighlightStyle, Typography,
+    CaretBlink, HighlightColor, HighlightPreview, HighlightStyle, SmoothCaret, Typography,
     default_mono_font_family,
 };
 use crate::emoji_packs::{self, DownloadState};
@@ -559,6 +559,7 @@ pub fn init(cx: &mut App) {
         fetch_enabled: c_fetch,
         cache_rev: 0,
     });
+    cx.set_global(SmoothCaret(config.smooth_caret.unwrap_or(true)));
     install_themes(cx);
 }
 
@@ -632,6 +633,18 @@ pub fn install_themes(cx: &mut App) {
 }
 
 /// Applies a new scroll speed and remembers it.
+fn set_smooth_caret(enabled: bool, cx: &mut App) {
+    cx.set_global(SmoothCaret(enabled));
+    if let Some(path) = config::default_path() {
+        let mut saved = Config::load_from(&path);
+        saved.smooth_caret = Some(enabled);
+        if let Err(e) = saved.save_to(&path) {
+            eprintln!("cannot save smooth_caret: {e}");
+        }
+    }
+    cx.refresh_windows();
+}
+
 fn set_scroll_speed(speed: f32, cx: &mut App) {
     let speed = speed.clamp(SCROLL_SPEED_MIN, SCROLL_SPEED_MAX);
     cx.set_global(ScrollSpeed(speed));
@@ -2522,6 +2535,7 @@ impl Render for SettingsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dark = cx.theme().is_dark();
         let blink = cx.try_global::<CaretBlink>().is_none_or(|b| b.0);
+        let smooth_caret = cx.try_global::<SmoothCaret>().is_none_or(|s| s.0);
         let t = cx.theme();
         let hover = t.list_hover;
         let border = t.border;
@@ -2567,6 +2581,13 @@ impl Render for SettingsView {
             .on_click(|checked, _, cx| {
                 cx.set_global(CaretBlink(*checked));
                 cx.refresh_windows();
+            });
+
+        let smooth_caret_control = Switch::new("smooth-caret")
+            .checked(smooth_caret)
+            .accessibility_label(tr("smooth_caret"))
+            .on_click(|checked, _, cx| {
+                set_smooth_caret(*checked, cx);
             });
 
         let speed = scroll_speed(cx);
@@ -2898,6 +2919,13 @@ impl Render for SettingsView {
                                 tr("cursor_blink"),
                                 tr("cursor_blink_hint"),
                                 blink_control,
+                                cx,
+                            )
+                            .into_any_element(),
+                            Self::row(
+                                tr("smooth_caret"),
+                                tr("smooth_caret_hint"),
+                                smooth_caret_control,
                                 cx,
                             )
                             .into_any_element(),

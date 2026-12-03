@@ -17,6 +17,17 @@ may change behaviour).
 - Keep Mermaid, PlantUML and Math blocks rendered on focus and add a per-block segmented switcher (`Code` / `Both` / `View`) to toggle between source, split live preview, and rendered modes.
 - Add an Attachments tab in Settings to scan `assets/` folders for unreferenced images, preview them, and move selected files to the system trash.
 - Add Link Cards (```` ```card ```` fenced blocks) with five coexisting rendering styles (`classic`, `compact`, `banner`, `media`, `minimal`), `/card` slash command, SSRF-safe background webpage metadata/image fetching cached under `.diana/`, hover action bar, right-click menu, and Settings controls.
+- Add a "Smooth cursor" setting in Settings > Editor (persisted in `config.toml`) to glide the text cursor smoothly as you type or move.
+
+### Changed
+
+- Add unified cubic ease-out entrance transitions across floating menus, toolbars, find bar, global search panel, modal dialogs, properties panel, note switching, and the image lightbox (including smooth zoom, reset, and prev/next slide transitions).
+- Animate the right outline panel's expand/collapse and active heading indicator, add a scroll-driven hairline shadow under the note header, and add sliding selection indicators for the sidebar Notes/Tags switcher and note tree.
+- Refine editor micro-interactions with smooth breathing caret blink, fade-in/out block drag handles and code copy buttons, progressive checkbox/copy checkmark strokes, and subtle breathing loading pulses for link cards and diagrams.
+
+### Fixed
+
+- Keep the background steady when hovering over an already-selected note in the sidebar tree or tag list.
 
 ## [0.4.0] - 2026-12-02
 

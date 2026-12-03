@@ -30,6 +30,8 @@
 "create" = "Create"
 "cursor_blink" = "Blinking cursor"
 "cursor_blink_hint" = "Blink the text cursor while editing."
+"smooth_caret" = "Smooth cursor"
+"smooth_caret_hint" = "Glide the text cursor smoothly as you type or move."
 "dark" = "Dark"
 "delete_block" = "Delete block"
 "turn_into" = "Turn into"
