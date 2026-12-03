@@ -26,7 +26,7 @@ const MAX_HTML_BYTES: u64 = 512 * 1024;
 const MAX_IMAGE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_CONCURRENT: usize = 3;
 const FAILED_RETRY_COOLDOWN: Duration = Duration::from_secs(300);
-const USER_AGENT: &str = concat!("Diana/", env!("CARGO_PKG_VERSION"));
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 const IMAGE_EXTS: &[&str] = &["png", "jpg", "webp", "gif", "ico", "bmp"];
 
@@ -329,9 +329,22 @@ pub(crate) fn download_image_to_cache(
     Ok(target)
 }
 
-fn verify_url_ssrf(url: &str) -> Result<(), &'static str> {
+fn is_tun_fake_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 198 && (b == 18 || b == 19)
+        }
+        std::net::IpAddr::V6(_) => false,
+    }
+}
+
+fn verify_url_ssrf(url: &str, via_proxy: bool) -> Result<(), &'static str> {
     if !card::is_safe_http_url(url) {
         return Err("blocked url");
+    }
+    if via_proxy {
+        return Ok(());
     }
     let host = card::extract_host(url).ok_or("invalid host")?;
     let port: u16 = if url.trim().starts_with("http://") {
@@ -345,7 +358,7 @@ fn verify_url_ssrf(url: &str) -> Result<(), &'static str> {
     let mut any = false;
     for addr in addrs {
         any = true;
-        if !card::is_public_ip(addr.ip()) {
+        if !card::is_public_ip(addr.ip()) && !is_tun_fake_ip(addr.ip()) {
             return Err("private ip");
         }
     }
@@ -355,22 +368,33 @@ fn verify_url_ssrf(url: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn build_agent(proxy_url: Option<&str>) -> ureq::Agent {
+    let mut builder = ureq::AgentBuilder::new()
+        .timeout(FETCH_TIMEOUT)
+        .redirects(0);
+    if let Some(proxy_str) = proxy_url
+        && let Ok(proxy) = ureq::Proxy::new(proxy_str)
+    {
+        builder = builder.proxy(proxy);
+    }
+    builder.build()
+}
+
 fn fetch_bytes(
     start_url: &str,
     max_bytes: u64,
     accept: &str,
 ) -> Result<(String, Option<String>, Vec<u8>), &'static str> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout(FETCH_TIMEOUT)
-        .redirects(0)
-        .build();
     let mut current = start_url.trim().to_owned();
     for _ in 0..=MAX_REDIRECTS {
-        verify_url_ssrf(&current)?;
+        let proxy_url = detect_proxy_for(&current);
+        verify_url_ssrf(&current, proxy_url.is_some())?;
+        let agent = build_agent(proxy_url.as_deref());
         let resp = match agent
             .get(&current)
             .set("User-Agent", USER_AGENT)
             .set("Accept", accept)
+            .set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
             .call()
         {
             Ok(r) => r,
@@ -379,7 +403,10 @@ fn fetch_bytes(
                 current = card::resolve_url(&current, loc).ok_or("bad redirect")?;
                 continue;
             }
-            Err(_) => return Err("request failed"),
+            Err(e) => {
+                eprintln!("[link_card] request error for {current}: {e}");
+                return Err("request failed");
+            }
         };
         let status = resp.status();
         if (300..400).contains(&status) {
@@ -404,6 +431,277 @@ fn fetch_bytes(
     Err("too many redirects")
 }
 
+/// Detects an HTTP(S) proxy for `url` from environment variables or (on Windows) system settings.
+fn detect_proxy_for(url: &str) -> Option<String> {
+    let host = card::extract_host(url)?;
+    let is_https = url.trim().to_ascii_lowercase().starts_with("https://");
+
+    if env_no_proxy_matches(&host) {
+        return None;
+    }
+    let env_keys: &[&str] = if is_https {
+        &["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+    } else {
+        &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+    };
+    for key in env_keys {
+        if let Ok(val) = std::env::var(key)
+            && let Some(normalized) = normalize_proxy_url(&val)
+        {
+            return Some(normalized);
+        }
+    }
+
+    #[cfg(windows)]
+    if let Some((server, override_list)) = read_windows_proxy() {
+        if let Some(ov) = override_list.as_deref()
+            && windows_override_matches(ov, &host)
+        {
+            return None;
+        }
+        return parse_windows_proxy_server(&server, is_https);
+    }
+
+    None
+}
+
+fn env_no_proxy_matches(host: &str) -> bool {
+    let Ok(val) = std::env::var("NO_PROXY").or_else(|_| std::env::var("no_proxy")) else {
+        return false;
+    };
+    let host_lc = host.to_ascii_lowercase();
+    for entry in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if entry == "*" {
+            return true;
+        }
+        let pattern = entry
+            .split(':')
+            .next()
+            .unwrap_or(entry)
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        if pattern.is_empty() {
+            continue;
+        }
+        if host_lc == pattern || host_lc.ends_with(&format!(".{pattern}")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn normalize_proxy_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        Some(trimmed.to_owned())
+    } else if lower.contains("://") {
+        // ureq 2 without `socks-proxy` feature only accepts HTTP(S) proxy URLs.
+        None
+    } else {
+        Some(format!("http://{trimmed}"))
+    }
+}
+
+#[cfg(any(windows, test))]
+fn parse_windows_proxy_server(server: &str, is_https: bool) -> Option<String> {
+    let trimmed = server.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.contains('=') {
+        return normalize_proxy_url(trimmed);
+    }
+    let mut http_val: Option<&str> = None;
+    let mut https_val: Option<&str> = None;
+    for part in trimmed.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((scheme, addr)) = part.split_once('=') {
+            let scheme = scheme.trim().to_ascii_lowercase();
+            let addr = addr.trim();
+            if scheme == "https" {
+                https_val = Some(addr);
+            } else if scheme == "http" {
+                http_val = Some(addr);
+            }
+        }
+    }
+    let chosen = if is_https {
+        https_val.or(http_val)
+    } else {
+        http_val.or(https_val)
+    };
+    chosen.and_then(normalize_proxy_url)
+}
+
+#[cfg(any(windows, test))]
+fn windows_override_matches(override_list: &str, host: &str) -> bool {
+    let host_lc = host.to_ascii_lowercase();
+    for raw in override_list
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if raw.eq_ignore_ascii_case("<local>") {
+            if !host_lc.contains('.') {
+                return true;
+            }
+            continue;
+        }
+        let pat = raw.to_ascii_lowercase();
+        if wildcard_match(&pat, &host_lc) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(any(windows, test))]
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_t = ti;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+#[cfg(windows)]
+fn read_windows_proxy() -> Option<(String, Option<String>)> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    type Hkey = isize;
+    const HKEY_CURRENT_USER: Hkey = 0x8000_0001usize as Hkey;
+    const KEY_READ: u32 = 0x20019;
+    const REG_SZ: u32 = 1;
+    const REG_DWORD: u32 = 4;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegOpenKeyExW(
+            hkey: Hkey,
+            sub_key: *const u16,
+            options: u32,
+            sam_desired: u32,
+            result: *mut Hkey,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: Hkey,
+            value_name: *const u16,
+            reserved: *mut u32,
+            value_type: *mut u32,
+            data: *mut u8,
+            data_len: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: Hkey) -> i32;
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    fn query_dword(hkey: Hkey, name: &str) -> Option<u32> {
+        let name_w = wide(name);
+        let mut ty = 0u32;
+        let mut val = 0u32;
+        let mut len = std::mem::size_of::<u32>() as u32;
+        // SAFETY: valid open HKEY and properly sized output buffers.
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name_w.as_ptr(),
+                std::ptr::null_mut(),
+                &mut ty,
+                (&mut val as *mut u32).cast::<u8>(),
+                &mut len,
+            )
+        };
+        (status == 0 && ty == REG_DWORD).then_some(val)
+    }
+
+    fn query_string(hkey: Hkey, name: &str) -> Option<String> {
+        let name_w = wide(name);
+        let mut ty = 0u32;
+        let mut len = 0u32;
+        // SAFETY: first call queries the required byte length.
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name_w.as_ptr(),
+                std::ptr::null_mut(),
+                &mut ty,
+                std::ptr::null_mut(),
+                &mut len,
+            )
+        };
+        if status != 0 || ty != REG_SZ || len < 2 {
+            return None;
+        }
+        let mut buf = vec![0u16; (len as usize).div_ceil(2)];
+        // SAFETY: `buf` has at least `len` bytes of writable capacity.
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name_w.as_ptr(),
+                std::ptr::null_mut(),
+                &mut ty,
+                buf.as_mut_ptr().cast::<u8>(),
+                &mut len,
+            )
+        };
+        if status != 0 || ty != REG_SZ {
+            return None;
+        }
+        let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..nul]))
+    }
+
+    let sub_key = wide(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+    let mut hkey: Hkey = 0;
+    // SAFETY: valid HKEY constant and NUL-terminated UTF-16 subkey.
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub_key.as_ptr(), 0, KEY_READ, &mut hkey) } != 0 {
+        return None;
+    }
+    let enabled = query_dword(hkey, "ProxyEnable").unwrap_or(0);
+    let result = if enabled == 1 {
+        query_string(hkey, "ProxyServer").map(|server| {
+            let override_list = query_string(hkey, "ProxyOverride");
+            (server, override_list)
+        })
+    } else {
+        None
+    };
+    // SAFETY: `hkey` was opened by `RegOpenKeyExW` above.
+    unsafe {
+        RegCloseKey(hkey);
+    }
+    result
+}
+
 fn detect_image_ext(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
         Some("png")
@@ -419,5 +717,52 @@ fn detect_image_ext(bytes: &[u8]) -> Option<&'static str> {
         Some("bmp")
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn tun_fake_ip_is_recognized_while_lan_and_loopback_are_not() {
+        assert!(is_tun_fake_ip(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1))));
+        assert!(is_tun_fake_ip(IpAddr::V4(Ipv4Addr::new(198, 19, 255, 254))));
+        assert!(!is_tun_fake_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
+        assert!(!is_tun_fake_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+        assert!(!is_tun_fake_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
+        // Direct literal Fake-IP URLs are still rejected by `is_safe_http_url`.
+        assert!(verify_url_ssrf("http://198.18.0.1/test", true).is_err());
+        assert!(verify_url_ssrf("http://127.0.0.1/test", true).is_err());
+        assert!(verify_url_ssrf("https://example.com/page", true).is_ok());
+    }
+
+    #[test]
+    fn windows_proxy_server_and_override_parsing() {
+        assert_eq!(
+            parse_windows_proxy_server("127.0.0.1:7890", true).as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:8080;https=127.0.0.1:8443", true).as_deref(),
+            Some("http://127.0.0.1:8443")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:8080;https=127.0.0.1:8443", false)
+                .as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("socks5://127.0.0.1:7891", true),
+            None
+        );
+
+        let ov = "localhost;127.*;*.internal.corp;<local>";
+        assert!(windows_override_matches(ov, "localhost"));
+        assert!(windows_override_matches(ov, "127.0.0.1"));
+        assert!(windows_override_matches(ov, "git.internal.corp"));
+        assert!(windows_override_matches(ov, "intranet"));
+        assert!(!windows_override_matches(ov, "cleanip.io"));
     }
 }

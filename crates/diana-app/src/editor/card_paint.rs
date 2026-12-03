@@ -100,7 +100,13 @@ fn paint_classic(
     paint_card_frame(window, rect, card_bg, border, px(CARD_RADIUS));
 
     let show_cover = slot.cover.is_some() && f32::from(rect.size.width) >= 360.0;
-    let cover_w = if show_cover { px(136.0) } else { px(0.0) };
+    let cover_w = if !show_cover {
+        px(0.0)
+    } else if f32::from(rect.size.width) >= 460.0 {
+        px(184.0)
+    } else {
+        px(136.0)
+    };
     let text_w = (rect.size.width - cover_w - px(28.0)).max(px(80.0));
     let pad_x = px(14.0);
     let pad_y = px(12.0);
@@ -528,13 +534,38 @@ fn paint_card_frame(
     ));
 }
 
+/// Computes an `object-fit: cover` draw rectangle centered inside `rect` so images keep their
+/// natural aspect ratio instead of stretching.
+fn object_fit_cover(
+    rect: Bounds<Pixels>,
+    natural: gpui::Size<gpui::DevicePixels>,
+) -> Bounds<Pixels> {
+    let img_w = natural.width.0 as f32;
+    let img_h = natural.height.0 as f32;
+    let box_w = f32::from(rect.size.width);
+    let box_h = f32::from(rect.size.height);
+    if img_w <= 0.0 || img_h <= 0.0 || box_w <= 0.0 || box_h <= 0.0 {
+        return rect;
+    }
+    let scale = (box_w / img_w).max(box_h / img_h);
+    let draw_w = img_w * scale;
+    let draw_h = img_h * scale;
+    let dx = (box_w - draw_w) * 0.5;
+    let dy = (box_h - draw_h) * 0.5;
+    Bounds::new(
+        point(rect.origin.x + px(dx), rect.origin.y + px(dy)),
+        size(px(draw_w), px(draw_h)),
+    )
+}
+
 fn paint_cover_image(
     window: &mut Window,
     rect: Bounds<Pixels>,
     cover: &crate::link_card::CardImage,
     radii: Corners<Pixels>,
 ) {
-    let _ = window.paint_image(rect, rect, radii, cover.data.clone(), 0, false);
+    let image_bounds = object_fit_cover(rect, cover.data.size(0));
+    let _ = window.paint_image(rect, image_bounds, radii, cover.data.clone(), 0, false);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -581,9 +612,10 @@ fn paint_favicon(
 ) {
     let rect = Bounds::new(origin, size(size_px, size_px));
     if let Some(fav) = &slot.favicon {
+        let image_bounds = object_fit_cover(rect, fav.data.size(0));
         let _ = window.paint_image(
             rect,
-            rect,
+            image_bounds,
             Corners::all(px(3.0)),
             fav.data.clone(),
             0,

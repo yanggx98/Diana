@@ -222,8 +222,6 @@ pub enum EditorEvent {
     TableHandleMenu,
     /// A callout's icon was clicked: open the emoji picker for it (`take_callout_icon`).
     CalloutIcon,
-    /// A link card was right-clicked (`take_card_menu`).
-    CardMenu,
     /// The selection menu eligibility or range changed; query [`Editor::selection_anchor`].
     SelectionChanged,
 }
@@ -319,7 +317,6 @@ pub struct Editor {
     pub(crate) card_edit_rev: u64,
     /// The rendered link card the mouse is over (fence start offset), for hover highlight & actions.
     pub(crate) hovered_card: Option<usize>,
-    card_menu_at: Option<(usize, Point<Pixels>)>,
     callout_icon_at: Option<usize>,
     /// In-note search matches (sorted, non-overlapping byte ranges).
     search_matches: Vec<Range<usize>>,
@@ -531,7 +528,6 @@ impl Editor {
             card_editing: std::collections::HashSet::new(),
             card_edit_rev: 0,
             hovered_card: None,
-            card_menu_at: None,
             callout_icon_at: None,
             search_matches: Vec::new(),
             active_match: None,
@@ -1992,13 +1988,18 @@ impl Editor {
             let local = event.position - bounds.origin;
             if let Some(cbox) = layout.card_box_at(local) {
                 let start = cbox.start;
-                window.focus(&self.focus, cx);
-                self.unmark();
-                self.doc.set_selection(Selection::caret(start));
-                self.moved(cx);
-                self.card_menu_at = Some((start, event.position));
-                cx.emit(EditorEvent::CardMenu);
-                return;
+                if let Some(index) = self
+                    .blocks()
+                    .and_then(|blocks| blocks.iter().position(|block| block.range.start == start))
+                {
+                    window.focus(&self.focus, cx);
+                    self.unmark();
+                    self.doc.set_selection(Selection::caret(start));
+                    self.moved(cx);
+                    self.block_menu_at = Some((index, event.position));
+                    cx.emit(EditorEvent::BlockMenu);
+                    return;
+                }
             }
             if let Some(callout) = layout
                 .callout_box_at(local, bounds.size.width)
@@ -2856,8 +2857,11 @@ impl Editor {
     }
 
     /// Where and for which card block a right-click context menu was requested.
-    pub fn take_card_menu(&mut self) -> Option<(usize, Point<Pixels>)> {
-        self.card_menu_at.take()
+    /// Parsed link card for top-level block `index`, if it is a ` ```card ` block.
+    pub fn card_for_block(&self, index: usize) -> Option<diana_core::card::CardBlock> {
+        let blocks = self.blocks()?;
+        let block = blocks.get(index)?;
+        self.card_at_offset(block.range.start)
     }
 
     /// Finds the ` ```card ` block starting at `start` in the current note.

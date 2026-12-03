@@ -20,11 +20,12 @@ may change behaviour).
 
 ### Changed
 
-- Move Callout settings into the block handle menu with a refined single-row color picker, and edit Callout titles and blockquotes directly in Live mode without reverting to raw Markdown.
+- Move Callout settings and Link Card actions/style picker into the unified block handle menu, and edit Callout titles and blockquotes directly in Live mode without reverting to raw Markdown.
 - Unify block controls for code, callouts, diagrams, math and link cards into matching compact icon buttons with hover, press and active-pill feedback, tooltips and shared click targets.
 
 ### Fixed
 
+- Respect system/environment HTTP(S) proxies and TUN Fake-IP (`198.18.0.0/15`) when fetching Link Card metadata and images, and crop card cover images with `object-fit: cover` instead of stretching them.
 - Anchor the block handle menu cleanly above/below the block or viewport floor instead of floating high when space is tight.
 - Keep fold and copy controls visible while clicking into rendered blocks to edit them.
 - Keep Callout controls steady while editing the header and draw inline code backgrounds only on the wrapped rows that contain code.
