@@ -725,6 +725,8 @@ pub struct Workspace {
     /// The last error to show to the user.
     status: Option<SharedString>,
     view: ViewMode,
+    /// Bumped each time `view` changes so the Source/Live segmented pill slides smoothly.
+    view_seq: usize,
     outline_open: bool,
     /// The properties block above the note is open (it shows a row of tags when closed).
     props_open: bool,
@@ -843,6 +845,7 @@ impl Workspace {
             root_focus: cx.focus_handle(),
             status: None,
             view: ViewMode::Live,
+            view_seq: 0,
             outline_open: true,
             props_open: false,
             prop_edit: None,
@@ -5983,7 +5986,10 @@ impl Workspace {
     }
 
     fn set_view(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
-        self.view = mode;
+        if self.view != mode {
+            self.view = mode;
+            self.view_seq = self.view_seq.wrapping_add(1);
+        }
         let live = mode == ViewMode::Live;
         if let Some(editor) = &self.editor {
             editor.update(cx, |e, cx| e.set_live(live, cx));
@@ -6140,13 +6146,55 @@ impl Workspace {
         let view = self.view;
         let t = cx.theme();
 
+        let view_seq = self.view_seq;
+        let seg_w = px(58.0);
+        let seg_h = px(22.0);
+        let seg_pad = px(2.0);
+        let seg_gap = px(2.0);
+        let (fg, hover_bg, pill_bg, pill_radius) =
+            (t.foreground, t.secondary, t.secondary_active, t.radius);
+        let to_x = match view {
+            ViewMode::Source => seg_pad,
+            ViewMode::Live => seg_pad + seg_w + seg_gap,
+        };
+        let from_x = match view {
+            ViewMode::Source => seg_pad + seg_w + seg_gap,
+            ViewMode::Live => seg_pad,
+        };
+        let pill = div()
+            .absolute()
+            .top(seg_pad)
+            .left(to_x)
+            .w(seg_w)
+            .h(seg_h)
+            .rounded(pill_radius)
+            .bg(pill_bg);
+        let pill = if view_seq > 0 {
+            pill.with_animation(
+                ("view-mode-pill", view_seq),
+                Animation::new(Duration::from_millis(160)).with_easing(ease_in_out),
+                move |el, delta| el.left(from_x + (to_x - from_x) * delta),
+            )
+            .into_any_element()
+        } else {
+            pill.into_any_element()
+        };
         let mode_button =
             |id: &'static str, label: &'static str, icon: IconName, mode: ViewMode| {
-                Button::new(id)
-                    .ghost()
-                    .xsmall()
+                let active = view == mode;
+                h_flex()
+                    .id(id)
+                    .relative()
+                    .w(seg_w)
+                    .h(seg_h)
+                    .items_center()
+                    .justify_center()
+                    .rounded(pill_radius)
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(fg)
+                    .when(!active, |el| el.hover(move |d| d.bg(hover_bg)))
                     .child(icon_with_label(icon, label))
-                    .selected(view == mode)
                     .on_click(cx.listener(move |this, _, _, cx| this.set_view(mode, cx)))
             };
         // the button of minimal mode: in the peek it leaves it again
@@ -6200,12 +6248,14 @@ impl Workspace {
                 )
                 .child(
                     h_flex()
+                        .relative()
                         .occlude()
-                        .p_0p5()
-                        .gap_0p5()
+                        .p(seg_pad)
+                        .gap(seg_gap)
                         .rounded(t.radius)
                         .border_1()
                         .border_color(t.border)
+                        .child(pill)
                         .child(mode_button(
                             "view-source",
                             tr("source_view"),

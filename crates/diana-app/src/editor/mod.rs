@@ -1828,13 +1828,17 @@ impl Editor {
     // it stands for "the picture is selected" (drawn with a ring). The keys then act on the
     // picture as a whole, and text typed there starts on a new line below it.
 
-    /// The line of the picture the caret is on (Live mode, no selection).
+    /// The source range of the picture or rendered diagram/math block the caret is on (Live mode,
+    /// no selection).
     fn picture_line(&self) -> Option<Range<usize>> {
         let selection = self.doc.selection();
         if !self.live || !selection.is_empty() {
             return None;
         }
         let layout = self.layout.as_ref()?;
+        if let Some(range) = layout.rendered_diagram_range(selection.head) {
+            return Some(range);
+        }
         let line = &layout.lines[layout.picture_line_index(selection.head)?];
         Some(line.start..line.start + line.len)
     }
@@ -3730,15 +3734,32 @@ mod gpui_tests {
                 line.start,
             )
         });
-        // Focusing/placing caret on the diagram keeps it rendered instead of jumping to source.
+        // Focusing/placing caret on the diagram selects it as a whole (ring, no caret) instead of
+        // jumping to source.
         caret_to(&editor, target, cx);
         editor.read_with(cx, |editor, _| {
-            assert!(editor.layout.as_ref().unwrap().lines[2].image.is_some());
+            let layout = editor.layout.as_ref().unwrap();
+            assert!(layout.lines[2].image.is_some());
+            assert_eq!(layout.picture_line_index(target), Some(2));
             assert!(!editor.doc.is_modified());
         });
-        // Switching to Source reveals editable lines with no preview image.
+        // Right steps cleanly past the whole rendered diagram block onto the next line.
+        cx.dispatch_action(Right);
+        assert_eq!(
+            selection_of(&editor, cx).head,
+            original.find("\n\nAfter").unwrap() + 1
+        );
+        caret_to(&editor, target, cx);
+        // Switching to Source reveals editable lines with no preview image and normal caret.
         editor.update(cx, |e, cx| {
             e.set_diagram_view(block_start, DiagramView::Source, cx)
+        });
+        redraw(cx);
+        editor.read_with(cx, |editor, _| {
+            assert_eq!(
+                editor.layout.as_ref().unwrap().picture_line_index(target),
+                None
+            );
         });
         redraw(cx);
         assert_eq!(shown(&editor, cx)[3], "flowchart LR");

@@ -1742,11 +1742,6 @@ impl EditorLayout {
                 {
                     Pixels::ZERO
                 }
-                // Compact blank lines in Live mode when paragraph spacing is active so manual
-                // blank lines do not create overly wide gaps.
-                (None, None, None) if live && is_empty[i] && typography.paragraph_spacing > 0.0 => {
-                    (line.line_height * 0.55).round().max(px(10.0))
-                }
                 (None, None, None) => line
                     .shaped
                     .as_ref()
@@ -2162,12 +2157,37 @@ impl EditorLayout {
     pub fn card_at_start(&self, offset: usize) -> Option<&CardBox> {
         self.card_boxes.iter().find(|b| b.start == offset)
     }
-    /// The line holding source offset `index` when that line is a picture (shown as one, never
-    /// as Markdown), else `None`.
+    /// The line holding source offset `index` when that line is a picture (or a rendered
+    /// diagram/math block shown as an image rather than source), else `None`.
     pub fn picture_line_index(&self, index: usize) -> Option<usize> {
         let i = self.line_for_index(index)?;
-        self.lines[i].display.as_ref()?.block.image.as_ref()?;
-        Some(i)
+        if self.lines[i]
+            .display
+            .as_ref()
+            .is_some_and(|d| d.block.image.is_some())
+        {
+            return Some(i);
+        }
+        let (start, DiagramView::Rendered) = self.lines[i].diagram_block? else {
+            return None;
+        };
+        let dbox = self.diagram_boxes.iter().find(|b| b.start == start)?;
+        self.lines[dbox.first].image.as_ref()?;
+        Some(dbox.first)
+    }
+
+    /// Source byte range of the rendered diagram/math block containing `index`, when in
+    /// `DiagramView::Rendered` mode with a drawn image.
+    pub fn rendered_diagram_range(&self, index: usize) -> Option<Range<usize>> {
+        let i = self.line_for_index(index)?;
+        let (start, DiagramView::Rendered) = self.lines[i].diagram_block? else {
+            return None;
+        };
+        let dbox = self.diagram_boxes.iter().find(|b| b.start == start)?;
+        self.lines[dbox.first].image.as_ref()?;
+        let first = &self.lines[dbox.first];
+        let last = &self.lines[dbox.last];
+        Some(first.start..(last.start + last.len))
     }
 
     /// The line whose picture is under `at` (editor coordinates), if it is drawn there.
