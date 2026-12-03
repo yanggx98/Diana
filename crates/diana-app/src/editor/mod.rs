@@ -193,7 +193,7 @@ pub fn init(cx: &mut App) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditorEvent {
     /// The text changed (not just the caret).
-    Changed,
+    Changed { callout_settings: Option<usize> },
     /// The slash menu is due, changed its query or is no longer due; read it with
     /// [`Editor::slash`].
     Slash,
@@ -222,8 +222,6 @@ pub enum EditorEvent {
     TableHandleMenu,
     /// A callout's icon was clicked: open the emoji picker for it (`take_callout_icon`).
     CalloutIcon,
-    /// A callout's style button (or header right-click) requested the style menu (`take_callout_menu`).
-    CalloutMenu,
     /// A link card was right-clicked (`take_card_menu`).
     CardMenu,
     /// The selection menu eligibility or range changed; query [`Editor::selection_anchor`].
@@ -276,7 +274,6 @@ pub struct Editor {
     hovered_control_blocks: HoveredBlocks,
     block_control_clip: Option<gpui::Bounds<Pixels>>,
     pressed_control: Option<BlockAction>,
-    active_callout_menu: Option<usize>,
     /// Input-method composition range (bytes).
     marked_range: Option<Range<usize>>,
     /// The outer scroll container this editor sits in.
@@ -322,7 +319,6 @@ pub struct Editor {
     pub(crate) hovered_card: Option<usize>,
     card_menu_at: Option<(usize, Point<Pixels>)>,
     callout_icon_at: Option<usize>,
-    callout_menu_at: Option<(usize, Point<Pixels>)>,
     /// In-note search matches (sorted, non-overlapping byte ranges).
     search_matches: Vec<Range<usize>>,
     /// Index of the active in-note search match in `search_matches`.
@@ -504,7 +500,6 @@ impl Editor {
             hovered_control_blocks: HoveredBlocks::default(),
             block_control_clip: None,
             pressed_control: None,
-            active_callout_menu: None,
             marked_range: None,
             scroll: None,
             reveal_caret: false,
@@ -535,7 +530,6 @@ impl Editor {
             hovered_card: None,
             card_menu_at: None,
             callout_icon_at: None,
-            callout_menu_at: None,
             search_matches: Vec::new(),
             active_match: None,
             slash: None,
@@ -961,13 +955,6 @@ impl Editor {
     }
 
     /// Highlights (or clears the highlight of) a top-level block while its handle menu is open.
-    pub fn set_active_callout_menu(&mut self, start: Option<usize>, cx: &mut Context<Self>) {
-        if self.active_callout_menu != start {
-            self.active_callout_menu = start;
-            cx.notify();
-        }
-    }
-
     pub fn set_highlighted_block(&mut self, block: Option<usize>, cx: &mut Context<Self>) {
         if self.highlighted_block != block {
             self.highlighted_block = block;
@@ -1124,6 +1111,7 @@ impl Editor {
             self.live = live;
             self.clamp_selection_to_visible();
             self.version += 1;
+            self.clamp_callout_selection();
             self.refresh_slash(cx);
             cx.notify();
         }
@@ -1263,21 +1251,27 @@ impl Editor {
     }
 
     fn changed(&mut self, cx: &mut Context<Self>) {
+        self.changed_with(None, cx);
+    }
+
+    fn changed_with(&mut self, callout_settings: Option<usize>, cx: &mut Context<Self>) {
         self.cancel_block_drag(cx);
         self.hovered_block = None;
         self.hovered_table = None;
         self.version += 1;
+        self.clamp_callout_selection();
         self.reveal_caret = true;
         self.blink_epoch = Instant::now();
         self.goal_x = None;
         self.sync_card_editing();
-        cx.emit(EditorEvent::Changed);
+        cx.emit(EditorEvent::Changed { callout_settings });
         self.refresh_slash(cx);
         self.queue_card_metadata(cx);
         cx.notify();
     }
 
     fn moved(&mut self, cx: &mut Context<Self>) {
+        self.clamp_callout_selection();
         self.reveal_caret = true;
         self.blink_epoch = Instant::now();
         self.goal_x = None;
@@ -1319,6 +1313,193 @@ impl Editor {
         });
         self.clamp_selection_to_visible();
         self.changed(cx);
+    }
+
+    fn callout_title_at(&self, at: usize) -> Option<(usize, Range<usize>)> {
+        if !self.live {
+            return None;
+        }
+        let line = motion::line_range(self.doc.text(), at);
+        let title = diana_core::callout::title_range(&self.doc.text()[line.clone()])?;
+        self.spans()?
+            .iter()
+            .any(|span| span.range.start == line.start && span.callout.is_some())
+            .then_some((line.start, line.start + title.start..line.end))
+    }
+
+    /// For a blockquote (or callout body) line in Live mode, returns `(line_start, content_range)`
+    /// where `content_range` begins right after the hidden leading `> ` / `>> ` marker(s).
+    fn quote_content_at(&self, index: usize) -> Option<(usize, Range<usize>)> {
+        if !self.live || self.callout_title_at(index).is_some() {
+            return None;
+        }
+        let text = self.doc.text();
+        let line = motion::line_range(text, index);
+        let spans = self.spans()?;
+        let content_start = spans
+            .iter()
+            .filter(|span| {
+                matches!(span.kind, markdown::SpanKind::BlockQuote { .. })
+                    && span.range.start <= line.end
+                    && line.start <= span.range.end
+            })
+            .flat_map(|span| span.markers.iter())
+            .find_map(|marker| {
+                (marker.range.start >= line.start && marker.range.end <= line.end)
+                    .then_some(marker.range.end)
+            })?;
+        Some((line.start, content_start..line.end))
+    }
+
+    fn backspace_quote_prefix(&mut self, cx: &mut Context<Self>) -> bool {
+        let selection = self.doc.selection();
+        if !selection.is_empty() {
+            return false;
+        }
+        let Some((line, content)) = self.quote_content_at(selection.head) else {
+            return false;
+        };
+        if selection.head != content.start {
+            return false;
+        }
+        let prefix = &self.doc.text()[line..content.start];
+        let Some(gt) = prefix.rfind('>') else {
+            return false;
+        };
+        let remove = if prefix[..gt].contains('>') {
+            // Nested quote: peel one `>` level while keeping a space after the outer `>`.
+            if prefix[..gt].ends_with('>') {
+                (line + gt)..(line + gt + 1)
+            } else {
+                (line + gt)..content.start
+            }
+        } else {
+            line..content.start
+        };
+        self.edit(cx, |d, now| {
+            d.replace(remove, "", diana_core::EditKind::Delete, now)
+        });
+        true
+    }
+
+    fn clamp_callout_selection(&mut self) {
+        let selection = self.doc.selection();
+        if !selection.is_empty() && selection.range() == (0..self.doc.text().len()) {
+            return;
+        }
+        let Some((line, content)) = self
+            .callout_title_at(selection.head)
+            .or_else(|| self.quote_content_at(selection.head))
+        else {
+            return;
+        };
+        if (line..=content.end).contains(&selection.anchor)
+            && selection.range().start < content.start
+        {
+            self.doc.set_selection(Selection {
+                head: selection.head.max(content.start),
+                anchor: selection.anchor.max(content.start),
+            });
+        }
+    }
+
+    fn prepare_callout_input<'a>(
+        &self,
+        range: &mut Range<usize>,
+        text: &'a str,
+    ) -> (std::borrow::Cow<'a, str>, usize) {
+        if range.start < range.end && *range == (0..self.doc.text().len()) {
+            return (text.into(), 0);
+        }
+        let Some((line, title)) = self
+            .callout_title_at(range.start)
+            .filter(|(_, title)| range.end <= title.end)
+        else {
+            return (text.into(), 0);
+        };
+        range.start = range.start.max(title.start);
+        range.end = range.end.max(range.start);
+        let mut text = if text.contains(['\r', '\n']) {
+            text.replace("\r\n", " ").replace(['\r', '\n'], " ").into()
+        } else {
+            std::borrow::Cow::Borrowed(text)
+        };
+        let needs_separator = !text.is_empty()
+            && range.start == title.start
+            && !self.doc.text()[line..title.start].ends_with(char::is_whitespace);
+        if needs_separator {
+            text.to_mut().insert(0, ' ');
+        }
+        (text, usize::from(needs_separator))
+    }
+
+    fn delete_in_callout_title(
+        &mut self,
+        step: fn(&str, usize) -> usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let selection = self.doc.selection();
+        let Some((line, title)) = self.callout_title_at(selection.head) else {
+            return false;
+        };
+        let mut range = selection.range();
+        if range.start < line
+            || range.end > title.end
+            || (!range.is_empty() && range == (0..self.doc.text().len()))
+        {
+            return false;
+        }
+        if range.is_empty() {
+            let other = step(self.doc.text(), selection.head).clamp(title.start, title.end);
+            range = other.min(selection.head)..other.max(selection.head);
+        }
+        range.start = range.start.max(title.start);
+        if !range.is_empty() {
+            self.edit(cx, |d, now| {
+                d.replace(range, "", diana_core::EditKind::Delete, now)
+            });
+        }
+        true
+    }
+
+    fn enter_callout_body(&mut self, cx: &mut Context<Self>) -> bool {
+        let selection = self.doc.selection();
+        let Some((line, title)) = self.callout_title_at(selection.head) else {
+            return false;
+        };
+        if selection.range().start < line || selection.range().end > title.end {
+            return false;
+        }
+        let has_body = self.spans().is_some_and(|spans| {
+            spans.iter().any(|span| {
+                span.range.start == line && span.callout.is_some() && span.range.end > title.end + 1
+            })
+        });
+        self.unmark();
+        if has_body {
+            let text = self.doc.text();
+            let start = title.end + 1;
+            let body = &text[motion::line_range(text, start)];
+            let trimmed = body.trim_start_matches([' ', '\t']);
+            let content = trimmed
+                .strip_prefix('>')
+                .map_or(body, |rest| rest.strip_prefix(' ').unwrap_or(rest));
+            self.doc
+                .set_selection(Selection::caret(start + body.len() - content.len()));
+            self.callout_folds.insert(line, false);
+            self.callout_fold_rev = self.callout_fold_rev.wrapping_add(1);
+            self.moved(cx);
+        } else {
+            self.edit(cx, |d, now| {
+                d.replace(
+                    title.end..title.end,
+                    "\n> ",
+                    diana_core::EditKind::Other,
+                    now,
+                )
+            });
+        }
+        true
     }
 
     /// Runs an edit on the document.
@@ -1435,6 +1616,22 @@ impl Editor {
             self.moved(cx);
             return;
         }
+        let selection = self.doc.selection();
+        if !right
+            && (extend || selection.is_empty())
+            && let Some((line, content)) = self
+                .callout_title_at(selection.head)
+                .or_else(|| self.quote_content_at(selection.head))
+            && selection.head == content.start
+        {
+            let to = if line > 0 { line - 1 } else { content.start };
+            self.doc.set_selection(Selection {
+                anchor: if extend { selection.anchor } else { to },
+                head: to,
+            });
+            self.moved(cx);
+            return;
+        }
         if right {
             self.doc.move_right(extend);
         } else {
@@ -1542,7 +1739,11 @@ impl Editor {
         };
         // text wins: a browser copies the picture next to the words it copied
         if let Some(text) = item.text() {
-            self.edit(cx, |d, now| d.insert(&text, now));
+            let mut range = self.doc.selection().range();
+            let (text, _) = self.prepare_callout_input(&mut range, &text);
+            self.edit(cx, |d, now| {
+                d.replace(range, &text, diana_core::EditKind::Other, now)
+            });
             return;
         }
         let images = clipboard_images(&item);
@@ -1798,10 +1999,14 @@ impl Editor {
             if let Some(callout) = layout
                 .callout_box_at(local, bounds.size.width)
                 .filter(|b| local.y >= b.top && local.y <= b.header_bottom)
+                && let Some(index) = self.blocks().and_then(|blocks| {
+                    blocks
+                        .iter()
+                        .position(|block| block.range.start == callout.start)
+                })
             {
-                window.focus(&self.focus, cx);
-                self.callout_menu_at = Some((callout.start, event.position));
-                cx.emit(EditorEvent::CalloutMenu);
+                self.block_menu_at = Some((index, event.position));
+                cx.emit(EditorEvent::BlockMenu);
                 return;
             }
         }
@@ -1849,9 +2054,16 @@ impl Editor {
         self.callout_icon_at.take()
     }
 
-    /// The callout header offset and window position for the style menu (`EditorEvent::CalloutMenu`).
-    pub fn take_callout_menu(&mut self) -> Option<(usize, Point<Pixels>)> {
-        self.callout_menu_at.take()
+    pub fn callout_for_block(
+        &self,
+        index: usize,
+    ) -> Option<(usize, diana_core::callout::CalloutHeader)> {
+        let blocks = self.blocks()?;
+        let block = blocks
+            .get(index)
+            .filter(|block| block.kind == BlockKind::Quote)?;
+        let start = block.range.start;
+        Some((start, self.callout_header_at(start)?))
     }
 
     /// Parsed callout header at `line_start`, if that line is a callout header.
@@ -1874,40 +2086,71 @@ impl Editor {
         update: diana_core::callout::CalloutUpdate,
         cx: &mut Context<Self>,
     ) -> bool {
+        let new_fold = update.fold;
         let Some(edit) = diana_core::callout::update_header(self.doc.text(), line_start, update)
         else {
             return false;
         };
-        let prev_sel = self.doc.selection();
-        self.edit(cx, |d, now| d.apply_edit(edit, now));
-        // Keep the user's caret out of the header if it was elsewhere, so the card stays rendered.
-        if prev_sel.range().start != line_start {
-            let clamped = prev_sel.head.min(self.doc.text().len());
-            let mut at = clamped;
-            while at > 0 && !self.doc.text().is_char_boundary(at) {
-                at -= 1;
-            }
-            self.doc.set_selection(Selection::caret(at));
-            self.moved(cx);
+        let mut edit = edit;
+        let old = &self.doc.text()[edit.range.clone()];
+        if old == edit.replacement {
+            return false;
         }
+        let old_title = diana_core::callout::title_range(old).unwrap_or(0..0);
+        let new_title = diana_core::callout::title_range(&edit.replacement).unwrap_or(0..0);
+        let map = |at: usize| {
+            if at < edit.range.start {
+                at
+            } else if at > edit.range.end {
+                edit.range.start + edit.replacement.len() + (at - edit.range.end)
+            } else {
+                let old_index = (at - edit.range.start).saturating_sub(old_title.start);
+                let new_text = &edit.replacement[new_title.clone()];
+                let mut index = old_index.min(new_text.len());
+                while !new_text.is_char_boundary(index) {
+                    index -= 1;
+                }
+                edit.range.start + new_title.start + index
+            }
+        };
+        let selection = self.doc.selection();
+        edit.selection = Selection {
+            anchor: map(selection.anchor),
+            head: map(selection.head),
+        };
+        self.doc.apply_edit(edit, Instant::now());
+        self.unmark();
+        if new_fold.is_some() && self.callout_folds.remove(&line_start).is_some() {
+            self.callout_fold_rev = self.callout_fold_rev.wrapping_add(1);
+        }
+        self.changed_with(Some(line_start), cx);
         true
     }
 
-    /// Toggles the collapsed/expanded state of the callout starting at `line_start`.
-    pub fn toggle_callout_fold(
-        &mut self,
-        line_start: usize,
-        default_folded: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let current = self
-            .callout_folds
-            .get(&line_start)
-            .copied()
-            .unwrap_or(default_folded);
-        self.callout_folds.insert(line_start, !current);
+    fn toggle_callout_fold(&mut self, line_start: usize, cx: &mut Context<Self>) {
+        let Some((layout, card)) = self.layout.as_ref().and_then(|layout| {
+            layout
+                .callout_boxes
+                .iter()
+                .find(|card| card.start == line_start)
+                .map(|card| (layout, card))
+        }) else {
+            return;
+        };
+        let folded = !card.folded;
+        let header_end = layout.lines[card.first].start + layout.lines[card.first].len;
+        let last = &layout.lines[card.last];
+        let selection = self.doc.selection().range();
+        let selection_inside =
+            selection.end > header_end && selection.start <= last.start + last.len;
+        self.callout_folds.insert(line_start, folded);
         self.callout_fold_rev = self.callout_fold_rev.wrapping_add(1);
-        cx.notify();
+        if folded && selection_inside {
+            self.doc.set_selection(Selection::caret(header_end));
+            self.moved(cx);
+        } else {
+            cx.notify();
+        }
     }
 
     fn on_mouse_down(
@@ -1916,9 +2159,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(action) = BlockButton::hit(&self.block_controls, event.position)
-            && self.active_callout_menu.is_none()
-        {
+        if let Some(action) = BlockButton::hit(&self.block_controls, event.position) {
             self.pressed_control = Some(action);
             self.last_diagram_click = None;
             cx.notify();
@@ -2139,13 +2380,10 @@ impl Editor {
         if self.marked_range.is_some() || text.is_empty() {
             return false;
         }
+        let mut range = self.doc.selection().range();
+        let (text, _) = self.prepare_callout_input(&mut range, text);
         self.edit(cx, |d, now| {
-            d.replace(
-                d.selection().range(),
-                text,
-                diana_core::EditKind::Other,
-                now,
-            )
+            d.replace(range, &text, diana_core::EditKind::Other, now)
         });
         true
     }
@@ -2332,34 +2570,11 @@ impl Editor {
                 }
             }
             BlockAction::Diagram(start, mode) => self.set_diagram_view(start, mode, cx),
-            BlockAction::CalloutStyle(start) => {
-                if let Some(button) = self
-                    .block_controls
-                    .iter()
-                    .find(|button| button.action == action)
-                {
-                    self.callout_menu_at = Some((start, button.bounds.bottom_left()));
-                    cx.emit(EditorEvent::CalloutMenu);
-                }
-            }
             BlockAction::CalloutIcon(start) => {
                 self.callout_icon_at = Some(start);
                 cx.emit(EditorEvent::CalloutIcon);
             }
-            BlockAction::CalloutFold(start) => {
-                if let Some(callout) = self.layout.as_ref().and_then(|layout| {
-                    layout
-                        .callout_boxes
-                        .iter()
-                        .find(|callout| callout.start == start)
-                }) {
-                    self.toggle_callout_fold(
-                        start,
-                        callout.fold == diana_core::callout::CalloutFold::Collapsed,
-                        cx,
-                    );
-                }
-            }
+            BlockAction::CalloutFold(start) => self.toggle_callout_fold(start, cx),
         }
         true
     }
@@ -2432,10 +2647,9 @@ impl Editor {
         let hovered_control = BlockButton::hit(&self.block_controls, position);
         let hovered_control_blocks = match (self.last_bounds, self.layout.as_ref()) {
             (Some(bounds), Some(layout))
-                if self.active_callout_menu.is_none()
-                    && self
-                        .block_control_clip
-                        .is_some_and(|clip| clip.contains(&position)) =>
+                if self
+                    .block_control_clip
+                    .is_some_and(|clip| clip.contains(&position)) =>
             {
                 HoveredBlocks::at(layout, bounds, position)
             }
@@ -2976,12 +3190,19 @@ impl Render for Editor {
                 if min > 0 && sel.is_empty() && sel.head <= min {
                     return;
                 }
-                if !t.delete_picture(cx) && !t.delete_selected_card(cx) {
+                if !t.delete_in_callout_title(motion::prev_grapheme, cx)
+                    && !t.backspace_quote_prefix(cx)
+                    && !t.delete_picture(cx)
+                    && !t.delete_selected_card(cx)
+                {
                     t.edit(cx, |d, n| d.backspace(n));
                 }
             }))
             .on_action(cx.listener(|t, _: &Delete, _, cx| {
-                if !t.delete_picture(cx) && !t.delete_selected_card(cx) {
+                if !t.delete_in_callout_title(motion::next_grapheme, cx)
+                    && !t.delete_picture(cx)
+                    && !t.delete_selected_card(cx)
+                {
                     t.edit(cx, |d, n| d.delete_forward(n));
                 }
             }))
@@ -2991,14 +3212,21 @@ impl Render for Editor {
                 if min > 0 && sel.is_empty() && sel.head <= min {
                     return;
                 }
-                t.edit(cx, |d, n| d.delete_word_backward(n));
-                t.clamp_selection_to_visible();
+                if !t.delete_in_callout_title(motion::prev_word, cx) {
+                    t.edit(cx, |d, n| d.delete_word_backward(n));
+                    t.clamp_selection_to_visible();
+                }
             }))
             .on_action(cx.listener(|t, _: &DeleteWordForward, _, cx| {
-                t.edit(cx, |d, n| d.delete_word_forward(n))
+                if !t.delete_in_callout_title(motion::next_word, cx) {
+                    t.edit(cx, |d, n| d.delete_word_forward(n));
+                }
             }))
             .on_action(cx.listener(|t, _: &Enter, _, cx| {
                 if t.slash_key(SlashKey::Accept, cx) || t.link_suggest_key(SlashKey::Accept, cx) {
+                    return;
+                }
+                if t.enter_callout_body(cx) {
                     return;
                 }
                 // Enter on a picture or selected link card opens the next line
@@ -4050,7 +4278,7 @@ body", cx,
     }
 
     #[gpui::test]
-    fn revealing_callout_source_keeps_short_header_and_controls_in_place(cx: &mut TestAppContext) {
+    fn focusing_callout_keeps_rendered_title_and_controls_in_place(cx: &mut TestAppContext) {
         let source = "intro\n\n> [!tip]+ A tip\n> Body";
         let (editor, cx) = setup_live(source, cx);
         caret_to(&editor, 0, cx);
@@ -4059,17 +4287,113 @@ body", cx,
             let layout = e.layout.as_ref().unwrap();
             let card = &layout.callout_boxes[0];
             let header = &layout.lines[card.first];
-            let style = card.style_button(bounds.size.width);
             let fold = card.fold_button(bounds.size.width).unwrap();
             assert!(header.x + header.wrap_width <= fold.left());
-            (style, fold, card.header_top, layout.lines[card.last].y)
+            (fold, card.header_top, layout.lines[card.last].y)
         };
         let rendered = editor.read_with(cx, |e, _| geometry(e));
         caret_to(&editor, source.find("A tip").unwrap(), cx);
         editor.read_with(cx, |e, _| {
-            assert!(e.layout.as_ref().unwrap().callout_boxes[0].header_revealed);
+            assert_eq!(
+                e.layout.as_ref().unwrap().lines[2]
+                    .display
+                    .as_ref()
+                    .unwrap()
+                    .text,
+                "A tip"
+            );
             assert_eq!(geometry(e), rendered);
         });
+    }
+
+    #[gpui::test]
+    fn callout_title_accepts_ime_and_protects_its_marker(cx: &mut TestAppContext) {
+        let source = "Before\n\n> [!tip|c=blue]-\n> Body";
+        let (editor, cx) = setup_live(source, cx);
+        let line_start = source.find('>').unwrap();
+        let title_start = source.find("\n> Body").unwrap();
+        caret_to(&editor, line_start, cx);
+        assert_eq!(selection_of(&editor, cx).head, title_start);
+        assert_eq!(shown(&editor, cx)[2], "Tip");
+        cx.dispatch_action(Backspace);
+        cx.dispatch_action(DeleteWordBackward);
+        assert_eq!(text(&editor, cx), source);
+
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.replace_and_mark_text_in_range(None, "\u{4e2d}", Some(1..1), window, cx);
+                assert_eq!(editor.marked_range, Some(title_start + 1..title_start + 4));
+                editor.replace_text_in_range(None, "\u{4e2d}\u{6587}", window, cx);
+            });
+        });
+        redraw(cx);
+        assert_eq!(shown(&editor, cx)[2], "\u{4e2d}\u{6587}");
+        assert_eq!(
+            text(&editor, cx),
+            "Before\n\n> [!tip|c=blue]- \u{4e2d}\u{6587}\n> Body"
+        );
+        let text_before_enter = text(&editor, cx);
+        cx.dispatch_action(Enter);
+        redraw(cx);
+        assert_eq!(text(&editor, cx), text_before_enter);
+        assert_eq!(
+            selection_of(&editor, cx).head,
+            text_before_enter.find("Body").unwrap()
+        );
+        editor.read_with(cx, |e, _| {
+            assert!(!e.layout.as_ref().unwrap().callout_boxes[0].folded)
+        });
+        cx.dispatch_action(Undo);
+        redraw(cx);
+        assert_eq!(text(&editor, cx), source);
+        assert_eq!(shown(&editor, cx)[2], "Tip");
+    }
+
+    #[gpui::test]
+    fn callout_title_can_be_selected_in_place_and_enter_adds_a_body(cx: &mut TestAppContext) {
+        let source = "> [!note|unknown=keep] Existing";
+        let (editor, cx) = setup_live(source, cx);
+        let title = source.find("Existing").unwrap();
+        let caret_target = editor.read_with(cx, |e, _| {
+            let bounds = e.last_bounds.unwrap();
+            bounds.origin
+                + e.layout.as_ref().unwrap().position_for_index(title)
+                + point(px(0.0), px(2.0))
+        });
+        cx.simulate_mouse_down(caret_target, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_up(caret_target, MouseButton::Left, gpui::Modifiers::none());
+        assert_eq!(selection_of(&editor, cx).head, title);
+        editor.update(cx, |e, cx| e.select_range(title..source.len(), cx));
+        cx.dispatch_action(Backspace);
+        redraw(cx);
+        assert_eq!(shown(&editor, cx)[0], "Note");
+        editor.update(cx, |e, cx| {
+            e.insert_text("New\r\n title", cx);
+        });
+        assert_eq!(text(&editor, cx), "> [!note|unknown=keep] New  title");
+        cx.dispatch_action(Enter);
+        assert_eq!(text(&editor, cx), "> [!note|unknown=keep] New  title\n> ");
+    }
+
+    #[gpui::test]
+    fn blockquote_stays_rendered_and_backspace_peels_quote_level(cx: &mut TestAppContext) {
+        let source = "top\n> > nested";
+        let (editor, cx) = setup_live(source, cx);
+        let nested = source.find("nested").unwrap();
+        // Moving into the quote clamps past `> > ` and keeps it rendered (no raw `> ` shown).
+        caret_to(&editor, 4, cx);
+        assert_eq!(selection_of(&editor, cx).head, nested);
+        assert_eq!(shown(&editor, cx)[1], "nested");
+        // Left from the start of quote content jumps to the end of the previous line.
+        cx.dispatch_action(Left);
+        assert_eq!(selection_of(&editor, cx).head, 3);
+        // Back to the quote: first Backspace peels one level, second turns it into plain text.
+        caret_to(&editor, nested, cx);
+        cx.dispatch_action(Backspace);
+        assert_eq!(text(&editor, cx), "top\n> nested");
+        assert_eq!(shown(&editor, cx)[1], "nested");
+        cx.dispatch_action(Backspace);
+        assert_eq!(text(&editor, cx), "top\nnested");
     }
 
     #[gpui::test]
@@ -4086,14 +4410,13 @@ body", cx,
             assert_eq!(card.icon, "🚀");
             assert_eq!(card.title, "Title");
             assert!(card.folded);
-            assert!(!card.header_revealed);
             // folded body line takes zero height
             assert_eq!(layout.lines[card.first + 1].height, Pixels::ZERO);
         });
 
         // Toggle fold expands the body line
         let callout_start = src.find("> [!tip").unwrap();
-        editor.update(cx, |e, cx| e.toggle_callout_fold(callout_start, true, cx));
+        editor.update(cx, |e, cx| e.toggle_callout_fold(callout_start, cx));
         cx.run_until_parked();
         cx.update(|window, _| window.refresh());
         editor.read_with(cx, |e, _| {
@@ -4109,7 +4432,6 @@ body", cx,
         editor.read_with(cx, |e, _| {
             let layout = e.layout.as_ref().unwrap();
             assert_eq!(layout.callout_boxes.len(), 1);
-            assert!(!layout.callout_boxes[0].header_revealed);
         });
 
         // Updating color and icon rewrites the header with canonical `color=` / `icon=`
@@ -4146,7 +4468,15 @@ body", cx,
             assert_eq!(layout.callout_boxes.len(), 1);
             let card = &layout.callout_boxes[0];
             assert_eq!(card.last, card.first + 1);
-            assert!(card.header_revealed);
+            assert!(
+                layout.lines[card.first]
+                    .display
+                    .as_ref()
+                    .unwrap()
+                    .block
+                    .callout
+                    .is_some()
+            );
             assert!(layout.lines[card.first].x > Pixels::ZERO);
         });
     }
@@ -4221,6 +4551,37 @@ body", cx,
             Some("let x = 1;")
         );
         assert_eq!(editor.read_with(cx, |e, _| e.doc.selection()), selection);
+    }
+
+    #[gpui::test]
+    fn copy_control_stays_visible_when_clicking_into_code(cx: &mut TestAppContext) {
+        let source = "Before\n\n```rust\nlet x = 1;\n```";
+        let (editor, cx) = setup_live(source, cx);
+        caret_to(&editor, 0, cx);
+        let mouse = editor.read_with(cx, |e, _| {
+            e.last_bounds.unwrap().origin
+                + e.layout
+                    .as_ref()
+                    .unwrap()
+                    .position_for_index(source.find("let x").unwrap())
+                + point(px(3.0), px(4.0))
+        });
+        let modifiers = gpui::Modifiers::none();
+        cx.simulate_mouse_move(mouse, None, modifiers);
+        redraw(cx);
+        let copy_bounds = |e: &Editor| {
+            e.block_controls
+                .iter()
+                .find(|button| matches!(button.action, BlockAction::Copy(_)))
+                .map(|button| button.bounds)
+        };
+        let before = editor.read_with(cx, |e, _| copy_bounds(e)).unwrap();
+        cx.simulate_mouse_down(mouse, MouseButton::Left, modifiers);
+        redraw(cx);
+        assert_eq!(editor.read_with(cx, |e, _| copy_bounds(e)), Some(before));
+        cx.simulate_mouse_up(mouse, MouseButton::Left, modifiers);
+        redraw(cx);
+        assert_eq!(editor.read_with(cx, |e, _| copy_bounds(e)), Some(before));
     }
 
     #[gpui::test]

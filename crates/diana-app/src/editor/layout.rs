@@ -456,7 +456,6 @@ pub struct CalloutBox {
     pub title: String,
     pub fold: diana_core::callout::CalloutFold,
     pub folded: bool,
-    pub header_revealed: bool,
 }
 
 impl CalloutBox {
@@ -470,34 +469,16 @@ impl CalloutBox {
         )
     }
 
-    /// Style/color menu button at the top-right of the callout card.
-    pub fn style_button(&self, width: Pixels) -> Bounds<Pixels> {
-        self.control_button(width, false)
-    }
-
-    /// Fold toggle chevron button (left of the style button) when the callout is foldable.
+    /// Fold toggle at the right edge when the card has a foldable body.
     pub fn fold_button(&self, width: Pixels) -> Option<Bounds<Pixels>> {
-        (self.fold != diana_core::callout::CalloutFold::None)
-            .then(|| self.control_button(width, true))
-    }
-
-    fn control_button(&self, width: Pixels, foldable: bool) -> Bounds<Pixels> {
-        let side = px(BLOCK_CONTROL_SIZE);
-        Bounds::new(
-            point(width - callout_controls_width(foldable), self.header_top),
-            size(side, side),
-        )
-    }
-}
-
-fn callout_controls_width(foldable: bool) -> Pixels {
-    px(BLOCK_CONTROL_INSET
-        + BLOCK_CONTROL_SIZE
-        + if foldable {
-            BLOCK_CONTROL_GAP + BLOCK_CONTROL_SIZE
-        } else {
-            0.0
+        (self.last > self.first && self.fold != diana_core::callout::CalloutFold::None).then(|| {
+            let side = px(BLOCK_CONTROL_SIZE);
+            Bounds::new(
+                point(width - px(BLOCK_CONTROL_INSET) - side, self.header_top),
+                size(side, side),
+            )
         })
+    }
 }
 
 /// The rounded box behind one code block, in content space (the empty margin around the block
@@ -587,13 +568,15 @@ fn line_box(block: Option<&LineBlock>, width: Pixels, m: &BlockMetrics) -> (Pixe
     let (x, right) = if b.code != CodeLine::None {
         (m.code_padding_x, m.code_padding_x)
     } else if let Some(callout) = &b.callout {
-        let right = if callout.header {
-            callout_controls_width(callout.fold != diana_core::callout::CalloutFold::None)
-                + px(BLOCK_CONTROL_GAP)
-        } else {
-            m.callout_padding_x
-        };
-        (m.callout_padding_x + list, right)
+        let mut x = m.callout_padding_x + list;
+        let mut right = m.callout_padding_x;
+        if callout.header {
+            x += px(BLOCK_CONTROL_SIZE);
+            if callout.has_body && callout.fold != diana_core::callout::CalloutFold::None {
+                right = px(BLOCK_CONTROL_INSET + BLOCK_CONTROL_SIZE + BLOCK_CONTROL_GAP);
+            }
+        }
+        (x, right)
     } else {
         (m.quote_indent * f32::from(b.quote) + list, Pixels::ZERO)
     };
@@ -773,7 +756,10 @@ impl LayoutCache {
                 && card_start.is_none()
                 && !card_hidden
             {
-                if composing {
+                let callout_header = active
+                    .iter()
+                    .any(|span| span.callout.is_some() && span.range.start == start);
+                if composing && !callout_header {
                     // Keep callout card membership while composing with IME so the composing line
                     // stays inside the card and indented, while text/offsets stay 1:1 with source.
                     let callout = active.iter().find_map(|s| {
@@ -1402,6 +1388,46 @@ fn shape(
     let completed_task =
         display.is_some_and(|d| d.runs.iter().any(|r| r.style.checkbox == Some(true)));
     let runs: Vec<TextRun> = match (display, marked) {
+        (Some(d), marked)
+            if let Some(header) = d.block.callout.as_ref().filter(|callout| callout.header) =>
+        {
+            let accent = super::style::callout_colors(header.color, setup.palette.dark).0;
+            let mut run = plain(d.text.len());
+            run.font.weight = gpui::FontWeight::SEMIBOLD;
+            run.color = if d.runs.first().is_some_and(|run| run.style.marker) {
+                setup.palette.marker
+            } else {
+                accent
+            };
+            if let Some(marked) = marked {
+                let start = d.display_from_source(marked.start);
+                let end = d.display_from_source(marked.end);
+                [
+                    TextRun {
+                        len: start,
+                        ..run.clone()
+                    },
+                    TextRun {
+                        len: end - start,
+                        underline: Some(UnderlineStyle {
+                            color: Some(accent),
+                            thickness: px(1.0),
+                            wavy: false,
+                        }),
+                        ..run.clone()
+                    },
+                    TextRun {
+                        len: d.text.len() - end,
+                        ..run
+                    },
+                ]
+                .into_iter()
+                .filter(|run| run.len > 0)
+                .collect()
+            } else {
+                vec![run]
+            }
+        }
         (Some(d), _) => d
             .runs
             .iter()
@@ -1571,6 +1597,8 @@ impl EditorLayout {
                     .is_some_and(|c| c.revealed)
             });
             let folded = last > first
+                && header
+                    .is_some_and(|header| header.fold != diana_core::callout::CalloutFold::None)
                 && !any_body_revealed
                 && callout_folds
                     .get(&c_start)
@@ -1677,11 +1705,6 @@ impl EditorLayout {
             let table = line.table.as_ref().map(|t| t.delimiter);
             let image_height = line.image.as_ref().map(|s| s.height);
             let card_height = line.card.as_ref().map(|s| s.height);
-            let callout_rendered_header = line
-                .display
-                .as_ref()
-                .and_then(|d| d.block.callout.as_ref())
-                .is_some_and(|c| c.header && !c.revealed);
             let rows_height = match (table, image_height, card_height) {
                 _ if line.callout_folded => Pixels::ZERO,
                 (_, Some(h), _) => h,
@@ -1702,7 +1725,6 @@ impl EditorLayout {
                 {
                     Pixels::ZERO
                 }
-                (None, None, None) if callout_rendered_header => line.line_height,
                 // Compact blank lines in Live mode when paragraph spacing is active so manual
                 // blank lines do not create overly wide gaps.
                 (None, None, None) if live && is_empty[i] && typography.paragraph_spacing > 0.0 => {
@@ -2197,9 +2219,6 @@ impl EditorLayout {
                 title: c.title.clone(),
                 fold: c.fold,
                 folded,
-                // If the opening line is composing (IME) its display is None, so `first` is a
-                // body line; never paint a duplicate rendered header onto a body line.
-                header_revealed: !c.header || c.revealed,
             });
             i += 1;
         }

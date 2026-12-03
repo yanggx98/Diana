@@ -1438,10 +1438,10 @@ impl Prepaint {
             bar.corner_radii = Corners::all(metrics.callout_bar_width * 0.5);
             window.paint_quad(bar);
 
-            if !callout.header_revealed {
+            {
                 let style = window.text_style();
                 let font_size = style.font_size.to_pixels(window.rem_size());
-                let header_h = (callout.header_bottom - callout.header_top).max(font_size * 1.4);
+                let header_h = self.layout.lines[callout.first].line_height.max(px(24.0));
                 let header_y = bounds.origin.y + callout.header_top + dy;
                 // emoji / icon on the left
                 let icon_side = (font_size * 1.15).min(header_h * 0.9);
@@ -1487,47 +1487,6 @@ impl Prepaint {
                         )
                         .ok();
                 }
-                // bold title in the callout's accent color
-                let mut bold_font = style.font();
-                bold_font.weight = gpui::FontWeight::SEMIBOLD;
-                let title_run = TextRun {
-                    len: callout.title.len(),
-                    font: bold_font,
-                    color: accent,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let shaped_title = window.text_system().shape_line(
-                    SharedString::from(callout.title.clone()),
-                    font_size,
-                    &[title_run],
-                    None,
-                );
-                let title_left = bounds.origin.x + metrics.callout_padding_x + px(24.0);
-                let title_right = callout
-                    .fold_button(bounds.size.width)
-                    .unwrap_or_else(|| callout.style_button(bounds.size.width))
-                    .left()
-                    + bounds.origin.x
-                    - px(4.0);
-                let title_clip = Bounds::new(
-                    point(title_left, header_y),
-                    size((title_right - title_left).max(Pixels::ZERO), header_h),
-                )
-                .intersect(&visible);
-                window.with_content_mask(Some(ContentMask { bounds: title_clip }), |window| {
-                    shaped_title
-                        .paint(
-                            point(title_left, header_y),
-                            header_h,
-                            TextAlign::Left,
-                            None,
-                            window,
-                            cx,
-                        )
-                        .ok();
-                });
             }
         }
         // quote bars and rules

@@ -17,7 +17,6 @@ use super::{
 pub(super) enum Action {
     Copy(usize),
     Diagram(usize, DiagramView),
-    CalloutStyle(usize),
     CalloutFold(usize),
     CalloutIcon(usize),
 }
@@ -61,7 +60,6 @@ impl Button {
 pub(super) struct HoveredBlocks {
     code: Option<usize>,
     diagram: Option<usize>,
-    callout: Option<usize>,
 }
 
 impl HoveredBlocks {
@@ -71,7 +69,6 @@ impl HoveredBlocks {
         Self {
             code: layout.code_box_at(local, width).map(|block| block.first),
             diagram: layout.diagram_box_at(local).map(|block| block.start),
-            callout: layout.callout_box_at(local, width).map(|block| block.start),
         }
     }
 }
@@ -95,12 +92,12 @@ impl Controls {
         metrics: BlockMetrics,
         window: &Window,
     ) -> Self {
-        if editor.block_drag.is_some() || editor.drag.is_some() {
+        if editor.block_drag.is_some() {
             return Self::default();
         }
         let clip = bounds.intersect(&window.content_mask().bounds);
         let mouse = window.mouse_position();
-        let pointer_inside = clip.contains(&mouse) && editor.active_callout_menu.is_none();
+        let pointer_inside = clip.contains(&mouse);
         let hovered_blocks = if pointer_inside {
             HoveredBlocks::at(layout, bounds, mouse)
         } else {
@@ -149,14 +146,12 @@ impl Controls {
             {
                 continue;
             }
-            if !callout.header_revealed {
-                controls.buttons.push(Button::new(
-                    Action::CalloutIcon(callout.start),
-                    callout.icon_button(&metrics),
-                    bounds.origin,
-                    "callout_change_icon",
-                ));
-            }
+            controls.buttons.push(Button::new(
+                Action::CalloutIcon(callout.start),
+                callout.icon_button(&metrics),
+                bounds.origin,
+                "callout_change_icon",
+            ));
             if let Some(fold) = callout.fold_button(width) {
                 controls.buttons.push(Button::new(
                     Action::CalloutFold(callout.start),
@@ -168,17 +163,6 @@ impl Controls {
                         "block_collapse"
                     },
                 ));
-            }
-            let menu_open = editor.active_callout_menu == Some(callout.start);
-            if menu_open || hovered_blocks.callout == Some(callout.start) {
-                let mut button = Button::new(
-                    Action::CalloutStyle(callout.start),
-                    callout.style_button(width),
-                    bounds.origin,
-                    "block_callout_style",
-                );
-                button.selected = menu_open;
-                controls.buttons.push(button);
             }
         }
         for diagram in &layout.diagram_boxes {
@@ -231,7 +215,6 @@ impl Controls {
             let block = match button.action {
                 Action::Copy(block)
                 | Action::Diagram(block, _)
-                | Action::CalloutStyle(block)
                 | Action::CalloutFold(block)
                 | Action::CalloutIcon(block) => block,
             };
@@ -303,16 +286,6 @@ impl Controls {
             match button.action {
                 Action::Copy(_) => {
                     paint_copy_button(window, button.bounds, button.selected, &palette)
-                }
-                Action::CalloutStyle(_) => {
-                    let center = button.bounds.center();
-                    for x in [-4.0, 0.0, 4.0] {
-                        let dot = Bounds::new(
-                            center + point(px(x - 1.0), -px(1.0)),
-                            size(px(2.0), px(2.0)),
-                        );
-                        window.paint_quad(fill(dot, color).corner_radii(Corners::all(px(1.0))));
-                    }
                 }
                 Action::CalloutFold(_) => {
                     let center = button.bounds.center();

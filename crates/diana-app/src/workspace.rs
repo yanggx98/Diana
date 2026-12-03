@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use diana_core::callout::{BUILTIN_TYPES, CalloutColor, CalloutFold, CalloutHeader, CalloutUpdate};
 use diana_core::slash::SlashAction;
 use diana_core::{
     Document, Folder, Format, Heading, Note, TreeRow, TreeRowKind, Vault, VaultDb, VaultError,
@@ -409,6 +410,163 @@ struct PropEdit {
     _sub: Subscription,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum BlockMenuPage {
+    #[default]
+    Actions,
+    Convert,
+    Callout,
+    CalloutType,
+    CalloutFold,
+}
+
+fn callout_fold_label(fold: CalloutFold) -> &'static str {
+    match fold {
+        CalloutFold::None => "callout_fold_none",
+        CalloutFold::Expanded => "callout_fold_expanded",
+        CalloutFold::Collapsed => "callout_fold_collapsed",
+    }
+}
+
+fn callout_kind_label(kind: &str) -> SharedString {
+    let key = format!("callout_kind.{}", kind.to_ascii_lowercase());
+    i18n::translation(&key).map_or_else(|| kind.to_owned().into(), SharedString::from)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BlockMenuY {
+    Top(Pixels),
+    Bottom(Pixels),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BlockMenuPlacement {
+    x: Pixels,
+    y: BlockMenuY,
+    max_height: Pixels,
+    slide_x: Pixels,
+    slide_y: Pixels,
+}
+
+fn place_block_menu(
+    at: Point<Pixels>,
+    block_bounds: Option<(Pixels, Pixels)>,
+    view: gpui::Size<Pixels>,
+    width: Pixels,
+) -> BlockMenuPlacement {
+    let margin = px(8.0);
+    let side_gap = px(16.0);
+    let block_gap = px(6.0);
+    let max_window_h = (view.height - margin * 2.0).max(px(0.0));
+    let preferred_h = px(240.0).min(max_window_h);
+    let min_usable_h = px(140.0).min(max_window_h);
+
+    // Pop out to the left of the handle with comfortable breathing room so it doesn't touch
+    // the handle pill or cover the highlighted block; fall back above/below the block if narrow.
+    if at.x >= width + side_gap + margin {
+        let x = at.x - width - side_gap;
+        let top = at.y.max(margin);
+        let space_below = (view.height - top - margin).max(px(0.0));
+        let (y, max_height) = if space_below >= preferred_h {
+            (BlockMenuY::Top(top), space_below)
+        } else {
+            // Anchor to the bottom edge so shorter menus sit near the handle instead of floating high.
+            (BlockMenuY::Bottom(margin), max_window_h)
+        };
+        return BlockMenuPlacement {
+            x,
+            y,
+            max_height,
+            slide_x: px(12.0),
+            slide_y: px(0.0),
+        };
+    }
+
+    let x =
+        at.x.min((view.width - width - margin).max(margin))
+            .max(margin);
+    let (block_top, block_bottom) = block_bounds.unwrap_or((at.y, at.y + px(28.0)));
+    let below_top = (block_bottom + block_gap).max(margin);
+    let space_below = (view.height - below_top - margin).max(px(0.0));
+    let above_bottom = (block_top - block_gap).min(view.height - margin);
+    let space_above = (above_bottom - margin).max(px(0.0));
+    let bottom_anchor = (view.height - above_bottom).max(margin);
+
+    if space_below >= preferred_h {
+        BlockMenuPlacement {
+            x,
+            y: BlockMenuY::Top(below_top),
+            max_height: space_below,
+            slide_x: px(0.0),
+            slide_y: px(-8.0),
+        }
+    } else if space_above >= preferred_h {
+        // Anchor the menu's bottom edge to `block_top - block_gap` so it sits flush above the
+        // block regardless of the active page's actual height.
+        BlockMenuPlacement {
+            x,
+            y: BlockMenuY::Bottom(bottom_anchor),
+            max_height: space_above,
+            slide_x: px(0.0),
+            slide_y: px(8.0),
+        }
+    } else if space_below.max(space_above) < min_usable_h {
+        let top = at.y.max(margin);
+        let space_from_click = (view.height - top - margin).max(px(0.0));
+        let (y, max_height, slide_y) = if space_from_click >= min_usable_h {
+            (BlockMenuY::Top(top), space_from_click, px(-8.0))
+        } else {
+            (BlockMenuY::Bottom(margin), max_window_h, px(8.0))
+        };
+        BlockMenuPlacement {
+            x,
+            y,
+            max_height,
+            slide_x: px(0.0),
+            slide_y,
+        }
+    } else if space_below >= space_above {
+        BlockMenuPlacement {
+            x,
+            y: BlockMenuY::Top(below_top),
+            max_height: space_below,
+            slide_x: px(0.0),
+            slide_y: px(-8.0),
+        }
+    } else {
+        BlockMenuPlacement {
+            x,
+            y: BlockMenuY::Bottom(bottom_anchor),
+            max_height: space_above,
+            slide_x: px(0.0),
+            slide_y: px(8.0),
+        }
+    }
+}
+
+fn block_menu_row(
+    id: impl Into<ElementId>,
+    icon_name: IconName,
+    label: impl Into<SharedString>,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
+    let t = cx.theme();
+    let hover = t.list_hover;
+    h_flex()
+        .id(id)
+        .w_full()
+        .h(px(28.0))
+        .px_2()
+        .gap_2()
+        .items_center()
+        .rounded(t.radius)
+        .cursor_pointer()
+        .text_sm()
+        .hover(move |d| d.bg(hover))
+        .child(icon(icon_name))
+        .child(div().flex_1().min_w(px(0.0)).truncate().child(label.into()))
+}
+
 /// What a chosen emoji is for.
 enum PickerTarget {
     /// Insert it into the open note.
@@ -478,7 +636,6 @@ pub struct Workspace {
     pending_properties: bool,
     pending_attachment: bool,
     pending_callout_icon: Option<usize>,
-    callout_menu: Option<(usize, Point<Pixels>)>,
     /// Open right-click menu of a link card: `(block_start, window_position)`.
     card_menu: Option<(usize, Point<Pixels>)>,
     /// Last seen `settings::card_cache_rev` so clearing cache in Settings resets the open editor.
@@ -498,6 +655,7 @@ pub struct Workspace {
     /// Where the table menu is open (the caret is in the cell that was right-clicked).
     table_menu: Option<Point<Pixels>>,
     block_menu: Option<(usize, Point<Pixels>)>,
+    block_menu_page: BlockMenuPage,
     /// Bumped each time `block_menu` opens so its pop-out animation replays cleanly.
     block_menu_seq: usize,
     table_handle_menu: Option<(usize, TableHandle, Point<Pixels>)>,
@@ -628,7 +786,6 @@ impl Workspace {
             pending_properties: false,
             pending_attachment: false,
             pending_callout_icon: None,
-            callout_menu: None,
             card_menu: None,
             card_cache_rev: crate::settings::card_cache_rev(cx),
             git_panel: None,
@@ -641,6 +798,7 @@ impl Workspace {
             folder_menu: None,
             table_menu: None,
             block_menu: None,
+            block_menu_page: BlockMenuPage::Actions,
             block_menu_seq: 0,
             table_handle_menu: None,
             delete_folder: None,
@@ -1129,7 +1287,6 @@ impl Workspace {
             || self.table_menu.is_some()
             || self.block_menu.is_some()
             || self.table_handle_menu.is_some()
-            || self.callout_menu.is_some()
             || self.card_menu.is_some()
             || self.emoji_picker.is_some()
             || self.search_panel.is_some()
@@ -1919,7 +2076,9 @@ impl Workspace {
         self.editor_sub =
             Some(
                 cx.subscribe(&editor, |this, _, event: &EditorEvent, cx| match *event {
-                    EditorEvent::Changed => this.on_editor_changed(cx),
+                    EditorEvent::Changed { callout_settings } => {
+                        this.on_editor_changed(callout_settings, cx)
+                    }
                     EditorEvent::Slash => this.on_slash_changed(cx),
                     EditorEvent::SlashKey(key) => this.on_slash_key(key, cx),
                     EditorEvent::LinkSuggest => this.on_link_suggest_changed(cx),
@@ -1940,6 +2099,7 @@ impl Workspace {
                             .editor
                             .as_ref()
                             .and_then(|editor| editor.update(cx, |e, _| e.take_block_menu()));
+                        this.block_menu_page = BlockMenuPage::Actions;
                         if this.block_menu.is_some() {
                             this.block_menu_seq = this.block_menu_seq.wrapping_add(1);
                         }
@@ -1950,13 +2110,6 @@ impl Workspace {
                             .editor
                             .as_ref()
                             .and_then(|editor| editor.update(cx, |e, _| e.take_callout_icon()));
-                        cx.notify();
-                    }
-                    EditorEvent::CalloutMenu => {
-                        this.callout_menu = this
-                            .editor
-                            .as_ref()
-                            .and_then(|editor| editor.update(cx, |e, _| e.take_callout_menu()));
                         cx.notify();
                     }
                     EditorEvent::CardMenu => {
@@ -2400,8 +2553,16 @@ impl Workspace {
 
     // ---- saving ------------------------------------------------------------------------
 
-    fn on_editor_changed(&mut self, cx: &mut Context<Self>) {
-        self.block_menu = None;
+    fn on_editor_changed(&mut self, callout_settings: Option<usize>, cx: &mut Context<Self>) {
+        let keep_settings_open = self.block_menu_page == BlockMenuPage::Callout
+            && callout_settings.is_some_and(|start| {
+                self.block_menu
+                    .and_then(|(index, _)| self.editor.as_ref()?.read(cx).callout_for_block(index))
+                    .is_some_and(|(current, _)| current == start)
+            });
+        if !keep_settings_open {
+            self.block_menu = None;
+        }
         self.table_handle_menu = None;
         self.save = self.save.after_change();
         self.close_warned = false;
@@ -3559,288 +3720,395 @@ impl Workspace {
         }
     }
 
-    fn render_callout_menu(
-        &self,
-        window: &Window,
+    fn apply_callout_settings(
+        &mut self,
+        start: usize,
+        update: CalloutUpdate,
         cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement + use<>> {
-        let (start, at) = self.callout_menu?;
-        let header = self.editor.as_ref()?.read(cx).callout_header_at(start)?;
-        let t = cx.theme();
-        let (hover, radius, muted, active_bg, border, fg) = (
-            t.list_hover,
-            t.radius,
-            t.muted_foreground,
-            t.sidebar_accent,
-            t.border,
-            t.popover_foreground,
-        );
-        let dark = t.is_dark();
-
-        let color_swatches = diana_core::callout::CalloutColor::ALL
-            .into_iter()
-            .enumerate()
-            .map(|(idx, c)| {
-                let (accent, _, _) = crate::editor::callout_colors(c, dark);
-                let selected = header.color == Some(c);
-                div()
-                    .id(("callout-color", idx))
-                    .w(px(20.0))
-                    .h(px(20.0))
-                    .rounded_full()
-                    .bg(accent)
-                    .cursor_pointer()
-                    .when(selected, |d| d.border_2().border_color(fg))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.callout_menu = None;
-                        if let Some(editor) = this.editor.clone() {
-                            editor.update(cx, |e, cx| {
-                                e.update_callout(
-                                    start,
-                                    diana_core::callout::CalloutUpdate {
-                                        color: Some(Some(c)),
-                                        ..Default::default()
-                                    },
-                                    cx,
-                                );
-                            });
-                        }
-                        cx.notify();
-                    }))
+    ) {
+        if let (Some((index, _)), Some(editor)) = (self.block_menu, self.editor.clone()) {
+            editor.update(cx, |editor, cx| {
+                if editor
+                    .callout_for_block(index)
+                    .is_some_and(|(current, _)| current == start)
+                {
+                    editor.update_callout(start, update, cx);
+                }
             });
+        }
+        cx.notify();
+    }
 
-        let type_buttons = diana_core::callout::BUILTIN_TYPES.iter().enumerate().map(
-            |(idx, &(kind, _, icon_str))| {
-                let active = header.kind.eq_ignore_ascii_case(kind);
+    fn render_callout_settings(
+        &self,
+        start: usize,
+        header: CalloutHeader,
+        at: Point<Pixels>,
+        page: BlockMenuPage,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let t = cx.theme();
+        let (dark, muted, muted_bg, hover, fg, border, radius) = (
+            t.is_dark(),
+            t.muted_foreground,
+            t.muted,
+            t.list_hover,
+            t.foreground,
+            t.border,
+            t.radius,
+        );
+        let (title, back) = match page {
+            BlockMenuPage::CalloutType => ("callout_type", BlockMenuPage::Callout),
+            BlockMenuPage::CalloutFold => ("callout_fold", BlockMenuPage::Callout),
+            _ => ("block_callout_style", BlockMenuPage::Actions),
+        };
+        let head = h_flex()
+            .w_full()
+            .h(px(26.0))
+            .px_1()
+            .items_center()
+            .justify_between()
+            .child(
                 h_flex()
-                    .id(("callout-type", idx))
-                    .px_2()
-                    .py_1()
-                    .gap_1()
+                    .id("callout-settings-back")
+                    .px_1()
+                    .py_0p5()
+                    .gap_0p5()
                     .items_center()
                     .rounded(radius)
                     .cursor_pointer()
                     .text_xs()
-                    .when(active, |d| d.bg(active_bg))
-                    .hover(move |d| d.bg(hover))
-                    .child(icon_str)
-                    .child(kind)
+                    .text_color(muted)
+                    .hover(move |d| d.bg(hover).text_color(fg))
+                    .child(icon(IconName::ChevronLeft).size(px(13.0)))
+                    .child(tr("block_menu_back"))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.callout_menu = None;
-                        if let Some(editor) = this.editor.clone() {
-                            editor.update(cx, |e, cx| {
-                                e.update_callout(
-                                    start,
-                                    diana_core::callout::CalloutUpdate {
-                                        kind: Some(kind.to_owned()),
-                                        ..Default::default()
-                                    },
-                                    cx,
-                                );
-                            });
-                        }
+                        this.block_menu_page = back;
                         cx.notify();
-                    }))
-            },
-        );
-
-        let fold_buttons = [
-            (
-                diana_core::callout::CalloutFold::None,
-                tr("callout_fold_none"),
-            ),
-            (
-                diana_core::callout::CalloutFold::Expanded,
-                tr("callout_fold_expanded"),
-            ),
-            (
-                diana_core::callout::CalloutFold::Collapsed,
-                tr("callout_fold_collapsed"),
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (fold, label))| {
-            let active = header.fold == fold;
-            div()
-                .id(("callout-fold", idx))
-                .px_2()
-                .py_1()
-                .rounded(radius)
-                .cursor_pointer()
-                .text_xs()
-                .when(active, |d| d.bg(active_bg))
-                .hover(move |d| d.bg(hover))
-                .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.callout_menu = None;
-                    if let Some(editor) = this.editor.clone() {
-                        editor.update(cx, |e, cx| {
-                            e.update_callout(
+                    })),
+            )
+            .child(
+                div()
+                    .px_1()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(fg)
+                    .truncate()
+                    .child(tr(title)),
+            );
+        let content = v_flex()
+            .child(head)
+            .child(div().my_1().h(px(1.0)).bg(border));
+        match page {
+            BlockMenuPage::CalloutType => {
+                content
+                    .children(BUILTIN_TYPES.iter().enumerate().map(
+                        |(idx, &(kind, shade, emoji))| {
+                            let selected = header.kind.eq_ignore_ascii_case(kind);
+                            let accent = crate::editor::callout_colors(shade, dark).0;
+                            h_flex()
+                                .id(("callout-type", idx))
+                                .w_full()
+                                .h(px(28.0))
+                                .px_2()
+                                .gap_2()
+                                .items_center()
+                                .rounded(radius)
+                                .cursor_pointer()
+                                .text_sm()
+                                .hover(move |d| d.bg(hover))
+                                .child(
+                                    div()
+                                        .w(px(18.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_sm()
+                                        .child(emoji),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .child(callout_kind_label(kind)),
+                                )
+                                .when(selected, |row| {
+                                    row.child(
+                                        icon(IconName::Check).size(px(14.0)).text_color(accent),
+                                    )
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.block_menu_page = BlockMenuPage::Callout;
+                                    this.apply_callout_settings(
+                                        start,
+                                        CalloutUpdate {
+                                            kind: Some(kind.to_owned()),
+                                            ..Default::default()
+                                        },
+                                        cx,
+                                    );
+                                }))
+                        },
+                    ))
+                    .into_any_element()
+            }
+            BlockMenuPage::CalloutFold => content
+                .children(
+                    [
+                        CalloutFold::None,
+                        CalloutFold::Expanded,
+                        CalloutFold::Collapsed,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, fold)| {
+                        block_menu_row(
+                            ("callout-fold", idx),
+                            IconName::ChevronsUpDown,
+                            tr(callout_fold_label(fold)),
+                            cx,
+                        )
+                        .when(header.fold == fold, |row| {
+                            row.child(icon(IconName::Check).size(px(14.0)))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.block_menu_page = BlockMenuPage::Callout;
+                            this.apply_callout_settings(
                                 start,
-                                diana_core::callout::CalloutUpdate {
+                                CalloutUpdate {
                                     fold: Some(fold),
                                     ..Default::default()
                                 },
                                 cx,
                             );
-                        });
-                    }
-                    cx.notify();
-                }))
-        });
-
-        let menu_w = px(256.0);
-        let menu_h = px(250.0);
-        let win = window.viewport_size();
-        let left = at.x.min((win.width - menu_w - px(8.0)).max(px(8.0)));
-        let top = at.y.min((win.height - menu_h - px(8.0)).max(px(8.0)));
-
-        Some(
-            div()
-                .id("callout-menu-backdrop")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.callout_menu = None;
-                        cx.notify();
+                        }))
                     }),
                 )
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(|this, _, _, cx| {
-                        this.callout_menu = None;
-                        cx.notify();
-                    }),
+                .into_any_element(),
+            _ => {
+                let default_shade = diana_core::callout::default_color(&header.kind);
+                let default_accent = crate::editor::callout_colors(default_shade, dark).0;
+                let default_selected = header.color.is_none();
+                let default_pill = h_flex()
+                    .id("callout-color-default")
+                    .h(px(20.0))
+                    .px_1p5()
+                    .gap_1()
+                    .items_center()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .text_xs()
+                    .bg(if default_selected {
+                        default_accent.opacity(0.14)
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .text_color(if default_selected {
+                        default_accent
+                    } else {
+                        muted
+                    })
+                    .hover(move |d| {
+                        if default_selected {
+                            d.bg(default_accent.opacity(0.2))
+                        } else {
+                            d.bg(hover).text_color(fg)
+                        }
+                    })
+                    .child(tr("callout_default"))
+                    .when(default_selected, |row| {
+                        row.child(
+                            icon(IconName::Check)
+                                .size(px(11.0))
+                                .text_color(default_accent),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.apply_callout_settings(
+                            start,
+                            CalloutUpdate {
+                                color: Some(None),
+                                ..Default::default()
+                            },
+                            cx,
+                        );
+                    }));
+                let swatches = CalloutColor::ALL
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, color)| {
+                        let accent = crate::editor::callout_colors(color, dark).0;
+                        let selected = header.color == Some(color);
+                        div()
+                            .id(("callout-color", idx))
+                            .p(px(1.5))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(if selected {
+                                accent
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .cursor_pointer()
+                            .hover(move |d| d.border_color(accent.opacity(0.65)))
+                            .child(
+                                h_flex()
+                                    .size(px(18.0))
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_full()
+                                    .bg(accent)
+                                    .when(selected, |dot| {
+                                        dot.child(
+                                            icon(IconName::Check)
+                                                .size(px(11.0))
+                                                .text_color(gpui::white()),
+                                        )
+                                    }),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.apply_callout_settings(
+                                    start,
+                                    CalloutUpdate {
+                                        color: Some(Some(color)),
+                                        ..Default::default()
+                                    },
+                                    cx,
+                                );
+                            }))
+                    })
+                    .collect::<Vec<_>>();
+                let type_row =
+                    block_menu_row("callout-type-menu", IconName::Info, tr("callout_type"), cx)
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .truncate()
+                                .max_w(px(108.0))
+                                .child(callout_kind_label(&header.kind)),
+                        )
+                        .child(
+                            icon(IconName::ChevronRight)
+                                .size(px(14.0))
+                                .text_color(muted),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.block_menu_page = BlockMenuPage::CalloutType;
+                            cx.notify();
+                        }));
+                let fold_row = block_menu_row(
+                    "callout-fold-menu",
+                    IconName::ChevronsUpDown,
+                    tr("callout_fold"),
+                    cx,
                 )
                 .child(
-                    crate::popover::surface(
-                        v_flex()
-                            .id("callout-menu")
-                            .absolute()
-                            .left(left)
-                            .top(top)
-                            .w(menu_w)
-                            .p_2p5()
-                            .gap_2p5(),
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .truncate()
+                        .max_w(px(131.0))
+                        .child(tr(callout_fold_label(header.fold))),
+                )
+                .child(
+                    icon(IconName::ChevronRight)
+                        .size(px(14.0))
+                        .text_color(muted),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.block_menu_page = BlockMenuPage::CalloutFold;
+                    cx.notify();
+                }));
+                let emoji_row = block_menu_row(
+                    "callout-change-icon",
+                    IconName::Sticker,
+                    tr("callout_change_icon"),
+                    cx,
+                )
+                .child(
+                    div()
+                        .size(px(22.0))
+                        .rounded(radius)
+                        .bg(muted_bg)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .child(header.effective_icon().to_owned()),
+                )
+                .child(
+                    icon(IconName::ChevronRight)
+                        .size(px(14.0))
+                        .text_color(muted),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.block_menu = None;
+                    this.open_emoji_picker_at(
+                        PickerTarget::CalloutIcon(start),
+                        Some(at),
+                        window,
                         cx,
-                    )
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(
-                            v_flex()
-                                .gap_1()
-                                .child(
-                                    h_flex()
-                                        .justify_between()
-                                        .items_center()
-                                        .child(div().text_xs().text_color(muted).child(tr("callout_color")))
-                                        .when(header.color.is_some(), |d| {
-                                            d.child(
-                                                div()
-                                                    .id("callout-color-reset")
-                                                    .px_1p5()
-                                                    .py_0p5()
-                                                    .rounded(radius)
-                                                    .cursor_pointer()
-                                                    .text_xs()
-                                                    .text_color(muted)
-                                                    .hover(move |d| d.bg(hover))
-                                                    .child(tr("callout_default"))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.callout_menu = None;
-                                                        if let Some(editor) = this.editor.clone() {
-                                                            editor.update(cx, |e, cx| {
-                                                                e.update_callout(
-                                                                    start,
-                                                                    diana_core::callout::CalloutUpdate {
-                                                                        color: Some(None),
-                                                                        ..Default::default()
-                                                                    },
-                                                                    cx,
-                                                                );
-                                                            });
-                                                        }
-                                                        cx.notify();
-                                                    })),
-                                            )
-                                        }),
-                                )
-                                .child(h_flex().gap_1p5().flex_wrap().children(color_swatches)),
-                        )
-                        .child(
-                            v_flex()
-                                .gap_1()
-                                .child(div().text_xs().text_color(muted).child(tr("callout_type")))
-                                .child(h_flex().gap_1().flex_wrap().children(type_buttons)),
-                        )
-                        .child(
-                            v_flex()
-                                .gap_1()
-                                .child(div().text_xs().text_color(muted).child(tr("callout_fold")))
-                                .child(h_flex().gap_1().flex_wrap().children(fold_buttons)),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_1()
-                                .pt_1()
-                                .border_t_1()
-                                .border_color(border)
-                                .child(
-                                    div()
-                                        .id("callout-change-icon")
-                                        .px_2()
-                                        .py_1()
-                                        .rounded(radius)
-                                        .cursor_pointer()
-                                        .text_xs()
-                                        .hover(move |d| d.bg(hover))
-                                        .child(tr("callout_change_icon"))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.callout_menu = None;
-                                            this.open_emoji_picker_at(
-                                                PickerTarget::CalloutIcon(start),
-                                                Some(at),
-                                                window,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                                .when(header.icon.is_some(), |d| {
-                                    d.child(
+                    );
+                }));
+                content
+                    .child(type_row)
+                    .child(fold_row)
+                    .child(div().my_1().h(px(1.0)).bg(border))
+                    .child(
+                        v_flex()
+                            .px_2()
+                            .py_1()
+                            .gap_1p5()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
                                         div()
-                                            .id("callout-reset-icon")
-                                            .px_2()
-                                            .py_1()
-                                            .rounded(radius)
-                                            .cursor_pointer()
                                             .text_xs()
                                             .text_color(muted)
-                                            .hover(move |d| d.bg(hover))
-                                            .child(tr("callout_reset_icon"))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.callout_menu = None;
-                                                if let Some(editor) = this.editor.clone() {
-                                                    editor.update(cx, |e, cx| {
-                                                        e.update_callout(
-                                                            start,
-                                                            diana_core::callout::CalloutUpdate {
-                                                                icon: Some(None),
-                                                                ..Default::default()
-                                                            },
-                                                            cx,
-                                                        );
-                                                    });
-                                                }
-                                                cx.notify();
-                                            })),
+                                            .child(tr("callout_color")),
                                     )
-                                }),
-                        ),
-                ),
-        )
+                                    .child(default_pill),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .children(swatches),
+                            ),
+                    )
+                    .child(div().my_1().h(px(1.0)).bg(border))
+                    .child(emoji_row)
+                    .when(header.icon.is_some(), |content| {
+                        content.child(
+                            block_menu_row(
+                                "callout-reset-icon",
+                                IconName::RotateCcw,
+                                tr("callout_reset_icon"),
+                                cx,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.apply_callout_settings(
+                                        start,
+                                        CalloutUpdate {
+                                            icon: Some(None),
+                                            ..Default::default()
+                                        },
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
+                    })
+                    .into_any_element()
+            }
+        }
     }
 
     fn render_card_menu(
@@ -4104,56 +4372,95 @@ impl Workspace {
         )
     }
 
-    /// The right-click menu of a table: rows, columns, alignment, the whole table.
     fn render_block_menu(
         &self,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let (index, at) = self.block_menu?;
-        let (up, down) = self.editor.as_ref()?.read(cx).block_moves(index);
-        let convertible = self.editor.as_ref()?.read(cx).block_can_turn_into(index);
+        let editor = self.editor.as_ref()?.read(cx);
+        let (up, down) = editor.block_moves(index);
+        let convertible = editor.block_can_turn_into(index);
+        let callout = editor.callout_for_block(index);
         let t = cx.theme();
-        let (hover, radius) = (t.list_hover, t.radius);
-        let entries = [
-            ("block-up", IconName::ArrowUp, tr("move_up"), up),
-            ("block-down", IconName::ArrowDown, tr("move_down"), down),
-            ("block-clip", IconName::Copy, tr("copy_block"), true),
-            ("block-delete", IconName::Trash, tr("delete_block"), true),
-        ];
-        let items = entries
-            .into_iter()
-            .filter(|entry| entry.3)
-            .map(|(id, icon_name, label, _)| {
-                h_flex()
-                    .id(id)
-                    .h(px(28.0))
-                    .px_2()
-                    .gap_2()
-                    .items_center()
-                    .rounded(radius)
-                    .cursor_pointer()
-                    .text_sm()
-                    .hover(move |d| d.bg(hover))
-                    .child(icon(icon_name))
-                    .child(label)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.block_menu = None;
-                        if let Some(editor) = this.editor.clone() {
-                            editor.update(cx, |e, cx| match id {
-                                "block-clip" => {
-                                    e.copy_block(index, cx);
-                                }
-                                "block-up" => e.move_block(index, index.saturating_sub(1), cx),
-                                "block-down" => e.move_block(index, index + 2, cx),
-                                _ => e.delete_block(index, cx),
-                            });
-                        }
-                        this.focus_editor_or_root(window, cx);
-                        cx.notify();
-                    }))
-            });
-        let turn_into_section = convertible.then(|| {
+        let border = t.border;
+        let action_row = |id, icon_name, label, cx: &mut Context<Self>| {
+            block_menu_row(id, icon_name, label, cx).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    this.block_menu = None;
+                    if let Some(editor) = this.editor.clone() {
+                        editor.update(cx, |editor, cx| match id {
+                            "block-clip" => {
+                                editor.copy_block(index, cx);
+                            }
+                            "block-up" => editor.move_block(index, index.saturating_sub(1), cx),
+                            "block-down" => editor.move_block(index, index + 2, cx),
+                            _ => editor.delete_block(index, cx),
+                        });
+                    }
+                    this.focus_editor_or_root(window, cx);
+                    cx.notify();
+                },
+            ))
+        };
+        let actions = |cx: &mut Context<Self>| {
+            v_flex()
+                .when(callout.is_some(), |menu| {
+                    menu.child(
+                        block_menu_row(
+                            "block-callout-settings",
+                            IconName::Settings,
+                            tr("block_callout_style"),
+                            cx,
+                        )
+                        .child(icon(IconName::ChevronRight))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.block_menu_page = BlockMenuPage::Callout;
+                            cx.notify();
+                        })),
+                    )
+                })
+                .when(convertible, |menu| {
+                    menu.child(
+                        block_menu_row("block-convert", IconName::RefreshCw, tr("turn_into"), cx)
+                            .child(icon(IconName::ChevronRight))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.block_menu_page = BlockMenuPage::Convert;
+                                cx.notify();
+                            })),
+                    )
+                })
+                .when(convertible || callout.is_some(), |menu| {
+                    menu.child(div().my_1().h(px(1.0)).bg(border))
+                })
+                .when(up, |menu| {
+                    menu.child(action_row("block-up", IconName::ArrowUp, tr("move_up"), cx))
+                })
+                .when(down, |menu| {
+                    menu.child(action_row(
+                        "block-down",
+                        IconName::ArrowDown,
+                        tr("move_down"),
+                        cx,
+                    ))
+                })
+                .child(action_row(
+                    "block-clip",
+                    IconName::Copy,
+                    tr("copy_block"),
+                    cx,
+                ))
+                .child(div().my_1().h(px(1.0)).bg(border))
+                .child(action_row(
+                    "block-delete",
+                    IconName::Trash,
+                    tr("delete_block"),
+                    cx,
+                ))
+                .into_any_element()
+        };
+        let page = self.block_menu_page;
+        let content = if page == BlockMenuPage::Convert && convertible {
             use diana_core::block_edit::TurnInto;
             let targets = [
                 (
@@ -4218,105 +4525,78 @@ impl Workspace {
                 ),
             ];
             v_flex()
-                .mt_1()
-                .pt_1()
-                .border_t_1()
-                .border_color(t.border)
                 .child(
-                    div()
-                        .px_2()
-                        .py_0p5()
-                        .text_xs()
-                        .text_color(t.muted_foreground)
-                        .child(tr("turn_into")),
+                    block_menu_row(
+                        "turn-back",
+                        IconName::ChevronLeft,
+                        tr("block_menu_back"),
+                        cx,
+                    )
+                    .child(div().text_sm().child(tr("turn_into")))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.block_menu_page = BlockMenuPage::Actions;
+                        cx.notify();
+                    })),
                 )
                 .children(targets.into_iter().map(|(id, icon_name, label, target)| {
-                    h_flex()
-                        .id(id)
-                        .h(px(26.0))
-                        .px_2()
-                        .gap_2()
-                        .items_center()
-                        .rounded(radius)
-                        .cursor_pointer()
-                        .text_sm()
-                        .hover(move |d| d.bg(hover))
-                        .child(icon(icon_name))
-                        .child(label)
-                        .on_click(cx.listener(move |this, _, window, cx| {
+                    block_menu_row(id, icon_name, label, cx).on_click(cx.listener(
+                        move |this, _, window, cx| {
                             this.block_menu = None;
                             if let Some(editor) = this.editor.clone() {
                                 editor.update(cx, |e, cx| e.turn_block_into(index, target, cx));
                             }
                             this.focus_editor_or_root(window, cx);
                             cx.notify();
-                        }))
+                        },
+                    ))
                 }))
-        });
-        let base_count = entries.iter().filter(|entry| entry.3).count() as f32;
-        let width = px(200.0);
-        let raw_height =
-            px(base_count * 28.0 + 12.0 + if convertible { 10.0 * 26.0 + 34.0 } else { 0.0 });
+                .into_any_element()
+        } else if matches!(
+            page,
+            BlockMenuPage::Callout | BlockMenuPage::CalloutType | BlockMenuPage::CalloutFold
+        ) && let Some((start, header)) = callout.clone()
+        {
+            self.render_callout_settings(start, header, at, page, cx)
+        } else {
+            actions(cx)
+        };
         let view = window.viewport_size();
-        let max_height = (view.height - px(16.0)).max(px(120.0));
-        let height = raw_height.min(max_height);
-        // Pop out to the left of the handle with comfortable breathing room so it doesn't touch
-        // the handle pill or cover the highlighted block; fall back to the right if narrow.
-        let gap = px(16.0);
-        let pop_left = at.x >= width + gap + px(8.0);
+        let width = px(252.0).min((view.width - px(16.0)).max(px(0.0)));
         let block_bounds = self
             .editor
             .as_ref()
             .and_then(|e| e.read(cx).block_vertical_bounds(index));
-        let (target_x, target_y, slide_x, slide_y) = if pop_left {
-            let x = at.x - width - gap;
-            let y =
-                at.y.min((view.height - height - px(8.0)).max(px(8.0)))
-                    .max(px(8.0));
-            (x, y, px(12.0), px(0.0))
-        } else {
-            // In minimal mode or narrow windows where there isn't room on the left, anchor the
-            // menu cleanly below (or above) the highlighted block instead of covering its text.
-            let x =
-                at.x.min((view.width - width - px(8.0)).max(px(8.0)))
-                    .max(px(8.0));
-            let (block_top, block_bottom) = block_bounds.unwrap_or((at.y, at.y + px(28.0)));
-            let below = block_bottom + px(6.0);
-            let above = block_top - height - px(6.0);
-            if below + height + px(8.0) <= view.height {
-                (x, below, px(0.0), px(-8.0))
-            } else if above >= px(8.0) {
-                (x, above, px(0.0), px(8.0))
-            } else {
-                let y = below
-                    .min((view.height - height - px(8.0)).max(px(8.0)))
-                    .max(px(8.0));
-                (x, y, px(0.0), px(-8.0))
-            }
-        };
+        let placement = place_block_menu(at, block_bounds, view, width);
         let menu = crate::popover::surface(
             v_flex()
                 .id("block-menu-scroll")
                 .absolute()
-                .left(target_x)
-                .top(target_y)
+                .left(placement.x)
+                .map(|el| match placement.y {
+                    BlockMenuY::Top(top) => el.top(top),
+                    BlockMenuY::Bottom(bottom) => el.bottom(bottom),
+                })
                 .w(width)
-                .max_h(max_height)
+                .max_h(placement.max_height)
                 .overflow_y_scroll()
-                .p_1(),
+                .p_1p5(),
             cx,
         )
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .children(items)
-        .children(turn_into_section)
+        .child(content)
         .with_animation(
             ("block-menu-pop", self.block_menu_seq),
             Animation::new(Duration::from_millis(140)).with_easing(ease_in_out),
             move |menu, delta| {
-                menu.left(target_x + slide_x * (1.0 - delta))
-                    .top(target_y + slide_y * (1.0 - delta))
-                    .opacity(delta)
+                let menu = menu.left(placement.x + placement.slide_x * (1.0 - delta));
+                let menu = match placement.y {
+                    BlockMenuY::Top(top) => menu.top(top + placement.slide_y * (1.0 - delta)),
+                    BlockMenuY::Bottom(bottom) => {
+                        menu.bottom(bottom - placement.slide_y * (1.0 - delta))
+                    }
+                };
+                menu.opacity(delta)
             },
         );
         let close =
@@ -6473,7 +6753,6 @@ impl Render for Workspace {
         }
         let palette = editor_palette(cx);
         let highlighted_block = self.block_menu.map(|(index, _)| index);
-        let active_callout_menu = self.callout_menu.map(|(start, _)| start);
         if let Some(editor) = &self.editor {
             let typography = crate::settings::typography(cx);
             let mono_font = crate::settings::editor_code_font(cx);
@@ -6488,7 +6767,6 @@ impl Render for Workspace {
                 e.set_typography(typography, cx);
                 e.set_mono_font(mono_font, cx);
                 e.set_highlighted_block(highlighted_block, cx);
-                e.set_active_callout_menu(active_callout_menu, cx);
                 e.set_card_fetch_enabled(card_fetch, cx);
                 if cache_cleared {
                     e.clear_card_cache(cx);
@@ -6596,7 +6874,6 @@ impl Render for Workspace {
                         cx.notify();
                     } else if this.block_menu.take().is_some()
                         || this.table_handle_menu.take().is_some()
-                        || this.callout_menu.take().is_some()
                         || this.card_menu.take().is_some()
                     {
                         cx.stop_propagation();
@@ -6649,7 +6926,6 @@ impl Render for Workspace {
             .children(self.render_table_menu(cx))
             .children(self.render_block_menu(window, cx))
             .children(self.render_table_handle_menu(window, cx))
-            .children(self.render_callout_menu(window, cx))
             .children(self.render_card_menu(window, cx))
             .children(self.render_rename(cx))
             .children(self.render_delete_folder(cx))
@@ -7338,6 +7614,49 @@ mod tests {
             ));
             assert!(w.visible_properties().is_some());
         });
+    }
+
+    #[gpui::test]
+    fn card_settings_follow_the_handle_block_instead_of_the_caret(cx: &mut TestAppContext) {
+        let source = "> [!note] First\n> One\n\n> [!tip] Second\n> Two";
+        let (f, cx) = open_vault(&[("n.md", source.as_bytes())], cx);
+        open_note(&f, "n.md", cx);
+        let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+        let caret = source.find("Second").unwrap() + 3;
+        editor.update(cx, |e, cx| e.select_range(caret..caret, cx));
+        f.ws.update(cx, |w, cx| {
+            w.block_menu = Some((0, gpui::point(px(100.0), px(150.0))));
+            w.block_menu_page = BlockMenuPage::Callout;
+            w.apply_callout_settings(
+                0,
+                CalloutUpdate {
+                    color: Some(Some(CalloutColor::Purple)),
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        editor.read_with(cx, |e, _| {
+            let text = e.doc().text();
+            assert_eq!(
+                text,
+                "> [!note|color=purple] First\n> One\n\n> [!tip] Second\n> Two"
+            );
+            assert_eq!(e.doc().selection().head, text.find("Second").unwrap() + 3);
+        });
+        f.ws.read_with(cx, |w, _| {
+            assert!(w.block_menu_page == BlockMenuPage::Callout && w.block_menu.is_some())
+        });
+        editor.update(cx, |e, cx| {
+            e.edit(cx, |doc, _| {
+                doc.undo();
+            })
+        });
+        assert_eq!(
+            editor.read_with(cx, |e, _| e.doc().text().to_owned()),
+            source
+        );
     }
 
     #[gpui::test]
@@ -8353,5 +8672,51 @@ mod tests {
         f.ws.update(cx, |w, cx| w.select_note(other, cx));
         cx.run_until_parked();
         assert!(!slash_open(&f, cx));
+    }
+
+    #[test]
+    fn block_menu_anchors_bottom_flush_above_block_when_narrow_and_low() {
+        let view = gpui::size(px(900.0), px(700.0));
+        let width = px(252.0);
+        // Narrow left margin (e.g. minimal mode) and block near bottom of viewport.
+        let p = place_block_menu(
+            gpui::point(px(40.0), px(540.0)),
+            Some((px(500.0), px(640.0))),
+            view,
+            width,
+        );
+        // Bottom edge sits 6px above block_top (500 - 6 = 494 => bottom offset 700 - 494 = 206).
+        assert_eq!(p.x, px(40.0));
+        assert_eq!(p.y, BlockMenuY::Bottom(px(206.0)));
+        assert_eq!(p.max_height, px(486.0));
+    }
+
+    #[test]
+    fn block_menu_anchors_top_below_block_when_room_below() {
+        let view = gpui::size(px(900.0), px(700.0));
+        let width = px(252.0);
+        let p = place_block_menu(
+            gpui::point(px(40.0), px(120.0)),
+            Some((px(100.0), px(200.0))),
+            view,
+            width,
+        );
+        assert_eq!(p.x, px(40.0));
+        assert_eq!(p.y, BlockMenuY::Top(px(206.0)));
+        assert_eq!(p.max_height, px(486.0));
+    }
+
+    #[test]
+    fn block_menu_pops_left_and_anchors_bottom_near_viewport_floor() {
+        let view = gpui::size(px(1200.0), px(700.0));
+        let width = px(252.0);
+        let p = place_block_menu(
+            gpui::point(px(360.0), px(620.0)),
+            Some((px(600.0), px(680.0))),
+            view,
+            width,
+        );
+        assert_eq!(p.x, px(360.0 - 252.0 - 16.0));
+        assert_eq!(p.y, BlockMenuY::Bottom(px(8.0)));
     }
 }

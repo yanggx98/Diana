@@ -20,10 +20,13 @@ may change behaviour).
 
 ### Changed
 
+- Move Callout settings into the block handle menu with a refined single-row color picker, and edit Callout titles and blockquotes directly in Live mode without reverting to raw Markdown.
 - Unify block controls for code, callouts, diagrams and math with hover and press feedback, tooltips and shared click targets.
 
 ### Fixed
 
+- Anchor the block handle menu cleanly above/below the block or viewport floor instead of floating high when space is tight.
+- Keep fold and copy controls visible while clicking into rendered blocks to edit them.
 - Keep Callout controls steady while editing the header and draw inline code backgrounds only on the wrapped rows that contain code.
 - Keep code, diagram and math controls alongside the opening fence while editing source.
 
