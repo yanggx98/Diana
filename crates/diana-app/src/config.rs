@@ -26,8 +26,16 @@ pub struct Config {
     pub scroll_speed: Option<f32>,
     /// Editor line height multiplier (e.g. 1.75); `None` means the default (1.75).
     pub line_height: Option<f32>,
-    /// Editor font style preset (`"sans"`, `"serif"`, or `"mono"`); `None` means default (`"sans"`).
+    /// Editor font style preset (`"sans"`, `"serif"`, `"mono"`, or `"custom"`); `None` means `"sans"`.
     pub font_family: Option<String>,
+    /// Custom body primary font family name used when `font_family` is `"custom"`.
+    pub custom_font_family: Option<String>,
+    /// Custom body fallback font family name (e.g. for CJK glyphs) used when `font_family` is `"custom"`.
+    pub custom_font_fallback: Option<String>,
+    /// Custom monospace primary font family name for code and Source mode; `None` means bundled JetBrains Mono.
+    pub code_font_family: Option<String>,
+    /// Custom monospace fallback font family name for code and Source mode; `None` means system fallback.
+    pub code_font_fallback: Option<String>,
     /// Editor body font size in px (e.g. 16.0); `None` means the default (16.0).
     pub font_size: Option<f32>,
     /// Editor reading width preset (`"narrow"`, `"normal"`, `"wide"`, `"full"`); `None` means `"normal"`.
@@ -52,6 +60,8 @@ pub struct Config {
     pub last_update_check: Option<u64>,
     /// A release the user chose not to be told about again (`0.2.0`).
     pub skipped_update: Option<String>,
+    /// Whether minimal (folded-sidebar) mode was active when last closed; `None` means off.
+    pub minimal_mode: Option<bool>,
 }
 
 /// How many recent emojis are kept.
@@ -160,7 +170,11 @@ mod tests {
             recent_emoji: vec!["😀".into()],
             scroll_speed: Some(0.75),
             line_height: Some(1.8),
-            font_family: Some("serif".into()),
+            font_family: Some("custom".into()),
+            custom_font_family: Some("Georgia".into()),
+            custom_font_fallback: Some("LXGW WenKai Lite".into()),
+            code_font_family: Some("Cascadia Mono".into()),
+            code_font_fallback: Some("Microsoft YaHei".into()),
             font_size: Some(17.0),
             editor_width: Some("wide".into()),
             paragraph_spacing: Some(12.0),
@@ -173,6 +187,7 @@ mod tests {
             auto_check_updates: Some(false),
             last_update_check: Some(1_700_000_000),
             skipped_update: Some("0.2.0".into()),
+            minimal_mode: Some(true),
         };
         config.save_to(&path).unwrap();
         assert_eq!(Config::load_from(&path), config);

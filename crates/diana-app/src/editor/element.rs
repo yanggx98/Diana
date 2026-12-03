@@ -15,10 +15,11 @@ use super::{
     Editor, Handle, TableHandle,
     drag::{DragMotion, card_offset},
     image::{self, ImageState, ImageStore},
-    layout::{DragGeometry, EditorLayout, LayoutInput, TextSetup, Visible},
-    style::{
-        BlockMetrics, HighlightColor, HighlightStyle, Palette, default_mono_font_family, run_for,
+    layout::{
+        DIAGRAM_SWITCHER_WIDTH, DiagramView, DragGeometry, EditorLayout, LayoutInput, TextSetup,
+        Visible,
     },
+    style::{BlockMetrics, HighlightColor, HighlightStyle, Palette, run_for},
 };
 
 pub(crate) struct EditorElement {
@@ -200,6 +201,100 @@ fn paint_handle(
             dot.corner_radii = Corners::all(px(1.0));
             window.paint_quad(dot);
         }
+    }
+}
+
+fn paint_diagram_switcher(
+    window: &mut Window,
+    bar: Bounds<Pixels>,
+    active: DiagramView,
+    palette: &Palette,
+    text_color: gpui::Hsla,
+    cx: &mut gpui::App,
+) {
+    let mut track = fill(
+        bar,
+        if palette.dark {
+            hsla(0.0, 0.0, 0.16, 0.92)
+        } else {
+            hsla(0.0, 0.0, 0.96, 0.94)
+        },
+    );
+    track.corner_radii = Corners::all(px(6.0));
+    track.border_widths = Edges::all(px(1.0));
+    track.border_color = palette.code_block_border;
+    window.paint_quad(track);
+
+    let seg_w = (bar.size.width - px(4.0)) / 3.0;
+    let seg_h = bar.size.height - px(4.0);
+    let active_ix = match active {
+        DiagramView::Source => 0.0,
+        DiagramView::Both => 1.0,
+        DiagramView::Rendered => 2.0,
+    };
+    let thumb_bounds = Bounds::new(
+        point(
+            bar.origin.x + px(2.0) + seg_w * active_ix,
+            bar.origin.y + px(2.0),
+        ),
+        size(seg_w, seg_h),
+    );
+    let mut thumb = fill(
+        thumb_bounds,
+        if palette.dark {
+            hsla(0.0, 0.0, 0.28, 1.0)
+        } else {
+            hsla(0.0, 0.0, 1.0, 1.0)
+        },
+    );
+    thumb.corner_radii = Corners::all(px(4.0));
+    thumb.border_widths = Edges::all(px(1.0));
+    thumb.border_color = palette.code_block_border;
+    window.paint_quad(thumb);
+
+    let labels = [
+        (DiagramView::Source, crate::i18n::tr("diagram_source")),
+        (DiagramView::Both, crate::i18n::tr("diagram_both")),
+        (DiagramView::Rendered, crate::i18n::tr("diagram_rendered")),
+    ];
+    let font_size = px(11.0);
+    let base_font = window.text_style().font();
+    for (idx, (mode, label)) in labels.into_iter().enumerate() {
+        let is_active = mode == active;
+        let color = if is_active {
+            text_color
+        } else {
+            palette.marker
+        };
+        let mut font = base_font.clone();
+        if is_active {
+            font.weight = gpui::FontWeight::MEDIUM;
+        }
+        let run = TextRun {
+            len: label.len(),
+            font,
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped =
+            window
+                .text_system()
+                .shape_line(SharedString::from(label), font_size, &[run], None);
+        let seg_left = bar.origin.x + px(2.0) + seg_w * idx as f32;
+        let x = seg_left + ((seg_w - shaped.width) * 0.5).max(px(0.0));
+        let y = bar.origin.y + (bar.size.height - font_size * 1.2) * 0.5;
+        shaped
+            .paint(
+                point(x, y),
+                font_size * 1.2,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            )
+            .ok();
     }
 }
 
@@ -727,7 +822,7 @@ fn text_setup(window: &Window, editor: &Editor, cx: &gpui::App) -> TextSetup {
     let style = window.text_style();
     TextSetup {
         font: style.font(),
-        mono_font: gpui::font(default_mono_font_family()),
+        mono_font: editor.mono_font.clone(),
         font_size: style.font_size.to_pixels(window.rem_size()),
         color: style.color,
         line_height: window.line_height(),
@@ -768,6 +863,8 @@ fn layout_for(
         diagrams: &editor.diagrams,
         callout_folds: &editor.callout_folds,
         callout_fold_rev: editor.callout_fold_rev,
+        diagram_views: &editor.diagram_views,
+        diagram_view_rev: editor.diagram_view_rev,
         visible,
         force,
     };
@@ -1127,6 +1224,7 @@ impl Element for EditorElement {
             editor.hovered_code,
             editor.copied_code.map(|(line, _)| line),
             editor.hovered_callout,
+            editor.hovered_diagram,
         );
         let highlighted_block = editor.highlighted_block;
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
@@ -1264,7 +1362,7 @@ impl Element for EditorElement {
                         preview: Some(preview),
                         floating: true,
                     },
-                    (None, None, None),
+                    (None, None, None, None),
                     window,
                     cx,
                 );
@@ -1287,7 +1385,12 @@ impl Prepaint {
         &self,
         bounds: Bounds<Pixels>,
         pass: PaintPass<'_>,
-        (hovered, copied, hovered_callout): (Option<usize>, Option<usize>, Option<usize>),
+        (hovered, copied, hovered_callout, hovered_diagram): (
+            Option<usize>,
+            Option<usize>,
+            Option<usize>,
+            Option<usize>,
+        ),
         window: &mut Window,
         cx: &mut gpui::App,
     ) {
@@ -1355,7 +1458,10 @@ impl Prepaint {
             }
             let shows_check = copied == Some(code_box.first);
             if pass.preview.is_none() && (hovered == Some(code_box.first) || shows_check) {
-                let button = code_box.copy_button(bounds.size.width);
+                let mut button = code_box.copy_button(bounds.size.width);
+                if self.layout.lines[code_box.first].diagram_block.is_some() {
+                    button.origin.x -= px(DIAGRAM_SWITCHER_WIDTH + 6.0);
+                }
                 let button = Bounds::new(bounds.origin + button.origin, button.size);
                 paint_copy_button(window, button, shows_check, &palette);
             }
@@ -1725,6 +1831,51 @@ impl Prepaint {
                         self.palette.caret,
                         BorderStyle::Solid,
                     ));
+                }
+            }
+            // Live diagram/math preview rendered directly below its editable source in `Both` mode.
+            if let Some(slot) = &line.diagram_preview {
+                let preview_top = top + line.height - slot.height - metrics.image_padding;
+                let preview_bounds = Bounds::new(
+                    point(bounds.origin.x + px(super::image::INSET), preview_top),
+                    size(slot.width, slot.height),
+                );
+                window
+                    .paint_image(
+                        preview_bounds,
+                        preview_bounds,
+                        Corners::all(px(0.0)),
+                        slot.data.clone(),
+                        0,
+                        false,
+                    )
+                    .ok();
+            }
+        }
+        // Diagram/math view mode switchers (Source | Both | Rendered).
+        if pass.preview.is_none() {
+            let text_color = window.text_style().color;
+            for dbox in &self.layout.diagram_boxes {
+                let Some(dy) = pass.dy(dbox.first) else {
+                    continue;
+                };
+                let (top, bottom) = (
+                    bounds.origin.y + dbox.top + dy,
+                    bounds.origin.y + dbox.bottom + dy,
+                );
+                if bottom < visible.top() || top > visible.bottom() {
+                    continue;
+                }
+                if hovered_diagram == Some(dbox.start) || dbox.mode != DiagramView::Rendered {
+                    let local = dbox.switcher_bounds(bounds.size.width);
+                    let bar = Bounds::new(
+                        point(
+                            bounds.origin.x + local.origin.x,
+                            bounds.origin.y + local.origin.y + dy,
+                        ),
+                        local.size,
+                    );
+                    paint_diagram_switcher(window, bar, dbox.mode, &self.palette, text_color, cx);
                 }
             }
         }

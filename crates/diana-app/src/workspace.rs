@@ -157,10 +157,56 @@ enum SidebarTab {
     Tags,
 }
 
-/// A picture of the note shown large over it. It takes the focus, so Escape closes it.
+/// State of the floating note-link completion popup (`[[query` or `[label](query`).
+struct OpenLinkMenu {
+    matches: Vec<Note>,
+    selected: usize,
+}
+
+/// A picture (or gallery of pictures) of the note shown large over the window. It takes the focus,
+/// so Escape, arrow keys and zoom shortcuts work directly.
 struct Lightbox {
-    image: Enlarged,
+    images: Vec<Enlarged>,
+    index: usize,
+    /// Zoom factor relative to fit-to-window size (`1.0` = fit).
+    zoom: f32,
+    /// Pan offset in logical pixels relative to center.
+    pan: (f32, f32),
+    /// Active drag state: `(mouse_start, pan_start)`.
+    drag: Option<(Point<Pixels>, (f32, f32))>,
     focus: FocusHandle,
+}
+
+impl Lightbox {
+    const MIN_ZOOM: f32 = 0.25;
+    const MAX_ZOOM: f32 = 5.0;
+
+    fn current(&self) -> &Enlarged {
+        &self.images[self.index]
+    }
+
+    fn reset_view(&mut self) {
+        self.zoom = 1.0;
+        self.pan = (0.0, 0.0);
+        self.drag = None;
+    }
+
+    fn step(&mut self, delta: isize) {
+        let len = self.images.len();
+        if len <= 1 {
+            return;
+        }
+        self.index = (self.index as isize + delta).rem_euclid(len as isize) as usize;
+        self.reset_view();
+    }
+
+    fn zoom_by(&mut self, factor: f32) {
+        let next = (self.zoom * factor).clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
+        self.zoom = next;
+        if next <= 1.0 {
+            self.pan = (0.0, 0.0);
+        }
+    }
 }
 
 /// One row of the Tags tab.
@@ -423,6 +469,7 @@ pub struct Workspace {
     search_panel: Option<OpenSearch>,
     find_bar: Option<OpenFind>,
     slash_menu: Option<OpenSlash>,
+    link_menu: Option<OpenLinkMenu>,
     /// The slash menu's Emoji command ran: open the picker at the next frame (it needs the
     /// window, which the editor's events do not carry).
     pending_emoji: bool,
@@ -570,6 +617,7 @@ impl Workspace {
             search_panel: None,
             find_bar: None,
             slash_menu: None,
+            link_menu: None,
             pending_emoji: false,
             pending_properties: false,
             pending_attachment: false,
@@ -661,6 +709,7 @@ impl Workspace {
                 if let Some(editor) = this.editor.clone() {
                     editor.update(cx, |e, cx| {
                         e.close_slash(cx);
+                        e.close_link_suggest(cx);
                         e.cancel_block_drag(cx);
                     });
                 }
@@ -675,10 +724,15 @@ impl Workspace {
     }
 
     /// Turns on remembering the open folder and note in the config file, and reopens `note` once
-    /// the vault has been scanned.
+    /// the vault has been scanned. Also restores minimal mode if it was enabled last run.
     pub fn remember_in_config(&mut self, note: Option<PathBuf>) {
         self.config_path = config::default_path();
         self.restore = note;
+        if let Some(path) = &self.config_path
+            && Config::load_from(path).minimal_mode.unwrap_or(false)
+        {
+            self.minimal.snap(true);
+        }
     }
 
     /// Changes the remembered settings, if remembering is on.
@@ -1843,15 +1897,19 @@ impl Workspace {
             editor.set_live(live, cx);
             editor.set_palette(palette, cx);
             editor.set_typography(crate::settings::typography(cx), cx);
+            editor.set_mono_font(crate::settings::editor_code_font(cx), cx);
             editor
         });
         self.slash_menu = None;
+        self.link_menu = None;
         self.editor_sub =
             Some(
                 cx.subscribe(&editor, |this, _, event: &EditorEvent, cx| match *event {
                     EditorEvent::Changed => this.on_editor_changed(cx),
                     EditorEvent::Slash => this.on_slash_changed(cx),
                     EditorEvent::SlashKey(key) => this.on_slash_key(key, cx),
+                    EditorEvent::LinkSuggest => this.on_link_suggest_changed(cx),
+                    EditorEvent::LinkSuggestKey(key) => this.on_link_suggest_key(key, cx),
                     EditorEvent::NoteLink => this.open_note_link(cx),
                     EditorEvent::TagClick => this.on_tag_click(cx),
                     EditorEvent::Images => this.on_images(cx),
@@ -1912,6 +1970,216 @@ impl Workspace {
     }
 
     // ---- slash menu --------------------------------------------------------------------
+
+    fn on_link_suggest_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.clone() else {
+            self.link_menu = None;
+            return;
+        };
+        let trigger = editor.read(cx).link_trigger().cloned();
+        let Some(trigger) = trigger else {
+            self.link_menu = None;
+            editor.update(cx, |e, _| e.set_link_suggest_active(false));
+            cx.notify();
+            return;
+        };
+        let query = trigger.query.trim().to_lowercase();
+        let current_path = self.editor_note.as_ref().map(|n| n.path.as_path());
+        let root = self.vault.as_ref().map(|v| v.root());
+        let mut ranked: Vec<(u8, Note)> = Vec::new();
+        let notes = self
+            .tree
+            .as_ref()
+            .map(diana_core::Folder::all_notes)
+            .unwrap_or_default();
+        for note in notes {
+            if current_path.is_some_and(|p| p == note.path) {
+                continue;
+            }
+            let rel = root
+                .and_then(|r| note.path.strip_prefix(r).ok())
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|| note.title.clone());
+            let title_lower = note.title.to_lowercase();
+            let rel_lower = rel.to_lowercase();
+            let rank = if query.is_empty() || title_lower.starts_with(&query) {
+                0
+            } else if title_lower.contains(&query) {
+                1
+            } else if rel_lower.contains(&query) {
+                2
+            } else {
+                continue;
+            };
+            ranked.push((rank, note.clone()));
+        }
+        ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.title.cmp(&b.1.title)));
+        let matches: Vec<Note> = ranked.into_iter().take(10).map(|(_, n)| n).collect();
+        if matches.is_empty() {
+            self.link_menu = None;
+            editor.update(cx, |e, _| e.set_link_suggest_active(false));
+        } else {
+            let selected = self
+                .link_menu
+                .as_ref()
+                .map_or(0, |m| m.selected.min(matches.len() - 1));
+            self.link_menu = Some(OpenLinkMenu { matches, selected });
+            editor.update(cx, |e, _| e.set_link_suggest_active(true));
+        }
+        cx.notify();
+    }
+
+    fn on_link_suggest_key(&mut self, key: SlashKey, cx: &mut Context<Self>) {
+        let Some(menu) = &mut self.link_menu else {
+            return;
+        };
+        if menu.matches.is_empty() {
+            return;
+        }
+        let len = menu.matches.len();
+        match key {
+            SlashKey::Up => {
+                menu.selected = if menu.selected == 0 {
+                    len - 1
+                } else {
+                    menu.selected - 1
+                };
+                cx.notify();
+            }
+            SlashKey::Down => {
+                menu.selected = (menu.selected + 1) % len;
+                cx.notify();
+            }
+            SlashKey::Accept => {
+                let idx = menu.selected;
+                self.accept_link_completion(idx, cx);
+            }
+            SlashKey::Close => {
+                self.link_menu = None;
+                cx.notify();
+            }
+        }
+    }
+
+    fn accept_link_completion(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(target) = self
+            .link_menu
+            .as_ref()
+            .and_then(|m| m.matches.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        let (Some(editor), Some(current)) = (self.editor.clone(), self.editor_note.clone()) else {
+            return;
+        };
+        let Some(from_dir) = current.path.parent() else {
+            return;
+        };
+        let Some(rel_path) = diana_core::link::relative_note_link(from_dir, &target.path) else {
+            return;
+        };
+        self.link_menu = None;
+        editor.update(cx, |e, cx| {
+            e.apply_link_completion(&target.title, &rel_path, cx);
+        });
+        cx.notify();
+    }
+
+    fn render_link_menu(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        const WIDTH: f32 = 280.0;
+        const ROW_H: f32 = 34.0;
+        const GAP: f32 = 4.0;
+        const MARGIN: f32 = 8.0;
+
+        let menu = self.link_menu.as_ref()?;
+        if menu.matches.is_empty() || self.overlay_open() {
+            return None;
+        }
+        let editor = self.editor.as_ref()?;
+        if !editor.read(cx).focus_handle(cx).is_focused(window) {
+            return None;
+        }
+        let anchor = editor.read(cx).link_anchor()?;
+        let height = (menu.matches.len() as f32 * ROW_H + 12.0).min(280.0);
+        let view = window.viewport_size();
+        let (view_w, view_h) = (f32::from(view.width), f32::from(view.height));
+        let below = f32::from(anchor.bottom()) + GAP;
+        let above = f32::from(anchor.top()) - GAP - height;
+        let y = if below + height + MARGIN <= view_h || above < MARGIN {
+            below.min(view_h - height - MARGIN).max(MARGIN)
+        } else {
+            above
+        };
+        let x = f32::from(anchor.left())
+            .min(view_w - WIDTH - MARGIN)
+            .max(MARGIN);
+
+        let t = cx.theme();
+        let (hover, radius, fg, muted) = (t.list_hover, t.radius, t.foreground, t.muted_foreground);
+        let root = self.vault.as_ref().map(|v| v.root().to_path_buf());
+        let selected = menu.selected;
+
+        let rows = menu.matches.iter().enumerate().map(|(ix, note)| {
+            let is_sel = ix == selected;
+            let folder_hint = root
+                .as_ref()
+                .and_then(|r| note.path.parent()?.strip_prefix(r).ok())
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .filter(|s| !s.is_empty());
+            let note_icon = self.note_icons.get(&note.path).cloned();
+            h_flex()
+                .id(("link-suggest-row", ix))
+                .h(px(ROW_H))
+                .px_2()
+                .gap_2()
+                .items_center()
+                .rounded(radius)
+                .cursor_pointer()
+                .when(is_sel, |d| d.bg(hover))
+                .hover(move |d| d.bg(hover))
+                .child(match note_icon {
+                    Some(emoji) => emoji_icon_sized(emoji, 14.0, window.scale_factor(), cx),
+                    None => Icon::new(IconName::FileText)
+                        .size_3p5()
+                        .text_color(muted)
+                        .into_any_element(),
+                })
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_sm()
+                                .text_color(fg)
+                                .child(note.title.clone()),
+                        )
+                        .when_some(folder_hint, |d, folder| {
+                            d.child(div().truncate().text_xs().text_color(muted).child(folder))
+                        }),
+                )
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.accept_link_completion(ix, cx);
+                }))
+        });
+
+        Some(
+            div()
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .w(px(WIDTH))
+                .max_h(px(280.0))
+                .child(crate::popover::surface(v_flex().p_1p5().children(rows), cx)),
+        )
+    }
 
     /// The editor says the menu opened, changed its query or closed.
     fn on_slash_changed(&mut self, cx: &mut Context<Self>) {
@@ -2498,14 +2766,27 @@ impl Workspace {
         editor.update(cx, |e, cx| e.drop_files(files, window, cx));
     }
 
-    /// A picture was clicked in the open note: it is shown large over the window.
+    /// A picture was clicked in the open note: it is shown large over the window, with all loaded
+    /// pictures of the note available for previous/next navigation.
     fn on_image_click(&mut self, cx: &mut Context<Self>) {
         let Some(editor) = self.editor.clone() else {
             return;
         };
         if let Some(image) = editor.update(cx, |e, _| e.take_enlarged()) {
+            let gallery = editor.read(cx).enlarged_gallery();
+            let (images, index) = match gallery
+                .iter()
+                .position(|item| std::sync::Arc::ptr_eq(&item.data, &image.data))
+            {
+                Some(idx) => (gallery, idx),
+                None => (vec![image], 0),
+            };
             self.lightbox = Some(Lightbox {
-                image,
+                images,
+                index,
+                zoom: 1.0,
+                pan: (0.0, 0.0),
+                drag: None,
                 focus: cx.focus_handle(),
             });
             self.pending_lightbox_focus = true;
@@ -2520,25 +2801,33 @@ impl Workspace {
         }
     }
 
-    /// The picture, as large as fits in the window (never bigger than it really is), over a dimmed
-    /// backdrop. A click anywhere or Escape closes it.
+    /// The picture, as large as fits in the window (scalable via wheel/buttons, pannable by
+    /// dragging, and navigable across all pictures in the note), over a dimmed backdrop.
     fn render_lightbox(&self, window: &Window, cx: &Context<Self>) -> Option<impl IntoElement> {
         let lightbox = self.lightbox.as_ref()?;
+        let current = lightbox.current();
         let view = window.viewport_size();
-        let (w, h) = lightbox.image.size;
-        let room = (f32::from(view.width) * 0.92, f32::from(view.height) * 0.86);
-        let scale = if w > 0.0 && h > 0.0 {
+        let (w, h) = current.size;
+        let room = (f32::from(view.width) * 0.90, f32::from(view.height) * 0.80);
+        let fit_scale = if w > 0.0 && h > 0.0 {
             (room.0 / w).min(room.1 / h).min(1.0)
         } else {
             1.0
         };
-        let alt = lightbox.image.alt.clone();
+        let scale = fit_scale * lightbox.zoom;
+        let alt = current.alt.clone();
+        let total = lightbox.images.len();
+        let idx = lightbox.index;
+        let zoom_pct = (lightbox.zoom * 100.0).round() as i32;
+        let (pan_x, pan_y) = lightbox.pan;
+        let dragging = lightbox.drag.is_some();
         let t = cx.theme();
-        let content = img(lightbox.image.data.clone())
+
+        let content = img(current.data.clone())
             .w(px(w * scale))
             .h(px(h * scale))
             .rounded(px(6.0));
-        let frame = if lightbox.image.surface {
+        let inner = if current.surface {
             div()
                 .p_4()
                 .rounded(px(8.0))
@@ -2550,37 +2839,250 @@ impl Workspace {
         } else {
             content.into_any_element()
         };
+        let frame = div()
+            .id("lightbox-image-frame")
+            .relative()
+            .left(px(pan_x))
+            .top(px(pan_y))
+            .when(dragging, |d| d.cursor_grabbing())
+            .when(!dragging, |d| d.cursor_grab())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(lb) = &mut this.lightbox {
+                        if e.click_count >= 2 {
+                            lb.reset_view();
+                        } else {
+                            lb.drag = Some((e.position, lb.pan));
+                        }
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(inner);
+
+        let nav_btn = |id: &'static str, icon: IconName, delta: isize| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(40.0))
+                .rounded_full()
+                .bg(gpui::black().opacity(0.45))
+                .text_color(gpui::white().opacity(0.9))
+                .cursor_pointer()
+                .hover(|d| d.bg(gpui::black().opacity(0.7)))
+                .child(Icon::new(icon).size_5())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(lb) = &mut this.lightbox {
+                        lb.step(delta);
+                        cx.notify();
+                    }
+                }))
+        };
+
+        let controls = h_flex()
+            .id("lightbox-controls")
+            .items_center()
+            .gap_1()
+            .px_2p5()
+            .py_1()
+            .rounded_full()
+            .bg(gpui::black().opacity(0.62))
+            .border_1()
+            .border_color(gpui::white().opacity(0.14))
+            .text_color(gpui::white().opacity(0.9))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                Button::new("lightbox-zoom-out")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Minus)
+                    .text_color(gpui::white().opacity(0.9))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(lb) = &mut this.lightbox {
+                            lb.zoom_by(1.0 / 1.25);
+                            cx.notify();
+                        }
+                    })),
+            )
+            .child(
+                Button::new("lightbox-zoom-reset")
+                    .ghost()
+                    .xsmall()
+                    .label(format!("{zoom_pct}%"))
+                    .text_color(gpui::white().opacity(0.9))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(lb) = &mut this.lightbox {
+                            lb.reset_view();
+                            cx.notify();
+                        }
+                    })),
+            )
+            .child(
+                Button::new("lightbox-zoom-in")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Plus)
+                    .text_color(gpui::white().opacity(0.9))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(lb) = &mut this.lightbox {
+                            lb.zoom_by(1.25);
+                            cx.notify();
+                        }
+                    })),
+            )
+            .when(total > 1, |d| {
+                d.child(
+                    div()
+                        .mx_1()
+                        .h(px(12.0))
+                        .w(px(1.0))
+                        .bg(gpui::white().opacity(0.22)),
+                )
+                .child(
+                    div()
+                        .px_1()
+                        .text_xs()
+                        .text_color(gpui::white().opacity(0.8))
+                        .child(format!("{} / {total}", idx + 1)),
+                )
+            });
+
         Some(
             div()
                 .id("lightbox")
                 .absolute()
                 .inset_0()
+                .overflow_hidden()
                 .occlude()
                 .track_focus(&lightbox.focus)
                 .flex()
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap_3()
-                .bg(gpui::black().opacity(0.82))
+                .bg(gpui::black().opacity(0.84))
                 .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
-                    if e.keystroke.key == "escape" {
-                        this.close_lightbox(window, cx);
+                    match e.keystroke.key.as_str() {
+                        "escape" => this.close_lightbox(window, cx),
+                        "left" => {
+                            if let Some(lb) = &mut this.lightbox {
+                                lb.step(-1);
+                                cx.notify();
+                            }
+                        }
+                        "right" => {
+                            if let Some(lb) = &mut this.lightbox {
+                                lb.step(1);
+                                cx.notify();
+                            }
+                        }
+                        "+" | "=" => {
+                            if let Some(lb) = &mut this.lightbox {
+                                lb.zoom_by(1.25);
+                                cx.notify();
+                            }
+                        }
+                        "-" => {
+                            if let Some(lb) = &mut this.lightbox {
+                                lb.zoom_by(1.0 / 1.25);
+                                cx.notify();
+                            }
+                        }
+                        "0" => {
+                            if let Some(lb) = &mut this.lightbox {
+                                lb.reset_view();
+                                cx.notify();
+                            }
+                        }
+                        _ => {}
                     }
                 }))
+                .on_scroll(cx.listener(|this, e: &gpui::ScrollEvent, _, cx| {
+                    cx.stop_propagation();
+                    let dy = match e.delta {
+                        gpui::ScrollDelta::Lines(p) => p.y,
+                        gpui::ScrollDelta::Pixels(p) => f32::from(p.y) / 40.0,
+                    };
+                    if dy.abs() > f32::EPSILON
+                        && let Some(lb) = &mut this.lightbox
+                    {
+                        let factor = if dy > 0.0 { 1.12 } else { 1.0 / 1.12 };
+                        lb.zoom_by(factor);
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, _, cx| {
+                    if let Some(lb) = &mut this.lightbox
+                        && let Some((start, origin)) = lb.drag
+                    {
+                        let dx = f32::from(e.position.x - start.x);
+                        let dy = f32::from(e.position.y - start.y);
+                        lb.pan = (origin.0 + dx, origin.1 + dy);
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        if let Some(lb) = &mut this.lightbox
+                            && lb.drag.take().is_some()
+                        {
+                            cx.notify();
+                        }
+                    }),
+                )
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| this.close_lightbox(window, cx)),
                 )
                 .child(frame)
-                .when(!alt.is_empty(), |d| {
+                .when(total > 1, |d| {
                     d.child(
                         div()
-                            .text_sm()
-                            .text_color(gpui::white().opacity(0.8))
-                            .child(alt),
+                            .absolute()
+                            .left(px(20.0))
+                            .top_0()
+                            .bottom_0()
+                            .flex()
+                            .items_center()
+                            .child(nav_btn("lightbox-prev", IconName::ChevronLeft, -1)),
                     )
-                }),
+                    .child(
+                        div()
+                            .absolute()
+                            .right(px(20.0))
+                            .top_0()
+                            .bottom_0()
+                            .flex()
+                            .items_center()
+                            .child(nav_btn("lightbox-next", IconName::ChevronRight, 1)),
+                    )
+                })
+                .child(
+                    v_flex()
+                        .absolute()
+                        .bottom(px(20.0))
+                        .left_0()
+                        .right_0()
+                        .items_center()
+                        .gap_2()
+                        .when(!alt.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .max_w(px(640.0))
+                                    .truncate()
+                                    .text_sm()
+                                    .text_color(gpui::white().opacity(0.85))
+                                    .child(alt),
+                            )
+                        })
+                        .child(controls),
+                ),
         )
     }
 
@@ -3421,6 +3923,12 @@ impl Workspace {
                     TurnInto::Quote,
                 ),
                 (
+                    "turn-callout",
+                    IconName::Info,
+                    tr("slash.callout"),
+                    TurnInto::Callout,
+                ),
+                (
                     "turn-code",
                     IconName::Code,
                     tr("slash.code"),
@@ -3463,26 +3971,56 @@ impl Workspace {
                         }))
                 }))
         });
+        let base_count = entries.iter().filter(|entry| entry.3).count() as f32;
         let width = px(200.0);
-        let height = px(if convertible { 380.0 } else { 122.0 });
+        let raw_height =
+            px(base_count * 28.0 + 12.0 + if convertible { 10.0 * 26.0 + 34.0 } else { 0.0 });
         let view = window.viewport_size();
+        let max_height = (view.height - px(16.0)).max(px(120.0));
+        let height = raw_height.min(max_height);
         // Pop out to the left of the handle with comfortable breathing room so it doesn't touch
         // the handle pill or cover the highlighted block; fall back to the right if narrow.
         let gap = px(16.0);
         let pop_left = at.x >= width + gap + px(8.0);
-        let target_x = if pop_left {
-            at.x - width - gap
+        let block_bounds = self
+            .editor
+            .as_ref()
+            .and_then(|e| e.read(cx).block_vertical_bounds(index));
+        let (target_x, target_y, slide_x, slide_y) = if pop_left {
+            let x = at.x - width - gap;
+            let y =
+                at.y.min((view.height - height - px(8.0)).max(px(8.0)))
+                    .max(px(8.0));
+            (x, y, px(12.0), px(0.0))
         } else {
-            (at.x + gap).min((view.width - width - px(8.0)).max(px(8.0)))
+            // In minimal mode or narrow windows where there isn't room on the left, anchor the
+            // menu cleanly below (or above) the highlighted block instead of covering its text.
+            let x =
+                at.x.min((view.width - width - px(8.0)).max(px(8.0)))
+                    .max(px(8.0));
+            let (block_top, block_bottom) = block_bounds.unwrap_or((at.y, at.y + px(28.0)));
+            let below = block_bottom + px(6.0);
+            let above = block_top - height - px(6.0);
+            if below + height + px(8.0) <= view.height {
+                (x, below, px(0.0), px(-8.0))
+            } else if above >= px(8.0) {
+                (x, above, px(0.0), px(8.0))
+            } else {
+                let y = below
+                    .min((view.height - height - px(8.0)).max(px(8.0)))
+                    .max(px(8.0));
+                (x, y, px(0.0), px(-8.0))
+            }
         };
-        let target_y = at.y.min((view.height - height - px(8.0)).max(px(8.0)));
-        let slide_from = if pop_left { px(12.0) } else { px(-12.0) };
         let menu = crate::popover::surface(
             v_flex()
+                .id("block-menu-scroll")
                 .absolute()
                 .left(target_x)
                 .top(target_y)
                 .w(width)
+                .max_h(max_height)
+                .overflow_y_scroll()
                 .p_1(),
             cx,
         )
@@ -3494,7 +4032,8 @@ impl Workspace {
             ("block-menu-pop", self.block_menu_seq),
             Animation::new(Duration::from_millis(140)).with_easing(ease_in_out),
             move |menu, delta| {
-                menu.left(target_x + slide_from * (1.0 - delta))
+                menu.left(target_x + slide_x * (1.0 - delta))
+                    .top(target_y + slide_y * (1.0 - delta))
                     .opacity(delta)
             },
         );
@@ -4929,6 +5468,7 @@ impl Workspace {
             return;
         }
         self.minimal.set_target(on);
+        self.remember(|c| c.minimal_mode = Some(on));
         // the peek is part of minimal mode only; it starts over each time
         self.peek.reset();
         self.peek_close = None;
@@ -5383,7 +5923,8 @@ impl Workspace {
                         let lh = crate::settings::line_height(cx);
                         let body_size = crate::settings::font_size(cx);
                         let source_size = (body_size - 2.0).max(11.0);
-                        let body_font = crate::settings::editor_font_family(cx);
+                        let body_font = crate::settings::editor_body_font(cx);
+                        let code_font = crate::settings::editor_code_font(cx);
                         let has_front = front.is_some();
                         d.child(
                             div()
@@ -5391,11 +5932,11 @@ impl Workspace {
                                 .text_color(t.foreground)
                                 .map(|d| match self.view {
                                     ViewMode::Source => d
-                                        .font_family(crate::editor::default_mono_font_family())
+                                        .font(code_font)
                                         .text_size(px(source_size))
                                         .line_height(px((source_size * lh).round())),
                                     ViewMode::Live => d
-                                        .when_some(body_font, |d, family| d.font_family(family))
+                                        .when_some(body_font, |d, font| d.font(font))
                                         .text_size(px(body_size))
                                         .line_height(px((body_size * lh).round())),
                                 })
@@ -5638,9 +6179,11 @@ impl Render for Workspace {
         let highlighted_block = self.block_menu.map(|(index, _)| index);
         if let Some(editor) = &self.editor {
             let typography = crate::settings::typography(cx);
+            let mono_font = crate::settings::editor_code_font(cx);
             editor.update(cx, |e, cx| {
                 e.set_palette(palette, cx);
                 e.set_typography(typography, cx);
+                e.set_mono_font(mono_font, cx);
                 e.set_highlighted_block(highlighted_block, cx);
             });
         }
@@ -5804,6 +6347,7 @@ impl Render for Workspace {
             .children(self.render_search_panel(cx))
             .children(self.render_delete(cx))
             .children(self.render_slash_menu(window, cx))
+            .children(self.render_link_menu(window, cx))
             .children(self.render_selection_menu(window, cx))
             .into_any_element()
     }
@@ -6410,7 +6954,7 @@ mod tests {
                 w.overlay_open(),
                 "the wheel and the menus see it as an overlay"
             );
-            assert_eq!(w.lightbox.as_ref().unwrap().image.alt, "pic");
+            assert_eq!(w.lightbox.as_ref().unwrap().current().alt, "pic");
         });
         // Escape closes it
         cx.simulate_keystrokes("escape");

@@ -7,6 +7,15 @@ may change behaviour).
 
 ## [Unreleased]
 
+### Added
+
+- Customize body (Live mode) and code/Source mode fonts with separate primary and fallback system font families, searchable font pickers, and live previews in Settings > Editor.
+- Remember minimal mode between runs.
+- Enhance the image lightbox with scroll-wheel/button zoom, drag-to-pan, double-click reset, keyboard shortcuts, and previous/next navigation across all images in a note.
+- Add Callout conversion (both to and from Callout blocks) to the block handle's "Turn into" menu.
+- Add note link completion triggered by `[[query` or `[label](query` that inserts standard relative Markdown links.
+- Keep Mermaid, PlantUML and Math blocks rendered on focus and add a per-block segmented switcher (`Code` / `Both` / `View`) to toggle between source, split live preview, and rendered modes.
+
 ## [0.4.1] - 2026-12-02
 
 ### Changed
