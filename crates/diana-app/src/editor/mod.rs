@@ -304,6 +304,8 @@ pub struct Editor {
     drag_motion: Rc<drag::DragMotion>,
     /// The block whose code was just copied (first line) and when: its button shows a tick.
     pub(crate) copied_code: Option<(usize, Instant)>,
+    /// The link card whose URL was just copied (block start) and when: its button shows a tick.
+    pub(crate) copied_card: Option<(usize, Instant)>,
     /// User-toggled callout fold state, keyed by the callout header line's start byte offset.
     pub(crate) callout_folds: std::collections::HashMap<usize, bool>,
     pub(crate) callout_fold_rev: u64,
@@ -520,6 +522,7 @@ impl Editor {
             block_drag_frame_pending: false,
             drag_motion: Rc::default(),
             copied_code: None,
+            copied_card: None,
             callout_folds: std::collections::HashMap::new(),
             callout_fold_rev: 0,
             diagram_views: std::collections::HashMap::new(),
@@ -1219,6 +1222,7 @@ impl Editor {
         self.block_controls.clear();
         self.pressed_control = None;
         self.copied_code = None;
+        self.copied_card = None;
         let caret = self.doc.selection().head;
         self.cancel_block_drag(cx);
         self.hovered_block = None;
@@ -2575,6 +2579,11 @@ impl Editor {
                 cx.emit(EditorEvent::CalloutIcon);
             }
             BlockAction::CalloutFold(start) => self.toggle_callout_fold(start, cx),
+            BlockAction::Card(start, card_action) => match card_action {
+                CardAction::Edit => self.edit_card_source(start, cx),
+                CardAction::Refresh => self.refresh_card(start, cx),
+                CardAction::Copy => self.copy_card_url(start, cx),
+            },
         }
         true
     }
@@ -2641,6 +2650,27 @@ impl Editor {
         .detach();
         cx.notify();
         true
+    }
+
+    fn copy_card_url(&mut self, start: usize, cx: &mut Context<Self>) {
+        let Some(card) = self.card_at_offset(start) else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(card.data.url));
+        let stamp = Instant::now();
+        self.copied_card = Some((start, stamp));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPIED_TICK).await;
+            this.update(cx, |editor, cx| {
+                if editor.copied_card.is_some_and(|(_, at)| at == stamp) {
+                    editor.copied_card = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
     }
 
     fn update_hover(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
@@ -2985,18 +3015,6 @@ impl Editor {
             return false;
         };
         let local = position - bounds.origin;
-        if let Some((start, action)) = layout.card_action_at(local) {
-            match action {
-                CardAction::Edit => self.edit_card_source(start, cx),
-                CardAction::Refresh => self.refresh_card(start, cx),
-                CardAction::Copy => {
-                    if let Some(card) = self.card_at_offset(start) {
-                        cx.write_to_clipboard(ClipboardItem::new_string(card.data.url));
-                    }
-                }
-            }
-            return true;
-        }
         let Some(cbox) = layout.card_box_at(local) else {
             return false;
         };

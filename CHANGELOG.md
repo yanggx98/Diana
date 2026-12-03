@@ -21,7 +21,7 @@ may change behaviour).
 ### Changed
 
 - Move Callout settings into the block handle menu with a refined single-row color picker, and edit Callout titles and blockquotes directly in Live mode without reverting to raw Markdown.
-- Unify block controls for code, callouts, diagrams and math with hover and press feedback, tooltips and shared click targets.
+- Unify block controls for code, callouts, diagrams, math and link cards into matching compact icon buttons with hover, press and active-pill feedback, tooltips and shared click targets.
 
 ### Fixed
 

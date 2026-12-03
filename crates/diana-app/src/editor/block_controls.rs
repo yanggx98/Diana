@@ -1,15 +1,14 @@
 //! Block controls share their painted rectangles with mouse input and tooltips.
 
 use gpui::{
-    AnyElement, App, AppContext, BorderStyle, Bounds, ContentMask, Corners, Edges,
-    InteractiveElement, IntoElement, ParentElement, PathBuilder, Pixels, Point, Render,
-    SharedString, StatefulInteractiveElement, Styled, TextAlign, TextRun, Window, div, fill, hsla,
-    point, px, quad, size,
+    AnyElement, App, AppContext, BorderStyle, Bounds, Corners, Edges, InteractiveElement,
+    IntoElement, ParentElement, PathBuilder, Pixels, Point, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, fill, hsla, point, px, quad, size,
 };
 
 use super::{
     Editor,
-    layout::{DiagramView, EditorLayout},
+    layout::{CardAction, DiagramView, EditorLayout},
     style::{BlockMetrics, Palette},
 };
 
@@ -19,6 +18,7 @@ pub(super) enum Action {
     Diagram(usize, DiagramView),
     CalloutFold(usize),
     CalloutIcon(usize),
+    Card(usize, CardAction),
 }
 
 #[derive(Clone, Copy)]
@@ -60,6 +60,7 @@ impl Button {
 pub(super) struct HoveredBlocks {
     code: Option<usize>,
     diagram: Option<usize>,
+    card: Option<usize>,
 }
 
 impl HoveredBlocks {
@@ -69,6 +70,7 @@ impl HoveredBlocks {
         Self {
             code: layout.code_box_at(local, width).map(|block| block.first),
             diagram: layout.diagram_box_at(local).map(|block| block.start),
+            card: layout.card_box_at(local).map(|block| block.start),
         }
     }
 }
@@ -191,6 +193,39 @@ impl Controls {
                 }
             }
         }
+        for card in &layout.card_boxes {
+            let copied = editor
+                .copied_card
+                .is_some_and(|(start, _)| start == card.start);
+            if copied || hovered_blocks.card == Some(card.start) {
+                let bar = card.action_bar_rect();
+                let track = Bounds::new(bounds.origin + bar.origin, bar.size);
+                if !track.intersects(&clip) {
+                    continue;
+                }
+                controls.tracks.push(track);
+                for (action, rect) in card.action_segments() {
+                    let mut button = Button::new(
+                        Action::Card(card.start, action),
+                        rect,
+                        bounds.origin,
+                        match action {
+                            CardAction::Edit => "card_menu_edit",
+                            CardAction::Refresh => "card_menu_refresh",
+                            CardAction::Copy => {
+                                if copied {
+                                    "block_copied"
+                                } else {
+                                    "card_menu_copy"
+                                }
+                            }
+                        },
+                    );
+                    button.selected = action == CardAction::Copy && copied;
+                    controls.buttons.push(button);
+                }
+            }
+        }
         controls
             .buttons
             .retain(|button| button.bounds.intersects(&clip));
@@ -216,7 +251,8 @@ impl Controls {
                 Action::Copy(block)
                 | Action::Diagram(block, _)
                 | Action::CalloutFold(block)
-                | Action::CalloutIcon(block) => block,
+                | Action::CalloutIcon(block)
+                | Action::Card(block, _) => block,
             };
             let mut input = div()
                 .id((button.label, block))
@@ -246,35 +282,39 @@ impl Controls {
 
     pub fn paint(&mut self, palette: Palette, window: &mut Window, cx: &mut App) {
         for track in &self.tracks {
-            paint_surface(window, *track, palette, 0.04, true, 6.0);
+            paint_surface(window, *track, palette, 0.06, true, 6.0);
         }
         for button in &self.buttons {
             let hover = self.hovered == Some(button.action);
             let pressed = hover && self.pressed == Some(button.action);
-            let quiet = matches!(
-                button.action,
-                Action::CalloutIcon(_) | Action::CalloutFold(_) | Action::Diagram(..)
-            );
-            if !quiet || hover || button.selected {
-                let radius = if matches!(button.action, Action::Diagram(..)) {
-                    4.0
-                } else {
-                    6.0
-                };
+            let segmented = matches!(button.action, Action::Diagram(..) | Action::Card(..));
+            let quiet = segmented
+                || matches!(
+                    button.action,
+                    Action::CalloutIcon(_) | Action::CalloutFold(_)
+                );
+            if segmented && button.selected {
+                // Active segment rises as a clean solid pill inside the track, clearly distinct
+                // from a soft hover highlight and free of double borders.
+                let active = fill(button.bounds, palette.block_control_background)
+                    .corner_radii(Corners::all(px(4.0)));
+                window.paint_quad(active);
+            } else if !quiet || hover || button.selected {
+                let radius = if segmented { 4.0 } else { 6.0 };
                 paint_surface(
                     window,
                     button.bounds,
                     palette,
                     if pressed {
-                        0.22
+                        if segmented { 0.16 } else { 0.22 }
                     } else if hover {
-                        0.14
+                        if segmented { 0.09 } else { 0.14 }
                     } else if button.selected {
                         0.10
                     } else {
                         0.04
                     },
-                    !matches!(button.action, Action::CalloutIcon(_)),
+                    !segmented && !matches!(button.action, Action::CalloutIcon(_)),
                     radius,
                 );
             }
@@ -285,7 +325,22 @@ impl Controls {
             };
             match button.action {
                 Action::Copy(_) => {
-                    paint_copy_button(window, button.bounds, button.selected, &palette)
+                    paint_copy_button(window, button.bounds, button.selected, color, &palette)
+                }
+                Action::Card(_, CardAction::Edit) | Action::Diagram(_, DiagramView::Source) => {
+                    paint_edit_button(window, button.bounds, color)
+                }
+                Action::Card(_, CardAction::Refresh) => {
+                    paint_refresh_button(window, button.bounds, color)
+                }
+                Action::Card(_, CardAction::Copy) => {
+                    paint_copy_button(window, button.bounds, button.selected, color, &palette)
+                }
+                Action::Diagram(_, DiagramView::Both) => {
+                    paint_split_button(window, button.bounds, color)
+                }
+                Action::Diagram(_, DiagramView::Rendered) => {
+                    paint_eye_button(window, button.bounds, color)
                 }
                 Action::CalloutFold(_) => {
                     let center = button.bounds.center();
@@ -302,32 +357,6 @@ impl Controls {
                     if let Ok(path) = path.build() {
                         window.paint_path(path, color);
                     }
-                }
-                Action::Diagram(..) => {
-                    let label = SharedString::from(crate::i18n::tr(button.label));
-                    let run = TextRun {
-                        len: label.len(),
-                        font: window.text_style().font(),
-                        color,
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    };
-                    let line = window
-                        .text_system()
-                        .shape_line(label, px(11.0), &[run], None);
-                    let clip = button.bounds.intersect(&window.content_mask().bounds);
-                    window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
-                        line.paint(
-                            button.bounds.origin,
-                            button.bounds.size.height,
-                            TextAlign::Center,
-                            Some(button.bounds.size.width),
-                            window,
-                            cx,
-                        )
-                        .ok();
-                    });
                 }
                 Action::CalloutIcon(_) => {}
             }
@@ -382,7 +411,13 @@ fn paint_surface(
     window.paint_quad(surface);
 }
 
-fn paint_copy_button(window: &mut Window, button: Bounds<Pixels>, copied: bool, palette: &Palette) {
+fn paint_copy_button(
+    window: &mut Window,
+    button: Bounds<Pixels>,
+    copied: bool,
+    color: gpui::Hsla,
+    palette: &Palette,
+) {
     let unit = button.size.width / 24.0;
     // a point `x`, `y` units from the button's top left (the button is 24 units wide)
     let at = |x: f32, y: f32| point(button.origin.x + unit * x, button.origin.y + unit * y);
@@ -407,7 +442,7 @@ fn paint_copy_button(window: &mut Window, button: Bounds<Pixels>, copied: bool, 
         px(1.6),
         hsla(0.0, 0.0, 0.0, 0.0),
         Edges::all(stroke),
-        palette.marker,
+        color,
         BorderStyle::Solid,
     ));
     let mut back = PathBuilder::stroke(stroke);
@@ -418,6 +453,96 @@ fn paint_copy_button(window: &mut Window, button: Bounds<Pixels>, copied: bool, 
     back.line_to(icon(14.0, 2.0));
     back.curve_to(icon(16.0, 4.0), icon(16.0, 2.0));
     if let Ok(path) = back.build() {
-        window.paint_path(path, palette.marker);
+        window.paint_path(path, color);
     }
+}
+
+/// Lucide-style `</>` code brackets drawn on the same 24-unit grid as `paint_copy_button`.
+fn paint_edit_button(window: &mut Window, button: Bounds<Pixels>, color: gpui::Hsla) {
+    let unit = button.size.width / 24.0;
+    let at = |x: f32, y: f32| point(button.origin.x + unit * x, button.origin.y + unit * y);
+    let stroke = px(1.4);
+    let mut left = PathBuilder::stroke(stroke);
+    left.move_to(at(9.0, 8.0));
+    left.line_to(at(5.0, 12.0));
+    left.line_to(at(9.0, 16.0));
+    if let Ok(path) = left.build() {
+        window.paint_path(path, color);
+    }
+    let mut right = PathBuilder::stroke(stroke);
+    right.move_to(at(15.0, 8.0));
+    right.line_to(at(19.0, 12.0));
+    right.line_to(at(15.0, 16.0));
+    if let Ok(path) = right.build() {
+        window.paint_path(path, color);
+    }
+    let mut slash = PathBuilder::stroke(stroke);
+    slash.move_to(at(13.3, 6.8));
+    slash.line_to(at(10.7, 17.2));
+    if let Ok(path) = slash.build() {
+        window.paint_path(path, color);
+    }
+}
+
+/// Lucide-style refresh circular arrow drawn on the same 24-unit grid.
+fn paint_refresh_button(window: &mut Window, button: Bounds<Pixels>, color: gpui::Hsla) {
+    let unit = button.size.width / 24.0;
+    let at = |x: f32, y: f32| point(button.origin.x + unit * x, button.origin.y + unit * y);
+    let stroke = px(1.4);
+    let mut arc = PathBuilder::stroke(stroke);
+    arc.move_to(at(17.5, 10.5));
+    arc.curve_to(at(12.0, 6.0), at(16.5, 6.0));
+    arc.curve_to(at(6.0, 12.0), at(6.0, 6.0));
+    arc.curve_to(at(12.0, 18.0), at(6.0, 18.0));
+    arc.curve_to(at(17.2, 14.5), at(15.8, 18.0));
+    if let Ok(path) = arc.build() {
+        window.paint_path(path, color);
+    }
+    let mut head = PathBuilder::stroke(stroke);
+    head.move_to(at(17.8, 6.6));
+    head.line_to(at(17.8, 10.8));
+    head.line_to(at(13.6, 10.8));
+    if let Ok(path) = head.build() {
+        window.paint_path(path, color);
+    }
+}
+
+/// Split-pane rectangle icon for `DiagramView::Both` (source + live preview).
+fn paint_split_button(window: &mut Window, button: Bounds<Pixels>, color: gpui::Hsla) {
+    let unit = button.size.width / 24.0;
+    let at = |x: f32, y: f32| point(button.origin.x + unit * x, button.origin.y + unit * y);
+    let stroke = px(1.35);
+    let frame = Bounds::new(at(4.5, 5.5), size(unit * 15.0, unit * 13.0));
+    window.paint_quad(quad(
+        frame,
+        px(2.5),
+        hsla(0.0, 0.0, 0.0, 0.0),
+        Edges::all(stroke),
+        color,
+        BorderStyle::Solid,
+    ));
+    let mut divider = PathBuilder::stroke(stroke);
+    divider.move_to(at(12.0, 5.5));
+    divider.line_to(at(12.0, 18.5));
+    if let Ok(path) = divider.build() {
+        window.paint_path(path, color);
+    }
+}
+
+/// Eye preview icon for `DiagramView::Rendered`.
+fn paint_eye_button(window: &mut Window, button: Bounds<Pixels>, color: gpui::Hsla) {
+    let unit = button.size.width / 24.0;
+    let at = |x: f32, y: f32| point(button.origin.x + unit * x, button.origin.y + unit * y);
+    let stroke = px(1.35);
+    let mut outline = PathBuilder::stroke(stroke);
+    outline.move_to(at(3.5, 12.0));
+    outline.curve_to(at(12.0, 6.8), at(6.8, 6.8));
+    outline.curve_to(at(20.5, 12.0), at(17.2, 6.8));
+    outline.curve_to(at(12.0, 17.2), at(17.2, 17.2));
+    outline.curve_to(at(3.5, 12.0), at(6.8, 17.2));
+    if let Ok(path) = outline.build() {
+        window.paint_path(path, color);
+    }
+    let pupil = Bounds::new(at(9.8, 9.8), size(unit * 4.4, unit * 4.4));
+    window.paint_quad(fill(pupil, color).corner_radii(Corners::all(unit * 2.2)));
 }

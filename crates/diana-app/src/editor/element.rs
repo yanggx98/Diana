@@ -1743,20 +1743,6 @@ impl Prepaint {
                         text_color,
                         cx,
                     );
-                    if is_hovered {
-                        let bar = super::card_paint::window_action_bar(
-                            cbox,
-                            point(bounds.origin.x, bounds.origin.y + dy),
-                        );
-                        super::card_paint::paint_card_actions(
-                            window,
-                            bar,
-                            &self.font,
-                            &self.palette,
-                            text_color,
-                            cx,
-                        );
-                    }
                 }
             }
         }

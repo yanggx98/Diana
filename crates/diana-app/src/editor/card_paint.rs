@@ -7,7 +7,7 @@ use gpui::{
     fill, outline, point, px, quad, size,
 };
 
-use super::layout::{CARD_ACTION_BAR_WIDTH, CardBox, CardSlot};
+use super::layout::CardSlot;
 use super::style::Palette;
 use crate::link_card::FetchState;
 
@@ -80,73 +80,6 @@ pub(super) fn paint_card(
         );
         window.paint_quad(outline(ring, palette.caret, gpui::BorderStyle::Solid));
     }
-}
-
-/// Paints the hover action bar (`Edit | Refresh | Copy`) in the top-right corner of a card.
-pub(super) fn paint_card_actions(
-    window: &mut Window,
-    bar: Bounds<Pixels>,
-    font: &Font,
-    palette: &Palette,
-    text_color: Hsla,
-    cx: &mut App,
-) {
-    let bg = palette.drag_background;
-    window.paint_quad(quad(
-        bar,
-        Corners::all(px(6.0)),
-        bg,
-        Edges::all(px(1.0)),
-        palette.code_block_border,
-        gpui::BorderStyle::Solid,
-    ));
-
-    let third = px(CARD_ACTION_BAR_WIDTH / 3.0);
-    let labels = [
-        crate::i18n::tr("card_action_edit"),
-        crate::i18n::tr("card_action_refresh"),
-        crate::i18n::tr("card_action_copy"),
-    ];
-    for (idx, label) in labels.iter().enumerate() {
-        let seg_x = bar.origin.x + third * idx as f32;
-        if idx > 0 {
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(seg_x, bar.origin.y + px(4.0)),
-                    size(px(1.0), bar.size.height - px(8.0)),
-                ),
-                palette.code_block_border,
-            ));
-        }
-        let shaped = shape_single(
-            window,
-            label,
-            px(11.0),
-            font,
-            FontWeight::MEDIUM,
-            text_color,
-        );
-        let tw = shaped.width;
-        let tx = seg_x + ((third - tw) * 0.5).max(px(2.0));
-        let ty = bar.origin.y + ((bar.size.height - px(14.0)) * 0.5).max(px(2.0));
-        let _ = shaped.paint(
-            point(tx, ty),
-            px(14.0),
-            gpui::TextAlign::Left,
-            None,
-            window,
-            cx,
-        );
-    }
-}
-
-/// Convenience helper for converting content-space `CardBox::action_bar_rect` to window space.
-pub(super) fn window_action_bar(cbox: &CardBox, origin: gpui::Point<Pixels>) -> Bounds<Pixels> {
-    let rel = cbox.action_bar_rect();
-    Bounds::new(
-        point(origin.x + rel.origin.x, origin.y + rel.origin.y),
-        rel.size,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]

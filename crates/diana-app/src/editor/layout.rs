@@ -207,9 +207,13 @@ pub enum CardAction {
     Copy,
 }
 
-pub const CARD_ACTION_BAR_WIDTH: f32 = 126.0;
-pub const CARD_ACTION_BAR_HEIGHT: f32 = 24.0;
-const CARD_ACTION_BAR_INSET: f32 = 6.0;
+const CARD_ACTION_BUTTON: f32 = 20.0;
+const CARD_ACTION_GAP: f32 = 2.0;
+const CARD_ACTION_PAD: f32 = 2.0;
+const CARD_ACTION_BAR_WIDTH: f32 =
+    CARD_ACTION_PAD * 2.0 + CARD_ACTION_BUTTON * 3.0 + CARD_ACTION_GAP * 2.0;
+const CARD_ACTION_BAR_HEIGHT: f32 = BLOCK_CONTROL_SIZE;
+const CARD_ACTION_BAR_INSET: f32 = BLOCK_CONTROL_INSET;
 
 /// Content-space geometry of one rendered link card.
 #[derive(Clone, Debug)]
@@ -229,20 +233,26 @@ impl CardBox {
         Bounds::new(point(x, y), size(w, h))
     }
 
-    pub fn hit_action(&self, at: Point<Pixels>) -> Option<CardAction> {
+    pub fn action_segments(&self) -> [(CardAction, Bounds<Pixels>); 3] {
         let bar = self.action_bar_rect();
-        if !bar.contains(&at) {
-            return None;
-        }
-        let rel = f32::from(at.x - bar.origin.x);
-        let third = CARD_ACTION_BAR_WIDTH / 3.0;
-        if rel < third {
-            Some(CardAction::Edit)
-        } else if rel < third * 2.0 {
-            Some(CardAction::Refresh)
-        } else {
-            Some(CardAction::Copy)
-        }
+        let pad = px(CARD_ACTION_PAD);
+        let btn = px(CARD_ACTION_BUTTON);
+        let step = px(CARD_ACTION_BUTTON + CARD_ACTION_GAP);
+        let y = bar.origin.y + pad;
+        [
+            (
+                CardAction::Edit,
+                Bounds::new(point(bar.origin.x + pad, y), size(btn, btn)),
+            ),
+            (
+                CardAction::Refresh,
+                Bounds::new(point(bar.origin.x + pad + step, y), size(btn, btn)),
+            ),
+            (
+                CardAction::Copy,
+                Bounds::new(point(bar.origin.x + pad + step * 2.0, y), size(btn, btn)),
+            ),
+        ]
     }
 }
 
@@ -370,9 +380,13 @@ pub enum DiagramView {
 }
 
 /// Width/height of the floating Source | Both | Rendered switcher pill on diagram/math blocks.
-pub const DIAGRAM_SWITCHER_WIDTH: f32 = 138.0;
-pub const DIAGRAM_SWITCHER_HEIGHT: f32 = 24.0;
-const DIAGRAM_SWITCHER_INSET: f32 = 6.0;
+const DIAGRAM_SWITCHER_BUTTON: f32 = 20.0;
+const DIAGRAM_SWITCHER_GAP: f32 = 2.0;
+const DIAGRAM_SWITCHER_PAD: f32 = 2.0;
+pub const DIAGRAM_SWITCHER_WIDTH: f32 =
+    DIAGRAM_SWITCHER_PAD * 2.0 + DIAGRAM_SWITCHER_BUTTON * 3.0 + DIAGRAM_SWITCHER_GAP * 2.0;
+pub const DIAGRAM_SWITCHER_HEIGHT: f32 = BLOCK_CONTROL_SIZE;
+const DIAGRAM_SWITCHER_INSET: f32 = BLOCK_CONTROL_INSET;
 
 /// Geometry of a Mermaid, PlantUML or Math block in editor coordinates, for hover/switcher hits.
 #[derive(Clone, Debug, PartialEq)]
@@ -399,7 +413,10 @@ impl DiagramBox {
 
     pub fn segments(&self, editor_width: Pixels) -> [(DiagramView, Bounds<Pixels>); 3] {
         let bar = self.switcher_bounds(editor_width);
-        let width = (bar.size.width - px(4.0)).max(Pixels::ZERO) / 3.0;
+        let pad = px(DIAGRAM_SWITCHER_PAD);
+        let gap = px(DIAGRAM_SWITCHER_GAP);
+        let width = ((bar.size.width - pad * 2.0 - gap * 2.0).max(Pixels::ZERO)) / 3.0;
+        let height = (bar.size.height - pad * 2.0).max(Pixels::ZERO);
         let modes = [
             DiagramView::Source,
             DiagramView::Both,
@@ -410,8 +427,8 @@ impl DiagramBox {
             (
                 mode,
                 Bounds::new(
-                    bar.origin + point(px(2.0) + width * index as f32, px(2.0)),
-                    size(width, bar.size.height - px(4.0)),
+                    bar.origin + point(pad + (width + gap) * index as f32, pad),
+                    size(width, height),
                 ),
             )
         })
@@ -2139,13 +2156,6 @@ impl EditorLayout {
     /// The rendered link card containing `at` (editor coordinates), if any.
     pub fn card_box_at(&self, at: Point<Pixels>) -> Option<&CardBox> {
         self.card_boxes.iter().find(|b| b.rect.contains(&at))
-    }
-
-    /// Which link card hover action button was hit at `at`, if any.
-    pub fn card_action_at(&self, at: Point<Pixels>) -> Option<(usize, CardAction)> {
-        self.card_boxes
-            .iter()
-            .find_map(|b| b.hit_action(at).map(|action| (b.start, action)))
     }
 
     /// The rendered link card slot whose block starts at `offset`, if any.
