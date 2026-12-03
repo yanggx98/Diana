@@ -290,32 +290,38 @@ pub struct DiagramBox {
     pub top: Pixels,
     pub bottom: Pixels,
     pub mode: DiagramView,
+    controls_top: Pixels,
+    has_code: bool,
 }
 
 impl DiagramBox {
     /// Bounds of the 3-segment switcher pill at the top-right corner of the diagram block.
     pub fn switcher_bounds(&self, editor_width: Pixels) -> Bounds<Pixels> {
-        let w = px(DIAGRAM_SWITCHER_WIDTH);
+        let w = diagram_switcher_width(editor_width, self.has_code);
         let h = px(DIAGRAM_SWITCHER_HEIGHT);
         let x = (editor_width - w - px(DIAGRAM_SWITCHER_INSET)).max(px(0.0));
-        let y = self.top + px(DIAGRAM_SWITCHER_INSET);
+        let y = self.controls_top + px(DIAGRAM_SWITCHER_INSET);
         Bounds::new(point(x, y), size(w, h))
     }
 
-    /// Which view mode segment was clicked at `at` (editor coordinates), if any.
-    pub fn hit_mode(&self, editor_width: Pixels, at: Point<Pixels>) -> Option<DiagramView> {
-        let b = self.switcher_bounds(editor_width);
-        if !b.contains(&at) {
-            return None;
-        }
-        let rel = f32::from(at.x - b.origin.x) / f32::from(b.size.width).max(1.0);
-        if rel < 1.0 / 3.0 {
-            Some(DiagramView::Source)
-        } else if rel < 2.0 / 3.0 {
-            Some(DiagramView::Both)
-        } else {
-            Some(DiagramView::Rendered)
-        }
+    pub fn segments(&self, editor_width: Pixels) -> [(DiagramView, Bounds<Pixels>); 3] {
+        let bar = self.switcher_bounds(editor_width);
+        let width = (bar.size.width - px(4.0)).max(Pixels::ZERO) / 3.0;
+        let modes = [
+            DiagramView::Source,
+            DiagramView::Both,
+            DiagramView::Rendered,
+        ];
+        std::array::from_fn(|index| {
+            let mode = modes[index];
+            (
+                mode,
+                Bounds::new(
+                    bar.origin + point(px(2.0) + width * index as f32, px(2.0)),
+                    size(width, bar.size.height - px(4.0)),
+                ),
+            )
+        })
     }
 }
 
@@ -335,8 +341,9 @@ pub struct EditorLayout {
 }
 
 /// Side of a code block's copy button, and its distance from the box's top and right edges.
-pub const COPY_BUTTON_SIZE: f32 = 24.0;
-const COPY_BUTTON_INSET: f32 = 6.0;
+pub const BLOCK_CONTROL_SIZE: f32 = 24.0;
+pub const BLOCK_CONTROL_INSET: f32 = 6.0;
+const BLOCK_CONTROL_GAP: f32 = 4.0;
 
 /// The rounded card behind one callout block, in content space (outer margin excluded).
 #[derive(Clone, Debug, PartialEq)]
@@ -370,28 +377,32 @@ impl CalloutBox {
 
     /// Style/color menu button at the top-right of the callout card.
     pub fn style_button(&self, width: Pixels) -> Bounds<Pixels> {
-        let side = px(22.0);
-        let centered = self.header_top + ((self.header_bottom - self.header_top) - side) * 0.5;
-        let y = centered.max(self.top + px(6.0));
-        Bounds::new(
-            point(width - px(COPY_BUTTON_INSET) - side, y),
-            size(side, side),
-        )
+        self.control_button(width, false)
     }
 
     /// Fold toggle chevron button (left of the style button) when the callout is foldable.
     pub fn fold_button(&self, width: Pixels) -> Option<Bounds<Pixels>> {
-        if self.fold == diana_core::callout::CalloutFold::None {
-            return None;
-        }
-        let side = px(22.0);
-        let centered = self.header_top + ((self.header_bottom - self.header_top) - side) * 0.5;
-        let y = centered.max(self.top + px(6.0));
-        Some(Bounds::new(
-            point(width - px(COPY_BUTTON_INSET + 4.0) - side * 2.0, y),
-            size(side, side),
-        ))
+        (self.fold != diana_core::callout::CalloutFold::None)
+            .then(|| self.control_button(width, true))
     }
+
+    fn control_button(&self, width: Pixels, foldable: bool) -> Bounds<Pixels> {
+        let side = px(BLOCK_CONTROL_SIZE);
+        Bounds::new(
+            point(width - callout_controls_width(foldable), self.header_top),
+            size(side, side),
+        )
+    }
+}
+
+fn callout_controls_width(foldable: bool) -> Pixels {
+    px(BLOCK_CONTROL_INSET
+        + BLOCK_CONTROL_SIZE
+        + if foldable {
+            BLOCK_CONTROL_GAP + BLOCK_CONTROL_SIZE
+        } else {
+            0.0
+        })
 }
 
 /// The rounded box behind one code block, in content space (the empty margin around the block
@@ -412,12 +423,23 @@ impl CodeBox {
     pub fn copy_button(&self, width: Pixels) -> Bounds<Pixels> {
         Bounds::new(
             point(
-                width - px(COPY_BUTTON_INSET + COPY_BUTTON_SIZE),
-                self.top + px(COPY_BUTTON_INSET),
+                width - px(BLOCK_CONTROL_INSET + BLOCK_CONTROL_SIZE),
+                self.top + px(BLOCK_CONTROL_INSET),
             ),
-            size(px(COPY_BUTTON_SIZE), px(COPY_BUTTON_SIZE)),
+            size(px(BLOCK_CONTROL_SIZE), px(BLOCK_CONTROL_SIZE)),
         )
     }
+}
+
+fn diagram_switcher_width(width: Pixels, has_code: bool) -> Pixels {
+    let copy_space = if has_code {
+        BLOCK_CONTROL_SIZE + BLOCK_CONTROL_GAP
+    } else {
+        0.0
+    };
+    // Keep room for the opening fence when the editor becomes narrow.
+    px(DIAGRAM_SWITCHER_WIDTH)
+        .min((width - px(DIAGRAM_SWITCHER_INSET * 2.0 + copy_space + 40.0)).max(Pixels::ZERO))
 }
 
 /// A content-space vertical range: the part of the editor that is on screen.
@@ -464,8 +486,14 @@ fn line_box(block: Option<&LineBlock>, width: Pixels, m: &BlockMetrics) -> (Pixe
     };
     let (x, right) = if b.code != CodeLine::None {
         (m.code_padding_x, m.code_padding_x)
-    } else if b.callout.is_some() {
-        (m.callout_padding_x + list, m.callout_padding_x)
+    } else if let Some(callout) = &b.callout {
+        let right = if callout.header {
+            callout_controls_width(callout.fold != diana_core::callout::CalloutFold::None)
+                + px(BLOCK_CONTROL_GAP)
+        } else {
+            m.callout_padding_x
+        };
+        (m.callout_padding_x + list, right)
     } else {
         (m.quote_indent * f32::from(b.quote) + list, Pixels::ZERO)
     };
@@ -655,7 +683,23 @@ impl LayoutCache {
                 None
             };
             let block = display.as_ref().map(|d| &d.block);
-            let (x, wrap_width) = line_box(block, input.width, &metrics);
+            let (x, mut wrap_width) = line_box(block, input.width, &metrics);
+            let has_code = block.is_some_and(|block| block.code != CodeLine::None);
+            let opening_diagram_source =
+                diagram.is_some_and(|(_, at, _, _, _)| at >= start) && !rendered_only;
+            if opening_diagram_source {
+                let copy_space = if has_code {
+                    BLOCK_CONTROL_SIZE + BLOCK_CONTROL_GAP
+                } else {
+                    0.0
+                };
+                let controls = diagram_switcher_width(input.width, has_code)
+                    + px(DIAGRAM_SWITCHER_INSET + copy_space + BLOCK_CONTROL_GAP);
+                wrap_width = wrap_width.min((input.width - x - controls).max(px(20.0)));
+            } else if block.is_some_and(|block| block.code_start && block.code != CodeLine::None) {
+                let controls = px(BLOCK_CONTROL_INSET + BLOCK_CONTROL_SIZE + BLOCK_CONTROL_GAP);
+                wrap_width = wrap_width.min((input.width - x - controls).max(px(20.0)));
+            }
             let style_key = *style_keys
                 .entry(f32::from(wrap_width).to_bits())
                 .or_insert_with(|| setup.key(wrap_width));
@@ -1451,7 +1495,12 @@ impl EditorLayout {
         let list_gap = px(typography.list_item_spacing.max(0.0));
         let mut y = Pixels::ZERO;
         let mut seen_content = false;
+        let mut previous_diagram = None;
         for (i, line) in self.lines.iter_mut().enumerate() {
+            let diagram = line.diagram_block.map(|(start, _)| start);
+            let diagram_start = diagram.is_some() && diagram != previous_diagram;
+            let code_start = codes[i] && (i == 0 || !codes[i - 1] || starts[i]);
+            previous_diagram = diagram;
             let table = line.table.as_ref().map(|t| t.delimiter);
             let image_height = line.image.as_ref().map(|s| s.height);
             let callout_rendered_header = line
@@ -1508,7 +1557,7 @@ impl EditorLayout {
                 metrics.image_padding
             } else if table.is_some() {
                 table_pad
-            } else if codes[i] && (i == 0 || !codes[i - 1] || starts[i]) {
+            } else if code_start {
                 let label = line
                     .display
                     .as_ref()
@@ -1584,9 +1633,28 @@ impl EditorLayout {
                 Pixels::ZERO
             };
             line.pad_top += line.table_handle_band;
+            if diagram_start && line.diagram_start.is_some() {
+                // Keep the switcher above a rendered image, where it would cover the diagram.
+                line.pad_top += px(DIAGRAM_SWITCHER_HEIGHT + DIAGRAM_SWITCHER_INSET);
+            } else if code_start && line.code == CodeLine::HiddenFence {
+                // The hidden opening fence carries the language label and copy control.
+                line.pad_top = line
+                    .pad_top
+                    .max(metrics.code_margin + px(BLOCK_CONTROL_INSET + BLOCK_CONTROL_SIZE));
+            }
             if let Some(slot) = &line.diagram_preview {
                 line.pad_bottom += slot.height + metrics.image_padding * 2.0;
             }
+            let control_row_height = if callout_is_header[i] {
+                px(BLOCK_CONTROL_SIZE)
+            } else if code_start && line.code != CodeLine::HiddenFence {
+                metrics.code_margin + px(BLOCK_CONTROL_INSET + BLOCK_CONTROL_SIZE) - line.pad_top
+            } else if diagram_start && line.diagram_start.is_none() && !code_start {
+                px(DIAGRAM_SWITCHER_INSET + DIAGRAM_SWITCHER_HEIGHT) - line.pad_top
+            } else {
+                Pixels::ZERO
+            };
+            let rows_height = rows_height.max(control_row_height);
             line.height = rows_height + line.pad_top + line.pad_bottom;
             line.y = y;
             y += line.height;
@@ -1597,7 +1665,7 @@ impl EditorLayout {
         self.total_height = y;
         self.code_boxes = self.find_code_boxes(metrics);
         self.callout_boxes = self.find_callout_boxes(metrics);
-        self.diagram_boxes = self.find_diagram_boxes();
+        self.diagram_boxes = self.find_diagram_boxes(metrics);
         self.block_boxes = blocks
             .iter()
             .enumerate()
@@ -1810,7 +1878,7 @@ impl EditorLayout {
     }
 
     /// One box per Mermaid / PlantUML / Math block (regardless of `Source` / `Both` / `Rendered`).
-    fn find_diagram_boxes(&self) -> Vec<DiagramBox> {
+    fn find_diagram_boxes(&self, metrics: &BlockMetrics) -> Vec<DiagramBox> {
         let mut boxes: Vec<DiagramBox> = Vec::new();
         for (i, line) in self.lines.iter().enumerate() {
             let Some((start, mode)) = line.diagram_block else {
@@ -1830,6 +1898,13 @@ impl EditorLayout {
                     top,
                     bottom,
                     mode,
+                    controls_top: top
+                        + if line.code != CodeLine::None {
+                            metrics.code_margin
+                        } else {
+                            Pixels::ZERO
+                        },
+                    has_code: line.code != CodeLine::None,
                 }),
             }
         }
@@ -1844,17 +1919,6 @@ impl EditorLayout {
         self.diagram_boxes
             .iter()
             .find(|b| b.top <= at.y && at.y <= b.bottom)
-    }
-
-    /// Which diagram block's switcher segment was clicked at `at`, if any.
-    pub fn diagram_switcher_at(
-        &self,
-        editor_width: Pixels,
-        at: Point<Pixels>,
-    ) -> Option<(usize, DiagramView)> {
-        self.diagram_boxes
-            .iter()
-            .find_map(|b| b.hit_mode(editor_width, at).map(|mode| (b.start, mode)))
     }
 
     /// The line holding source offset `index` when that line is a picture (shown as one, never
@@ -1951,6 +2015,21 @@ impl EditorLayout {
         self.code_boxes
             .iter()
             .find(|b| b.top <= at.y && at.y <= b.bottom)
+    }
+
+    pub fn copy_button_bounds(&self, code: &CodeBox, width: Pixels) -> Bounds<Pixels> {
+        let mut button = code.copy_button(width);
+        if let Some((start, _)) = self.lines[code.first].diagram_block
+            && let Some(diagram) = self
+                .diagram_boxes
+                .iter()
+                .find(|diagram| diagram.start == start)
+        {
+            let switcher = diagram.switcher_bounds(width);
+            button.origin.x = switcher.left() - button.size.width - px(BLOCK_CONTROL_GAP);
+            button.origin.y = switcher.top();
+        }
+        button
     }
 
     /// The code of a block as it would be copied: its code lines (not the fences) one per line.

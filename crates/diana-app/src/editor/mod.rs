@@ -1,6 +1,7 @@
 //! The note editor: an `Editor` entity owning a core `Document`, and a custom element that
 //! shapes, paints and hit-tests the text. Editing logic itself lives in `diana-core`.
 
+mod block_controls;
 mod drag;
 mod element;
 mod image;
@@ -42,8 +43,9 @@ use gpui::{
     prelude::*, px,
 };
 
+use self::block_controls::{Action as BlockAction, Button as BlockButton, HoveredBlocks};
 use self::element::EditorElement;
-use self::layout::{DIAGRAM_SWITCHER_WIDTH, DiagramView, EditorLayout, LayoutCache};
+use self::layout::{DiagramView, EditorLayout, LayoutCache};
 use self::style::BlockMetrics;
 use diana_core::block_edit::{self, Block, BlockKind};
 
@@ -266,6 +268,12 @@ pub struct Editor {
     /// The layout and bounds from the last paint, for hit testing.
     layout: Option<Rc<EditorLayout>>,
     last_bounds: Option<gpui::Bounds<Pixels>>,
+    block_controls: Vec<BlockButton>,
+    hovered_control: Option<BlockAction>,
+    hovered_control_blocks: HoveredBlocks,
+    block_control_clip: Option<gpui::Bounds<Pixels>>,
+    pressed_control: Option<BlockAction>,
+    active_callout_menu: Option<usize>,
     /// Input-method composition range (bytes).
     marked_range: Option<Range<usize>>,
     /// The outer scroll container this editor sits in.
@@ -284,7 +292,6 @@ pub struct Editor {
     goal_x: Option<Pixels>,
     drag: Option<Drag>,
     last_mouse: Point<Pixels>,
-    /// The code block the mouse is over, by the index of its first line: its copy button shows.
     hovered_block: Option<(usize, bool)>,
     /// Block currently highlighted because its handle menu is open.
     pub(crate) highlighted_block: Option<usize>,
@@ -295,19 +302,14 @@ pub struct Editor {
     block_drag_focus: Option<gpui::Subscription>,
     block_drag_frame_pending: bool,
     drag_motion: Rc<drag::DragMotion>,
-    pub(crate) hovered_code: Option<usize>,
     /// The block whose code was just copied (first line) and when: its button shows a tick.
     pub(crate) copied_code: Option<(usize, Instant)>,
     /// User-toggled callout fold state, keyed by the callout header line's start byte offset.
     pub(crate) callout_folds: std::collections::HashMap<usize, bool>,
     pub(crate) callout_fold_rev: u64,
-    /// The callout the mouse is over (header start offset), for its top-right style button.
-    pub(crate) hovered_callout: Option<usize>,
     /// User-selected display mode (`Source` / `Both` / `Rendered`) per diagram/math block start.
     pub(crate) diagram_views: std::collections::HashMap<usize, DiagramView>,
     pub(crate) diagram_view_rev: u64,
-    /// The diagram/math block the mouse is over (fence start offset), for its top-right switcher.
-    pub(crate) hovered_diagram: Option<usize>,
     callout_icon_at: Option<usize>,
     callout_menu_at: Option<(usize, Point<Pixels>)>,
     /// In-note search matches (sorted, non-overlapping byte ranges).
@@ -486,6 +488,12 @@ impl Editor {
             spans_cache: RefCell::new(None),
             layout: None,
             last_bounds: None,
+            block_controls: Vec::new(),
+            hovered_control: None,
+            hovered_control_blocks: HoveredBlocks::default(),
+            block_control_clip: None,
+            pressed_control: None,
+            active_callout_menu: None,
             marked_range: None,
             scroll: None,
             reveal_caret: false,
@@ -505,14 +513,11 @@ impl Editor {
             block_drag_focus: None,
             block_drag_frame_pending: false,
             drag_motion: Rc::default(),
-            hovered_code: None,
             copied_code: None,
             callout_folds: std::collections::HashMap::new(),
             callout_fold_rev: 0,
-            hovered_callout: None,
             diagram_views: std::collections::HashMap::new(),
             diagram_view_rev: 0,
-            hovered_diagram: None,
             callout_icon_at: None,
             callout_menu_at: None,
             search_matches: Vec::new(),
@@ -936,6 +941,13 @@ impl Editor {
     }
 
     /// Highlights (or clears the highlight of) a top-level block while its handle menu is open.
+    pub fn set_active_callout_menu(&mut self, start: Option<usize>, cx: &mut Context<Self>) {
+        if self.active_callout_menu != start {
+            self.active_callout_menu = start;
+            cx.notify();
+        }
+    }
+
     pub fn set_highlighted_block(&mut self, block: Option<usize>, cx: &mut Context<Self>) {
         if self.highlighted_block != block {
             self.highlighted_block = block;
@@ -1196,6 +1208,9 @@ impl Editor {
 
     /// Replaces the document (for example after the file was reloaded from disk).
     pub fn set_document(&mut self, doc: Document, cx: &mut Context<Self>) {
+        self.block_controls.clear();
+        self.pressed_control = None;
+        self.copied_code = None;
         let caret = self.doc.selection().head;
         self.cancel_block_drag(cx);
         self.hovered_block = None;
@@ -1867,6 +1882,14 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(action) = BlockButton::hit(&self.block_controls, event.position)
+            && self.active_callout_menu.is_none()
+        {
+            self.pressed_control = Some(action);
+            self.last_diagram_click = None;
+            cx.notify();
+            return;
+        }
         window.focus(&self.focus, cx);
         if let Some(source) = self.handle_under_pointer(event.position)
             && let Some(bounds) = self.last_bounds
@@ -1890,12 +1913,6 @@ impl Editor {
             return;
         }
         self.unmark();
-        if self.press_diagram_switcher(event.position, cx)
-            || self.press_copy_button(event.position, cx)
-            || self.press_callout_control(event.position, window, cx)
-        {
-            return;
-        }
         // a double click on a picture or diagram shows it larger
         if event.click_count == 2 && !event.modifiers.shift {
             if self.enlarge_picture_at(event.position, cx) {
@@ -2097,6 +2114,9 @@ impl Editor {
     }
 
     fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.release_block_control(event, cx) {
+            return;
+        }
         self.finish_block_drag(event.position, cx);
         self.drag = None;
         self.sync_selection_menu(cx);
@@ -2260,65 +2280,50 @@ impl Editor {
         });
     }
 
-    /// A press at `position` (window coordinates) on a callout's icon, fold chevron or style
-    /// button. Returns whether the press was consumed.
-    fn press_callout_control(
-        &mut self,
-        position: Point<Pixels>,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let (Some(bounds), Some(layout)) = (self.last_bounds, self.layout.as_ref()) else {
+    fn release_block_control(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) -> bool {
+        let Some(action) = self.pressed_control.take() else {
             return false;
         };
-        let local = position - bounds.origin;
-        let width = bounds.size.width;
-        let Some(callout) = layout.callout_box_at(local, width) else {
-            return false;
-        };
-        let start = callout.start;
-        let style_btn = callout.style_button(width);
-        let fold_btn = callout.fold_button(width);
-        let metrics = BlockMetrics::new(window.text_style().font_size.to_pixels(window.rem_size()));
-        let icon_btn = (!callout.header_revealed).then(|| callout.icon_button(&metrics));
-        let default_folded = callout.fold == diana_core::callout::CalloutFold::Collapsed;
-        if style_btn.contains(&local) {
-            self.callout_menu_at = Some((start, position));
-            cx.emit(EditorEvent::CalloutMenu);
+        cx.notify();
+        if BlockButton::hit(&self.block_controls, event.position) != Some(action) {
             return true;
         }
-        if fold_btn.is_some_and(|b| b.contains(&local)) {
-            self.toggle_callout_fold(start, default_folded, cx);
-            return true;
+        match action {
+            BlockAction::Copy(_) => {
+                if let Some(bounds) = self.last_bounds {
+                    self.copy_code_at(event.position - bounds.origin, bounds.size.width, cx);
+                }
+            }
+            BlockAction::Diagram(start, mode) => self.set_diagram_view(start, mode, cx),
+            BlockAction::CalloutStyle(start) => {
+                if let Some(button) = self
+                    .block_controls
+                    .iter()
+                    .find(|button| button.action == action)
+                {
+                    self.callout_menu_at = Some((start, button.bounds.bottom_left()));
+                    cx.emit(EditorEvent::CalloutMenu);
+                }
+            }
+            BlockAction::CalloutIcon(start) => {
+                self.callout_icon_at = Some(start);
+                cx.emit(EditorEvent::CalloutIcon);
+            }
+            BlockAction::CalloutFold(start) => {
+                if let Some(callout) = self.layout.as_ref().and_then(|layout| {
+                    layout
+                        .callout_boxes
+                        .iter()
+                        .find(|callout| callout.start == start)
+                }) {
+                    self.toggle_callout_fold(
+                        start,
+                        callout.fold == diana_core::callout::CalloutFold::Collapsed,
+                        cx,
+                    );
+                }
+            }
         }
-        if icon_btn.is_some_and(|b| b.contains(&local)) {
-            self.callout_icon_at = Some(start);
-            cx.emit(EditorEvent::CalloutIcon);
-            return true;
-        }
-        false
-    }
-
-    /// A press at `position` (window coordinates) on a code block's copy button. Returns whether
-    /// it was one (the press is then used up: no caret is placed).
-    fn press_copy_button(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) -> bool {
-        let Some(bounds) = self.last_bounds else {
-            return false;
-        };
-        self.copy_code_at(position - bounds.origin, bounds.size.width, cx)
-    }
-
-    /// Copies the code of the block whose copy button is at `at` (editor coordinates) in an
-    /// editor `width` wide, and shows a tick on it for a moment.
-    fn press_diagram_switcher(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) -> bool {
-        let (Some(bounds), Some(layout)) = (self.last_bounds, self.layout.as_ref()) else {
-            return false;
-        };
-        let local = position - bounds.origin;
-        let Some((start, mode)) = layout.diagram_switcher_at(bounds.size.width, local) else {
-            return false;
-        };
-        self.set_diagram_view(start, mode, cx);
         true
     }
 
@@ -2356,13 +2361,11 @@ impl Editor {
         let Some(layout) = self.layout.as_ref() else {
             return false;
         };
-        let Some(code_box) = layout.code_box_at(at, width).filter(|b| {
-            let mut button = b.copy_button(width);
-            if layout.lines[b.first].diagram_block.is_some() {
-                button.origin.x -= px(DIAGRAM_SWITCHER_WIDTH + 6.0);
-            }
-            button.contains(&at)
-        }) else {
+        let Some(code_box) = layout
+            .code_boxes
+            .iter()
+            .find(|box_| layout.copy_button_bounds(box_, width).contains(&at))
+        else {
             return false;
         };
         let Some(code) = layout.code_text(self.doc.text(), code_box) else {
@@ -2388,46 +2391,30 @@ impl Editor {
         true
     }
 
-    /// Tracks which code block the mouse is over, for its copy button.
     fn update_hover(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
-        let hovered = match (self.last_bounds, self.layout.as_ref()) {
-            (Some(bounds), Some(layout)) => layout
-                .code_box_at(position - bounds.origin, bounds.size.width)
-                .map(|b| b.first),
-            _ => None,
+        let hovered_control = BlockButton::hit(&self.block_controls, position);
+        let hovered_control_blocks = match (self.last_bounds, self.layout.as_ref()) {
+            (Some(bounds), Some(layout))
+                if self.active_callout_menu.is_none()
+                    && self
+                        .block_control_clip
+                        .is_some_and(|clip| clip.contains(&position)) =>
+            {
+                HoveredBlocks::at(layout, bounds, position)
+            }
+            _ => HoveredBlocks::default(),
         };
         let table = self.table_under_pointer(position);
-        if table != self.hovered_table {
-            self.hovered_table = table;
-            cx.notify();
-        }
         let block = self.block_under_pointer(position);
-        if block != self.hovered_block {
+        if hovered_control != self.hovered_control
+            || hovered_control_blocks != self.hovered_control_blocks
+            || table != self.hovered_table
+            || block != self.hovered_block
+        {
+            self.hovered_control = hovered_control;
+            self.hovered_control_blocks = hovered_control_blocks;
+            self.hovered_table = table;
             self.hovered_block = block;
-            cx.notify();
-        }
-        let hovered_callout = match (self.last_bounds, self.layout.as_ref()) {
-            (Some(bounds), Some(layout)) => layout
-                .callout_box_at(position - bounds.origin, bounds.size.width)
-                .map(|b| b.start),
-            _ => None,
-        };
-        let hovered_diagram = match (self.last_bounds, self.layout.as_ref()) {
-            (Some(bounds), Some(layout)) => layout
-                .diagram_box_at(position - bounds.origin)
-                .map(|b| b.start),
-            _ => None,
-        };
-        if hovered != self.hovered_code {
-            self.hovered_code = hovered;
-            cx.notify();
-        }
-        if hovered_callout != self.hovered_callout {
-            self.hovered_callout = hovered_callout;
-            cx.notify();
-        }
-        if hovered_diagram != self.hovered_diagram {
-            self.hovered_diagram = hovered_diagram;
             cx.notify();
         }
     }
@@ -2448,6 +2435,10 @@ impl Editor {
                 cx.notify();
             }
             return;
+        }
+        if self.pressed_control.is_some() && event.pressed_button != Some(MouseButton::Left) {
+            self.pressed_control = None;
+            cx.notify();
         }
         let Some(drag) = self.drag else {
             self.update_hover(event.position, cx);
@@ -3540,6 +3531,51 @@ body", cx,
     }
 
     #[gpui::test]
+    fn code_and_diagram_source_controls_share_the_opening_row(cx: &mut TestAppContext) {
+        let source = concat!(
+            "Before\n\n",
+            "```rust\nlet x = 1;\n```\n\n",
+            "```math\nE = mc^2\n```\n\n",
+            "```mermaid\nflowchart LR\nA --> B\n```"
+        );
+        let (editor, cx) = setup_live(source, cx);
+        let math = source.find("```math").unwrap();
+        let mermaid = source.find("```mermaid").unwrap();
+        editor.update(cx, |e, cx| {
+            e.set_diagram_view(math, DiagramView::Source, cx);
+            e.set_diagram_view(mermaid, DiagramView::Both, cx);
+        });
+        let rust = source.find("```rust").unwrap();
+        for start in [rust, math, mermaid] {
+            caret_to(&editor, start + 4, cx);
+            editor.read_with(cx, |e, _| {
+                let layout = e.layout.as_ref().unwrap();
+                let width = e.last_bounds.unwrap().size.width;
+                let code = layout
+                    .code_boxes
+                    .iter()
+                    .find(|code| layout.lines[code.first].start == start)
+                    .unwrap();
+                let line = &layout.lines[code.first];
+                let copy = layout.copy_button_bounds(code, width);
+                assert_eq!(line.code, CodeLine::Fence);
+                assert!(line.y + line.pad_top < copy.bottom());
+                assert!(line.x + line.wrap_width <= copy.left());
+                if start != rust {
+                    let diagram = layout
+                        .diagram_boxes
+                        .iter()
+                        .find(|diagram| diagram.start == start)
+                        .unwrap();
+                    let switcher = diagram.switcher_bounds(width);
+                    assert_eq!(switcher.top(), copy.top());
+                    assert!(copy.right() < switcher.left());
+                }
+            });
+        }
+    }
+
+    #[gpui::test]
     fn fences_take_no_room_until_the_caret_enters_the_block(cx: &mut TestAppContext) {
         let (editor, cx) = setup_live("a\n\n```rust\nlet x = 1;\n```\n\nb", cx);
         caret_to(&editor, 0, cx);
@@ -3623,6 +3659,29 @@ body", cx,
         cx.dispatch_action(Up);
         cx.run_until_parked();
         assert_eq!(editor.read_with(cx, |e, _| e.doc.selection().head), 0);
+    }
+
+    #[gpui::test]
+    fn revealing_callout_source_keeps_short_header_and_controls_in_place(cx: &mut TestAppContext) {
+        let source = "intro\n\n> [!tip]+ A tip\n> Body";
+        let (editor, cx) = setup_live(source, cx);
+        caret_to(&editor, 0, cx);
+        let geometry = |e: &Editor| {
+            let bounds = e.last_bounds.unwrap();
+            let layout = e.layout.as_ref().unwrap();
+            let card = &layout.callout_boxes[0];
+            let header = &layout.lines[card.first];
+            let style = card.style_button(bounds.size.width);
+            let fold = card.fold_button(bounds.size.width).unwrap();
+            assert!(header.x + header.wrap_width <= fold.left());
+            (style, fold, card.header_top, layout.lines[card.last].y)
+        };
+        let rendered = editor.read_with(cx, |e, _| geometry(e));
+        caret_to(&editor, source.find("A tip").unwrap(), cx);
+        editor.read_with(cx, |e, _| {
+            assert!(e.layout.as_ref().unwrap().callout_boxes[0].header_revealed);
+            assert_eq!(geometry(e), rendered);
+        });
     }
 
     #[gpui::test]
@@ -3727,6 +3786,53 @@ body", cx,
             cx.dispatch_action(Undo);
             assert_eq!(text(&editor, cx), "hello world");
         }
+    }
+
+    #[gpui::test]
+    fn block_control_click_requires_a_visible_target_and_release_over_it(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("Before\n\n```rust\nlet x = 1;\n```\n", cx);
+        caret_to(&editor, 0, cx);
+        redraw(cx);
+        let (button, outside) = editor.read_with(cx, |e, _| {
+            let bounds = e.last_bounds.unwrap();
+            let layout = e.layout.as_ref().unwrap();
+            let copy = layout.copy_button_bounds(&layout.code_boxes[0], bounds.size.width);
+            (
+                bounds.origin + copy.center(),
+                bounds.origin + point(px(8.0), px(5.0)),
+            )
+        });
+        let modifiers = gpui::Modifiers::none();
+
+        cx.simulate_mouse_down(button, MouseButton::Left, modifiers);
+        cx.simulate_mouse_up(button, MouseButton::Left, modifiers);
+        assert!(cx.read_from_clipboard().is_none());
+
+        cx.simulate_mouse_move(button, None, modifiers);
+        redraw(cx);
+        let selection = editor.read_with(cx, |e, _| e.doc.selection());
+        assert!(editor.read_with(cx, |e, _| matches!(
+            e.hovered_control,
+            Some(BlockAction::Copy(_))
+        )));
+
+        cx.simulate_mouse_down(button, MouseButton::Left, modifiers);
+        assert!(cx.read_from_clipboard().is_none());
+        cx.simulate_mouse_move(outside, MouseButton::Left, modifiers);
+        cx.simulate_mouse_up(outside, MouseButton::Left, modifiers);
+        assert!(cx.read_from_clipboard().is_none());
+
+        cx.simulate_mouse_move(button, None, modifiers);
+        redraw(cx);
+        cx.simulate_mouse_down(button, MouseButton::Left, modifiers);
+        cx.simulate_mouse_up(button, MouseButton::Left, modifiers);
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("let x = 1;")
+        );
+        assert_eq!(editor.read_with(cx, |e, _| e.doc.selection()), selection);
     }
 
     #[gpui::test]

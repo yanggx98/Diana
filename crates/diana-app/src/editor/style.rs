@@ -174,6 +174,7 @@ impl HighlightColor {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Palette {
     pub dark: bool,
+    pub block_control_background: Hsla,
     pub highlight_style: HighlightStyle,
     pub highlight_color: HighlightColor,
     pub link: Hsla,
@@ -229,6 +230,7 @@ impl Default for Palette {
     fn default() -> Self {
         Self {
             dark: false,
+            block_control_background: hsla(0.0, 0.0, 1.0, 1.0),
             highlight_style: HighlightStyle::default(),
             highlight_color: HighlightColor::default(),
             link: hsla(0.6, 0.8, 0.45, 1.0),

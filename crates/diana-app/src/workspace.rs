@@ -233,6 +233,7 @@ fn editor_palette(cx: &App) -> Palette {
     let veil = if t.is_dark() { 0.07 } else { 0.045 };
     Palette {
         dark: t.is_dark(),
+        block_control_background: t.background,
         highlight_style: crate::settings::highlight_style(cx),
         highlight_color: crate::settings::highlight_color(cx),
         link: t.link,
@@ -6177,6 +6178,7 @@ impl Render for Workspace {
         }
         let palette = editor_palette(cx);
         let highlighted_block = self.block_menu.map(|(index, _)| index);
+        let active_callout_menu = self.callout_menu.map(|(start, _)| start);
         if let Some(editor) = &self.editor {
             let typography = crate::settings::typography(cx);
             let mono_font = crate::settings::editor_code_font(cx);
@@ -6185,6 +6187,7 @@ impl Render for Workspace {
                 e.set_typography(typography, cx);
                 e.set_mono_font(mono_font, cx);
                 e.set_highlighted_block(highlighted_block, cx);
+                e.set_active_callout_menu(active_callout_menu, cx);
             });
         }
         if self.pending_lightbox_focus {

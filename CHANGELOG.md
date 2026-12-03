@@ -16,6 +16,15 @@ may change behaviour).
 - Add note link completion triggered by `[[query` or `[label](query` that inserts standard relative Markdown links.
 - Keep Mermaid, PlantUML and Math blocks rendered on focus and add a per-block segmented switcher (`Code` / `Both` / `View`) to toggle between source, split live preview, and rendered modes.
 
+### Changed
+
+- Unify block controls for code, callouts, diagrams and math with hover and press feedback, tooltips and shared click targets.
+
+### Fixed
+
+- Keep Callout controls steady while editing the header and draw inline code backgrounds only on the wrapped rows that contain code.
+- Keep code, diagram and math controls alongside the opening fence while editing source.
+
 ## [0.4.1] - 2026-12-02
 
 ### Changed

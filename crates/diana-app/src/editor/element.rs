@@ -13,12 +13,10 @@ use gpui::{ImageAssetLoader, Resource};
 
 use super::{
     Editor, Handle, TableHandle,
+    block_controls::Controls,
     drag::{DragMotion, card_offset},
     image::{self, ImageState, ImageStore},
-    layout::{
-        DIAGRAM_SWITCHER_WIDTH, DiagramView, DragGeometry, EditorLayout, LayoutInput, TextSetup,
-        Visible,
-    },
+    layout::{DragGeometry, EditorLayout, LayoutInput, TextSetup, Visible},
     style::{BlockMetrics, HighlightColor, HighlightStyle, Palette, run_for},
 };
 
@@ -38,6 +36,7 @@ pub(crate) struct Prepaint {
     metrics: BlockMetrics,
     palette: Palette,
     doc_text: SharedString,
+    controls: Controls,
 }
 
 /// A snapshot of the drag's transforms. The layout remains the hit-test geometry.
@@ -204,145 +203,6 @@ fn paint_handle(
     }
 }
 
-fn paint_diagram_switcher(
-    window: &mut Window,
-    bar: Bounds<Pixels>,
-    active: DiagramView,
-    palette: &Palette,
-    text_color: gpui::Hsla,
-    cx: &mut gpui::App,
-) {
-    let mut track = fill(
-        bar,
-        if palette.dark {
-            hsla(0.0, 0.0, 0.16, 0.92)
-        } else {
-            hsla(0.0, 0.0, 0.96, 0.94)
-        },
-    );
-    track.corner_radii = Corners::all(px(6.0));
-    track.border_widths = Edges::all(px(1.0));
-    track.border_color = palette.code_block_border;
-    window.paint_quad(track);
-
-    let seg_w = (bar.size.width - px(4.0)) / 3.0;
-    let seg_h = bar.size.height - px(4.0);
-    let active_ix = match active {
-        DiagramView::Source => 0.0,
-        DiagramView::Both => 1.0,
-        DiagramView::Rendered => 2.0,
-    };
-    let thumb_bounds = Bounds::new(
-        point(
-            bar.origin.x + px(2.0) + seg_w * active_ix,
-            bar.origin.y + px(2.0),
-        ),
-        size(seg_w, seg_h),
-    );
-    let mut thumb = fill(
-        thumb_bounds,
-        if palette.dark {
-            hsla(0.0, 0.0, 0.28, 1.0)
-        } else {
-            hsla(0.0, 0.0, 1.0, 1.0)
-        },
-    );
-    thumb.corner_radii = Corners::all(px(4.0));
-    thumb.border_widths = Edges::all(px(1.0));
-    thumb.border_color = palette.code_block_border;
-    window.paint_quad(thumb);
-
-    let labels = [
-        (DiagramView::Source, crate::i18n::tr("diagram_source")),
-        (DiagramView::Both, crate::i18n::tr("diagram_both")),
-        (DiagramView::Rendered, crate::i18n::tr("diagram_rendered")),
-    ];
-    let font_size = px(11.0);
-    let base_font = window.text_style().font();
-    for (idx, (mode, label)) in labels.into_iter().enumerate() {
-        let is_active = mode == active;
-        let color = if is_active {
-            text_color
-        } else {
-            palette.marker
-        };
-        let mut font = base_font.clone();
-        if is_active {
-            font.weight = gpui::FontWeight::MEDIUM;
-        }
-        let run = TextRun {
-            len: label.len(),
-            font,
-            color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let shaped =
-            window
-                .text_system()
-                .shape_line(SharedString::from(label), font_size, &[run], None);
-        let seg_left = bar.origin.x + px(2.0) + seg_w * idx as f32;
-        let x = seg_left + ((seg_w - shaped.width) * 0.5).max(px(0.0));
-        let y = bar.origin.y + (bar.size.height - font_size * 1.2) * 0.5;
-        shaped
-            .paint(
-                point(x, y),
-                font_size * 1.2,
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            )
-            .ok();
-    }
-}
-
-fn paint_copy_button(window: &mut Window, button: Bounds<Pixels>, copied: bool, palette: &Palette) {
-    let mut square = fill(button, palette.code_block_background);
-    square.corner_radii = Corners::all(px(6.0));
-    square.border_widths = Edges::all(px(1.0));
-    square.border_color = palette.code_block_border;
-    window.paint_quad(square);
-    let unit = button.size.width / 24.0;
-    // a point `x`, `y` units from the button's top left (the button is 24 units wide)
-    let at = |x: f32, y: f32| point(button.origin.x + unit * x, button.origin.y + unit * y);
-    if copied {
-        let mut tick = PathBuilder::stroke(px(1.8));
-        tick.move_to(at(6.5, 12.5));
-        tick.line_to(at(10.5, 16.5));
-        tick.line_to(at(17.5, 8.0));
-        if let Ok(path) = tick.build() {
-            window.paint_path(path, palette.checkbox);
-        }
-        return;
-    }
-    // Two sheets in the style of the Lucide "copy" icon, drawn on its 24-unit grid and centred
-    // in the button at 0.6 scale: a rounded square in front and, behind it, the top left corner
-    // of another one (only the edges the front one does not cover).
-    let stroke = px(1.3);
-    let icon = |x: f32, y: f32| at(4.8 + x * 0.6, 4.8 + y * 0.6);
-    let front = Bounds::new(icon(8.0, 8.0), size(unit * 8.4, unit * 8.4));
-    window.paint_quad(quad(
-        front,
-        px(1.6),
-        hsla(0.0, 0.0, 0.0, 0.0),
-        Edges::all(stroke),
-        palette.marker,
-        BorderStyle::Solid,
-    ));
-    let mut back = PathBuilder::stroke(stroke);
-    back.move_to(icon(4.0, 16.0));
-    back.curve_to(icon(2.0, 14.0), icon(2.0, 16.0));
-    back.line_to(icon(2.0, 4.0));
-    back.curve_to(icon(4.0, 2.0), icon(2.0, 2.0));
-    back.line_to(icon(14.0, 2.0));
-    back.curve_to(icon(16.0, 4.0), icon(16.0, 2.0));
-    if let Ok(path) = back.build() {
-        window.paint_path(path, palette.marker);
-    }
-}
-
 /// Paints high-resolution pack images over emoji graphemes whose system glyphs were hidden during
 /// shaping.
 fn paint_line_emojis(
@@ -399,7 +259,6 @@ fn paint_line_inline_code(
     shaped: &WrappedLine,
     origin: Point<Pixels>,
     line_height: Pixels,
-    wrap_width: Pixels,
     palette: &Palette,
 ) {
     let mut ranges: Vec<Range<usize>> = Vec::new();
@@ -442,33 +301,50 @@ fn paint_line_inline_code(
             BorderStyle::Solid,
         ));
     };
-    for range in &ranges {
-        let Some(p0) = shaped.position_for_index(range.start, lh) else {
-            continue;
-        };
-        let Some(p1) = shaped.position_for_index(range.end, lh) else {
-            continue;
-        };
-        if (p0.y - p1.y).abs() < px(0.5) {
-            let w = (p1.x - p0.x).max(px(2.0));
-            paint_pill(window, origin.x + p0.x, origin.y + p0.y, w);
-        } else {
-            let rows = ((f32::from(p1.y - p0.y) / lh_f).round() as usize) + 1;
-            let row_right = wrap_width.max(p0.x + px(2.0));
-            for row in 0..rows {
-                let y = origin.y + p0.y + lh * row as f32;
-                let left = if row == 0 { origin.x + p0.x } else { origin.x };
-                let right = if row + 1 == rows {
-                    origin.x + p1.x
-                } else {
-                    origin.x + row_right
-                };
-                if right > left + px(1.0) {
-                    paint_pill(window, left, y, right - left);
-                }
-            }
+    for range in ranges {
+        for (start, width) in inline_code_segments(shaped, range, lh) {
+            paint_pill(window, origin.x + start.x, origin.y + start.y, width);
         }
     }
+}
+
+/// Intersect the code's byte range with each shaped row. At a wrap, the same
+/// byte offset ends the preceding row and begins the next.
+fn inline_code_segments(
+    shaped: &WrappedLine,
+    range: Range<usize>,
+    line_height: Pixels,
+) -> impl Iterator<Item = (Point<Pixels>, Pixels)> + '_ {
+    let layout = &shaped.unwrapped_layout;
+    let boundaries = shaped.wrap_boundaries();
+    let index_at = |boundary: &gpui::WrapBoundary| {
+        layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].index
+    };
+    let first_row = boundaries.partition_point(|boundary| index_at(boundary) <= range.start);
+    let mut row_start = first_row
+        .checked_sub(1)
+        .map_or(0, |row| index_at(&boundaries[row]));
+    boundaries[first_row..]
+        .iter()
+        .map(index_at)
+        .chain([shaped.len()])
+        .enumerate()
+        .map_while(move |(row, row_end)| {
+            if row_start >= range.end {
+                return None;
+            }
+            let start = range.start.max(row_start);
+            let end = range.end.min(row_end);
+            let row_x = layout.x_for_index(row_start);
+            row_start = row_end;
+            let left = layout.x_for_index(start);
+            let right = layout.x_for_index(end);
+            Some((right > left).then_some((
+                point(left - row_x, line_height * (first_row + row)),
+                right - left,
+            )))
+        })
+        .flatten()
 }
 
 /// Paints custom `==highlight==` decorations behind one shaped line (or table cell).
@@ -1108,6 +984,8 @@ impl Element for EditorElement {
         } else {
             SharedString::default()
         };
+        let mut controls = Controls::new(self.editor.read(cx), &layout, bounds, metrics, window);
+        controls.prepaint(palette, window, cx);
         Prepaint {
             layout,
             search_matches: match_quads,
@@ -1118,6 +996,7 @@ impl Element for EditorElement {
             metrics,
             palette,
             doc_text,
+            controls,
         }
     }
 
@@ -1220,12 +1099,6 @@ impl Element for EditorElement {
                 paint_handle(window, at, 3, 1, color);
             }
         }
-        let code_state = (
-            editor.hovered_code,
-            editor.copied_code.map(|(line, _)| line),
-            editor.hovered_callout,
-            editor.hovered_diagram,
-        );
         let highlighted_block = editor.highlighted_block;
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             prepaint.paint_document(
@@ -1234,7 +1107,6 @@ impl Element for EditorElement {
                     preview: preview.as_ref(),
                     floating: false,
                 },
-                code_state,
                 window,
                 cx,
             );
@@ -1362,18 +1234,25 @@ impl Element for EditorElement {
                         preview: Some(preview),
                         floating: true,
                     },
-                    (None, None, None, None),
                     window,
                     cx,
                 );
             });
         }
 
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            prepaint.controls.paint(palette, window, cx);
+        });
+
         let layout = prepaint.layout.clone();
         let scroll_y = prepaint.scroll_y;
         self.editor.update(cx, |editor, _| {
             editor.layout = Some(layout);
             editor.last_bounds = Some(bounds);
+            editor.block_controls.clone_from(&prepaint.controls.buttons);
+            editor.hovered_control = prepaint.controls.hovered;
+            editor.hovered_control_blocks = prepaint.controls.hovered_blocks;
+            editor.block_control_clip = prepaint.controls.clip;
             editor.reveal_caret = false;
             editor.last_scroll_y = scroll_y;
         });
@@ -1385,12 +1264,6 @@ impl Prepaint {
         &self,
         bounds: Bounds<Pixels>,
         pass: PaintPass<'_>,
-        (hovered, copied, hovered_callout, hovered_diagram): (
-            Option<usize>,
-            Option<usize>,
-            Option<usize>,
-            Option<usize>,
-        ),
         window: &mut Window,
         cx: &mut gpui::App,
     ) {
@@ -1455,15 +1328,6 @@ impl Prepaint {
                 shaped
                     .paint(at, size * 1.3, TextAlign::Left, None, window, cx)
                     .ok();
-            }
-            let shows_check = copied == Some(code_box.first);
-            if pass.preview.is_none() && (hovered == Some(code_box.first) || shows_check) {
-                let mut button = code_box.copy_button(bounds.size.width);
-                if self.layout.lines[code_box.first].diagram_block.is_some() {
-                    button.origin.x -= px(DIAGRAM_SWITCHER_WIDTH + 6.0);
-                }
-                let button = Bounds::new(bounds.origin + button.origin, button.size);
-                paint_copy_button(window, button, shows_check, &palette);
             }
         }
         // callout cards
@@ -1568,64 +1432,30 @@ impl Prepaint {
                     &[title_run],
                     None,
                 );
-                shaped_title
-                    .paint(
-                        point(
-                            bounds.origin.x + metrics.callout_padding_x + px(24.0),
-                            header_y,
-                        ),
-                        header_h,
-                        TextAlign::Left,
-                        None,
-                        window,
-                        cx,
-                    )
-                    .ok();
-            }
-            // fold chevron when foldable
-            if let Some(fold_btn) = callout.fold_button(bounds.size.width) {
-                let btn = Bounds::new(
-                    bounds.origin + fold_btn.origin + point(Pixels::ZERO, dy),
-                    fold_btn.size,
-                );
-                let cx_pt = btn.origin.x + btn.size.width * 0.5;
-                let cy_pt = btn.origin.y + btn.size.height * 0.5;
-                let mut chev = PathBuilder::stroke(px(1.6));
-                if callout.folded {
-                    chev.move_to(point(cx_pt - px(2.5), cy_pt - px(4.5)));
-                    chev.line_to(point(cx_pt + px(2.5), cy_pt));
-                    chev.line_to(point(cx_pt - px(2.5), cy_pt + px(4.5)));
-                } else {
-                    chev.move_to(point(cx_pt - px(4.5), cy_pt - px(2.5)));
-                    chev.line_to(point(cx_pt, cy_pt + px(2.5)));
-                    chev.line_to(point(cx_pt + px(4.5), cy_pt - px(2.5)));
-                }
-                if let Ok(path) = chev.build() {
-                    window.paint_path(path, accent);
-                }
-            }
-            // hover style/color button on top-right
-            if pass.preview.is_none() && hovered_callout == Some(callout.start) {
-                let style_btn = callout.style_button(bounds.size.width);
-                let btn = Bounds::new(
-                    bounds.origin + style_btn.origin + point(Pixels::ZERO, dy),
-                    style_btn.size,
-                );
-                let mut sq = fill(btn, bg);
-                sq.corner_radii = Corners::all(px(6.0));
-                sq.border_widths = Edges::all(px(1.0));
-                sq.border_color = border;
-                window.paint_quad(sq);
-                paint_handle(
-                    window,
-                    point(
-                        btn.origin.x + btn.size.width * 0.5,
-                        btn.origin.y + btn.size.height * 0.5,
-                    ),
-                    3,
-                    1,
-                    accent,
-                );
+                let title_left = bounds.origin.x + metrics.callout_padding_x + px(24.0);
+                let title_right = callout
+                    .fold_button(bounds.size.width)
+                    .unwrap_or_else(|| callout.style_button(bounds.size.width))
+                    .left()
+                    + bounds.origin.x
+                    - px(4.0);
+                let title_clip = Bounds::new(
+                    point(title_left, header_y),
+                    size((title_right - title_left).max(Pixels::ZERO), header_h),
+                )
+                .intersect(&visible);
+                window.with_content_mask(Some(ContentMask { bounds: title_clip }), |window| {
+                    shaped_title
+                        .paint(
+                            point(title_left, header_y),
+                            header_h,
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        )
+                        .ok();
+                });
             }
         }
         // quote bars and rules
@@ -1703,7 +1533,6 @@ impl Prepaint {
                         &cell.shaped,
                         cell_origin,
                         line.line_height,
-                        cell.width,
                         &self.palette,
                     );
                     paint_line_highlights(
@@ -1751,7 +1580,6 @@ impl Prepaint {
                     shaped,
                     text_origin,
                     line.line_height,
-                    line.wrap_width,
                     &self.palette,
                 );
                 paint_line_highlights(
@@ -1850,33 +1678,6 @@ impl Prepaint {
                         false,
                     )
                     .ok();
-            }
-        }
-        // Diagram/math view mode switchers (Source | Both | Rendered).
-        if pass.preview.is_none() {
-            let text_color = window.text_style().color;
-            for dbox in &self.layout.diagram_boxes {
-                let Some(dy) = pass.dy(dbox.first) else {
-                    continue;
-                };
-                let (top, bottom) = (
-                    bounds.origin.y + dbox.top + dy,
-                    bounds.origin.y + dbox.bottom + dy,
-                );
-                if bottom < visible.top() || top > visible.bottom() {
-                    continue;
-                }
-                if hovered_diagram == Some(dbox.start) || dbox.mode != DiagramView::Rendered {
-                    let local = dbox.switcher_bounds(bounds.size.width);
-                    let bar = Bounds::new(
-                        point(
-                            bounds.origin.x + local.origin.x,
-                            bounds.origin.y + local.origin.y + dy,
-                        ),
-                        local.size,
-                    );
-                    paint_diagram_switcher(window, bar, dbox.mode, &self.palette, text_color, cx);
-                }
             }
         }
         // text and list gutters
@@ -2199,5 +2000,46 @@ mod highlight_preview_tests {
         let (text, ranges) = parse_highlight_sample("Plain ==unclosed");
         assert_eq!(text, "Plain ==unclosed");
         assert!(ranges.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod inline_code_tests {
+    use super::*;
+
+    #[gpui::test]
+    fn inline_code_background_uses_only_rows_containing_code(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| {
+            let text = SharedString::from("aaaa bbbb cccc dddd");
+            let run = TextRun {
+                len: text.len(),
+                font: window.text_style().font(),
+                color: window.text_style().color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let lines = window
+                .text_system()
+                .shape_text(text, px(16.0), &[run], Some(px(55.0)), None)
+                .unwrap();
+            let line = &lines[0];
+            let boundary = line.wrap_boundaries()[0];
+            let start = line.runs()[boundary.run_ix].glyphs[boundary.glyph_ix].index;
+            let height = px(24.0);
+            let starts_at_wrap: Vec<_> =
+                inline_code_segments(line, start..start + 1, height).collect();
+            assert_eq!(starts_at_wrap.len(), 1);
+            assert_eq!(starts_at_wrap[0].0, point(Pixels::ZERO, height));
+            let ends_at_wrap: Vec<_> =
+                inline_code_segments(line, start - 1..start, height).collect();
+            assert_eq!(ends_at_wrap.len(), 1);
+            assert_eq!(ends_at_wrap[0].0.y, Pixels::ZERO);
+            assert_eq!(
+                inline_code_segments(line, start - 1..start + 1, height).count(),
+                2
+            );
+        });
     }
 }
