@@ -30,6 +30,8 @@
 "create" = "创建"
 "cursor_blink" = "光标闪烁"
 "cursor_blink_hint" = "编辑时让文本光标闪烁。"
+"smooth_caret" = "光标平滑移动"
+"smooth_caret_hint" = "打字或移动光标时让光标平滑滑行。"
 "dark" = "深色"
 "delete_block" = "删除块"
 "turn_into" = "转换为"

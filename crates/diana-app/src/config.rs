@@ -66,6 +66,8 @@ pub struct Config {
     pub skipped_update: Option<String>,
     /// Whether minimal (folded-sidebar) mode was active when last closed; `None` means off.
     pub minimal_mode: Option<bool>,
+    /// Whether the text cursor glides smoothly between positions; `None` means on.
+    pub smooth_caret: Option<bool>,
 }
 
 /// How many recent emojis are kept.
@@ -194,6 +196,7 @@ mod tests {
             last_update_check: Some(1_700_000_000),
             skipped_update: Some("0.2.0".into()),
             minimal_mode: Some(true),
+            smooth_caret: Some(false),
         };
         config.save_to(&path).unwrap();
         assert_eq!(Config::load_from(&path), config);

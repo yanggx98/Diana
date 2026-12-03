@@ -208,6 +208,41 @@ fn paint_handle(
     }
 }
 
+fn ease_out_cubic(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv
+}
+
+/// Draws a two-segment checkmark `p0 -> p1 -> p2` progressively according to `progress` (`0..=1`).
+fn paint_checkmark_stroke(
+    window: &mut Window,
+    p0: Point<Pixels>,
+    p1: Point<Pixels>,
+    p2: Point<Pixels>,
+    progress: f32,
+    stroke: Pixels,
+    color: gpui::Hsla,
+) {
+    let t = progress.clamp(0.0, 1.0);
+    if t <= 0.01 {
+        return;
+    }
+    let lerp_pt = |a: Point<Pixels>, b: Point<Pixels>, f: f32| {
+        point(a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f)
+    };
+    let split = 0.35_f32;
+    let mut tick = PathBuilder::stroke(stroke);
+    tick.move_to(p0);
+    if t <= split {
+        tick.line_to(lerp_pt(p0, p1, t / split));
+    } else {
+        tick.line_to(p1);
+        tick.line_to(lerp_pt(p1, p2, (t - split) / (1.0 - split)));
+    }
+    if let Ok(path) = tick.build() {
+        window.paint_path(path, color);
+    }
+}
 /// Paints high-resolution pack images over emoji graphemes whose system glyphs were hidden during
 /// shaping.
 fn paint_line_emojis(
@@ -616,7 +651,7 @@ fn paint_checkbox(
     origin: Point<Pixels>,
     slot: Pixels,
     line_height: Pixels,
-    checked: bool,
+    progress: f32,
     palette: &Palette,
 ) {
     let side = (line_height * 0.62).min(slot.max(px(12.0)));
@@ -626,32 +661,37 @@ fn paint_checkbox(
     );
     let bounds = Bounds::new(top_left, size(side, side));
     let transparent = hsla(0.0, 0.0, 0.0, 0.0);
-    if checked {
-        window.paint_quad(quad(
-            bounds,
-            px(3.0),
-            palette.checkbox,
-            Edges::all(Pixels::ZERO),
-            transparent,
-            BorderStyle::Solid,
-        ));
-        let mut tick = PathBuilder::stroke(px(1.8));
-        let at = |fx: f32, fy: f32| point(top_left.x + side * fx, top_left.y + side * fy);
-        tick.move_to(at(0.24, 0.52));
-        tick.line_to(at(0.43, 0.70));
-        tick.line_to(at(0.76, 0.32));
-        if let Ok(path) = tick.build() {
-            window.paint_path(path, palette.checkbox_check);
-        }
-    } else {
+    let e = ease_out_cubic(progress);
+    if e < 0.99 {
         window.paint_quad(quad(
             bounds,
             px(3.0),
             transparent,
             Edges::all(px(1.5)),
-            palette.marker,
+            palette.marker.opacity(1.0 - e),
             BorderStyle::Solid,
         ));
+    }
+    if e > 0.01 {
+        window.paint_quad(quad(
+            bounds,
+            px(3.0),
+            palette.checkbox.opacity(e),
+            Edges::all(Pixels::ZERO),
+            transparent,
+            BorderStyle::Solid,
+        ));
+        let tick_t = ((e - 0.15) / 0.85).clamp(0.0, 1.0);
+        let at = |fx: f32, fy: f32| point(top_left.x + side * fx, top_left.y + side * fy);
+        paint_checkmark_stroke(
+            window,
+            at(0.24, 0.52),
+            at(0.43, 0.70),
+            at(0.76, 0.32),
+            tick_t,
+            px(1.8),
+            palette.checkbox_check.opacity(e),
+        );
     }
 }
 
@@ -1102,13 +1142,131 @@ impl Element for EditorElement {
         let palette = prepaint.palette;
         let editor = self.editor.read(cx);
         let preview = DragPreview::new(editor, &prepaint.layout, bounds);
-        let active_handle = editor
-            .highlighted_block
-            .map(|i| (i, true))
-            .or(editor.hovered_block);
-        if preview.is_none()
-            && editor.handles_visible()
-            && let Some((index, hover)) = active_handle
+        let active_handle = if preview.is_none() && editor.handles_visible() {
+            editor
+                .highlighted_block
+                .map(|i| (i, true))
+                .or(editor.hovered_block)
+        } else {
+            None
+        };
+        let smooth_caret_on = cx.try_global::<super::SmoothCaret>().is_none_or(|s| s.0);
+        let dragging_selection = editor.drag.is_some();
+        let (blink_alpha, blink_wake) = if focused && preview.is_none() {
+            editor.caret_blink_state(cx)
+        } else {
+            (0.0, None)
+        };
+        let blink_pending = editor.blink_pending.clone();
+        let diagram_rendering = editor.diagrams.rendering;
+        let has_loading_card = prepaint.layout.card_boxes.iter().any(|cbox| {
+            prepaint.layout.lines[cbox.line]
+                .card
+                .as_ref()
+                .is_some_and(|s| s.fetch_state == crate::link_card::FetchState::Loading)
+        });
+        let has_loading_diagram = diagram_rendering
+            && prepaint
+                .layout
+                .code_boxes
+                .iter()
+                .any(|cb| prepaint.layout.lines[cb.first].diagram_block.is_some());
+        let any_loading = has_loading_card || has_loading_diagram;
+        let anim_rc = editor.anim.clone();
+        let now = std::time::Instant::now();
+        let (handle_draw, caret_draw_bounds, loading_pulse, needs_frame) = {
+            let mut anim = anim_rc.borrow_mut();
+            let dt = anim.last_frame.map_or(1.0 / 60.0, |last| {
+                now.duration_since(last).as_secs_f32().clamp(0.001, 0.05)
+            });
+            // Block drag handle fade (100ms in, 140ms out)
+            let handle_moving = match (active_handle, anim.handle) {
+                (Some((idx, hover)), Some((prev_idx, _, alpha))) if prev_idx == idx => {
+                    let next = (alpha + dt / 0.10).min(1.0);
+                    anim.handle = Some((idx, hover, next));
+                    next < 1.0
+                }
+                (Some((idx, hover)), _) => {
+                    let next = (dt / 0.10).min(1.0);
+                    anim.handle = Some((idx, hover, next));
+                    next < 1.0
+                }
+                (None, Some((prev_idx, hover, alpha))) => {
+                    let next = alpha - dt / 0.14;
+                    if next <= 0.0 {
+                        anim.handle = None;
+                        false
+                    } else {
+                        anim.handle = Some((prev_idx, hover, next));
+                        true
+                    }
+                }
+                (None, None) => false,
+            };
+            // Task checkbox toggle progress (140ms check, 110ms uncheck)
+            anim.checkboxes.retain_mut(|(_, p, target)| {
+                if *target {
+                    *p = (*p + dt / 0.14).min(1.0);
+                    *p < 1.0
+                } else {
+                    *p = (*p - dt / 0.11).max(0.0);
+                    *p > 0.0
+                }
+            });
+            let checkbox_moving = !anim.checkboxes.is_empty();
+            // Smooth caret glide in editor-local coordinates
+            let (caret_local, caret_moving) = if let Some(target_quad) = prepaint
+                .caret
+                .as_ref()
+                .filter(|_| focused && preview.is_none())
+            {
+                let target = Bounds::new(
+                    target_quad.bounds.origin - bounds.origin,
+                    target_quad.bounds.size,
+                );
+                if !smooth_caret_on || dragging_selection {
+                    anim.caret_visual = Some(target);
+                    (Some(target), false)
+                } else if let Some(cur) = anim.caret_visual {
+                    let dy = f32::from(target.origin.y - cur.origin.y);
+                    let dx = f32::from(target.origin.x - cur.origin.x);
+                    let dh = f32::from(target.size.height - cur.size.height);
+                    if dy.abs() > 120.0 || (dx.abs() < 0.35 && dy.abs() < 0.35 && dh.abs() < 0.35) {
+                        anim.caret_visual = Some(target);
+                        (Some(target), false)
+                    } else {
+                        let f = 1.0 - (-34.0 * dt).exp();
+                        let next = Bounds::new(
+                            point(cur.origin.x + px(dx * f), cur.origin.y + px(dy * f)),
+                            size(target.size.width, cur.size.height + px(dh * f)),
+                        );
+                        anim.caret_visual = Some(next);
+                        (Some(next), true)
+                    }
+                } else {
+                    anim.caret_visual = Some(target);
+                    (Some(target), false)
+                }
+            } else {
+                anim.caret_visual = None;
+                (None, false)
+            };
+            let blink_fading = blink_wake == Some(std::time::Duration::ZERO);
+            let loading_pulse = if any_loading {
+                let epoch = *anim.loading_epoch.get_or_insert(now);
+                let elapsed = now.duration_since(epoch).as_secs_f32();
+                0.5 * (1.0 - (elapsed * std::f32::consts::PI * 1.4).cos())
+            } else {
+                anim.loading_epoch = None;
+                0.0
+            };
+            let needs_frame =
+                handle_moving || checkbox_moving || caret_moving || blink_fading || any_loading;
+            anim.last_frame = if needs_frame { Some(now) } else { None };
+            (anim.handle, caret_local, loading_pulse, needs_frame)
+        };
+        if let Some((index, hover, alpha)) = handle_draw
+            && alpha > 0.01
             && let Some(block) = prepaint.layout.block_boxes.get(index)
         {
             let (h_top, h_bottom) = prepaint.layout.handle_band(block);
@@ -1119,7 +1277,7 @@ impl Element for EditorElement {
             if editor.highlighted_block == Some(index) || hover {
                 let mut pill = fill(
                     Bounds::new(center - point(px(7.0), px(9.0)), size(px(14.0), px(18.0))),
-                    palette.code_block_background,
+                    palette.code_block_background.opacity(alpha),
                 );
                 pill.corner_radii = Corners::all(px(4.0));
                 window.paint_quad(pill);
@@ -1130,9 +1288,9 @@ impl Element for EditorElement {
                 2,
                 3,
                 if hover {
-                    palette.handle_hover
+                    palette.handle_hover.opacity(alpha)
                 } else {
-                    palette.handle
+                    palette.handle.opacity(alpha)
                 },
             );
         }
@@ -1176,35 +1334,45 @@ impl Element for EditorElement {
                     floating: false,
                 },
                 hovered_card,
+                Some(&anim_rc.borrow()),
+                loading_pulse,
+                diagram_rendering,
                 window,
                 cx,
             );
-            if focused && preview.is_none() {
-                let (visible, blinking, pending) = {
-                    let editor = self.editor.read(cx);
-                    let (visible, blinking) = editor.caret_phase(cx);
-                    (visible, blinking, editor.blink_pending.clone())
-                };
-                if let Some(caret) = prepaint.caret.clone()
-                    && visible
-                {
-                    window.paint_quad(caret);
-                }
-                // a blinking caret needs a repaint for its next phase
-                if blinking && !pending.get() {
-                    pending.set(true);
-                    window
-                        .spawn(cx, async move |cx| {
-                            cx.background_executor()
-                                .timer(std::time::Duration::from_millis(250))
-                                .await;
-                            pending.set(false);
-                            cx.update(|window, _| window.refresh()).ok();
-                        })
-                        .detach();
-                }
+            if focused
+                && preview.is_none()
+                && let (Some(mut caret), Some(local)) = (prepaint.caret.clone(), caret_draw_bounds)
+                && blink_alpha > 0.01
+            {
+                caret.bounds = Bounds::new(bounds.origin + local.origin, local.size);
+                caret.background = palette.caret.opacity(blink_alpha).into();
+                window.paint_quad(caret);
             }
         });
+        if needs_frame {
+            let mut anim = anim_rc.borrow_mut();
+            if !anim.frame_scheduled {
+                anim.frame_scheduled = true;
+                let anim_next = anim_rc.clone();
+                window.on_next_frame(move |window, _| {
+                    anim_next.borrow_mut().frame_scheduled = false;
+                    window.refresh();
+                });
+            }
+        } else if let Some(delay) = blink_wake
+            && !delay.is_zero()
+            && !blink_pending.get()
+        {
+            blink_pending.set(true);
+            window
+                .spawn(cx, async move |cx| {
+                    cx.background_executor().timer(delay).await;
+                    blink_pending.set(false);
+                    cx.update(|window, _| window.refresh()).ok();
+                })
+                .detach();
+        }
         if preview.is_none()
             && let Some(index) = highlighted_block
             && let Some(block) = prepaint.layout.block_boxes.get(index)
@@ -1304,6 +1472,9 @@ impl Element for EditorElement {
                         floating: true,
                     },
                     None,
+                    None,
+                    0.0,
+                    false,
                     window,
                     cx,
                 );
@@ -1330,12 +1501,15 @@ impl Element for EditorElement {
 }
 
 impl Prepaint {
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn paint_document(
         &self,
         bounds: Bounds<Pixels>,
         pass: PaintPass<'_>,
         hovered_card: Option<usize>,
+        anim: Option<&super::EditorAnim>,
+        loading_pulse: f32,
+        diagram_rendering: bool,
         window: &mut Window,
         cx: &mut gpui::App,
     ) {
@@ -1374,6 +1548,29 @@ impl Prepaint {
             quad.border_widths = Edges::all(px(1.0));
             quad.border_color = palette.code_block_border;
             window.paint_quad(quad);
+            if diagram_rendering && self.layout.lines[code_box.first].diagram_block.is_some() {
+                let mut sheen = fill(
+                    Bounds::new(
+                        point(bounds.origin.x, top),
+                        size(bounds.size.width, bottom - top),
+                    ),
+                    palette.caret.opacity(0.02 + 0.04 * loading_pulse),
+                );
+                sheen.corner_radii = Corners::all(metrics.code_radius);
+                window.paint_quad(sheen);
+                let mut bar = fill(
+                    Bounds::new(
+                        point(bounds.origin.x + metrics.code_radius, top + px(0.5)),
+                        size(
+                            (bounds.size.width - metrics.code_radius * 2.0).max(Pixels::ZERO),
+                            px(2.0),
+                        ),
+                    ),
+                    palette.caret.opacity(0.20 + 0.36 * loading_pulse),
+                );
+                bar.corner_radii = Corners::all(px(1.0));
+                window.paint_quad(bar);
+            }
             if let Some(label) = &code_box.label {
                 // the language, small and quiet in the top left corner
                 let style = window.text_style();
@@ -1737,6 +1934,7 @@ impl Prepaint {
                         slot,
                         selected,
                         is_hovered,
+                        loading_pulse,
                         &self.font,
                         &self.mono_font,
                         &self.palette,
@@ -1747,7 +1945,7 @@ impl Prepaint {
             }
         }
         // text and list gutters
-        for (_, line, top) in visible_lines {
+        for (line_index, line, top) in visible_lines {
             if line.callout_folded {
                 continue;
             }
@@ -1795,12 +1993,16 @@ impl Prepaint {
                     ) else {
                         continue;
                     };
+                    let checked = run.style.checkbox == Some(true);
+                    let progress = anim.map_or(if checked { 1.0 } else { 0.0 }, |a| {
+                        a.checkbox_progress(line_index, checked)
+                    });
                     paint_checkbox(
                         window,
                         point(bounds.origin.x + line.x + a.x, top + a.y),
                         b.x - a.x,
                         line.line_height,
-                        run.style.checkbox == Some(true),
+                        progress,
                         &self.palette,
                     );
                 }
