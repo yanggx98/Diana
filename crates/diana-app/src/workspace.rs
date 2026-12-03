@@ -236,6 +236,7 @@ fn editor_palette(cx: &App) -> Palette {
         block_control_background: t.background,
         highlight_style: crate::settings::highlight_style(cx),
         highlight_color: crate::settings::highlight_color(cx),
+        card_style: crate::settings::card_style(cx),
         link: t.link,
         code_background: t.muted,
         marker: t.muted_foreground,
@@ -478,6 +479,10 @@ pub struct Workspace {
     pending_attachment: bool,
     pending_callout_icon: Option<usize>,
     callout_menu: Option<(usize, Point<Pixels>)>,
+    /// Open right-click menu of a link card: `(block_start, window_position)`.
+    card_menu: Option<(usize, Point<Pixels>)>,
+    /// Last seen `settings::card_cache_rev` so clearing cache in Settings resets the open editor.
+    card_cache_rev: u64,
     git_panel: Option<OpenGit>,
     git_open: bool,
     git_toggled: bool,
@@ -624,6 +629,8 @@ impl Workspace {
             pending_attachment: false,
             pending_callout_icon: None,
             callout_menu: None,
+            card_menu: None,
+            card_cache_rev: crate::settings::card_cache_rev(cx),
             git_panel: None,
             git_open: false,
             git_toggled: false,
@@ -1123,6 +1130,7 @@ impl Workspace {
             || self.block_menu.is_some()
             || self.table_handle_menu.is_some()
             || self.callout_menu.is_some()
+            || self.card_menu.is_some()
             || self.emoji_picker.is_some()
             || self.search_panel.is_some()
             || self.rename.as_ref().is_some_and(|r| !r.target.is_inline())
@@ -1888,6 +1896,9 @@ impl Workspace {
         let live = self.view == ViewMode::Live;
         let palette = editor_palette(cx);
         let base_dir = note.path.parent().map(Path::to_path_buf);
+        let vault_root = self.vault.as_ref().map(|v| v.root().to_path_buf());
+        let vault_db = self.db.clone();
+        let card_fetch = crate::settings::card_fetch_enabled(cx);
         let editor = cx.new(|cx| {
             let mut editor = Editor::new(doc, cx);
             editor.set_slash_matcher(crate::slash_menu::has_matches, cx);
@@ -1899,6 +1910,8 @@ impl Workspace {
             editor.set_palette(palette, cx);
             editor.set_typography(crate::settings::typography(cx), cx);
             editor.set_mono_font(crate::settings::editor_code_font(cx), cx);
+            editor.set_card_fetch_enabled(card_fetch, cx);
+            editor.set_card_vault(vault_root, vault_db, cx);
             editor
         });
         self.slash_menu = None;
@@ -1944,6 +1957,13 @@ impl Workspace {
                             .editor
                             .as_ref()
                             .and_then(|editor| editor.update(cx, |e, _| e.take_callout_menu()));
+                        cx.notify();
+                    }
+                    EditorEvent::CardMenu => {
+                        this.card_menu = this
+                            .editor
+                            .as_ref()
+                            .and_then(|editor| editor.update(cx, |e, _| e.take_card_menu()));
                         cx.notify();
                     }
                     EditorEvent::SelectionChanged => cx.notify(),
@@ -3823,6 +3843,267 @@ impl Workspace {
         )
     }
 
+    fn render_card_menu(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let (start, at) = self.card_menu?;
+        let card = self.editor.as_ref()?.read(cx).card_at_offset(start)?;
+        let url_open = card.data.url.clone();
+        let url_copy = card.data.url.clone();
+        let active_style = card.data.style;
+        let t = cx.theme();
+        let (hover, radius, muted, active_bg, border, fg, danger) = (
+            t.list_hover,
+            t.radius,
+            t.muted_foreground,
+            t.sidebar_accent,
+            t.border,
+            t.popover_foreground,
+            t.danger,
+        );
+
+        let menu_w = px(228.0);
+        let menu_h = px(310.0);
+        let win = window.viewport_size();
+        let left = at.x.min((win.width - menu_w - px(8.0)).max(px(8.0)));
+        let top = at.y.min((win.height - menu_h - px(8.0)).max(px(8.0)));
+
+        let style_choices: [(Option<diana_core::card::CardStyle>, &'static str); 6] = [
+            (None, tr("card_menu_style_default")),
+            (
+                Some(diana_core::card::CardStyle::Classic),
+                tr("card_style_classic"),
+            ),
+            (
+                Some(diana_core::card::CardStyle::Compact),
+                tr("card_style_compact"),
+            ),
+            (
+                Some(diana_core::card::CardStyle::Banner),
+                tr("card_style_banner"),
+            ),
+            (
+                Some(diana_core::card::CardStyle::Media),
+                tr("card_style_media"),
+            ),
+            (
+                Some(diana_core::card::CardStyle::Minimal),
+                tr("card_style_minimal"),
+            ),
+        ];
+
+        let style_pills = style_choices
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (choice, label))| {
+                let selected = active_style == choice;
+                div()
+                    .id(("card-menu-style", idx))
+                    .px_2()
+                    .py_1()
+                    .rounded(radius)
+                    .cursor_pointer()
+                    .text_xs()
+                    .when(selected, |d| d.bg(active_bg))
+                    .hover(move |d| d.bg(hover))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.card_menu = None;
+                        if let Some(editor) = this.editor.clone() {
+                            editor.update(cx, |e, cx| e.set_card_style(start, choice, cx));
+                        }
+                        cx.notify();
+                    }))
+            });
+
+        Some(
+            div()
+                .id("card-menu-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.card_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        this.card_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    v_flex()
+                        .id("card-menu")
+                        .absolute()
+                        .left(left)
+                        .top(top)
+                        .w(menu_w)
+                        .p_1()
+                        .gap_0p5()
+                        .bg(t.popover)
+                        .text_color(fg)
+                        .border_1()
+                        .border_color(border)
+                        .rounded(radius)
+                        .shadow_md()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            h_flex()
+                                .id("card-menu-open")
+                                .px_2()
+                                .py_1p5()
+                                .gap_2()
+                                .items_center()
+                                .rounded(radius)
+                                .cursor_pointer()
+                                .text_xs()
+                                .hover(move |d| d.bg(hover))
+                                .child(Icon::new(IconName::ExternalLink).xsmall())
+                                .child(tr("card_menu_open"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.card_menu = None;
+                                    cx.open_url(&url_open);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            h_flex()
+                                .id("card-menu-copy")
+                                .px_2()
+                                .py_1p5()
+                                .gap_2()
+                                .items_center()
+                                .rounded(radius)
+                                .cursor_pointer()
+                                .text_xs()
+                                .hover(move |d| d.bg(hover))
+                                .child(Icon::new(IconName::Copy).xsmall())
+                                .child(tr("card_menu_copy"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.card_menu = None;
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        url_copy.clone(),
+                                    ));
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            h_flex()
+                                .id("card-menu-edit")
+                                .px_2()
+                                .py_1p5()
+                                .gap_2()
+                                .items_center()
+                                .rounded(radius)
+                                .cursor_pointer()
+                                .text_xs()
+                                .hover(move |d| d.bg(hover))
+                                .child(Icon::new(IconName::Code).xsmall())
+                                .child(tr("card_menu_edit"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.card_menu = None;
+                                    if let Some(editor) = this.editor.clone() {
+                                        editor.update(cx, |e, cx| e.edit_card_source(start, cx));
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            h_flex()
+                                .id("card-menu-refresh")
+                                .px_2()
+                                .py_1p5()
+                                .gap_2()
+                                .items_center()
+                                .rounded(radius)
+                                .cursor_pointer()
+                                .text_xs()
+                                .hover(move |d| d.bg(hover))
+                                .child(Icon::new(IconName::RefreshCw).xsmall())
+                                .child(tr("card_menu_refresh"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.card_menu = None;
+                                    if let Some(editor) = this.editor.clone() {
+                                        editor.update(cx, |e, cx| e.refresh_card(start, cx));
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(div().h(px(1.0)).my_1().bg(border))
+                        .child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(tr("card_menu_style")),
+                        )
+                        .child(
+                            div()
+                                .px_1()
+                                .pb_1()
+                                .flex()
+                                .flex_wrap()
+                                .gap_1()
+                                .children(style_pills),
+                        )
+                        .child(div().h(px(1.0)).my_1().bg(border))
+                        .child(
+                            h_flex()
+                                .id("card-menu-to-link")
+                                .px_2()
+                                .py_1p5()
+                                .gap_2()
+                                .items_center()
+                                .rounded(radius)
+                                .cursor_pointer()
+                                .text_xs()
+                                .hover(move |d| d.bg(hover))
+                                .child(Icon::new(IconName::Link).xsmall())
+                                .child(tr("card_menu_to_link"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.card_menu = None;
+                                    if let Some(editor) = this.editor.clone() {
+                                        editor
+                                            .update(cx, |e, cx| e.convert_card_to_link(start, cx));
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            h_flex()
+                                .id("card-menu-delete")
+                                .px_2()
+                                .py_1p5()
+                                .gap_2()
+                                .items_center()
+                                .rounded(radius)
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(danger)
+                                .hover(move |d| d.bg(hover))
+                                .child(Icon::new(IconName::Trash).xsmall())
+                                .child(tr("card_menu_delete"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.card_menu = None;
+                                    if let Some(editor) = this.editor.clone() {
+                                        editor.update(cx, |e, cx| e.delete_card(start, cx));
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        )
+    }
+
     /// The right-click menu of a table: rows, columns, alignment, the whole table.
     fn render_block_menu(
         &self,
@@ -4364,6 +4645,17 @@ impl Workspace {
                     ),
             );
         Some(self.modal(cx, content))
+    }
+
+    /// Publishes the active vault root and any unsaved open note text to settings (used by
+    /// Settings > Attachments to scan unused images safely).
+    fn sync_settings_vault(&self, cx: &mut Context<Self>) {
+        let root = self.vault.as_ref().map(|v| v.root().to_path_buf());
+        let mut unsaved = std::collections::HashMap::new();
+        if let (Some(note), Some(editor)) = (&self.editor_note, &self.editor) {
+            unsaved.insert(note.path.clone(), editor.read(cx).doc.text().to_owned());
+        }
+        crate::settings::set_active_vault(root, unsaved, cx);
     }
 
     fn render_delete(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
@@ -4925,7 +5217,10 @@ impl Workspace {
                                     .child(icon(IconName::Settings))
                                     .child(tr("settings")),
                             )
-                            .on_click(|_, _, cx| crate::settings::open(cx)),
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sync_settings_vault(cx);
+                                crate::settings::open(cx);
+                            })),
                     ),
             )
     }
@@ -6182,12 +6477,22 @@ impl Render for Workspace {
         if let Some(editor) = &self.editor {
             let typography = crate::settings::typography(cx);
             let mono_font = crate::settings::editor_code_font(cx);
+            let card_fetch = crate::settings::card_fetch_enabled(cx);
+            let cache_rev = crate::settings::card_cache_rev(cx);
+            let cache_cleared = cache_rev != self.card_cache_rev;
+            if cache_cleared {
+                self.card_cache_rev = cache_rev;
+            }
             editor.update(cx, |e, cx| {
                 e.set_palette(palette, cx);
                 e.set_typography(typography, cx);
                 e.set_mono_font(mono_font, cx);
                 e.set_highlighted_block(highlighted_block, cx);
                 e.set_active_callout_menu(active_callout_menu, cx);
+                e.set_card_fetch_enabled(card_fetch, cx);
+                if cache_cleared {
+                    e.clear_card_cache(cx);
+                }
             });
         }
         if self.pending_lightbox_focus {
@@ -6292,6 +6597,7 @@ impl Render for Workspace {
                     } else if this.block_menu.take().is_some()
                         || this.table_handle_menu.take().is_some()
                         || this.callout_menu.take().is_some()
+                        || this.card_menu.take().is_some()
                     {
                         cx.stop_propagation();
                         cx.notify();
@@ -6344,6 +6650,7 @@ impl Render for Workspace {
             .children(self.render_block_menu(window, cx))
             .children(self.render_table_handle_menu(window, cx))
             .children(self.render_callout_menu(window, cx))
+            .children(self.render_card_menu(window, cx))
             .children(self.render_rename(cx))
             .children(self.render_delete_folder(cx))
             .children(self.render_emoji_picker(window, cx))

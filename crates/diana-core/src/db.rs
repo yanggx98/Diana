@@ -51,6 +51,17 @@ impl VaultDb {
                  path TEXT PRIMARY KEY NOT NULL,
                  icon TEXT,
                  updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+             );
+             CREATE TABLE IF NOT EXISTS link_preview_cache (
+                 url TEXT PRIMARY KEY NOT NULL,
+                 title TEXT,
+                 description TEXT,
+                 image_url TEXT,
+                 favicon_url TEXT,
+                 image_file TEXT,
+                 favicon_file TEXT,
+                 failed INTEGER NOT NULL DEFAULT 0,
+                 fetched_at INTEGER NOT NULL DEFAULT (unixepoch())
              );",
         )?;
         Ok(Self {
@@ -163,6 +174,84 @@ impl VaultDb {
         conn.execute("DELETE FROM note_meta WHERE path = ?1", params![rel_path])?;
         Ok(())
     }
+
+    /// Loads a cached link card preview by URL, if present.
+    pub fn link_preview(&self, url: &str) -> Result<Option<CachedLinkPreview>, DbError> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT url, title, description, image_url, favicon_url, image_file, favicon_file, failed, fetched_at
+             FROM link_preview_cache WHERE url = ?1",
+            params![url],
+            |row| {
+                Ok(CachedLinkPreview {
+                    url: row.get(0)?,
+                    title: row.get(1)?,
+                    desc: row.get(2)?,
+                    image_url: row.get(3)?,
+                    favicon_url: row.get(4)?,
+                    image_file: row.get(5)?,
+                    favicon_file: row.get(6)?,
+                    failed: row.get::<_, i64>(7)? != 0,
+                    fetched_at: row.get(8)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(DbError::from)
+    }
+
+    /// Inserts or updates a cached link card preview.
+    pub fn set_link_preview(&self, entry: &CachedLinkPreview) -> Result<(), DbError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO link_preview_cache
+                (url, title, description, image_url, favicon_url, image_file, favicon_file, failed, fetched_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, unixepoch())
+             ON CONFLICT(url) DO UPDATE SET
+                title = excluded.title,
+                description = excluded.description,
+                image_url = excluded.image_url,
+                favicon_url = excluded.favicon_url,
+                image_file = excluded.image_file,
+                favicon_file = excluded.favicon_file,
+                failed = excluded.failed,
+                fetched_at = unixepoch()",
+            params![
+                entry.url,
+                entry.title,
+                entry.desc,
+                entry.image_url,
+                entry.favicon_url,
+                entry.image_file,
+                entry.favicon_file,
+                i64::from(entry.failed),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Clears all cached link preview metadata rows.
+    pub fn clear_link_previews(&self) -> Result<(), DbError> {
+        let conn = self.lock()?;
+        conn.execute("DELETE FROM link_preview_cache", [])?;
+        Ok(())
+    }
+}
+
+/// One row of `link_preview_cache` in `<vault>/.diana/diana.db`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CachedLinkPreview {
+    pub url: String,
+    pub title: Option<String>,
+    pub desc: Option<String>,
+    pub image_url: Option<String>,
+    pub favicon_url: Option<String>,
+    /// File name under `<vault>/.diana/cache/cards/`.
+    pub image_file: Option<String>,
+    /// File name under `<vault>/.diana/cache/cards/`.
+    pub favicon_file: Option<String>,
+    pub failed: bool,
+    pub fetched_at: i64,
 }
 
 #[cfg(test)]

@@ -31,6 +31,11 @@ pub(crate) struct Prepaint {
     caret: Option<PaintQuad>,
     /// The line of the picture the caret is on (the picture is shown selected).
     picture: Option<usize>,
+    /// Start byte offset of the rendered link card the caret is on (shown selected with a ring).
+    selected_card: Option<usize>,
+    /// Font and mono font from the current text style, for painting link cards.
+    font: gpui::Font,
+    mono_font: gpui::Font,
     /// The outer scroll offset this frame's bounds were laid out with.
     scroll_y: Pixels,
     metrics: BlockMetrics,
@@ -741,6 +746,9 @@ fn layout_for(
         callout_fold_rev: editor.callout_fold_rev,
         diagram_views: &editor.diagram_views,
         diagram_view_rev: editor.diagram_view_rev,
+        cards: &editor.cards.borrow(),
+        card_editing: &editor.card_editing,
+        card_edit_rev: editor.card_edit_rev,
         visible,
         force,
     };
@@ -850,8 +858,27 @@ impl Element for EditorElement {
         let head_at = layout.position_for_index(selection.head);
         let caret_height = layout.line_height_at(selection.head);
         let images = editor.images.clone();
+        let cards_store = editor.cards.clone();
         // the images on and near the screen
         let near = (visible.1 - visible.0).max(px(200.0));
+        let mut wanted_card_urls: Vec<String> = Vec::new();
+        for cbox in &layout.card_boxes {
+            if cbox.rect.origin.y + cbox.rect.size.height >= visible.0 - near
+                && cbox.rect.origin.y <= visible.1 + near
+                && let Some(slot) = &layout.lines[cbox.line].card
+            {
+                if let Some(u) = slot.data.image.as_deref()
+                    && !u.trim().is_empty()
+                {
+                    wanted_card_urls.push(u.to_owned());
+                }
+                if let Some(u) = slot.data.favicon.as_deref()
+                    && !u.trim().is_empty()
+                {
+                    wanted_card_urls.push(u.to_owned());
+                }
+            }
+        }
         let wanted: Vec<String> = layout
             .lines
             .iter()
@@ -968,15 +995,52 @@ impl Element for EditorElement {
             .is_empty()
             .then(|| layout.picture_line_index(selection.head))
             .flatten();
-        let caret = (selection.is_empty() && picture.is_none()).then(|| {
-            fill(
-                Bounds::new(origin + head_at, size(px(2.0), caret_height)),
-                palette.caret,
-            )
-        });
+        let selected_card = selection
+            .is_empty()
+            .then(|| layout.card_at_start(selection.head).map(|c| c.start))
+            .flatten();
+        let caret =
+            (selection.is_empty() && picture.is_none() && selected_card.is_none()).then(|| {
+                fill(
+                    Bounds::new(origin + head_at, size(px(2.0), caret_height)),
+                    palette.caret,
+                )
+            });
         let metrics = setup.block_metrics();
+        let font = setup.font.clone();
+        let mono_font = setup.mono_font.clone();
         // start loading images (the editor is not borrowed any more)
-        if load_images(&images, wanted, window, cx) {
+        let mut needs_refresh = load_images(&images, wanted, window, cx);
+        let mut card_downloads = Vec::new();
+        for url in wanted_card_urls {
+            let need_dl = cards_store.borrow_mut().ensure_image_path(&url);
+            if need_dl {
+                card_downloads.push(url);
+                continue;
+            }
+            if cards_store.borrow().image(&url).is_some() {
+                continue;
+            }
+            let cached_path = cards_store.borrow().image_path(&url).cloned();
+            if let Some(path) = cached_path {
+                let resource = Resource::Path(Arc::from(path.as_path()));
+                match window.use_asset::<ImageAssetLoader>(&resource, cx) {
+                    Some(Ok(data)) => {
+                        let img = crate::link_card::CardImage { data };
+                        needs_refresh |= cards_store.borrow_mut().set_decoded_image(&url, img);
+                    }
+                    Some(Err(_)) => {
+                        cards_store.borrow_mut().mark_image_failed(&url);
+                    }
+                    None => {}
+                }
+            }
+        }
+        if !card_downloads.is_empty() {
+            self.editor
+                .update(cx, |e, cx| e.queue_card_images(card_downloads, cx));
+        }
+        if needs_refresh {
             window.refresh();
         }
         let doc_text = if crate::emoji_packs::active_id(cx).is_some() {
@@ -992,6 +1056,9 @@ impl Element for EditorElement {
             selection: selection_quads,
             caret,
             picture,
+            selected_card,
+            font,
+            mono_font,
             scroll_y,
             metrics,
             palette,
@@ -1099,6 +1166,7 @@ impl Element for EditorElement {
                 paint_handle(window, at, 3, 1, color);
             }
         }
+        let hovered_card = editor.hovered_card;
         let highlighted_block = editor.highlighted_block;
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             prepaint.paint_document(
@@ -1107,6 +1175,7 @@ impl Element for EditorElement {
                     preview: preview.as_ref(),
                     floating: false,
                 },
+                hovered_card,
                 window,
                 cx,
             );
@@ -1234,6 +1303,7 @@ impl Element for EditorElement {
                         preview: Some(preview),
                         floating: true,
                     },
+                    None,
                     window,
                     cx,
                 );
@@ -1260,10 +1330,12 @@ impl Element for EditorElement {
 }
 
 impl Prepaint {
+    #[allow(clippy::type_complexity)]
     fn paint_document(
         &self,
         bounds: Bounds<Pixels>,
         pass: PaintPass<'_>,
+        hovered_card: Option<usize>,
         window: &mut Window,
         cx: &mut gpui::App,
     ) {
@@ -1678,6 +1750,55 @@ impl Prepaint {
                         false,
                     )
                     .ok();
+            }
+        }
+        // Rendered link cards (` ```card ` fenced blocks).
+        {
+            let text_color = window.text_style().color;
+            for cbox in &self.layout.card_boxes {
+                let Some(dy) = pass.dy(cbox.line) else {
+                    continue;
+                };
+                let rect = Bounds::new(
+                    point(
+                        bounds.origin.x + cbox.rect.origin.x,
+                        bounds.origin.y + cbox.rect.origin.y + dy,
+                    ),
+                    cbox.rect.size,
+                );
+                if rect.bottom() < visible.top() || rect.top() > visible.bottom() {
+                    continue;
+                }
+                if let Some(slot) = &self.layout.lines[cbox.line].card {
+                    let selected = self.selected_card == Some(cbox.start);
+                    let is_hovered = pass.preview.is_none() && hovered_card == Some(cbox.start);
+                    super::card_paint::paint_card(
+                        window,
+                        rect,
+                        slot,
+                        selected,
+                        is_hovered,
+                        &self.font,
+                        &self.mono_font,
+                        &self.palette,
+                        text_color,
+                        cx,
+                    );
+                    if is_hovered {
+                        let bar = super::card_paint::window_action_bar(
+                            cbox,
+                            point(bounds.origin.x, bounds.origin.y + dy),
+                        );
+                        super::card_paint::paint_card_actions(
+                            window,
+                            bar,
+                            &self.font,
+                            &self.palette,
+                            text_color,
+                            cx,
+                        );
+                    }
+                }
             }
         }
         // text and list gutters

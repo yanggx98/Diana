@@ -15,6 +15,8 @@ may change behaviour).
 - Add Callout conversion (both to and from Callout blocks) to the block handle's "Turn into" menu.
 - Add note link completion triggered by `[[query` or `[label](query` that inserts standard relative Markdown links.
 - Keep Mermaid, PlantUML and Math blocks rendered on focus and add a per-block segmented switcher (`Code` / `Both` / `View`) to toggle between source, split live preview, and rendered modes.
+- Add an Attachments tab in Settings to scan `assets/` folders for unreferenced images, preview them, and move selected files to the system trash.
+- Add Link Cards (```` ```card ```` fenced blocks) with five coexisting rendering styles (`classic`, `compact`, `banner`, `media`, `minimal`), `/card` slash command, SSRF-safe background webpage metadata/image fetching cached under `.diana/`, hover action bar, right-click menu, and Settings controls.
 
 ### Changed
 

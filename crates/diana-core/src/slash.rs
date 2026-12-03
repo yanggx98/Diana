@@ -53,6 +53,7 @@ pub enum SlashAction {
     Mermaid,
     PlantUml,
     Math,
+    LinkCard,
     Table,
     Divider,
     Image,
@@ -189,6 +190,13 @@ static COMMANDS: &[SlashCommand] = &[
         hint: "```math",
         keywords: &["math", "latex", "formula", "equation", "公式", "数学"],
         action: SlashAction::Math,
+    },
+    SlashCommand {
+        id: "card",
+        title: "Link card",
+        hint: "```card",
+        keywords: &["card", "bookmark", "linkcard", "卡片", "书签", "卡片链接"],
+        action: SlashAction::LinkCard,
     },
     SlashCommand {
         id: "table",
@@ -515,6 +523,12 @@ pub fn apply(
             let header = "```math";
             let body = "E = mc^2";
             let at = header.len() + body.len() + p.len() + 1;
+            (format!("{header}\n{p}{body}\n{p}```"), at..at)
+        }
+        SlashAction::LinkCard => {
+            let header = "```card";
+            let body = "url: https://";
+            let at = header.len() + 1 + p.len() + body.len();
             (format!("{header}\n{p}{body}\n{p}```"), at..at)
         }
         SlashAction::Table => {

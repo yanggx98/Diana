@@ -52,6 +52,10 @@ pub struct Config {
     pub highlight_style: Option<String>,
     /// Color palette of `==highlight==` spans (e.g. `"mint"`); `None` means default.
     pub highlight_color: Option<String>,
+    /// Default rendering style of ` ```card ` link cards (e.g. `"classic"`); `None` means default.
+    pub card_style: Option<String>,
+    /// Whether link cards may fetch webpage metadata and cover images in the background; `None` means yes.
+    pub card_fetch_enabled: Option<bool>,
     /// Selected emoji pack ID (e.g. `"noto"`), or `None` for the system font.
     pub emoji_pack: Option<String>,
     /// Whether to look for a newer release in the background; `None` means yes.
@@ -183,6 +187,8 @@ mod tests {
             heading_spacing: Some(1.4),
             highlight_style: Some("sketch_brush".into()),
             highlight_color: Some("rose".into()),
+            card_style: Some("banner".into()),
+            card_fetch_enabled: Some(false),
             emoji_pack: Some("noto".into()),
             auto_check_updates: Some(false),
             last_update_check: Some(1_700_000_000),
