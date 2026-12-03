@@ -7,6 +7,8 @@ may change behaviour).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-03
+
 ### Added
 
 - Customize body (Live mode) and code/Source mode fonts with separate primary and fallback system font families, searchable font pickers, and live previews in Settings > Editor.
@@ -23,6 +25,8 @@ may change behaviour).
 - Move Callout settings and Link Card actions/style picker into the unified block handle menu, and edit Callout titles and blockquotes directly in Live mode without reverting to raw Markdown.
 - Unify block controls for code, callouts, diagrams, math and link cards into matching compact icon buttons with hover, press and active-pill feedback, tooltips and shared click targets.
 - Animate the Source/Live mode pill transition and select rendered Mermaid, PlantUML and Math blocks with an image-style selection ring instead of a blinking caret.
+- Unify Settings sidebar selection styling with the file tree's rounded highlight row.
+- Enforce single-instance startup so launching Diana while it is already running focuses the existing window instead of opening a second one.
 
 ### Fixed
 
@@ -32,16 +36,6 @@ may change behaviour).
 - Keep fold and copy controls visible while clicking into rendered blocks to edit them.
 - Keep Callout controls steady while editing the header and draw inline code backgrounds only on the wrapped rows that contain code.
 - Keep code, diagram and math controls alongside the opening fence while editing source.
-
-## [0.4.1] - 2026-12-02
-
-### Changed
-
-- Unify Settings sidebar selection styling with the file tree's rounded highlight row.
-- Enforce single-instance startup so launching Diana while it is already running focuses the existing window instead of opening a second one.
-
-### Fixed
-
 - Show only emojis actually present in the active emoji pack inside the emoji picker instead of mixing in system-font fallback glyphs.
 - Rasterize SVG emojis and Lanczos3-resize PNG emojis to their exact on-screen physical pixel size (`logical_size * scale_factor`) so sidebar, title bar, picker, and editor emojis stay smooth without GPU downsampling aliasing.
 
@@ -176,8 +170,8 @@ built on gpui and gpui-kit.
 - Two fenced code blocks with nothing between them are drawn as two boxes.
 - The border and shadow of a picture as wide as the editor are no longer clipped at its edges.
 
-[Unreleased]: https://github.com/yanggx98/Diana/compare/v0.4.1...HEAD
-[0.4.1]: https://github.com/yanggx98/Diana/compare/v0.4.0...v0.4.1
+[Unreleased]: https://github.com/yanggx98/Diana/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/yanggx98/Diana/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/yanggx98/Diana/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/yanggx98/Diana/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/yanggx98/Diana/compare/v0.2.0...v0.2.1
