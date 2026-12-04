@@ -280,11 +280,27 @@ impl Controls {
         }
     }
 
-    pub fn paint(&mut self, palette: Palette, window: &mut Window, cx: &mut App) {
+    pub fn paint(
+        &mut self,
+        palette: Palette,
+        mut shift_y: impl FnMut(Pixels) -> Option<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         for track in &self.tracks {
-            paint_surface(window, *track, palette, 0.06, true, 6.0);
+            let Some(dy) = shift_y(track.center().y) else {
+                continue;
+            };
+            let mut shifted = *track;
+            shifted.origin.y += dy;
+            paint_surface(window, shifted, palette, 0.06, true, 6.0);
         }
         for button in &self.buttons {
+            let Some(dy) = shift_y(button.bounds.center().y) else {
+                continue;
+            };
+            let mut bounds = button.bounds;
+            bounds.origin.y += dy;
             let hover = self.hovered == Some(button.action);
             let pressed = hover && self.pressed == Some(button.action);
             let segmented = matches!(button.action, Action::Diagram(..) | Action::Card(..));
@@ -296,14 +312,14 @@ impl Controls {
             if segmented && button.selected {
                 // Active segment rises as a clean solid pill inside the track, clearly distinct
                 // from a soft hover highlight and free of double borders.
-                let active = fill(button.bounds, palette.block_control_background)
+                let active = fill(bounds, palette.block_control_background)
                     .corner_radii(Corners::all(px(4.0)));
                 window.paint_quad(active);
             } else if !quiet || hover || button.selected {
                 let radius = if segmented { 4.0 } else { 6.0 };
                 paint_surface(
                     window,
-                    button.bounds,
+                    bounds,
                     palette,
                     if pressed {
                         if segmented { 0.16 } else { 0.22 }
@@ -325,25 +341,21 @@ impl Controls {
             };
             match button.action {
                 Action::Copy(_) => {
-                    paint_copy_button(window, button.bounds, button.selected, color, &palette)
+                    paint_copy_button(window, bounds, button.selected, color, &palette)
                 }
                 Action::Card(_, CardAction::Edit) | Action::Diagram(_, DiagramView::Source) => {
-                    paint_edit_button(window, button.bounds, color)
+                    paint_edit_button(window, bounds, color)
                 }
-                Action::Card(_, CardAction::Refresh) => {
-                    paint_refresh_button(window, button.bounds, color)
-                }
+                Action::Card(_, CardAction::Refresh) => paint_refresh_button(window, bounds, color),
                 Action::Card(_, CardAction::Copy) => {
-                    paint_copy_button(window, button.bounds, button.selected, color, &palette)
+                    paint_copy_button(window, bounds, button.selected, color, &palette)
                 }
-                Action::Diagram(_, DiagramView::Both) => {
-                    paint_split_button(window, button.bounds, color)
-                }
+                Action::Diagram(_, DiagramView::Both) => paint_split_button(window, bounds, color),
                 Action::Diagram(_, DiagramView::Rendered) => {
-                    paint_eye_button(window, button.bounds, color)
+                    paint_eye_button(window, bounds, color)
                 }
                 Action::CalloutFold(_) => {
-                    let center = button.bounds.center();
+                    let center = bounds.center();
                     let offsets = if button.label == "block_expand" {
                         [(-2.5, -4.0), (2.0, 0.0), (-2.5, 4.0)]
                     } else {

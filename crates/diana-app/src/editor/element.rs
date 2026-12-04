@@ -13,6 +13,7 @@ use gpui::{ImageAssetLoader, Resource};
 
 use super::{
     Editor, Handle, TableHandle,
+    block_anim::SpawnPreview,
     block_controls::Controls,
     drag::{DragMotion, card_offset},
     image::{self, ImageState, ImageStore},
@@ -134,13 +135,20 @@ impl<'a> DragPreview<'a> {
 struct PaintPass<'a> {
     preview: Option<&'a DragPreview<'a>>,
     floating: bool,
+    spawn: Option<&'a SpawnPreview>,
+    spawn_pass: bool,
+    layout: &'a EditorLayout,
 }
 
 impl PaintPass<'_> {
     fn dy(self, line: usize) -> Option<Pixels> {
-        self.preview.map_or(Some(Pixels::ZERO), |preview| {
+        if let Some(preview) = self.preview {
             preview.line_shift(line, self.floating)
-        })
+        } else if let Some(spawn) = self.spawn {
+            spawn.line_shift(line, self.spawn_pass)
+        } else {
+            Some(Pixels::ZERO)
+        }
     }
 
     fn dx(self, line: usize, column: usize) -> Option<Pixels> {
@@ -150,13 +158,13 @@ impl PaintPass<'_> {
     }
 
     fn highlight(self, quad: &PaintQuad, origin: Point<Pixels>) -> Option<PaintQuad> {
-        let Some(preview) = self.preview else {
+        if self.preview.is_none() && self.spawn.is_none() {
             return Some(quad.clone());
-        };
+        }
         let local = quad.bounds.origin - origin;
-        let line = preview.layout.line_for_y(local.y)?;
+        let line = self.layout.line_for_y(local.y)?;
         let y = self.dy(line)?;
-        let x = if let Some(table) = &preview.layout.lines[line].table {
+        let x = if let Some(table) = &self.layout.lines[line].table {
             self.dx(line, super::table::column_at(&table.columns, local.x))?
         } else {
             Pixels::ZERO
@@ -1151,6 +1159,11 @@ impl Element for EditorElement {
             None
         };
         let smooth_caret_on = cx.try_global::<super::SmoothCaret>().is_none_or(|s| s.0);
+        let block_anim_style = cx
+            .try_global::<super::BlockAnim>()
+            .map_or_else(super::BlockAnimStyle::default, |b| b.0);
+        let live_mode = editor.live;
+        let caret_head = editor.doc.selection().head;
         let dragging_selection = editor.drag.is_some();
         let (blink_alpha, blink_wake) = if focused && preview.is_none() {
             editor.caret_blink_state(cx)
@@ -1174,11 +1187,32 @@ impl Element for EditorElement {
         let any_loading = has_loading_card || has_loading_diagram;
         let anim_rc = editor.anim.clone();
         let now = std::time::Instant::now();
-        let (handle_draw, caret_draw_bounds, loading_pulse, needs_frame) = {
+        let (handle_draw, caret_draw_bounds, loading_pulse, spawn_preview, needs_frame) = {
             let mut anim = anim_rc.borrow_mut();
             let dt = anim.last_frame.map_or(1.0 / 60.0, |last| {
                 now.duration_since(last).as_secs_f32().clamp(0.001, 0.05)
             });
+            if preview.is_some() || !live_mode || block_anim_style == super::BlockAnimStyle::Off {
+                anim.block_spawn = None;
+            }
+            let (spawn_preview, spawn_moving) = if let Some(mut spawn) = anim.block_spawn {
+                if spawn.advance_frame(dt) {
+                    if let Some(resolved) =
+                        SpawnPreview::resolve(&mut spawn, &prepaint.layout, &prepaint.metrics)
+                    {
+                        anim.block_spawn = Some(spawn);
+                        (Some(resolved), true)
+                    } else {
+                        anim.block_spawn = None;
+                        (None, false)
+                    }
+                } else {
+                    anim.block_spawn = None;
+                    (None, false)
+                }
+            } else {
+                (None, false)
+            };
             // Block drag handle fade (100ms in, 140ms out)
             let handle_moving = match (active_handle, anim.handle) {
                 (Some((idx, hover)), Some((prev_idx, _, alpha))) if prev_idx == idx => {
@@ -1220,10 +1254,15 @@ impl Element for EditorElement {
                 .as_ref()
                 .filter(|_| focused && preview.is_none())
             {
-                let target = Bounds::new(
+                let mut target = Bounds::new(
                     target_quad.bounds.origin - bounds.origin,
                     target_quad.bounds.size,
                 );
+                if let Some(sp) = &spawn_preview
+                    && let Some(caret_line) = prepaint.layout.line_for_index(caret_head)
+                {
+                    target.origin.y += sp.caret_dy(caret_line);
+                }
                 if !smooth_caret_on || dragging_selection {
                     anim.caret_visual = Some(target);
                     (Some(target), false)
@@ -1260,10 +1299,20 @@ impl Element for EditorElement {
                 anim.loading_epoch = None;
                 0.0
             };
-            let needs_frame =
-                handle_moving || checkbox_moving || caret_moving || blink_fading || any_loading;
+            let needs_frame = handle_moving
+                || checkbox_moving
+                || caret_moving
+                || blink_fading
+                || any_loading
+                || spawn_moving;
             anim.last_frame = if needs_frame { Some(now) } else { None };
-            (anim.handle, caret_local, loading_pulse, needs_frame)
+            (
+                anim.handle,
+                caret_local,
+                loading_pulse,
+                spawn_preview,
+                needs_frame,
+            )
         };
         if let Some((index, hover, alpha)) = handle_draw
             && alpha > 0.01
@@ -1332,6 +1381,9 @@ impl Element for EditorElement {
                 PaintPass {
                     preview: preview.as_ref(),
                     floating: false,
+                    spawn: spawn_preview.as_ref(),
+                    spawn_pass: false,
+                    layout: &prepaint.layout,
                 },
                 hovered_card,
                 Some(&anim_rc.borrow()),
@@ -1340,6 +1392,43 @@ impl Element for EditorElement {
                 window,
                 cx,
             );
+        });
+        if let Some(sp) = &spawn_preview {
+            sp.paint_underlay(window, bounds, &palette);
+            let outer_mask = window.content_mask().bounds;
+            let sub_clip = sp
+                .clip_mask(bounds, prepaint.layout.line_height)
+                .intersect(&outer_mask);
+            if sub_clip.size.width > Pixels::ZERO && sub_clip.size.height > Pixels::ZERO {
+                window.with_content_mask(Some(ContentMask { bounds: sub_clip }), |window| {
+                    prepaint.paint_document(
+                        bounds,
+                        PaintPass {
+                            preview: None,
+                            floating: false,
+                            spawn: Some(sp),
+                            spawn_pass: true,
+                            layout: &prepaint.layout,
+                        },
+                        hovered_card,
+                        Some(&anim_rc.borrow()),
+                        loading_pulse,
+                        diagram_rendering,
+                        window,
+                        cx,
+                    );
+                    sp.paint_overlay(
+                        window,
+                        &prepaint.layout,
+                        bounds,
+                        sub_clip,
+                        &prepaint.metrics,
+                        &palette,
+                    );
+                });
+            }
+        }
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
             if focused
                 && preview.is_none()
                 && let (Some(mut caret), Some(local)) = (prepaint.caret.clone(), caret_draw_bounds)
@@ -1470,6 +1559,9 @@ impl Element for EditorElement {
                     PaintPass {
                         preview: Some(preview),
                         floating: true,
+                        spawn: None,
+                        spawn_pass: false,
+                        layout: &prepaint.layout,
                     },
                     None,
                     None,
@@ -1482,7 +1574,18 @@ impl Element for EditorElement {
         }
 
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            prepaint.controls.paint(palette, window, cx);
+            let layout_ref = &prepaint.layout;
+            let spawn_ref = spawn_preview.as_ref();
+            prepaint.controls.paint(
+                palette,
+                |y_win| {
+                    spawn_ref.map_or(Some(Pixels::ZERO), |sp| {
+                        sp.control_dy(y_win - bounds.origin.y, layout_ref)
+                    })
+                },
+                window,
+                cx,
+            );
         });
 
         let layout = prepaint.layout.clone();
@@ -1517,6 +1620,8 @@ impl Prepaint {
         let (metrics, palette) = (self.metrics, self.palette);
         let (first, end) = if let Some(preview) = pass.preview.filter(|_| pass.floating) {
             (preview.geometry.first, preview.geometry.last + 1)
+        } else if let Some(spawn) = pass.spawn.filter(|_| pass.spawn_pass) {
+            (spawn.first, spawn.last + 1)
         } else {
             (0, self.layout.lines.len())
         };

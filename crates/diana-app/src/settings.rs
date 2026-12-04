@@ -25,8 +25,8 @@ use gpui_kit::component::{
 
 use crate::config::{self, Config};
 use crate::editor::{
-    CaretBlink, HighlightColor, HighlightPreview, HighlightStyle, SmoothCaret, Typography,
-    default_mono_font_family,
+    BlockAnim, BlockAnimStyle, CaretBlink, HighlightColor, HighlightPreview, HighlightStyle,
+    SmoothCaret, Typography, default_mono_font_family,
 };
 use crate::emoji_packs::{self, DownloadState};
 use crate::update::{self, UpdateState};
@@ -560,6 +560,12 @@ pub fn init(cx: &mut App) {
         cache_rev: 0,
     });
     cx.set_global(SmoothCaret(config.smooth_caret.unwrap_or(true)));
+    let b_anim = config
+        .block_anim
+        .as_deref()
+        .and_then(BlockAnimStyle::from_id)
+        .unwrap_or_default();
+    cx.set_global(BlockAnim(b_anim));
     install_themes(cx);
 }
 
@@ -640,6 +646,18 @@ fn set_smooth_caret(enabled: bool, cx: &mut App) {
         saved.smooth_caret = Some(enabled);
         if let Err(e) = saved.save_to(&path) {
             eprintln!("cannot save smooth_caret: {e}");
+        }
+    }
+    cx.refresh_windows();
+}
+
+fn set_block_anim(style: BlockAnimStyle, cx: &mut App) {
+    cx.set_global(BlockAnim(style));
+    if let Some(path) = config::default_path() {
+        let mut saved = Config::load_from(&path);
+        saved.block_anim = Some(style.id().to_owned());
+        if let Err(e) = saved.save_to(&path) {
+            eprintln!("cannot save block_anim: {e}");
         }
     }
     cx.refresh_windows();
@@ -2118,6 +2136,51 @@ impl SettingsView {
             )
     }
 
+    fn block_anim_row(cx: &App) -> impl IntoElement {
+        let t = cx.theme();
+        let active = cx
+            .try_global::<BlockAnim>()
+            .map_or_else(BlockAnimStyle::default, |b| b.0);
+
+        let buttons =
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .children(BlockAnimStyle::ALL.iter().copied().map(|style| {
+                    let label = tr(match style {
+                        BlockAnimStyle::Off => "block_anim_off",
+                        BlockAnimStyle::Clip => "block_anim_clip",
+                        BlockAnimStyle::Spring => "block_anim_spring",
+                        BlockAnimStyle::Wipe => "block_anim_wipe",
+                        BlockAnimStyle::Stagger => "block_anim_stagger",
+                        BlockAnimStyle::Pulse => "block_anim_pulse",
+                    });
+                    Button::new(format!("block-anim-{}", style.id()))
+                        .ghost()
+                        .xsmall()
+                        .label(label)
+                        .selected(active == style)
+                        .on_click(move |_, _, cx| set_block_anim(style, cx))
+                }));
+
+        v_flex()
+            .gap_2p5()
+            .py_3p5()
+            .child(
+                v_flex()
+                    .gap_0p5()
+                    .child(div().text_sm().font_medium().child(tr("block_anim")))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(t.muted_foreground)
+                            .child(tr("block_anim_hint")),
+                    ),
+            )
+            .child(buttons)
+    }
+
     fn row(
         title: &'static str,
         hint: &'static str,
@@ -2918,6 +2981,7 @@ impl Render for SettingsView {
                                 cx,
                             )
                             .into_any_element(),
+                            Self::block_anim_row(cx).into_any_element(),
                             Self::row(
                                 tr("scroll_speed"),
                                 tr("scroll_speed_hint"),

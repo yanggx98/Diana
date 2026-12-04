@@ -1,11 +1,13 @@
 //! The note editor: an `Editor` entity owning a core `Document`, and a custom element that
 //! shapes, paints and hit-tests the text. Editing logic itself lives in `diana-core`.
 
+mod block_anim;
 mod block_controls;
 mod card_paint;
 mod drag;
 mod element;
 mod image;
+pub use block_anim::{BlockAnim, BlockAnimStyle};
 pub use image::Enlarged;
 mod input;
 mod layout;
@@ -159,6 +161,8 @@ pub(crate) struct EditorAnim {
     pub(crate) handle: Option<(usize, bool, f32)>,
     /// Active task-checkbox toggle animations: `(zero_based_line, progress 0..=1, target_checked)`.
     pub(crate) checkboxes: Vec<(usize, f32, bool)>,
+    /// Active entrance animation for a newly created block in Live mode.
+    pub(crate) block_spawn: Option<block_anim::BlockSpawn>,
     /// Start time of the current async loading pulse (cards / diagrams), `None` when idle.
     pub(crate) loading_epoch: Option<Instant>,
 }
@@ -169,6 +173,7 @@ impl EditorAnim {
         self.caret_visual = None;
         self.handle = None;
         self.checkboxes.clear();
+        self.block_spawn = None;
         self.loading_epoch = None;
     }
 
@@ -196,6 +201,9 @@ pub fn init(cx: &mut App) {
     }
     if !cx.has_global::<SmoothCaret>() {
         cx.set_global(SmoothCaret(true));
+    }
+    if !cx.has_global::<BlockAnim>() {
+        cx.set_global(BlockAnim(BlockAnimStyle::default()));
     }
     let c = Some(CONTEXT);
     cx.bind_keys([
@@ -900,11 +908,48 @@ impl Editor {
         let Some(edit) = slash::apply(self.doc.text(), &trigger, caret, action) else {
             return false;
         };
+        let prev_total = self.layout.as_ref().map(|l| l.total_height);
+        let old_line_h = self
+            .layout
+            .as_ref()
+            .and_then(|l| l.line_for_index(trigger.start).map(|i| l.lines[i].height))
+            .unwrap_or(px(28.0));
+        let edit_start = edit.range.start;
+        let edit_len = edit.replacement.len();
         if action == SlashAction::LinkCard {
-            self.card_editing.insert(edit.range.start);
+            self.card_editing.insert(edit_start);
             self.card_edit_rev += 1;
         }
         self.edit(cx, |d, now| d.apply_edit(edit, now));
+        if self.live && action.is_block() {
+            let style = cx
+                .try_global::<BlockAnim>()
+                .map_or_else(BlockAnimStyle::default, |b| b.0);
+            let text = self.doc.text();
+            let spawn_start = if action == SlashAction::Divider {
+                let end = (edit_start + edit_len).min(text.len());
+                let dash = text
+                    .get(edit_start..end)
+                    .and_then(|s| s.find("---"))
+                    .unwrap_or(0);
+                motion::line_range(text, (edit_start + dash).min(text.len())).start
+            } else {
+                motion::line_range(text, edit_start.min(text.len())).start
+            };
+            let kind = match action {
+                SlashAction::Callout
+                | SlashAction::CodeBlock
+                | SlashAction::Mermaid
+                | SlashAction::PlantUml
+                | SlashAction::Math
+                | SlashAction::LinkCard
+                | SlashAction::Table => block_anim::SpawnKind::Container,
+                SlashAction::Divider => block_anim::SpawnKind::Rule,
+                _ => block_anim::SpawnKind::InlineBlock,
+            };
+            self.anim.borrow_mut().block_spawn =
+                block_anim::BlockSpawn::new(spawn_start, kind, prev_total, old_line_h, style);
+        }
         true
     }
 
@@ -1169,6 +1214,7 @@ impl Editor {
     pub fn set_live(&mut self, live: bool, cx: &mut Context<Self>) {
         if self.live != live {
             self.cancel_block_drag(cx);
+            self.anim.borrow_mut().block_spawn = None;
             self.live = live;
             self.clamp_selection_to_visible();
             self.version += 1;
@@ -2047,6 +2093,7 @@ impl Editor {
 
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
         self.marked_range = None;
+        self.anim.borrow_mut().block_spawn = None;
         if self.doc.undo() {
             self.changed(cx);
         }
@@ -2054,6 +2101,7 @@ impl Editor {
 
     fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
         self.marked_range = None;
+        self.anim.borrow_mut().block_spawn = None;
         if self.doc.redo() {
             self.changed(cx);
         }
@@ -2487,6 +2535,54 @@ impl Editor {
         self.edit(cx, |d, now| {
             d.replace(range, &text, diana_core::EditKind::Other, now)
         });
+        true
+    }
+
+    /// Inserts stored attachment Markdown lines (`![alt](...)` or `[name](...)`) as one undo step
+    /// and triggers a block creation animation when standalone image line(s) are inserted.
+    pub fn insert_attachments(&mut self, lines: &[String], cx: &mut Context<Self>) -> bool {
+        if self.marked_range.is_some() || lines.is_empty() {
+            return false;
+        }
+        let joined = lines.join("\n");
+        if joined.is_empty() {
+            return false;
+        }
+        let prev_total = self.layout.as_ref().map(|l| l.total_height);
+        let caret_before = self.doc.selection().range().start;
+        let old_line_h = self
+            .layout
+            .as_ref()
+            .and_then(|l| l.line_for_index(caret_before).map(|i| l.lines[i].height))
+            .unwrap_or(px(28.0));
+        if !self.insert_text(&joined, cx) {
+            return false;
+        }
+        if self.live && lines.iter().any(|l| l.trim_start().starts_with("![")) {
+            let doc_text = self.doc.text();
+            let caret_after = self.doc.selection().head;
+            let start_approx = caret_after.saturating_sub(joined.len());
+            let mut safe = start_approx.min(doc_text.len());
+            while !doc_text.is_char_boundary(safe) {
+                safe -= 1;
+            }
+            let line_range = motion::line_range(doc_text, safe);
+            if doc_text[line_range.clone()].trim().starts_with("![") {
+                let style = cx
+                    .try_global::<BlockAnim>()
+                    .map_or_else(BlockAnimStyle::default, |b| b.0);
+                self.anim.borrow_mut().block_spawn = block_anim::BlockSpawn::new(
+                    line_range.start,
+                    block_anim::SpawnKind::Image {
+                        line_count: lines.len(),
+                        decoded_seen: false,
+                    },
+                    prev_total,
+                    old_line_h,
+                    style,
+                );
+            }
+        }
         true
     }
 
@@ -3478,6 +3574,7 @@ mod tests {
         ];
         for (name, source) in [
             ("mod.rs", include_str!("mod.rs")),
+            ("block_anim.rs", include_str!("block_anim.rs")),
             ("element.rs", include_str!("element.rs")),
             ("drag.rs", include_str!("drag.rs")),
             ("input.rs", include_str!("input.rs")),
@@ -5894,5 +5991,87 @@ b"
             // below the first line
             assert!(anchor.origin.y > e.last_bounds.unwrap().origin.y);
         });
+    }
+
+    #[gpui::test]
+    fn block_creation_animates_across_all_styles_and_clears_on_undo_or_off(
+        cx: &mut TestAppContext,
+    ) {
+        let (editor, cx) = setup_live("above\n\nbelow", cx);
+        redraw(cx);
+
+        // Plain typing and Enter do not arm block creation animations.
+        caret_to(&editor, 6, cx);
+        cx.simulate_input("plain");
+        cx.dispatch_action(Enter);
+        assert!(editor.read_with(cx, |e, _| e.anim.borrow().block_spawn.is_none()));
+        cx.dispatch_action(Undo);
+        cx.dispatch_action(Undo);
+
+        // Every active style arms and paints cleanly across container, rule, and inline blocks.
+        let actions = [
+            SlashAction::CodeBlock,
+            SlashAction::Table,
+            SlashAction::Callout,
+            SlashAction::Divider,
+            SlashAction::Heading(2),
+        ];
+        for (i, &style) in [
+            BlockAnimStyle::Clip,
+            BlockAnimStyle::Spring,
+            BlockAnimStyle::Wipe,
+            BlockAnimStyle::Stagger,
+            BlockAnimStyle::Pulse,
+        ]
+        .iter()
+        .enumerate()
+        {
+            cx.update(|_, cx| cx.set_global(BlockAnim(style)));
+            caret_to(&editor, 6, cx);
+            cx.simulate_input("/");
+            let action = actions[i % actions.len()];
+            assert!(editor.update(cx, |e, cx| e.run_slash(action, cx)));
+            assert_eq!(
+                editor.read_with(cx, |e, _| e.anim.borrow().block_spawn.map(|s| s.style)),
+                Some(style)
+            );
+            // First paint renders t = 0.0, subsequent paints step smoothly without panicking.
+            redraw(cx);
+            redraw(cx);
+            // Undo immediately cancels any in-flight creation animation.
+            cx.dispatch_action(Undo);
+            assert!(editor.read_with(cx, |e, _| e.anim.borrow().block_spawn.is_none()));
+            cx.dispatch_action(Undo);
+        }
+
+        // `Off` disables block creation animations completely.
+        cx.update(|_, cx| cx.set_global(BlockAnim(BlockAnimStyle::Off)));
+        caret_to(&editor, 6, cx);
+        cx.simulate_input("/");
+        assert!(editor.update(cx, |e, cx| e.run_slash(SlashAction::CodeBlock, cx)));
+        assert!(editor.read_with(cx, |e, _| e.anim.borrow().block_spawn.is_none()));
+        cx.dispatch_action(Undo);
+        cx.dispatch_action(Undo);
+
+        // Standalone image attachments arm an Image spawn, while non-image file links do not.
+        cx.update(|_, cx| cx.set_global(BlockAnim(BlockAnimStyle::Clip)));
+        caret_to(&editor, 6, cx);
+        assert!(editor.update(cx, |e, cx| {
+            e.insert_attachments(&["[spec.pdf](assets/spec.pdf)".to_owned()], cx)
+        }));
+        assert!(editor.read_with(cx, |e, _| e.anim.borrow().block_spawn.is_none()));
+        cx.dispatch_action(Undo);
+
+        caret_to(&editor, 6, cx);
+        assert!(editor.update(cx, |e, cx| {
+            e.insert_attachments(&["![diagram](assets/diagram.png)".to_owned()], cx)
+        }));
+        assert!(editor.read_with(cx, |e, _| {
+            matches!(
+                e.anim.borrow().block_spawn.map(|s| s.kind),
+                Some(block_anim::SpawnKind::Image { line_count: 1, .. })
+            )
+        }));
+        redraw(cx);
     }
 }

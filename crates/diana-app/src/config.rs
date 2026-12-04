@@ -68,6 +68,8 @@ pub struct Config {
     pub minimal_mode: Option<bool>,
     /// Whether the text cursor glides smoothly between positions; `None` means on.
     pub smooth_caret: Option<bool>,
+    /// Entrance animation style for newly created blocks in Live mode (`"off"`, `"clip"`, `"spring"`, `"wipe"`, `"stagger"`, `"pulse"`); `None` means `"clip"`.
+    pub block_anim: Option<String>,
 }
 
 /// How many recent emojis are kept.
@@ -197,6 +199,7 @@ mod tests {
             skipped_update: Some("0.2.0".into()),
             minimal_mode: Some(true),
             smooth_caret: Some(false),
+            block_anim: Some("spring".into()),
         };
         config.save_to(&path).unwrap();
         assert_eq!(Config::load_from(&path), config);

@@ -7,6 +7,10 @@ may change behaviour).
 
 ## [Unreleased]
 
+### Added
+
+- Add configurable block creation animations in Settings > Editor (`off`, `clip`, `spring`, `wipe`, `stagger`, `pulse`, persisted as `block_anim` in `config.toml`) when inserting blocks via slash commands or adding images in Live mode.
+
 ## [0.6.0] - 2026-12-04
 
 ### Added

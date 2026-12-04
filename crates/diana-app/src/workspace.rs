@@ -2983,7 +2983,7 @@ impl Workspace {
                 }
                 if !lines.is_empty() {
                     if this.editor.as_ref() == Some(&editor) {
-                        editor.update(cx, |e, cx| e.insert_text(&lines.join("\n"), cx));
+                        editor.update(cx, |e, cx| e.insert_attachments(&lines, cx));
                     } else {
                         problems.push(tr("note_closed_before_insert").to_owned());
                     }
