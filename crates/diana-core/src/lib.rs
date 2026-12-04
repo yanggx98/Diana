@@ -35,6 +35,6 @@ pub use document::{Document, DocumentError, Eol, content_hash};
 pub use emoji_pack::EmojiPack;
 pub use format::{Format, FormatEdit, apply_format, toggle_task};
 pub use history::{EditKind, History};
-pub use outline::{Heading, headings};
+pub use outline::{Heading, headings, word_count};
 pub use tree::{TreeRow, TreeRowKind, count_matches, filter_rows, top_level_folders, visible_rows};
 pub use vault::{Folder, Note, Vault, VaultError};

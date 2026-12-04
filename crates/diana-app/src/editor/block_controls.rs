@@ -284,6 +284,7 @@ impl Controls {
         &mut self,
         palette: Palette,
         mut shift_y: impl FnMut(Pixels) -> Option<Pixels>,
+        fold_chevron: Option<(usize, f32)>,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -354,14 +355,18 @@ impl Controls {
                 Action::Diagram(_, DiagramView::Rendered) => {
                     paint_eye_button(window, bounds, color)
                 }
-                Action::CalloutFold(_) => {
+                Action::CalloutFold(start) => {
                     let center = bounds.center();
-                    let offsets = if button.label == "block_expand" {
-                        [(-2.5, -4.0), (2.0, 0.0), (-2.5, 4.0)]
-                    } else {
-                        [(-4.0, -2.5), (0.0, 2.0), (4.0, -2.5)]
+                    let open = match fold_chevron {
+                        Some((s, o)) if s == start => o,
+                        _ if button.label == "block_expand" => 0.0,
+                        _ => 1.0,
                     };
-                    let [left, middle, right] = offsets.map(|(x, y)| center + point(px(x), px(y)));
+                    let angle = -(1.0 - open) * std::f32::consts::FRAC_PI_2;
+                    let (sin, cos) = angle.sin_cos();
+                    let base = [(-4.0_f32, -2.5_f32), (0.0, 2.0), (4.0, -2.5)];
+                    let [left, middle, right] = base
+                        .map(|(x, y)| center + point(px(x * cos - y * sin), px(x * sin + y * cos)));
                     let mut path = PathBuilder::stroke(px(1.6));
                     path.move_to(left);
                     path.line_to(middle);

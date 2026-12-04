@@ -7,6 +7,16 @@ may change behaviour).
 
 ## [Unreleased]
 
+### Added
+
+- Animate Callout card folding and unfolding with smooth height transitions, clipped body fading, downstream line sliding, and chevron rotation.
+
+### Fixed
+
+- Keep fenced code blocks rendered inside their box with monospace styling and IME underline while composing text with an input method (including on the opening fence line).
+- Allow Backspace at an empty Callout title (when the body is also empty) to delete the Callout block cleanly instead of getting stuck.
+- Count CJK characters individually and strip YAML front matter, Markdown syntax markers, Callout headers, images, and `card` blocks in the note word counter.
+
 ## [0.7.0] - 2026-12-04
 
 ### Added

@@ -5,7 +5,10 @@
 //! decaying negative vertical offset (`PaintPass::dy`) while the newly created block is painted
 //! in its own clipped pass with style-specific motion and overlays.
 
-use std::time::{Duration, Instant};
+use std::{
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use gpui::{
     BorderStyle, Bounds, BoxShadow, Corners, Edges, Global, Hsla, Pixels, Window, fill, hsla,
@@ -840,6 +843,193 @@ impl SpawnPreview {
             }
             _ => {}
         }
+    }
+}
+
+/// Duration of a Callout fold/unfold transition (seconds).
+const CALLOUT_FOLD_DURATION: f32 = 0.170;
+
+/// Active fold or unfold transition for a single Callout card.
+#[derive(Clone)]
+pub(crate) struct CalloutFoldAnim {
+    /// Byte offset of the callout's opening header line.
+    pub start: usize,
+    /// `true` when collapsing, `false` when expanding.
+    pub folding: bool,
+    /// Layout snapshot from before the toggle (provides shaped body lines while collapsing).
+    pub prev_layout: Rc<EditorLayout>,
+    /// Visual card bottom right before this toggle started (supports smooth mid-flight reversal).
+    pub from_bottom: Pixels,
+    /// Total layout height right before this toggle started.
+    pub prev_total_height: Pixels,
+    /// Linear progress `0.0..=1.0`.
+    pub progress: f32,
+    /// `true` before frame 0 has been painted.
+    pub fresh: bool,
+}
+
+impl CalloutFoldAnim {
+    pub fn new(
+        start: usize,
+        folding: bool,
+        prev_layout: Rc<EditorLayout>,
+        from_bottom: Pixels,
+        prev_total_height: Pixels,
+    ) -> Self {
+        Self {
+            start,
+            folding,
+            prev_layout,
+            from_bottom,
+            prev_total_height,
+            progress: 0.0,
+            fresh: true,
+        }
+    }
+
+    /// Advances the animation for one paint frame. Returns `true` while still animating.
+    pub fn advance_frame(&mut self, dt: f32) -> bool {
+        if self.fresh {
+            self.fresh = false;
+            return true;
+        }
+        self.progress = (self.progress + dt / CALLOUT_FOLD_DURATION).min(1.0);
+        self.progress < 1.0
+    }
+}
+
+/// Per-frame resolved geometry for an active [`CalloutFoldAnim`].
+pub(crate) struct FoldPreview {
+    pub start: usize,
+    pub folding: bool,
+    pub first: usize,
+    pub last: usize,
+    pub color: diana_core::callout::CalloutColor,
+    pub header_bottom: Pixels,
+    pub cur_bottom: Pixels,
+    pub downstream_dy: Pixels,
+    pub body_dy: Pixels,
+    pub body_fade: f32,
+    /// `0.0` = collapsed (`>`), `1.0` = expanded (`v`).
+    pub chevron_open: f32,
+    pub prev_layout: Rc<EditorLayout>,
+    pub prev_body_range: Option<(usize, usize)>,
+}
+
+impl FoldPreview {
+    pub fn resolve(anim: &CalloutFoldAnim, layout: &EditorLayout) -> Option<Self> {
+        let cur = layout
+            .callout_boxes
+            .iter()
+            .find(|c| c.start == anim.start)?;
+        if cur.last <= cur.first {
+            return None;
+        }
+        let e = ease_out_cubic(anim.progress.clamp(0.0, 1.0));
+        let cur_bottom = anim.from_bottom + (cur.bottom - anim.from_bottom) * e;
+        let delta_total = layout.total_height - anim.prev_total_height;
+        let downstream_dy = -delta_total * (1.0 - e);
+        let (body_dy, body_fade, chevron_open) = if anim.folding {
+            (-px(4.0 * e), 0.72 * e, 1.0 - e)
+        } else {
+            (-px(4.0 * (1.0 - e)), 0.65 * (1.0 - e), e)
+        };
+        let prev_body_range = anim
+            .prev_layout
+            .callout_boxes
+            .iter()
+            .find(|c| c.start == anim.start && c.last > c.first)
+            .map(|c| (c.first + 1, c.last));
+
+        Some(Self {
+            start: anim.start,
+            folding: anim.folding,
+            first: cur.first,
+            last: cur.last,
+            color: cur.color,
+            header_bottom: cur.header_bottom,
+            cur_bottom,
+            downstream_dy,
+            body_dy,
+            body_fade,
+            chevron_open,
+            prev_layout: anim.prev_layout.clone(),
+            prev_body_range,
+        })
+    }
+
+    /// Vertical shift for Pass 1 (`paint_document`): skips unfolding body lines (painted in the
+    /// clipped body pass) and shifts all lines below the callout by `downstream_dy`.
+    pub fn line_shift(&self, line: usize) -> Option<Pixels> {
+        if !self.folding && line > self.first && line <= self.last {
+            None
+        } else if line > self.last {
+            Some(self.downstream_dy)
+        } else {
+            Some(Pixels::ZERO)
+        }
+    }
+
+    pub fn caret_dy(&self, caret_line: usize) -> Pixels {
+        if caret_line > self.last {
+            self.downstream_dy
+        } else if !self.folding && caret_line > self.first && caret_line <= self.last {
+            self.body_dy
+        } else {
+            Pixels::ZERO
+        }
+    }
+
+    pub fn control_dy(&self, y_local: Pixels, layout: &EditorLayout) -> Option<Pixels> {
+        let Some(line) = layout.line_for_y(y_local) else {
+            return Some(Pixels::ZERO);
+        };
+        if line > self.last {
+            Some(self.downstream_dy)
+        } else {
+            Some(Pixels::ZERO)
+        }
+    }
+
+    /// Clip rectangle for the Callout body area in window coordinates.
+    pub fn body_clip(&self, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+        let top = bounds.origin.y + self.header_bottom;
+        let bottom = (bounds.origin.y + self.cur_bottom - px(2.0)).max(top);
+        Bounds::new(
+            point(bounds.origin.x + px(1.0), top),
+            size(
+                (bounds.size.width - px(2.0)).max(Pixels::ZERO),
+                bottom - top,
+            ),
+        )
+    }
+
+    /// Paints the subtle interior-matched fade veil over the clipped Callout body.
+    pub fn paint_body_fade(
+        &self,
+        window: &mut Window,
+        clip: Bounds<Pixels>,
+        metrics: &BlockMetrics,
+        palette: &Palette,
+    ) {
+        if self.body_fade <= 0.01 || clip.size.height <= Pixels::ZERO {
+            return;
+        }
+        let page_bg = Hsla {
+            a: 1.0,
+            ..palette.block_control_background
+        };
+        let (_, bg, _) = callout_colors(self.color, palette.dark);
+        let inner = blend_over(page_bg, bg);
+        let inset_left = metrics.callout_bar_width + px(3.0);
+        let veil = Bounds::new(
+            point(clip.origin.x + inset_left, clip.origin.y),
+            size(
+                (clip.size.width - inset_left - px(1.0)).max(Pixels::ZERO),
+                clip.size.height,
+            ),
+        );
+        window.paint_quad(fill(veil, inner.opacity(self.body_fade)));
     }
 }
 

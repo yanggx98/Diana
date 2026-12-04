@@ -776,7 +776,8 @@ impl LayoutCache {
                 let callout_header = active
                     .iter()
                     .any(|span| span.callout.is_some() && span.range.start == start);
-                if composing && !callout_header {
+                let in_code_block = active.iter().any(|span| span.kind == SpanKind::CodeBlock);
+                if composing && !callout_header && !in_code_block {
                     // Keep callout card membership while composing with IME so the composing line
                     // stays inside the card and indented, while text/offsets stay 1:1 with source.
                     let callout = active.iter().find_map(|s| {
@@ -1168,7 +1169,15 @@ impl LayoutCache {
             let display = lines[i].display.clone();
             let style_key = setup.key(wrap_width);
             let shaped = match local_marked(input.marked, start, len) {
-                Some(local) => shape(raw, None, Some(local), wrap_width, setup, window, cx),
+                Some(local) => shape(
+                    raw,
+                    display.as_deref(),
+                    Some(local),
+                    wrap_width,
+                    setup,
+                    window,
+                    cx,
+                ),
                 None => self.cached(
                     raw,
                     display.as_deref(),
@@ -1445,24 +1454,33 @@ fn shape(
                 vec![run]
             }
         }
-        (Some(d), _) => d
-            .runs
-            .iter()
-            .map(|r| {
-                let mut style = r.style;
-                if completed_task && style.checkbox.is_none() && !style.marker {
-                    style.strike = true;
-                }
-                run_for(
-                    style,
-                    r.range.len(),
-                    &setup.font,
-                    &setup.mono_font,
-                    setup.color,
-                    &setup.palette,
-                )
-            })
-            .collect(),
+        (Some(d), marked) => {
+            let runs: Vec<TextRun> = d
+                .runs
+                .iter()
+                .map(|r| {
+                    let mut style = r.style;
+                    if completed_task && style.checkbox.is_none() && !style.marker {
+                        style.strike = true;
+                    }
+                    run_for(
+                        style,
+                        r.range.len(),
+                        &setup.font,
+                        &setup.mono_font,
+                        setup.color,
+                        &setup.palette,
+                    )
+                })
+                .collect();
+            if let Some(m) = marked {
+                let start = d.display_from_source(m.start);
+                let end = d.display_from_source(m.end);
+                apply_marked_underline(runs, start..end)
+            } else {
+                runs
+            }
+        }
         (None, Some(m)) => [
             plain(m.start),
             TextRun {
@@ -1499,6 +1517,50 @@ fn shape(
         .and_then(|lines| lines.into_iter().next())
         .map(Rc::new)
         .unwrap_or_default()
+}
+
+/// Splits `runs` at `marked` boundaries and adds an IME composition underline to the overlapping
+/// segments without altering their fonts or syntax colors.
+fn apply_marked_underline(runs: Vec<TextRun>, marked: Range<usize>) -> Vec<TextRun> {
+    if marked.is_empty() {
+        return runs;
+    }
+    let mut out = Vec::with_capacity(runs.len() + 2);
+    let mut pos = 0usize;
+    for run in runs {
+        let r_start = pos;
+        let r_end = pos + run.len;
+        pos = r_end;
+        if r_end <= marked.start || r_start >= marked.end {
+            out.push(run);
+            continue;
+        }
+        let pre = marked.start.saturating_sub(r_start);
+        if pre > 0 {
+            out.push(TextRun {
+                len: pre,
+                ..run.clone()
+            });
+        }
+        let mid_start = r_start.max(marked.start);
+        let mid_end = r_end.min(marked.end);
+        if mid_end > mid_start {
+            out.push(TextRun {
+                len: mid_end - mid_start,
+                underline: Some(UnderlineStyle {
+                    color: Some(run.color),
+                    thickness: px(1.0),
+                    wavy: false,
+                }),
+                ..run.clone()
+            });
+        }
+        let post = r_end.saturating_sub(marked.end);
+        if post > 0 {
+            out.push(TextRun { len: post, ..run });
+        }
+    }
+    out
 }
 
 /// Splits `runs` so any emoji grapheme covered by the active emoji pack is shaped with a

@@ -163,6 +163,8 @@ pub(crate) struct EditorAnim {
     pub(crate) checkboxes: Vec<(usize, f32, bool)>,
     /// Active entrance animation for a newly created block in Live mode.
     pub(crate) block_spawn: Option<block_anim::BlockSpawn>,
+    /// Active fold/unfold transition for a Callout card in Live mode.
+    pub(crate) callout_fold: Option<block_anim::CalloutFoldAnim>,
     /// Start time of the current async loading pulse (cards / diagrams), `None` when idle.
     pub(crate) loading_epoch: Option<Instant>,
 }
@@ -174,6 +176,7 @@ impl EditorAnim {
         self.handle = None;
         self.checkboxes.clear();
         self.block_spawn = None;
+        self.callout_fold = None;
         self.loading_epoch = None;
     }
 
@@ -1390,6 +1393,7 @@ impl Editor {
 
     fn changed_with(&mut self, callout_settings: Option<usize>, cx: &mut Context<Self>) {
         self.cancel_block_drag(cx);
+        self.anim.borrow_mut().callout_fold = None;
         self.hovered_block = None;
         self.hovered_table = None;
         self.version += 1;
@@ -1570,6 +1574,7 @@ impl Editor {
     fn delete_in_callout_title(
         &mut self,
         step: fn(&str, usize) -> usize,
+        allow_delete_empty: bool,
         cx: &mut Context<Self>,
     ) -> bool {
         let selection = self.doc.selection();
@@ -1582,6 +1587,32 @@ impl Editor {
             || (!range.is_empty() && range == (0..self.doc.text().len()))
         {
             return false;
+        }
+        if allow_delete_empty && range.is_empty() && selection.head == title.start {
+            let text = self.doc.text();
+            if text[title.clone()].trim().is_empty()
+                && let Some(span_end) = self.spans().and_then(|spans| {
+                    spans
+                        .iter()
+                        .find(|s| s.range.start == line && s.callout.is_some())
+                        .map(|s| s.range.end)
+                })
+            {
+                let block_end = text[line..span_end].trim_end_matches('\n').len() + line;
+                let body = text.get(title.end..block_end).unwrap_or("");
+                let body_empty = body
+                    .lines()
+                    .all(|l| l.trim().trim_start_matches('>').trim().is_empty());
+                if body_empty {
+                    self.callout_folds.remove(&line);
+                    self.callout_fold_rev = self.callout_fold_rev.wrapping_add(1);
+                    self.edit(cx, |d, now| {
+                        d.replace(line..block_end, "", diana_core::EditKind::Delete, now);
+                        d.set_selection(Selection::caret(line));
+                    });
+                    return true;
+                }
+            }
         }
         if range.is_empty() {
             let other = step(self.doc.text(), selection.head).clamp(title.start, title.end);
@@ -1620,6 +1651,7 @@ impl Editor {
                 .map_or(body, |rest| rest.strip_prefix(' ').unwrap_or(rest));
             self.doc
                 .set_selection(Selection::caret(start + body.len() - content.len()));
+            self.start_callout_fold_anim(line, false);
             self.callout_folds.insert(line, false);
             self.callout_fold_rev = self.callout_fold_rev.wrapping_add(1);
             self.moved(cx);
@@ -2272,6 +2304,44 @@ impl Editor {
         true
     }
 
+    fn start_callout_fold_anim(&self, line_start: usize, folding: bool) {
+        if !self.live {
+            return;
+        }
+        let Some(prev_layout) = self.layout.clone() else {
+            return;
+        };
+        let Some(prev_card) = prev_layout
+            .callout_boxes
+            .iter()
+            .find(|c| c.start == line_start)
+        else {
+            return;
+        };
+        if prev_card.folded == folding || prev_card.last <= prev_card.first {
+            return;
+        }
+        let mut anim = self.anim.borrow_mut();
+        let (from_bottom, prev_total) =
+            match anim.callout_fold.as_ref().filter(|a| a.start == line_start) {
+                Some(active) => {
+                    let e = block_anim::ease_out_cubic(active.progress.clamp(0.0, 1.0));
+                    let cur_b = active.from_bottom + (prev_card.bottom - active.from_bottom) * e;
+                    let cur_t = active.prev_total_height
+                        + (prev_layout.total_height - active.prev_total_height) * e;
+                    (cur_b, cur_t)
+                }
+                None => (prev_card.bottom, prev_layout.total_height),
+            };
+        anim.callout_fold = Some(block_anim::CalloutFoldAnim::new(
+            line_start,
+            folding,
+            prev_layout,
+            from_bottom,
+            prev_total,
+        ));
+    }
+
     fn toggle_callout_fold(&mut self, line_start: usize, cx: &mut Context<Self>) {
         let Some((layout, card)) = self.layout.as_ref().and_then(|layout| {
             layout
@@ -2288,6 +2358,7 @@ impl Editor {
         let selection = self.doc.selection().range();
         let selection_inside =
             selection.end > header_end && selection.start <= last.start + last.len;
+        self.start_callout_fold_anim(line_start, folded);
         self.callout_folds.insert(line_start, folded);
         self.callout_fold_rev = self.callout_fold_rev.wrapping_add(1);
         if folded && selection_inside {
@@ -3405,7 +3476,7 @@ impl Render for Editor {
                 if min > 0 && sel.is_empty() && sel.head <= min {
                     return;
                 }
-                if !t.delete_in_callout_title(motion::prev_grapheme, cx)
+                if !t.delete_in_callout_title(motion::prev_grapheme, true, cx)
                     && !t.backspace_quote_prefix(cx)
                     && !t.delete_picture(cx)
                     && !t.delete_selected_card(cx)
@@ -3414,7 +3485,7 @@ impl Render for Editor {
                 }
             }))
             .on_action(cx.listener(|t, _: &Delete, _, cx| {
-                if !t.delete_in_callout_title(motion::next_grapheme, cx)
+                if !t.delete_in_callout_title(motion::next_grapheme, false, cx)
                     && !t.delete_picture(cx)
                     && !t.delete_selected_card(cx)
                 {
@@ -3427,13 +3498,13 @@ impl Render for Editor {
                 if min > 0 && sel.is_empty() && sel.head <= min {
                     return;
                 }
-                if !t.delete_in_callout_title(motion::prev_word, cx) {
+                if !t.delete_in_callout_title(motion::prev_word, false, cx) {
                     t.edit(cx, |d, n| d.delete_word_backward(n));
                     t.clamp_selection_to_visible();
                 }
             }))
             .on_action(cx.listener(|t, _: &DeleteWordForward, _, cx| {
-                if !t.delete_in_callout_title(motion::next_word, cx) {
+                if !t.delete_in_callout_title(motion::next_word, false, cx) {
                     t.edit(cx, |d, n| d.delete_word_forward(n));
                 }
             }))
@@ -6073,5 +6144,108 @@ b"
             )
         }));
         redraw(cx);
+    }
+
+    #[gpui::test]
+    fn code_block_keeps_its_box_during_ime_composition(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("```\nhello\n```", cx);
+        // Composing on the opening fence (```c) keeps all 3 lines inside one CodeBox.
+        caret_to(&editor, 3, cx);
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.replace_and_mark_text_in_range(None, "c", Some(1..1), window, cx);
+            });
+        });
+        redraw(cx);
+        editor.read_with(cx, |e, _| {
+            let layout = e.layout.as_ref().expect("laid out");
+            assert_eq!(layout.code_boxes.len(), 1);
+            assert_eq!(
+                (layout.code_boxes[0].first, layout.code_boxes[0].last),
+                (0, 2)
+            );
+            assert_eq!(layout.lines[0].code, diana_core::display::CodeLine::Fence);
+            assert_eq!(layout.lines[1].code, diana_core::display::CodeLine::Content);
+            assert_eq!(layout.lines[2].code, diana_core::display::CodeLine::Fence);
+        });
+
+        // Composing on a content line inside the code block also keeps one unbroken CodeBox.
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.replace_text_in_range(None, "rust", window, cx);
+            });
+        });
+        let content_end = text(&editor, cx).find("\n```").unwrap();
+        caret_to(&editor, content_end, cx);
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.replace_and_mark_text_in_range(None, "z", Some(1..1), window, cx);
+            });
+        });
+        redraw(cx);
+        editor.read_with(cx, |e, _| {
+            let layout = e.layout.as_ref().expect("laid out");
+            assert_eq!(layout.code_boxes.len(), 1);
+            assert_eq!(
+                (layout.code_boxes[0].first, layout.code_boxes[0].last),
+                (0, 2)
+            );
+            assert_eq!(layout.lines[1].code, diana_core::display::CodeLine::Content);
+        });
+    }
+
+    #[gpui::test]
+    fn backspace_deletes_empty_callout_all_the_way(cx: &mut TestAppContext) {
+        // Fresh `/callout` (`> [!tip] \n> `) is removed on a single Backspace at the empty title.
+        let (editor, cx) = setup_live("Before\n\n", cx);
+        cx.dispatch_action(DocEnd);
+        cx.simulate_input("/callout");
+        assert!(editor.update(cx, |e, cx| e.run_slash(SlashAction::Callout, cx)));
+        assert_eq!(text(&editor, cx), "Before\n\n> [!tip] \n> ");
+        cx.dispatch_action(Backspace);
+        assert_eq!(text(&editor, cx), "Before\n\n");
+
+        // Holding Backspace from the end of a populated callout clears body -> title -> callout.
+        let (editor, cx) = setup_live("Top\n> [!tip] Hi\n> A", cx);
+        cx.dispatch_action(DocEnd);
+        for _ in 0..7 {
+            cx.dispatch_action(Backspace);
+        }
+        assert_eq!(text(&editor, cx), "Top");
+    }
+
+    #[gpui::test]
+    fn callout_fold_and_unfold_animate_smoothly(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("> [!tip]+ Title\n> Body line 1\n> Body line 2\n\nAfter", cx);
+        redraw(cx);
+        // Fold
+        editor.update(cx, |e, cx| e.toggle_callout_fold(0, cx));
+        assert!(editor.read_with(cx, |e, _| {
+            e.anim
+                .borrow()
+                .callout_fold
+                .as_ref()
+                .is_some_and(|a| a.folding)
+        }));
+        redraw(cx);
+        redraw(cx);
+        assert!(editor.read_with(cx, |e, _| {
+            e.layout.as_ref().unwrap().callout_boxes[0].folded
+        }));
+
+        // Unfold
+        editor.update(cx, |e, cx| e.toggle_callout_fold(0, cx));
+        assert!(editor.read_with(cx, |e, _| {
+            e.anim
+                .borrow()
+                .callout_fold
+                .as_ref()
+                .is_some_and(|a| !a.folding)
+        }));
+        redraw(cx);
+        redraw(cx);
+        assert!(editor.read_with(cx, |e, _| {
+            !e.layout.as_ref().unwrap().callout_boxes[0].folded
+        }));
     }
 }

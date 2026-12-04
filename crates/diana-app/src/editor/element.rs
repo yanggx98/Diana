@@ -13,7 +13,7 @@ use gpui::{ImageAssetLoader, Resource};
 
 use super::{
     Editor, Handle, TableHandle,
-    block_anim::SpawnPreview,
+    block_anim::{FoldPreview, SpawnPreview},
     block_controls::Controls,
     drag::{DragMotion, card_offset},
     image::{self, ImageState, ImageStore},
@@ -137,6 +137,7 @@ struct PaintPass<'a> {
     floating: bool,
     spawn: Option<&'a SpawnPreview>,
     spawn_pass: bool,
+    fold: Option<&'a FoldPreview>,
     layout: &'a EditorLayout,
 }
 
@@ -146,6 +147,8 @@ impl PaintPass<'_> {
             preview.line_shift(line, self.floating)
         } else if let Some(spawn) = self.spawn {
             spawn.line_shift(line, self.spawn_pass)
+        } else if let Some(fold) = self.fold {
+            fold.line_shift(line)
         } else {
             Some(Pixels::ZERO)
         }
@@ -158,7 +161,7 @@ impl PaintPass<'_> {
     }
 
     fn highlight(self, quad: &PaintQuad, origin: Point<Pixels>) -> Option<PaintQuad> {
-        if self.preview.is_none() && self.spawn.is_none() {
+        if self.preview.is_none() && self.spawn.is_none() && self.fold.is_none() {
             return Some(quad.clone());
         }
         let local = quad.bounds.origin - origin;
@@ -1187,13 +1190,23 @@ impl Element for EditorElement {
         let any_loading = has_loading_card || has_loading_diagram;
         let anim_rc = editor.anim.clone();
         let now = std::time::Instant::now();
-        let (handle_draw, caret_draw_bounds, loading_pulse, spawn_preview, needs_frame) = {
+        let (
+            handle_draw,
+            caret_draw_bounds,
+            loading_pulse,
+            spawn_preview,
+            fold_preview,
+            needs_frame,
+        ) = {
             let mut anim = anim_rc.borrow_mut();
             let dt = anim.last_frame.map_or(1.0 / 60.0, |last| {
                 now.duration_since(last).as_secs_f32().clamp(0.001, 0.05)
             });
             if preview.is_some() || !live_mode || block_anim_style == super::BlockAnimStyle::Off {
                 anim.block_spawn = None;
+            }
+            if preview.is_some() || !live_mode {
+                anim.callout_fold = None;
             }
             let (spawn_preview, spawn_moving) = if let Some(mut spawn) = anim.block_spawn {
                 if spawn.advance_frame(dt) {
@@ -1208,6 +1221,22 @@ impl Element for EditorElement {
                     }
                 } else {
                     anim.block_spawn = None;
+                    (None, false)
+                }
+            } else {
+                (None, false)
+            };
+            let (fold_preview, fold_moving) = if spawn_preview.is_none()
+                && let Some(mut fold) = anim.callout_fold.take()
+            {
+                if fold.advance_frame(dt) {
+                    if let Some(resolved) = FoldPreview::resolve(&fold, &prepaint.layout) {
+                        anim.callout_fold = Some(fold);
+                        (Some(resolved), true)
+                    } else {
+                        (None, false)
+                    }
+                } else {
                     (None, false)
                 }
             } else {
@@ -1262,6 +1291,10 @@ impl Element for EditorElement {
                     && let Some(caret_line) = prepaint.layout.line_for_index(caret_head)
                 {
                     target.origin.y += sp.caret_dy(caret_line);
+                } else if let Some(fp) = &fold_preview
+                    && let Some(caret_line) = prepaint.layout.line_for_index(caret_head)
+                {
+                    target.origin.y += fp.caret_dy(caret_line);
                 }
                 if !smooth_caret_on || dragging_selection {
                     anim.caret_visual = Some(target);
@@ -1304,13 +1337,15 @@ impl Element for EditorElement {
                 || caret_moving
                 || blink_fading
                 || any_loading
-                || spawn_moving;
+                || spawn_moving
+                || fold_moving;
             anim.last_frame = if needs_frame { Some(now) } else { None };
             (
                 anim.handle,
                 caret_local,
                 loading_pulse,
                 spawn_preview,
+                fold_preview,
                 needs_frame,
             )
         };
@@ -1383,6 +1418,7 @@ impl Element for EditorElement {
                     floating: false,
                     spawn: spawn_preview.as_ref(),
                     spawn_pass: false,
+                    fold: fold_preview.as_ref(),
                     layout: &prepaint.layout,
                 },
                 hovered_card,
@@ -1392,6 +1428,33 @@ impl Element for EditorElement {
                 window,
                 cx,
             );
+            if let Some(fp) = &fold_preview {
+                let body_clip = fp.body_clip(bounds).intersect(&bounds);
+                if body_clip.size.width > Pixels::ZERO && body_clip.size.height > Pixels::ZERO {
+                    let (body_layout, range) = if fp.folding {
+                        (fp.prev_layout.as_ref(), fp.prev_body_range)
+                    } else {
+                        (prepaint.layout.as_ref(), Some((fp.first + 1, fp.last)))
+                    };
+                    if let Some((first, last)) = range {
+                        window.with_content_mask(
+                            Some(ContentMask { bounds: body_clip }),
+                            |window| {
+                                prepaint.paint_callout_body_lines(
+                                    body_layout,
+                                    first..=last,
+                                    bounds,
+                                    fp.body_dy,
+                                    Some(&anim_rc.borrow()),
+                                    window,
+                                    cx,
+                                );
+                                fp.paint_body_fade(window, body_clip, &prepaint.metrics, &palette);
+                            },
+                        );
+                    }
+                }
+            }
         });
         if let Some(sp) = &spawn_preview {
             sp.paint_underlay(window, bounds, &palette);
@@ -1408,6 +1471,7 @@ impl Element for EditorElement {
                             floating: false,
                             spawn: Some(sp),
                             spawn_pass: true,
+                            fold: None,
                             layout: &prepaint.layout,
                         },
                         hovered_card,
@@ -1561,6 +1625,7 @@ impl Element for EditorElement {
                         floating: true,
                         spawn: None,
                         spawn_pass: false,
+                        fold: None,
                         layout: &prepaint.layout,
                     },
                     None,
@@ -1576,13 +1641,21 @@ impl Element for EditorElement {
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             let layout_ref = &prepaint.layout;
             let spawn_ref = spawn_preview.as_ref();
+            let fold_ref = fold_preview.as_ref();
+            let fold_chevron = fold_ref.map(|fp| (fp.start, fp.chevron_open));
             prepaint.controls.paint(
                 palette,
                 |y_win| {
-                    spawn_ref.map_or(Some(Pixels::ZERO), |sp| {
-                        sp.control_dy(y_win - bounds.origin.y, layout_ref)
-                    })
+                    let y_local = y_win - bounds.origin.y;
+                    if let Some(sp) = spawn_ref {
+                        sp.control_dy(y_local, layout_ref)
+                    } else if let Some(fp) = fold_ref {
+                        fp.control_dy(y_local, layout_ref)
+                    } else {
+                        Some(Pixels::ZERO)
+                    }
                 },
+                fold_chevron,
                 window,
                 cx,
             );
@@ -1709,9 +1782,13 @@ impl Prepaint {
             let Some(dy) = pass.dy(callout.first) else {
                 continue;
             };
+            let card_bottom = pass
+                .fold
+                .filter(|fp| fp.start == callout.start)
+                .map_or(callout.bottom, |fp| fp.cur_bottom);
             let (top, bottom) = (
                 bounds.origin.y + callout.top + dy,
-                bounds.origin.y + callout.bottom + dy,
+                bounds.origin.y + card_bottom + dy,
             );
             if bottom < visible.top() || top > visible.bottom() {
                 continue;
@@ -2105,6 +2182,120 @@ impl Prepaint {
                     paint_checkbox(
                         window,
                         point(bounds.origin.x + line.x + a.x, top + a.y),
+                        b.x - a.x,
+                        line.line_height,
+                        progress,
+                        &self.palette,
+                    );
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_callout_body_lines(
+        &self,
+        layout: &EditorLayout,
+        lines: std::ops::RangeInclusive<usize>,
+        bounds: Bounds<Pixels>,
+        dy: Pixels,
+        anim: Option<&super::EditorAnim>,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        let visible = window.content_mask().bounds;
+        let metrics = self.metrics;
+        for index in lines {
+            let Some(line) = layout.lines.get(index) else {
+                break;
+            };
+            if line.callout_folded {
+                continue;
+            }
+            let top = bounds.origin.y + line.y + dy;
+            if top + line.height < visible.top() || top > visible.bottom() {
+                continue;
+            }
+            for depth in 0..line.quote {
+                let x = bounds.origin.x
+                    + metrics.quote_indent * f32::from(depth)
+                    + metrics.quote_indent * 0.25;
+                let bar_height = (line.height - line.pad_top - line.pad_bottom).max(Pixels::ZERO);
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(x, top + line.pad_top),
+                        size(metrics.quote_bar_width, bar_height),
+                    ),
+                    self.palette.quote_bar,
+                ));
+            }
+            let text_top = top + line.pad_top;
+            if let (Some(display), Some(shaped)) = (&line.display, &line.shaped) {
+                let text_origin = point(bounds.origin.x + line.x, text_top);
+                paint_line_inline_code(
+                    window,
+                    display,
+                    shaped,
+                    text_origin,
+                    line.line_height,
+                    &self.palette,
+                );
+                paint_line_highlights(
+                    window,
+                    display,
+                    shaped,
+                    text_origin,
+                    line.line_height,
+                    line.wrap_width,
+                    &self.palette,
+                );
+            }
+            if let Some(shaped) = &line.shaped {
+                let at = point(bounds.origin.x + line.x, text_top);
+                shaped
+                    .paint(at, line.line_height, TextAlign::Left, None, window, cx)
+                    .ok();
+                if crate::emoji_packs::active_id(cx).is_some() {
+                    let line_text = line
+                        .display
+                        .as_ref()
+                        .map(|d| d.text.as_str())
+                        .unwrap_or_else(|| {
+                            self.doc_text
+                                .get(line.start..line.start + line.len)
+                                .unwrap_or("")
+                        });
+                    paint_line_emojis(window, line_text, shaped, at, line.line_height, cx);
+                }
+            }
+            if let Some(gutter) = &line.gutter {
+                let x = bounds.origin.x + line.x - gutter.width() - metrics.gutter_width * 0.2;
+                gutter
+                    .paint(
+                        point(x, text_top),
+                        line.line_height,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    )
+                    .ok();
+            }
+            if let (Some(shaped), Some(display)) = (&line.shaped, &line.display) {
+                for run in display.runs.iter().filter(|r| r.style.checkbox.is_some()) {
+                    let (Some(a), Some(b)) = (
+                        shaped.position_for_index(run.range.start, line.line_height),
+                        shaped.position_for_index(run.range.end, line.line_height),
+                    ) else {
+                        continue;
+                    };
+                    let checked = run.style.checkbox == Some(true);
+                    let progress = anim.map_or(if checked { 1.0 } else { 0.0 }, |a| {
+                        a.checkbox_progress(index, checked)
+                    });
+                    paint_checkbox(
+                        window,
+                        point(bounds.origin.x + line.x + a.x, text_top + a.y),
                         b.x - a.x,
                         line.line_height,
                         progress,

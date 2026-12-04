@@ -5796,7 +5796,7 @@ impl Workspace {
                 editor: id,
                 version,
                 headings: Rc::new(headings(text)),
-                words: text.split_whitespace().count(),
+                words: diana_core::word_count(text),
                 front: frontmatter::read(text)
                     .filter(|f| !f.is_empty())
                     .map(Rc::new),
