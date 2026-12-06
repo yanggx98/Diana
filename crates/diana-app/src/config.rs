@@ -70,6 +70,14 @@ pub struct Config {
     pub smooth_caret: Option<bool>,
     /// Whether the active line stays centered in the viewport while editing; `None` means off.
     pub typewriter_mode: Option<bool>,
+    /// Whether unfocused blocks are gently dimmed while typewriter mode is active; `None` means on.
+    pub typewriter_dim: Option<bool>,
+    /// Text dim veil opacity in typewriter mode (`0.15..=0.60`); `None` means default (`0.35`).
+    pub typewriter_dim_opacity: Option<f32>,
+    /// Subtle surface shade opacity over unfocused zones (`0.0..=0.14`); `None` means default (`0.06`).
+    pub typewriter_dim_shade: Option<f32>,
+    /// Whether to draw 1 px divider lines along the typewriter focus boundaries; `None` means on.
+    pub typewriter_dim_divider: Option<bool>,
     /// How outline heading clicks scroll the note (`"smart"`, `"full"`, or `"instant"`); `None` means `"smart"`.
     pub outline_scroll: Option<String>,
     /// Entrance animation style for newly created blocks in Live mode (`"off"`, `"clip"`, `"spring"`, `"wipe"`, `"stagger"`, `"pulse"`); `None` means `"clip"`.
@@ -210,6 +218,10 @@ mod tests {
             minimal_mode: Some(true),
             smooth_caret: Some(false),
             typewriter_mode: Some(true),
+            typewriter_dim: Some(false),
+            typewriter_dim_opacity: Some(0.4),
+            typewriter_dim_shade: Some(0.08),
+            typewriter_dim_divider: Some(false),
             outline_scroll: Some("full".into()),
             block_anim: Some("spring".into()),
             typing_sound: Some(true),

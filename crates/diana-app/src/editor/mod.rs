@@ -16,7 +16,11 @@ mod style;
 mod table;
 
 pub use element::HighlightPreview;
-pub use scroll::{OutlineScroll, OutlineScrollStyle, bottom_overscroll};
+pub use scroll::{
+    FOCUS_DIM_OPACITY_DEFAULT, FOCUS_DIM_OPACITY_STEP, FOCUS_SHADE_OPACITY_DEFAULT,
+    FOCUS_SHADE_OPACITY_STEP, OutlineScroll, OutlineScrollStyle, TypewriterDim, bottom_overscroll,
+    clamp_focus_dim_opacity, clamp_focus_shade_opacity,
+};
 pub use style::{
     HighlightColor, HighlightStyle, Palette, Typography, callout_colors, default_mono_font_family,
 };
@@ -182,6 +186,8 @@ pub(crate) struct EditorAnim {
     pub(crate) caret_scroll: scroll::CaretScroll,
     /// Brief paint-only highlight pulse on the target heading after an outline jump.
     pub(crate) jump_flash: Option<scroll::JumpFlash>,
+    /// Paint-only spotlight dim state for typewriter mode.
+    pub(crate) focus_dim: scroll::FocusDim,
 }
 
 impl EditorAnim {
@@ -196,6 +202,7 @@ impl EditorAnim {
         self.loading_epoch = None;
         self.caret_scroll.cancel();
         self.jump_flash = None;
+        self.focus_dim.reset();
     }
 
     pub(crate) fn trigger_checkbox(&mut self, line: usize, target_checked: bool) {
@@ -225,6 +232,9 @@ pub fn init(cx: &mut App) {
     }
     if !cx.has_global::<TypewriterMode>() {
         cx.set_global(TypewriterMode(false));
+    }
+    if !cx.has_global::<TypewriterDim>() {
+        cx.set_global(TypewriterDim::default());
     }
     if !cx.has_global::<OutlineScroll>() {
         cx.set_global(OutlineScroll::default());
@@ -1450,10 +1460,12 @@ impl Editor {
         (offset.min(text.len()), line.min(last_line))
     }
 
-    /// Cancels any in-progress smooth caret-follow scroll (e.g. when the user scrolls with the
-    /// mouse wheel or touchpad).
-    pub fn cancel_caret_scroll(&self) {
-        self.anim.borrow_mut().caret_scroll.cancel();
+    /// Called when the user scrolls manually (wheel or touchpad): cancels any caret-follow scroll
+    /// and gently fades out the typewriter focus veil so the user can browse freely.
+    pub fn on_manual_scroll(&self) {
+        let mut anim = self.anim.borrow_mut();
+        anim.caret_scroll.cancel();
+        anim.focus_dim.yield_to_browse();
     }
 
     /// Whether the editor is currently scrolling to keep the caret in view.
@@ -1575,6 +1587,7 @@ impl Editor {
             let mut anim = self.anim.borrow_mut();
             anim.callout_fold = None;
             anim.block_delete = None;
+            anim.focus_dim.wake();
         }
         self.hovered_block = None;
         self.hovered_table = None;
@@ -1592,6 +1605,7 @@ impl Editor {
 
     fn moved(&mut self, cx: &mut Context<Self>) {
         self.clamp_callout_selection();
+        self.anim.borrow_mut().focus_dim.wake();
         self.reveal_caret = true;
         self.blink_epoch = Instant::now();
         self.goal_x = None;

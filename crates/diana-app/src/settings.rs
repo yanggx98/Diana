@@ -25,9 +25,10 @@ use gpui_kit::component::{
 
 use crate::config::{self, Config};
 use crate::editor::{
-    BlockAnim, BlockAnimStyle, CaretBlink, HighlightColor, HighlightPreview, HighlightStyle,
-    OutlineScroll, OutlineScrollStyle, SmoothCaret, TypewriterMode, Typography,
-    default_mono_font_family,
+    BlockAnim, BlockAnimStyle, CaretBlink, FOCUS_DIM_OPACITY_DEFAULT, FOCUS_DIM_OPACITY_STEP,
+    FOCUS_SHADE_OPACITY_DEFAULT, FOCUS_SHADE_OPACITY_STEP, HighlightColor, HighlightPreview,
+    HighlightStyle, OutlineScroll, OutlineScrollStyle, SmoothCaret, TypewriterDim, TypewriterMode,
+    Typography, clamp_focus_dim_opacity, clamp_focus_shade_opacity, default_mono_font_family,
 };
 use crate::emoji_packs::{self, DownloadState};
 use crate::sound::{
@@ -565,6 +566,16 @@ pub fn init(cx: &mut App) {
     });
     cx.set_global(SmoothCaret(config.smooth_caret.unwrap_or(true)));
     cx.set_global(TypewriterMode(config.typewriter_mode.unwrap_or(false)));
+    cx.set_global(TypewriterDim {
+        enabled: config.typewriter_dim.unwrap_or(true),
+        dim_opacity: config
+            .typewriter_dim_opacity
+            .map_or(FOCUS_DIM_OPACITY_DEFAULT, clamp_focus_dim_opacity),
+        shade_opacity: config
+            .typewriter_dim_shade
+            .map_or(FOCUS_SHADE_OPACITY_DEFAULT, clamp_focus_shade_opacity),
+        divider: config.typewriter_dim_divider.unwrap_or(true),
+    });
     let o_scroll = config
         .outline_scroll
         .as_deref()
@@ -690,6 +701,61 @@ fn set_typewriter_mode(enabled: bool, cx: &mut App) {
         }
     }
     cx.refresh_windows();
+}
+
+fn update_typewriter_dim(
+    cx: &mut App,
+    mutate: impl FnOnce(&mut TypewriterDim),
+    persist: impl FnOnce(&mut Config, TypewriterDim),
+) {
+    let mut cfg = cx
+        .try_global::<TypewriterDim>()
+        .copied()
+        .unwrap_or_default();
+    mutate(&mut cfg);
+    cx.set_global(cfg);
+    if let Some(path) = config::default_path() {
+        let mut saved = Config::load_from(&path);
+        persist(&mut saved, cfg);
+        if let Err(e) = saved.save_to(&path) {
+            eprintln!("cannot save typewriter_dim: {e}");
+        }
+    }
+    cx.refresh_windows();
+}
+
+fn set_typewriter_dim(enabled: bool, cx: &mut App) {
+    update_typewriter_dim(
+        cx,
+        |s| s.enabled = enabled,
+        |c, s| c.typewriter_dim = Some(s.enabled),
+    );
+}
+
+fn set_typewriter_dim_opacity(opacity: f32, cx: &mut App) {
+    let opacity = clamp_focus_dim_opacity(opacity);
+    update_typewriter_dim(
+        cx,
+        |s| s.dim_opacity = opacity,
+        |c, s| c.typewriter_dim_opacity = Some(s.dim_opacity),
+    );
+}
+
+fn set_typewriter_dim_shade(shade: f32, cx: &mut App) {
+    let shade = clamp_focus_shade_opacity(shade);
+    update_typewriter_dim(
+        cx,
+        |s| s.shade_opacity = shade,
+        |c, s| c.typewriter_dim_shade = Some(s.shade_opacity),
+    );
+}
+
+fn set_typewriter_dim_divider(divider: bool, cx: &mut App) {
+    update_typewriter_dim(
+        cx,
+        |s| s.divider = divider,
+        |c, s| c.typewriter_dim_divider = Some(s.divider),
+    );
 }
 
 fn set_outline_scroll(style: OutlineScrollStyle, cx: &mut App) {
@@ -2722,6 +2788,10 @@ impl Render for SettingsView {
         let blink = cx.try_global::<CaretBlink>().is_none_or(|b| b.0);
         let smooth_caret = cx.try_global::<SmoothCaret>().is_none_or(|s| s.0);
         let typewriter_mode = cx.try_global::<TypewriterMode>().is_some_and(|t| t.0);
+        let typewriter_dim = cx
+            .try_global::<TypewriterDim>()
+            .copied()
+            .unwrap_or_default();
         let outline_scroll = cx
             .try_global::<OutlineScroll>()
             .map_or_else(OutlineScrollStyle::default, |s| s.0);
@@ -2785,6 +2855,20 @@ impl Render for SettingsView {
             .accessibility_label(tr("typewriter_mode"))
             .on_click(|checked, _, cx| {
                 set_typewriter_mode(*checked, cx);
+            });
+
+        let typewriter_dim_control = Switch::new("typewriter-dim")
+            .checked(typewriter_dim.enabled)
+            .accessibility_label(tr("typewriter_dim"))
+            .on_click(|checked, _, cx| {
+                set_typewriter_dim(*checked, cx);
+            });
+
+        let typewriter_dim_divider_control = Switch::new("typewriter-dim-divider")
+            .checked(typewriter_dim.divider)
+            .accessibility_label(tr("typewriter_dim_divider"))
+            .on_click(|checked, _, cx| {
+                set_typewriter_dim_divider(*checked, cx);
             });
 
         let outline_scroll_control =
@@ -2903,6 +2987,50 @@ impl Render for SettingsView {
             format!("{}%", (speed * 100.0).round()),
             |cx| set_scroll_speed(scroll_speed(cx) - SCROLL_SPEED_STEP, cx),
             |cx| set_scroll_speed(scroll_speed(cx) + SCROLL_SPEED_STEP, cx),
+            cx,
+        );
+        let typewriter_dim_opacity_control = stepper(
+            "typewriter-dim-less",
+            "typewriter-dim-more",
+            format!("{}%", (typewriter_dim.dim_opacity * 100.0).round()),
+            |cx| {
+                let cur = cx
+                    .try_global::<TypewriterDim>()
+                    .copied()
+                    .unwrap_or_default()
+                    .dim_opacity;
+                set_typewriter_dim_opacity(cur - FOCUS_DIM_OPACITY_STEP, cx);
+            },
+            |cx| {
+                let cur = cx
+                    .try_global::<TypewriterDim>()
+                    .copied()
+                    .unwrap_or_default()
+                    .dim_opacity;
+                set_typewriter_dim_opacity(cur + FOCUS_DIM_OPACITY_STEP, cx);
+            },
+            cx,
+        );
+        let typewriter_dim_shade_control = stepper(
+            "typewriter-shade-less",
+            "typewriter-shade-more",
+            format!("{}%", (typewriter_dim.shade_opacity * 100.0).round()),
+            |cx| {
+                let cur = cx
+                    .try_global::<TypewriterDim>()
+                    .copied()
+                    .unwrap_or_default()
+                    .shade_opacity;
+                set_typewriter_dim_shade(cur - FOCUS_SHADE_OPACITY_STEP, cx);
+            },
+            |cx| {
+                let cur = cx
+                    .try_global::<TypewriterDim>()
+                    .copied()
+                    .unwrap_or_default()
+                    .shade_opacity;
+                set_typewriter_dim_shade(cur + FOCUS_SHADE_OPACITY_STEP, cx);
+            },
             cx,
         );
         let typing_sound_volume_control = h_flex()
@@ -3183,6 +3311,48 @@ impl Render for SettingsView {
                                     cx,
                                 )
                                 .into_any_element(),
+                            ];
+                            if typewriter_mode {
+                                rows.push(
+                                    Self::row(
+                                        tr("typewriter_dim"),
+                                        tr("typewriter_dim_hint"),
+                                        typewriter_dim_control,
+                                        cx,
+                                    )
+                                    .into_any_element(),
+                                );
+                                if typewriter_dim.enabled {
+                                    rows.push(
+                                        Self::row(
+                                            tr("typewriter_dim_opacity"),
+                                            tr("typewriter_dim_opacity_hint"),
+                                            typewriter_dim_opacity_control,
+                                            cx,
+                                        )
+                                        .into_any_element(),
+                                    );
+                                    rows.push(
+                                        Self::row(
+                                            tr("typewriter_dim_shade"),
+                                            tr("typewriter_dim_shade_hint"),
+                                            typewriter_dim_shade_control,
+                                            cx,
+                                        )
+                                        .into_any_element(),
+                                    );
+                                    rows.push(
+                                        Self::row(
+                                            tr("typewriter_dim_divider"),
+                                            tr("typewriter_dim_divider_hint"),
+                                            typewriter_dim_divider_control,
+                                            cx,
+                                        )
+                                        .into_any_element(),
+                                    );
+                                }
+                            }
+                            rows.extend([
                                 Self::row(
                                     tr("outline_scroll"),
                                     tr("outline_scroll_hint"),
@@ -3205,7 +3375,7 @@ impl Render for SettingsView {
                                     cx,
                                 )
                                 .into_any_element(),
-                            ];
+                            ]);
                             if typing_sound.enabled {
                                 rows.push(
                                     Self::row(

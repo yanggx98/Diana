@@ -280,6 +280,7 @@ fn editor_palette(cx: &App) -> Palette {
     let veil = if t.is_dark() { 0.07 } else { 0.045 };
     Palette {
         dark: t.is_dark(),
+        background: t.background,
         block_control_background: t.background,
         highlight_style: crate::settings::highlight_style(cx),
         highlight_color: crate::settings::highlight_color(cx),
@@ -5866,7 +5867,7 @@ impl Workspace {
     /// a row add up, and friction then slows the note down to a stop.
     fn smooth_scroll(&mut self, delta: Pixels, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(editor) = &self.editor {
-            editor.read(cx).cancel_caret_scroll();
+            editor.read(cx).on_manual_scroll();
         }
         let speed = crate::settings::scroll_speed(cx);
         self.scroll_velocity = (self.scroll_velocity + f32::from(delta) * speed * SCROLL_FRICTION)
@@ -7196,7 +7197,7 @@ impl Workspace {
                                         {
                                             if event.delta.precise() {
                                                 if let Some(editor) = &wheel.read(cx).editor {
-                                                    editor.read(cx).cancel_caret_scroll();
+                                                    editor.read(cx).on_manual_scroll();
                                                 }
                                             } else {
                                                 let dy =
@@ -9470,7 +9471,7 @@ mod tests {
             editor.read(cx).focus_handle(cx).focus(window, cx);
             editor.update(cx, |e, cx| {
                 e.doc.set_selection(diana_core::Selection::caret(end));
-                e.cancel_caret_scroll();
+                e.on_manual_scroll();
                 cx.notify();
             });
         });
@@ -9534,11 +9535,17 @@ mod tests {
             "typewriter mode should scroll to keep the edited middle line centered, got {scrolled_y:?}"
         );
 
-        // Manual wheel scroll immediately cancels any active caret scroll.
+        // Manual wheel scroll immediately cancels any active caret scroll and yields the
+        // typewriter focus veil; resuming editing wakes the veil back up.
         cx.update(|window, cx| {
             f.ws.update(cx, |w, cx| w.smooth_scroll(px(60.0), window, cx));
         });
         assert!(!editor.read_with(cx, |e, _| e.is_caret_scrolling()));
+        assert!(editor.read_with(cx, |e, _| e.anim.borrow().focus_dim.is_yielded()));
+
+        cx.dispatch_action(crate::editor::Enter);
+        cx.run_until_parked();
+        assert!(!editor.read_with(cx, |e, _| e.anim.borrow().focus_dim.is_yielded()));
     }
 
     #[gpui::test]

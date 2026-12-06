@@ -388,6 +388,179 @@ impl CaretScroll {
     }
 }
 
+/// Default text-dim veil opacity for typewriter focus dimming.
+pub const FOCUS_DIM_OPACITY_DEFAULT: f32 = 0.35;
+pub const FOCUS_DIM_OPACITY_MIN: f32 = 0.15;
+pub const FOCUS_DIM_OPACITY_MAX: f32 = 0.60;
+pub const FOCUS_DIM_OPACITY_STEP: f32 = 0.05;
+
+/// Default subtle background tint shade opacity for typewriter focus dimming.
+pub const FOCUS_SHADE_OPACITY_DEFAULT: f32 = 0.06;
+pub const FOCUS_SHADE_OPACITY_MIN: f32 = 0.0;
+pub const FOCUS_SHADE_OPACITY_MAX: f32 = 0.14;
+pub const FOCUS_SHADE_OPACITY_STEP: f32 = 0.02;
+
+pub fn clamp_focus_dim_opacity(v: f32) -> f32 {
+    if !v.is_finite() {
+        return FOCUS_DIM_OPACITY_DEFAULT;
+    }
+    ((v / FOCUS_DIM_OPACITY_STEP).round() * FOCUS_DIM_OPACITY_STEP)
+        .clamp(FOCUS_DIM_OPACITY_MIN, FOCUS_DIM_OPACITY_MAX)
+}
+
+pub fn clamp_focus_shade_opacity(v: f32) -> f32 {
+    if !v.is_finite() {
+        return FOCUS_SHADE_OPACITY_DEFAULT;
+    }
+    ((v / FOCUS_SHADE_OPACITY_STEP).round() * FOCUS_SHADE_OPACITY_STEP)
+        .clamp(FOCUS_SHADE_OPACITY_MIN, FOCUS_SHADE_OPACITY_MAX)
+}
+
+/// Configuration for the typewriter spotlight veil over unfocused blocks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TypewriterDim {
+    /// Whether unfocused blocks are dimmed while [`super::TypewriterMode`] is active.
+    pub enabled: bool,
+    /// Page-background veil opacity that dims unfocused text (`0.15..=0.60`).
+    pub dim_opacity: f32,
+    /// Subtle surface shade contrast over unfocused zones (`0.0..=0.14`).
+    pub shade_opacity: f32,
+    /// Whether to draw crisp 1 px divider lines along the spotlight boundaries.
+    pub divider: bool,
+}
+
+impl Default for TypewriterDim {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            dim_opacity: FOCUS_DIM_OPACITY_DEFAULT,
+            shade_opacity: FOCUS_SHADE_OPACITY_DEFAULT,
+            divider: true,
+        }
+    }
+}
+
+impl Global for TypewriterDim {}
+
+/// Exponential damping rate for the focus spotlight band edges (1/s).
+const FOCUS_BAND_RESPONSE: f32 = 22.0;
+
+/// Exponential damping rate when fading the focus veil in (1/s).
+const FOCUS_ALPHA_IN_RESPONSE: f32 = 10.0;
+
+/// Exponential damping rate when fading the focus veil out for browsing (1/s).
+const FOCUS_ALPHA_OUT_RESPONSE: f32 = 16.0;
+
+/// Distances larger than this snap the focus band instead of sliding across the whole note.
+const FOCUS_BAND_SNAP_DISTANCE: Pixels = px(600.0);
+
+/// Paint-only spotlight dim state for typewriter mode: smoothly tracks the focused block band
+/// and gently fades out while the user browses with manual scrolling.
+#[derive(Default)]
+pub(crate) struct FocusDim {
+    /// Smoothed focus band `(top, bottom)` in editor-local coordinates.
+    band: Option<(Pixels, Pixels)>,
+    /// Current veil intensity in `0.0..=1.0`.
+    alpha: f32,
+    /// Temporarily yielded because the user scrolled manually; cleared on the next edit/move.
+    yielded: bool,
+}
+
+impl FocusDim {
+    /// Temporarily fades out the focus veil while the user browses the note manually.
+    pub(crate) fn yield_to_browse(&mut self) {
+        self.yielded = true;
+    }
+
+    /// Re-enables the focus veil when the user resumes typing, moving the caret, or jumping.
+    pub(crate) fn wake(&mut self) {
+        self.yielded = false;
+    }
+
+    /// Whether the veil is currently yielded for manual browsing.
+    #[cfg(test)]
+    pub(crate) fn is_yielded(&self) -> bool {
+        self.yielded
+    }
+
+    /// Resets all animation state (e.g. when opening another note).
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Advances the spotlight band and fade alpha by `dt` seconds.
+    ///
+    /// Returns `(Some((top, bottom, alpha)), needs_frame)` when the veil should be painted.
+    pub(crate) fn step(
+        &mut self,
+        enabled: bool,
+        target_band: Option<(Pixels, Pixels)>,
+        dt: f32,
+    ) -> (Option<(Pixels, Pixels, f32)>, bool) {
+        let want_on = enabled && !self.yielded && target_band.is_some();
+        let target_alpha = if want_on { 1.0 } else { 0.0 };
+
+        let alpha_diff = target_alpha - self.alpha;
+        let alpha_moving = if alpha_diff.abs() <= 0.005 {
+            self.alpha = target_alpha;
+            false
+        } else {
+            let rate = if target_alpha > self.alpha {
+                FOCUS_ALPHA_IN_RESPONSE
+            } else {
+                FOCUS_ALPHA_OUT_RESPONSE
+            };
+            self.alpha += alpha_diff * (1.0 - (-rate * dt).exp());
+            if (target_alpha - self.alpha).abs() <= 0.005 {
+                self.alpha = target_alpha;
+                false
+            } else {
+                true
+            }
+        };
+
+        let mut band_moving = false;
+        if let Some((t_top, t_bot)) = target_band {
+            match self.band {
+                Some((c_top, c_bot))
+                    if self.alpha > 0.01
+                        && (t_top - c_top).abs() <= FOCUS_BAND_SNAP_DISTANCE
+                        && (t_bot - c_bot).abs() <= FOCUS_BAND_SNAP_DISTANCE =>
+                {
+                    let d_top = t_top - c_top;
+                    let d_bot = t_bot - c_bot;
+                    if d_top.abs() <= SETTLE_EPSILON && d_bot.abs() <= SETTLE_EPSILON {
+                        self.band = Some((t_top, t_bot));
+                    } else {
+                        let f = 1.0 - (-FOCUS_BAND_RESPONSE * dt).exp();
+                        let n_top = c_top + d_top * f;
+                        let n_bot = c_bot + d_bot * f;
+                        if (t_top - n_top).abs() <= SETTLE_EPSILON
+                            && (t_bot - n_bot).abs() <= SETTLE_EPSILON
+                        {
+                            self.band = Some((t_top, t_bot));
+                        } else {
+                            self.band = Some((n_top, n_bot));
+                            band_moving = true;
+                        }
+                    }
+                }
+                _ => {
+                    self.band = Some((t_top, t_bot));
+                }
+            }
+        } else if self.alpha <= 0.005 {
+            self.band = None;
+        }
+
+        let draw = (self.alpha > 0.005)
+            .then_some(self.band)
+            .flatten()
+            .map(|(top, bottom)| (top, bottom, self.alpha));
+        (draw, alpha_moving || (band_moving && self.alpha > 0.005))
+    }
+}
+
 /// Bottom overscroll padding for the note scroll container, giving room to write comfortably near
 /// the end of a note (and to center the last line in typewriter mode).
 pub fn bottom_overscroll(viewport_height: Pixels, typewriter: bool) -> Pixels {
@@ -770,5 +943,63 @@ mod tests {
             assert_eq!(OutlineScrollStyle::from_id(style.id()), Some(style));
         }
         assert_eq!(OutlineScrollStyle::from_id("unknown"), None);
+    }
+
+    #[test]
+    fn focus_dim_fades_in_glides_between_blocks_and_yields_on_browse() {
+        let mut dim = FocusDim::default();
+        // Fade in on first block
+        let mut alpha = 0.0;
+        for _ in 0..80 {
+            let (draw, moving) = dim.step(true, Some((px(100.0), px(160.0))), 0.016);
+            if let Some((top, bot, a)) = draw {
+                assert_eq!((top, bot), (px(100.0), px(160.0)));
+                alpha = a;
+            }
+            if !moving {
+                break;
+            }
+        }
+        assert!((alpha - 1.0).abs() < 0.01, "should converge to full alpha");
+
+        // Move to adjacent block: spotlight band glides smoothly rather than snapping
+        let (mid, moving) = dim.step(true, Some((px(180.0), px(240.0))), 0.016);
+        let (mid_top, mid_bot, _) = mid.unwrap();
+        assert!(moving);
+        assert!(mid_top > px(100.0) && mid_top < px(180.0));
+        assert!(mid_bot > px(160.0) && mid_bot < px(240.0));
+
+        // Manual scroll yields and fades the veil out smoothly
+        dim.yield_to_browse();
+        assert!(dim.is_yielded());
+        let mut faded = false;
+        for _ in 0..80 {
+            let (draw, moving) = dim.step(true, Some((px(180.0), px(240.0))), 0.016);
+            if draw.is_none() && !moving {
+                faded = true;
+                break;
+            }
+        }
+        assert!(faded, "focus veil should fade out completely while yielded");
+
+        // Resuming editing wakes the veil back up
+        dim.wake();
+        assert!(!dim.is_yielded());
+        let (woke, moving) = dim.step(true, Some((px(180.0), px(240.0))), 0.016);
+        assert!(moving);
+        assert!(woke.is_some_and(|(_, _, a)| a > 0.0));
+    }
+
+    #[test]
+    fn focus_dim_clamping_snaps_to_steps_and_bounds() {
+        assert_eq!(clamp_focus_dim_opacity(0.0), FOCUS_DIM_OPACITY_MIN);
+        assert_eq!(clamp_focus_dim_opacity(1.0), FOCUS_DIM_OPACITY_MAX);
+        assert_eq!(clamp_focus_dim_opacity(f32::NAN), FOCUS_DIM_OPACITY_DEFAULT);
+        assert_eq!(clamp_focus_shade_opacity(-0.5), FOCUS_SHADE_OPACITY_MIN);
+        assert_eq!(clamp_focus_shade_opacity(0.5), FOCUS_SHADE_OPACITY_MAX);
+        assert_eq!(
+            clamp_focus_shade_opacity(f32::INFINITY),
+            FOCUS_SHADE_OPACITY_DEFAULT
+        );
     }
 }

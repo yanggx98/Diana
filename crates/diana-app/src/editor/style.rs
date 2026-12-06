@@ -175,6 +175,8 @@ impl HighlightColor {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Palette {
     pub dark: bool,
+    /// Editor page background color (used for overlays such as typewriter focus dimming).
+    pub background: Hsla,
     pub block_control_background: Hsla,
     pub highlight_style: HighlightStyle,
     pub highlight_color: HighlightColor,
@@ -232,6 +234,7 @@ impl Default for Palette {
     fn default() -> Self {
         Self {
             dark: false,
+            background: hsla(0.0, 0.0, 1.0, 1.0),
             block_control_background: hsla(0.0, 0.0, 1.0, 1.0),
             highlight_style: HighlightStyle::default(),
             highlight_color: HighlightColor::default(),
