@@ -68,6 +68,8 @@ pub struct Config {
     pub minimal_mode: Option<bool>,
     /// Whether the text cursor glides smoothly between positions; `None` means on.
     pub smooth_caret: Option<bool>,
+    /// Whether the active line stays centered in the viewport while editing; `None` means off.
+    pub typewriter_mode: Option<bool>,
     /// Entrance animation style for newly created blocks in Live mode (`"off"`, `"clip"`, `"spring"`, `"wipe"`, `"stagger"`, `"pulse"`); `None` means `"clip"`.
     pub block_anim: Option<String>,
     /// Whether typing sound effects are enabled; `None` means off (`false`).
@@ -205,6 +207,7 @@ mod tests {
             skipped_update: Some("0.2.0".into()),
             minimal_mode: Some(true),
             smooth_caret: Some(false),
+            typewriter_mode: Some(true),
             block_anim: Some("spring".into()),
             typing_sound: Some(true),
             typing_sound_profile: Some("mechanical".into()),

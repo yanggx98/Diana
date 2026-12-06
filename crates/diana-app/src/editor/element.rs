@@ -39,6 +39,8 @@ pub(crate) struct Prepaint {
     mono_font: gpui::Font,
     /// The outer scroll offset this frame's bounds were laid out with.
     scroll_y: Pixels,
+    /// Whether smooth caret-follow scrolling needs another animation frame.
+    scroll_animating: bool,
     metrics: BlockMetrics,
     palette: Palette,
     doc_text: SharedString,
@@ -961,10 +963,12 @@ impl Element for EditorElement {
             .map(|i| i.source.clone())
             .collect();
 
+        let mut scroll_animating = false;
         // after a jump: bring the caret's line to the top of the view, once the layout agrees
         if editor.align_top.get() > 0
             && let Some(scroll) = &editor.scroll
         {
+            editor.anim.borrow_mut().caret_scroll.cancel();
             let wanted = scroll.bounds().top() + px(12.0);
             let off_by = wanted - (bounds.origin.y + head_at.y);
             let mut offset = scroll.offset();
@@ -977,25 +981,37 @@ impl Element for EditorElement {
                 scroll.set_offset(offset);
                 window.refresh();
             }
-        // keep the caret inside the outer scroll container after it moved or text changed
-        } else if editor.reveal_caret
-            && let Some(scroll) = &editor.scroll
+        // smoothly glide the outer scroll container to keep the caret in a comfortable band
+        } else if let Some(scroll) = &editor.scroll
+            && (editor.reveal_caret || editor.anim.borrow().caret_scroll.is_active())
         {
             let view = scroll.bounds();
-            let top = bounds.origin.y + head_at.y;
-            let bottom = top + caret_height;
-            let margin = px(24.0);
-            let mut offset = scroll.offset();
-            if top < view.top() + margin {
-                offset.y += view.top() + margin - top;
-            } else if bottom > view.bottom() - margin {
-                offset.y -= bottom - (view.bottom() - margin);
-            }
-            offset.y = offset.y.min(Pixels::ZERO);
-            if offset != scroll.offset() {
+            let typewriter = cx
+                .try_global::<super::TypewriterMode>()
+                .is_some_and(|t| t.0)
+                && editor.drag.is_none();
+            let step = editor.anim.borrow_mut().caret_scroll.advance(
+                editor.reveal_caret,
+                super::scroll::ScrollFrame {
+                    view_top: view.top(),
+                    view_bottom: view.bottom(),
+                    caret_top: bounds.origin.y + head_at.y,
+                    caret_height,
+                    current_y: scroll.offset().y,
+                    max_scroll_y: scroll.max_offset().y,
+                    typewriter,
+                },
+                Instant::now(),
+            );
+            if let Some(next_y) = step.next_y {
+                let mut offset = scroll.offset();
+                offset.y = next_y;
                 scroll.set_offset(offset);
-                window.refresh();
+                if !step.needs_frame {
+                    window.refresh();
+                }
             }
+            scroll_animating = step.needs_frame;
         }
 
         let origin = bounds.origin;
@@ -1122,6 +1138,7 @@ impl Element for EditorElement {
             font,
             mono_font,
             scroll_y,
+            scroll_animating,
             metrics,
             palette,
             doc_text,
@@ -1373,7 +1390,8 @@ impl Element for EditorElement {
                 || any_loading
                 || spawn_moving
                 || fold_moving
-                || delete_moving;
+                || delete_moving
+                || prepaint.scroll_animating;
             anim.last_frame = if needs_frame { Some(now) } else { None };
             (
                 anim.handle,

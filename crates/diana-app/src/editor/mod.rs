@@ -11,10 +11,12 @@ pub use block_anim::{BlockAnim, BlockAnimStyle};
 pub use image::Enlarged;
 mod input;
 mod layout;
+mod scroll;
 mod style;
 mod table;
 
 pub use element::HighlightPreview;
+pub use scroll::bottom_overscroll;
 pub use style::{
     HighlightColor, HighlightStyle, Palette, Typography, callout_colors, default_mono_font_family,
 };
@@ -133,6 +135,13 @@ pub struct SmoothCaret(pub bool);
 
 impl Global for SmoothCaret {}
 
+/// Whether the active line stays gently centered in the viewport while editing (typewriter mode).
+/// The app sets it (see [`init`] for the default, off).
+#[derive(Clone, Copy)]
+pub struct TypewriterMode(pub bool);
+
+impl Global for TypewriterMode {}
+
 /// Paint frames a jump keeps correcting its scroll position for, while lines near the target
 /// are shaped and the estimated heights above it settle.
 const ALIGN_FRAMES: u8 = 12;
@@ -169,6 +178,8 @@ pub(crate) struct EditorAnim {
     pub(crate) block_delete: Option<block_anim::BlockDelete>,
     /// Start time of the current async loading pulse (cards / diagrams), `None` when idle.
     pub(crate) loading_epoch: Option<Instant>,
+    /// Smooth viewport scroll controller that keeps the caret in view.
+    pub(crate) caret_scroll: scroll::CaretScroll,
 }
 
 impl EditorAnim {
@@ -181,6 +192,7 @@ impl EditorAnim {
         self.callout_fold = None;
         self.block_delete = None;
         self.loading_epoch = None;
+        self.caret_scroll.cancel();
     }
 
     pub(crate) fn trigger_checkbox(&mut self, line: usize, target_checked: bool) {
@@ -207,6 +219,9 @@ pub fn init(cx: &mut App) {
     }
     if !cx.has_global::<SmoothCaret>() {
         cx.set_global(SmoothCaret(true));
+    }
+    if !cx.has_global::<TypewriterMode>() {
+        cx.set_global(TypewriterMode(false));
     }
     if !cx.has_global::<BlockAnim>() {
         cx.set_global(BlockAnim(BlockAnimStyle::default()));
@@ -1382,8 +1397,23 @@ impl Editor {
         let offset = offset.min(text.len());
         self.doc.set_selection(Selection::caret(offset));
         self.align_top.set(ALIGN_FRAMES);
-        self.anim.borrow_mut().caret_visual = None;
+        {
+            let mut anim = self.anim.borrow_mut();
+            anim.caret_visual = None;
+            anim.caret_scroll.cancel();
+        }
         self.moved(cx);
+    }
+
+    /// Cancels any in-progress smooth caret-follow scroll (e.g. when the user scrolls with the
+    /// mouse wheel or touchpad).
+    pub fn cancel_caret_scroll(&self) {
+        self.anim.borrow_mut().caret_scroll.cancel();
+    }
+
+    /// Whether the editor is currently scrolling to keep the caret in view.
+    pub fn is_caret_scrolling(&self) -> bool {
+        self.reveal_caret || self.anim.borrow().caret_scroll.is_active()
     }
 
     /// The line (zero-based) at the top of the visible part of the note, from the last paint.

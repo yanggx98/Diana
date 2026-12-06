@@ -5865,6 +5865,9 @@ impl Workspace {
     /// Adds a mouse wheel step to the smooth scroll. The step becomes speed, so several steps in
     /// a row add up, and friction then slows the note down to a stop.
     fn smooth_scroll(&mut self, delta: Pixels, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = &self.editor {
+            editor.read(cx).cancel_caret_scroll();
+        }
         let speed = crate::settings::scroll_speed(cx);
         self.scroll_velocity = (self.scroll_velocity + f32::from(delta) * speed * SCROLL_FRICTION)
             .clamp(-SCROLL_MAX_SPEED, SCROLL_MAX_SPEED);
@@ -5878,6 +5881,15 @@ impl Workspace {
 
     /// One frame of the smooth scroll, advanced by the real time since the last one.
     fn step_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .editor
+            .as_ref()
+            .is_some_and(|e| e.read(cx).is_caret_scrolling())
+        {
+            self.scroll_velocity = 0.0;
+            self.scroll_animating = false;
+            return;
+        }
         let now = Instant::now();
         let dt = now.duration_since(self.scroll_last).as_secs_f32().min(0.05);
         self.scroll_last = now;
@@ -6960,6 +6972,21 @@ impl Workspace {
         let pointer = cx.entity();
         let t = cx.theme();
 
+        let bottom_pad = if self.selected.is_some() {
+            let scroll_h = self.note_scroll.bounds().size.height;
+            let vh = if scroll_h > px(1.0) {
+                scroll_h
+            } else {
+                window.viewport_size().height
+            };
+            let typewriter = cx
+                .try_global::<crate::editor::TypewriterMode>()
+                .is_some_and(|t| t.0);
+            crate::editor::bottom_overscroll(vh, typewriter)
+        } else {
+            px(48.0)
+        };
+
         let body = div()
             .id("note-scroll")
             .track_scroll(&self.note_scroll)
@@ -6972,7 +6999,7 @@ impl Workspace {
             .overflow_y_scroll()
             .px(px(28.0))
             .pt(px(top_pad))
-            .pb(px(48.0))
+            .pb(bottom_pad)
             .child(
                 div()
                     .w_full()
@@ -7161,19 +7188,24 @@ impl Workspace {
                                     move |event: &ScrollEvent, phase, window, cx| {
                                         // a menu or dialog over the note scrolls on its own
                                         if phase == DispatchPhase::Capture
-                                            && !event.delta.precise()
                                             && bounds.contains(&event.position)
                                             && {
                                                 let ws = wheel.read(cx);
                                                 !ws.overlay_open() && ws.slash_menu.is_none()
                                             }
                                         {
-                                            let dy =
-                                                event.delta.pixel_delta(window.line_height()).y;
-                                            cx.stop_propagation();
-                                            wheel.update(cx, |this, cx| {
-                                                this.smooth_scroll(dy, window, cx)
-                                            });
+                                            if event.delta.precise() {
+                                                if let Some(editor) = &wheel.read(cx).editor {
+                                                    editor.read(cx).cancel_caret_scroll();
+                                                }
+                                            } else {
+                                                let dy =
+                                                    event.delta.pixel_delta(window.line_height()).y;
+                                                cx.stop_propagation();
+                                                wheel.update(cx, |this, cx| {
+                                                    this.smooth_scroll(dy, window, cx)
+                                                });
+                                            }
                                         }
                                     },
                                 );
@@ -9422,5 +9454,89 @@ mod tests {
         );
         assert_eq!(p.x, px(360.0 - 252.0 - 16.0));
         assert_eq!(p.y, BlockMenuY::Bottom(px(8.0)));
+    }
+
+    #[gpui::test]
+    fn newline_at_end_scrolls_into_comfort_zone_with_overscroll(cx: &mut TestAppContext) {
+        let long = "paragraph line\n".repeat(60);
+        let (f, cx) = open_vault(&[("a.md", long.as_bytes())], cx);
+        open_note(&f, "a.md", cx);
+        let editor = f.ws.read_with(cx, |w, _| w.editor.clone().unwrap());
+
+        // Jump to the end of the note and let layout settle.
+        let end = editor.read_with(cx, |e, _| e.doc().text().len());
+        cx.update(|window, cx| {
+            editor.read(cx).focus_handle(cx).focus(window, cx);
+            editor.update(cx, |e, cx| {
+                e.doc.set_selection(diana_core::Selection::caret(end));
+                e.cancel_caret_scroll();
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+
+        // Scroll so the last line sits right at the bottom edge of the viewport (above the
+        // bottom overscroll padding), then press Enter.
+        let before_y = f.ws.update(cx, |w, _| {
+            let max_y = w.note_scroll.max_offset().y;
+            let view_h = w.note_scroll.bounds().size.height;
+            let overscroll = crate::editor::bottom_overscroll(view_h, false);
+            assert!(
+                max_y > overscroll,
+                "note should be scrollable beyond bottom overscroll"
+            );
+            // Offset where the end of text is ~10px above the viewport's bottom edge.
+            let start_y = -(max_y - overscroll + px(10.0)).max(Pixels::ZERO);
+            w.note_scroll.set_offset(gpui::point(px(0.0), start_y));
+            start_y
+        });
+        cx.run_until_parked();
+
+        cx.dispatch_action(crate::editor::Enter);
+        cx.run_until_parked();
+
+        let after_y = f.ws.read_with(cx, |w, _| w.note_scroll.offset().y);
+        assert!(
+            after_y < before_y,
+            "pressing Enter near the bottom should scroll down into the comfort zone: before={before_y:?}, after={after_y:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn typewriter_mode_scrolls_and_yields_to_manual_scroll(cx: &mut TestAppContext) {
+        let long = "typewriter line\n".repeat(120);
+        let (f, cx) = open_vault(&[("a.md", long.as_bytes())], cx);
+        open_note(&f, "a.md", cx);
+        let editor = f.ws.read_with(cx, |w, _| w.editor.clone().unwrap());
+
+        cx.update(|window, cx| {
+            cx.set_global(crate::editor::TypewriterMode(true));
+            editor.read(cx).focus_handle(cx).focus(window, cx);
+            cx.refresh_windows();
+        });
+        cx.run_until_parked();
+
+        // Move to a middle line and press Enter: typewriter mode should scroll toward the center.
+        let mid = long.len() / 2;
+        cx.update(|_, cx| {
+            editor.update(cx, |e, cx| {
+                e.doc.set_selection(diana_core::Selection::caret(mid));
+                cx.notify();
+            });
+        });
+        cx.dispatch_action(crate::editor::Enter);
+        cx.run_until_parked();
+
+        let scrolled_y = f.ws.read_with(cx, |w, _| w.note_scroll.offset().y);
+        assert!(
+            scrolled_y < px(-100.0),
+            "typewriter mode should scroll to keep the edited middle line centered, got {scrolled_y:?}"
+        );
+
+        // Manual wheel scroll immediately cancels any active caret scroll.
+        cx.update(|window, cx| {
+            f.ws.update(cx, |w, cx| w.smooth_scroll(px(60.0), window, cx));
+        });
+        assert!(!editor.read_with(cx, |e, _| e.is_caret_scrolling()));
     }
 }

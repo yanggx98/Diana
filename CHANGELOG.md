@@ -13,6 +13,7 @@ may change behaviour).
 - Add optional mechanical keyboard typing sound effects in Settings > Editor (off by default, with volume control, preview, Chinese IME composition/commit feedback, and a quick mute toggle in the note header when enabled; persisted as `typing_sound`, `typing_sound_profile`, and `typing_sound_volume` in `config.toml`).
 - Animate Callout card folding and unfolding with smooth height transitions, clipped body fading, downstream line sliding, and chevron rotation.
 - Add paint-only block deletion animations (`Clip` and `Spring` styles, respecting the `block_anim` setting) with smooth downstream collapse across block handle deletion, cards, tables, pictures, empty Callouts, empty fenced code blocks, and multi-line selections; pressing Backspace inside an empty fenced code block now removes both opening and closing fences together.
+- Smoothly glide the viewport when typing, wrapping, or pressing Enter with dynamic comfort margins and generous bottom overscroll (~40% viewport height), and add an optional Typewriter scrolling toggle in Settings > Editor (persisted as `typewriter_mode` in `config.toml`) that keeps the active line gently centered.
 
 ### Fixed
 

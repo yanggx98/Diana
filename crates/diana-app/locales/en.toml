@@ -32,6 +32,8 @@
 "cursor_blink_hint" = "Blink the text cursor while editing."
 "smooth_caret" = "Smooth cursor"
 "smooth_caret_hint" = "Glide the text cursor smoothly as you type or move."
+"typewriter_mode" = "Typewriter scrolling"
+"typewriter_mode_hint" = "Keep the active line gently centered while writing."
 "dark" = "Dark"
 "delete_block" = "Delete block"
 "turn_into" = "Turn into"

@@ -26,7 +26,7 @@ use gpui_kit::component::{
 use crate::config::{self, Config};
 use crate::editor::{
     BlockAnim, BlockAnimStyle, CaretBlink, HighlightColor, HighlightPreview, HighlightStyle,
-    SmoothCaret, Typography, default_mono_font_family,
+    SmoothCaret, TypewriterMode, Typography, default_mono_font_family,
 };
 use crate::emoji_packs::{self, DownloadState};
 use crate::sound::{
@@ -563,6 +563,7 @@ pub fn init(cx: &mut App) {
         cache_rev: 0,
     });
     cx.set_global(SmoothCaret(config.smooth_caret.unwrap_or(true)));
+    cx.set_global(TypewriterMode(config.typewriter_mode.unwrap_or(false)));
     let b_anim = config
         .block_anim
         .as_deref()
@@ -667,6 +668,18 @@ fn set_smooth_caret(enabled: bool, cx: &mut App) {
         saved.smooth_caret = Some(enabled);
         if let Err(e) = saved.save_to(&path) {
             eprintln!("cannot save smooth_caret: {e}");
+        }
+    }
+    cx.refresh_windows();
+}
+
+fn set_typewriter_mode(enabled: bool, cx: &mut App) {
+    cx.set_global(TypewriterMode(enabled));
+    if let Some(path) = config::default_path() {
+        let mut saved = Config::load_from(&path);
+        saved.typewriter_mode = Some(enabled);
+        if let Err(e) = saved.save_to(&path) {
+            eprintln!("cannot save typewriter_mode: {e}");
         }
     }
     cx.refresh_windows();
@@ -2689,6 +2702,7 @@ impl Render for SettingsView {
         let dark = cx.theme().is_dark();
         let blink = cx.try_global::<CaretBlink>().is_none_or(|b| b.0);
         let smooth_caret = cx.try_global::<SmoothCaret>().is_none_or(|s| s.0);
+        let typewriter_mode = cx.try_global::<TypewriterMode>().is_some_and(|t| t.0);
         let t = cx.theme();
         let hover = t.list_hover;
         let selected_bg = t.sidebar_accent;
@@ -2742,6 +2756,13 @@ impl Render for SettingsView {
             .accessibility_label(tr("smooth_caret"))
             .on_click(|checked, _, cx| {
                 set_smooth_caret(*checked, cx);
+            });
+
+        let typewriter_mode_control = Switch::new("typewriter-mode")
+            .checked(typewriter_mode)
+            .accessibility_label(tr("typewriter_mode"))
+            .on_click(|checked, _, cx| {
+                set_typewriter_mode(*checked, cx);
             });
 
         let typing_sound = sound::settings(cx);
@@ -3113,6 +3134,13 @@ impl Render for SettingsView {
                                     tr("smooth_caret"),
                                     tr("smooth_caret_hint"),
                                     smooth_caret_control,
+                                    cx,
+                                )
+                                .into_any_element(),
+                                Self::row(
+                                    tr("typewriter_mode"),
+                                    tr("typewriter_mode_hint"),
+                                    typewriter_mode_control,
                                     cx,
                                 )
                                 .into_any_element(),
