@@ -16,7 +16,7 @@ mod style;
 mod table;
 
 pub use element::HighlightPreview;
-pub use scroll::bottom_overscroll;
+pub use scroll::{OutlineScroll, OutlineScrollStyle, bottom_overscroll};
 pub use style::{
     HighlightColor, HighlightStyle, Palette, Typography, callout_colors, default_mono_font_family,
 };
@@ -180,6 +180,8 @@ pub(crate) struct EditorAnim {
     pub(crate) loading_epoch: Option<Instant>,
     /// Smooth viewport scroll controller that keeps the caret in view.
     pub(crate) caret_scroll: scroll::CaretScroll,
+    /// Brief paint-only highlight pulse on the target heading after an outline jump.
+    pub(crate) jump_flash: Option<scroll::JumpFlash>,
 }
 
 impl EditorAnim {
@@ -193,6 +195,7 @@ impl EditorAnim {
         self.block_delete = None;
         self.loading_epoch = None;
         self.caret_scroll.cancel();
+        self.jump_flash = None;
     }
 
     pub(crate) fn trigger_checkbox(&mut self, line: usize, target_checked: bool) {
@@ -222,6 +225,9 @@ pub fn init(cx: &mut App) {
     }
     if !cx.has_global::<TypewriterMode>() {
         cx.set_global(TypewriterMode(false));
+    }
+    if !cx.has_global::<OutlineScroll>() {
+        cx.set_global(OutlineScroll::default());
     }
     if !cx.has_global::<BlockAnim>() {
         cx.set_global(BlockAnim(BlockAnimStyle::default()));
@@ -1389,20 +1395,59 @@ impl Editor {
     /// and the next few frames keep that line at the top of the view. The position is worked out
     /// from the layout of each frame, so it is right even where line heights were only guessed.
     pub fn go_to_line(&mut self, line: usize, cx: &mut Context<Self>) {
-        let text = self.doc.text();
-        let mut offset = 0;
-        for l in text.split('\n').take(line) {
-            offset += l.len() + 1;
-        }
-        let offset = offset.min(text.len());
+        let (offset, _) = self.line_start_offset(line);
         self.doc.set_selection(Selection::caret(offset));
         self.align_top.set(ALIGN_FRAMES);
         {
             let mut anim = self.anim.borrow_mut();
             anim.caret_visual = None;
             anim.caret_scroll.cancel();
+            anim.jump_flash = None;
         }
         self.moved(cx);
+    }
+
+    /// Navigates to `line` inside the current note (e.g. clicking an outline heading), honoring
+    /// [`OutlineScroll`] and [`TypewriterMode`] and flashing a subtle highlight on the destination
+    /// line.
+    pub fn go_to_line_smooth(&mut self, line: usize, cx: &mut Context<Self>) {
+        let (offset, target_line) = self.line_start_offset(line);
+        self.doc.set_selection(Selection::caret(offset));
+        let style = cx
+            .try_global::<OutlineScroll>()
+            .map_or_else(OutlineScrollStyle::default, |s| s.0);
+        let typewriter = cx.try_global::<TypewriterMode>().is_some_and(|t| t.0);
+        {
+            let mut anim = self.anim.borrow_mut();
+            anim.caret_visual = None;
+            anim.jump_flash = Some(scroll::JumpFlash::new(target_line, Instant::now()));
+            if style == OutlineScrollStyle::Instant && !typewriter {
+                anim.caret_scroll.cancel();
+                self.align_top.set(ALIGN_FRAMES);
+            } else {
+                self.align_top.set(0);
+                anim.caret_scroll.start_jump(style);
+            }
+        }
+        self.moved(cx);
+        if self.align_top.get() == 0 {
+            // Let CaretScroll keep its Jump goal rather than reverting to FollowCaret.
+            self.reveal_caret = false;
+        }
+    }
+
+    /// Byte offset of the start of `line` (clamped to `text.len()`) and the resolved line index.
+    fn line_start_offset(&self, line: usize) -> (usize, usize) {
+        let text = self.doc.text();
+        let mut offset = 0;
+        let mut last_line = 0;
+        for (i, l) in text.split('\n').enumerate() {
+            last_line = i;
+            if i < line {
+                offset += l.len() + 1;
+            }
+        }
+        (offset.min(text.len()), line.min(last_line))
     }
 
     /// Cancels any in-progress smooth caret-follow scroll (e.g. when the user scrolls with the
@@ -6529,6 +6574,42 @@ b"
                 (0, 2)
             );
             assert_eq!(layout.lines[1].code, diana_core::display::CodeLine::Content);
+        });
+    }
+
+    #[gpui::test]
+    fn heading_keeps_font_size_during_ime_composition(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("# \nbody", cx);
+        caret_to(&editor, 2, cx);
+        redraw(cx);
+        let (heading_lh, body_lh) = editor.read_with(cx, |e, _| {
+            let layout = e.layout.as_ref().expect("laid out");
+            assert_eq!(
+                layout.lines[0].display.as_deref().map(|d| d.heading),
+                Some(1)
+            );
+            (layout.lines[0].line_height, layout.lines[1].line_height)
+        });
+        assert!(heading_lh > body_lh, "heading should be taller than body");
+
+        // Start IME composition right after `# `: heading level and font metrics must stay stable.
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+            });
+        });
+        redraw(cx);
+        editor.read_with(cx, |e, _| {
+            let layout = e.layout.as_ref().expect("laid out");
+            assert_eq!(
+                layout.lines[0].display.as_deref().map(|d| d.heading),
+                Some(1),
+                "heading level must remain 1 during IME composition"
+            );
+            assert_eq!(
+                layout.lines[0].line_height, heading_lh,
+                "heading line height must not shrink to body size during IME composition"
+            );
         });
     }
 

@@ -70,6 +70,8 @@ pub struct Config {
     pub smooth_caret: Option<bool>,
     /// Whether the active line stays centered in the viewport while editing; `None` means off.
     pub typewriter_mode: Option<bool>,
+    /// How outline heading clicks scroll the note (`"smart"`, `"full"`, or `"instant"`); `None` means `"smart"`.
+    pub outline_scroll: Option<String>,
     /// Entrance animation style for newly created blocks in Live mode (`"off"`, `"clip"`, `"spring"`, `"wipe"`, `"stagger"`, `"pulse"`); `None` means `"clip"`.
     pub block_anim: Option<String>,
     /// Whether typing sound effects are enabled; `None` means off (`false`).
@@ -208,6 +210,7 @@ mod tests {
             minimal_mode: Some(true),
             smooth_caret: Some(false),
             typewriter_mode: Some(true),
+            outline_scroll: Some("full".into()),
             block_anim: Some("spring".into()),
             typing_sound: Some(true),
             typing_sound_profile: Some("mechanical".into()),

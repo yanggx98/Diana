@@ -26,7 +26,8 @@ use gpui_kit::component::{
 use crate::config::{self, Config};
 use crate::editor::{
     BlockAnim, BlockAnimStyle, CaretBlink, HighlightColor, HighlightPreview, HighlightStyle,
-    SmoothCaret, TypewriterMode, Typography, default_mono_font_family,
+    OutlineScroll, OutlineScrollStyle, SmoothCaret, TypewriterMode, Typography,
+    default_mono_font_family,
 };
 use crate::emoji_packs::{self, DownloadState};
 use crate::sound::{
@@ -564,6 +565,12 @@ pub fn init(cx: &mut App) {
     });
     cx.set_global(SmoothCaret(config.smooth_caret.unwrap_or(true)));
     cx.set_global(TypewriterMode(config.typewriter_mode.unwrap_or(false)));
+    let o_scroll = config
+        .outline_scroll
+        .as_deref()
+        .and_then(OutlineScrollStyle::from_id)
+        .unwrap_or_default();
+    cx.set_global(OutlineScroll(o_scroll));
     let b_anim = config
         .block_anim
         .as_deref()
@@ -680,6 +687,18 @@ fn set_typewriter_mode(enabled: bool, cx: &mut App) {
         saved.typewriter_mode = Some(enabled);
         if let Err(e) = saved.save_to(&path) {
             eprintln!("cannot save typewriter_mode: {e}");
+        }
+    }
+    cx.refresh_windows();
+}
+
+fn set_outline_scroll(style: OutlineScrollStyle, cx: &mut App) {
+    cx.set_global(OutlineScroll(style));
+    if let Some(path) = config::default_path() {
+        let mut saved = Config::load_from(&path);
+        saved.outline_scroll = Some(style.id().to_owned());
+        if let Err(e) = saved.save_to(&path) {
+            eprintln!("cannot save outline_scroll: {e}");
         }
     }
     cx.refresh_windows();
@@ -2703,6 +2722,9 @@ impl Render for SettingsView {
         let blink = cx.try_global::<CaretBlink>().is_none_or(|b| b.0);
         let smooth_caret = cx.try_global::<SmoothCaret>().is_none_or(|s| s.0);
         let typewriter_mode = cx.try_global::<TypewriterMode>().is_some_and(|t| t.0);
+        let outline_scroll = cx
+            .try_global::<OutlineScroll>()
+            .map_or_else(OutlineScrollStyle::default, |s| s.0);
         let t = cx.theme();
         let hover = t.list_hover;
         let selected_bg = t.sidebar_accent;
@@ -2764,6 +2786,23 @@ impl Render for SettingsView {
             .on_click(|checked, _, cx| {
                 set_typewriter_mode(*checked, cx);
             });
+
+        let outline_scroll_control =
+            Self::segmented_box(cx).children(OutlineScrollStyle::ALL.into_iter().map(|style| {
+                let label = tr(match style {
+                    OutlineScrollStyle::Smart => "outline_scroll_smart",
+                    OutlineScrollStyle::Full => "outline_scroll_full",
+                    OutlineScrollStyle::Instant => "outline_scroll_instant",
+                });
+                Button::new(format!("outline-scroll-{}", style.id()))
+                    .ghost()
+                    .xsmall()
+                    .label(label)
+                    .selected(outline_scroll == style)
+                    .on_click(move |_, _, cx| {
+                        set_outline_scroll(style, cx);
+                    })
+            }));
 
         let typing_sound = sound::settings(cx);
         let typing_sound_switch = Switch::new("typing-sound")
@@ -3141,6 +3180,13 @@ impl Render for SettingsView {
                                     tr("typewriter_mode"),
                                     tr("typewriter_mode_hint"),
                                     typewriter_mode_control,
+                                    cx,
+                                )
+                                .into_any_element(),
+                                Self::row(
+                                    tr("outline_scroll"),
+                                    tr("outline_scroll_hint"),
+                                    outline_scroll_control,
                                     cx,
                                 )
                                 .into_any_element(),

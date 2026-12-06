@@ -7256,8 +7256,9 @@ impl Workspace {
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.scroll_velocity = 0.0;
+                    this.scroll_animating = false;
                     if let Some(editor) = &this.editor {
-                        editor.update(cx, |e, cx| e.go_to_line(heading_line, cx));
+                        editor.update(cx, |e, cx| e.go_to_line_smooth(heading_line, cx));
                         editor.read(cx).focus_handle(cx).focus(window, cx);
                     }
                     cx.notify();
@@ -9538,5 +9539,70 @@ mod tests {
             f.ws.update(cx, |w, cx| w.smooth_scroll(px(60.0), window, cx));
         });
         assert!(!editor.read_with(cx, |e, _| e.is_caret_scrolling()));
+    }
+
+    #[gpui::test]
+    fn smooth_outline_jump_flashes_target_and_respects_typewriter_mode(cx: &mut TestAppContext) {
+        let mut text = String::from("# One\n\n");
+        for i in 0..80 {
+            text.push_str(&format!("paragraph {i}\n\n"));
+        }
+        text.push_str("# Two\n\n");
+        for i in 0..80 {
+            text.push_str(&format!("tail {i}\n\n"));
+        }
+        let (f, cx) = open_vault(&[("a.md", text.as_bytes())], cx);
+        open_note(&f, "a.md", cx);
+        let editor = f.ws.read_with(cx, |w, _| w.editor.clone().unwrap());
+        let heading_line = 2 + 80 * 2;
+
+        // Smart outline jump scrolls downward and arms the destination flash.
+        cx.update(|_, cx| {
+            cx.set_global(crate::editor::OutlineScroll(
+                crate::editor::OutlineScrollStyle::Smart,
+            ));
+            cx.set_global(crate::editor::TypewriterMode(false));
+        });
+        editor.update(cx, |e, cx| e.go_to_line_smooth(heading_line, cx));
+        assert!(
+            editor.read_with(cx, |e, _| e
+                .anim
+                .borrow()
+                .jump_flash
+                .is_some_and(|fl| fl.line == heading_line)),
+            "outline jump should arm destination heading flash"
+        );
+        cx.run_until_parked();
+        let smart_pre_y = f.ws.read_with(cx, |w, _| w.note_scroll.offset().y);
+        assert!(
+            smart_pre_y < px(-200.0),
+            "smart outline jump should scroll toward heading, got {smart_pre_y:?}"
+        );
+
+        // Compare settled top alignment vs typewriter centered alignment on the same heading.
+        cx.update(|_, cx| {
+            cx.set_global(crate::editor::OutlineScroll(
+                crate::editor::OutlineScrollStyle::Instant,
+            ));
+            cx.set_global(crate::editor::TypewriterMode(false));
+        });
+        editor.update(cx, |e, cx| e.go_to_line_smooth(heading_line, cx));
+        for _ in 0..4 {
+            cx.run_until_parked();
+        }
+        let top_aligned_y = f.ws.read_with(cx, |w, _| w.note_scroll.offset().y);
+
+        // In typewriter mode, jumping to the same heading lands closer to the viewport center
+        // (i.e. less negative scroll offset than aligning the heading to the top edge).
+        cx.update(|_, cx| {
+            cx.set_global(crate::editor::TypewriterMode(true));
+        });
+        editor.update(cx, |e, cx| e.go_to_line_smooth(heading_line, cx));
+        cx.run_until_parked();
+        let centered_y = f.ws.read_with(cx, |w, _| w.note_scroll.offset().y);
+        assert!(
+            centered_y > top_aligned_y + px(80.0),
+            "typewriter mode should center the heading lower in the viewport: top={top_aligned_y:?}, centered={centered_y:?}"
+        );
     }
 }

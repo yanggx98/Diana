@@ -14,10 +14,12 @@ may change behaviour).
 - Animate Callout card folding and unfolding with smooth height transitions, clipped body fading, downstream line sliding, and chevron rotation.
 - Add paint-only block deletion animations (`Clip` and `Spring` styles, respecting the `block_anim` setting) with smooth downstream collapse across block handle deletion, cards, tables, pictures, empty Callouts, empty fenced code blocks, and multi-line selections; pressing Backspace inside an empty fenced code block now removes both opening and closing fences together.
 - Smoothly glide the viewport when typing, wrapping, or pressing Enter with dynamic comfort margins and generous bottom overscroll (~40% viewport height), and add an optional Typewriter scrolling toggle in Settings > Editor (persisted as `typewriter_mode` in `config.toml`) that keeps the active line gently centered.
+- Smoothly scroll to headings when clicking the note outline with a subtle fade-out highlight pulse on the destination heading (centering the heading in Typewriter mode), and add an Outline jump scrolling selector (`Smart` / `Full` / `Instant`, persisted as `outline_scroll` in `config.toml`) in Settings > Editor.
 
 ### Fixed
 
 - Keep fenced code blocks rendered inside their box with monospace styling and IME underline while composing text with an input method (including on the opening fence line).
+- Keep ATX heading font size, bold weight, and spacing stable while composing text with an input method after `# `.
 - Allow Backspace at an empty Callout title (when the body is also empty) to delete the Callout block cleanly instead of getting stuck.
 - Count CJK characters individually and strip YAML front matter, Markdown syntax markers, Callout headers, images, and `card` blocks in the note word counter.
 

@@ -1225,6 +1225,7 @@ impl Element for EditorElement {
             spawn_preview,
             fold_preview,
             delete_preview,
+            jump_flash_draw,
             needs_frame,
         ) = {
             let mut anim = anim_rc.borrow_mut();
@@ -1383,6 +1384,16 @@ impl Element for EditorElement {
                 anim.loading_epoch = None;
                 0.0
             };
+            let (jump_flash_draw, flash_moving) = if let Some(flash) = anim.jump_flash {
+                if let Some(alpha) = flash.alpha(now) {
+                    (Some((flash.line, alpha)), true)
+                } else {
+                    anim.jump_flash = None;
+                    (None, false)
+                }
+            } else {
+                (None, false)
+            };
             let needs_frame = handle_moving
                 || checkbox_moving
                 || caret_moving
@@ -1391,6 +1402,7 @@ impl Element for EditorElement {
                 || spawn_moving
                 || fold_moving
                 || delete_moving
+                || flash_moving
                 || prepaint.scroll_animating;
             anim.last_frame = if needs_frame { Some(now) } else { None };
             (
@@ -1400,6 +1412,7 @@ impl Element for EditorElement {
                 spawn_preview,
                 fold_preview,
                 delete_preview,
+                jump_flash_draw,
                 needs_frame,
             )
         };
@@ -1612,6 +1625,25 @@ impl Element for EditorElement {
                 })
                 .detach();
         }
+        if preview.is_none()
+            && let Some((flash_line, alpha)) = jump_flash_draw
+            && alpha > 0.01
+            && let Some(line) = prepaint.layout.lines.get(flash_line)
+        {
+            let mut flash = fill(
+                Bounds::new(
+                    point(
+                        bounds.origin.x - px(8.0),
+                        bounds.origin.y + line.y - px(2.0),
+                    ),
+                    size(bounds.size.width + px(16.0), line.height + px(4.0)),
+                ),
+                palette.link.opacity(alpha * 0.14),
+            );
+            flash.corner_radii = Corners::all(px(6.0));
+            window.paint_quad(flash);
+        }
+
         if preview.is_none()
             && let Some(index) = highlighted_block
             && let Some(block) = prepaint.layout.block_boxes.get(index)

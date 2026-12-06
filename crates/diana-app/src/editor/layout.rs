@@ -777,7 +777,10 @@ impl LayoutCache {
                     .iter()
                     .any(|span| span.callout.is_some() && span.range.start == start);
                 let in_code_block = active.iter().any(|span| span.kind == SpanKind::CodeBlock);
-                if composing && !callout_header && !in_code_block {
+                let is_heading = active
+                    .iter()
+                    .any(|span| matches!(span.kind, SpanKind::Heading(_)));
+                if composing && !callout_header && !in_code_block && !is_heading {
                     // Keep callout card membership while composing with IME so the composing line
                     // stays inside the card and indented, while text/offsets stay 1:1 with source.
                     let callout = active.iter().find_map(|s| {

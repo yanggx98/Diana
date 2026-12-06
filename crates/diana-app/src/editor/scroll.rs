@@ -5,11 +5,102 @@
 
 use std::time::Instant;
 
-use gpui::{Pixels, px};
+use gpui::{Global, Pixels, px};
+
+/// How clicking an outline heading scrolls the note to its target.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OutlineScrollStyle {
+    /// Glide smoothly over nearby headings; for jumps farther than 2.5 viewports, pre-jump
+    /// near the target and glide the final stretch so long notes stay fast and responsive.
+    #[default]
+    Smart,
+    /// Glide smoothly across the entire distance regardless of note length.
+    Full,
+    /// Jump straight to the heading without a scroll animation.
+    Instant,
+}
+
+impl OutlineScrollStyle {
+    pub const ALL: [Self; 3] = [Self::Smart, Self::Full, Self::Instant];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Smart => "smart",
+            Self::Full => "full",
+            Self::Instant => "instant",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "smart" => Some(Self::Smart),
+            "full" => Some(Self::Full),
+            "instant" => Some(Self::Instant),
+            _ => None,
+        }
+    }
+}
+
+/// Global preference for outline heading jump scrolling.
+#[derive(Clone, Copy, Default)]
+pub struct OutlineScroll(pub OutlineScrollStyle);
+
+impl Global for OutlineScroll {}
 
 /// Exponential damping rate for caret-follow scrolling (1/s). Slightly slower than smooth caret
 /// (`34.0`) so the cursor settles first and the viewport glides beneath it (~120–160 ms).
 const SCROLL_RESPONSE: f32 = 18.0;
+
+/// Exponential damping rate for outline heading jumps (1/s), giving a slightly more relaxed glide
+/// (~200–250 ms).
+const JUMP_SCROLL_RESPONSE: f32 = 14.0;
+
+/// Top breathing margin when aligning a jumped heading to the top of the viewport.
+const JUMP_TOP_MARGIN: Pixels = px(24.0);
+
+/// In [`OutlineScrollStyle::Smart`], jumps farther than this multiple of viewport height pre-jump
+/// to [`SMART_GLIDE_DISTANCE`] viewports away before gliding into place.
+const SMART_TELEPORT_THRESHOLD: f32 = 2.5;
+
+/// Remaining distance (in viewport heights) to glide after a smart pre-jump.
+const SMART_GLIDE_DISTANCE: f32 = 1.2;
+
+/// Brief paint-only highlight pulse on the target heading after an outline jump.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct JumpFlash {
+    pub line: usize,
+    started: Instant,
+}
+
+impl JumpFlash {
+    const FADE_IN_SECS: f32 = 0.10;
+    const HOLD_SECS: f32 = 0.12;
+    const FADE_OUT_SECS: f32 = 0.42;
+
+    pub(crate) fn new(line: usize, now: Instant) -> Self {
+        Self { line, started: now }
+    }
+
+    /// Returns the highlight intensity in `0.0..=1.0`, or `None` once the pulse has finished.
+    pub(crate) fn alpha(&self, now: Instant) -> Option<f32> {
+        let t = now.saturating_duration_since(self.started).as_secs_f32();
+        let total = Self::FADE_IN_SECS + Self::HOLD_SECS + Self::FADE_OUT_SECS;
+        if t >= total {
+            return None;
+        }
+        if t < Self::FADE_IN_SECS {
+            Some((t / Self::FADE_IN_SECS).clamp(0.0, 1.0))
+        } else if t < Self::FADE_IN_SECS + Self::HOLD_SECS {
+            Some(1.0)
+        } else {
+            let p =
+                ((t - Self::FADE_IN_SECS - Self::HOLD_SECS) / Self::FADE_OUT_SECS).clamp(0.0, 1.0);
+            // Smooth cubic ease-out fade
+            let inv = 1.0 - p;
+            Some(inv * inv * inv)
+        }
+    }
+}
 
 /// Stop animating and snap to target once within this distance.
 const SETTLE_EPSILON: Pixels = px(0.5);
@@ -57,11 +148,21 @@ struct TargetResult {
     was_clamped: bool,
 }
 
+/// Active target strategy for [`CaretScroll`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ScrollGoal {
+    /// Keep the caret inside the comfort band (or centered in typewriter mode).
+    #[default]
+    FollowCaret,
+    /// Smoothly bring the jumped heading to the top margin (or centered in typewriter mode).
+    Jump { style: OutlineScrollStyle },
+}
+
 /// Computes the target `scroll.offset().y` for the given viewport and caret geometry.
 ///
 /// Returns `None` when the caret is already within the comfortable band (or centered in typewriter
 /// mode) and does not need to move.
-fn compute_target(frame: ScrollFrame) -> Option<TargetResult> {
+fn compute_target(goal: ScrollGoal, frame: ScrollFrame) -> Option<TargetResult> {
     let view_height = frame.view_bottom - frame.view_top;
     if view_height <= px(1.0) {
         return None;
@@ -73,14 +174,21 @@ fn compute_target(frame: ScrollFrame) -> Option<TargetResult> {
         let caret_mid = frame.caret_top + frame.caret_height * 0.5;
         frame.current_y + (anchor - caret_mid)
     } else {
-        let (top_margin, bottom_margin) = comfort_margins(view_height, frame.caret_height);
-        let caret_bottom = frame.caret_top + frame.caret_height;
-        if frame.caret_top < frame.view_top + top_margin {
-            frame.current_y + (frame.view_top + top_margin - frame.caret_top)
-        } else if caret_bottom > frame.view_bottom - bottom_margin {
-            frame.current_y - (caret_bottom - (frame.view_bottom - bottom_margin))
-        } else {
-            return None;
+        match goal {
+            ScrollGoal::Jump { .. } => {
+                frame.current_y + (frame.view_top + JUMP_TOP_MARGIN - frame.caret_top)
+            }
+            ScrollGoal::FollowCaret => {
+                let (top_margin, bottom_margin) = comfort_margins(view_height, frame.caret_height);
+                let caret_bottom = frame.caret_top + frame.caret_height;
+                if frame.caret_top < frame.view_top + top_margin {
+                    frame.current_y + (frame.view_top + top_margin - frame.caret_top)
+                } else if caret_bottom > frame.view_bottom - bottom_margin {
+                    frame.current_y - (caret_bottom - (frame.view_bottom - bottom_margin))
+                } else {
+                    return None;
+                }
+            }
         }
     };
 
@@ -112,25 +220,36 @@ pub(crate) fn comfort_margins(view_height: Pixels, caret_height: Pixels) -> (Pix
     (top, bottom)
 }
 
-/// Smooth viewport scroll controller for caret tracking.
+/// Smooth viewport scroll controller for caret tracking and outline jumps.
 #[derive(Default)]
 pub(crate) struct CaretScroll {
     active: bool,
+    goal: ScrollGoal,
     retry_frames: u8,
     last_applied_y: Option<Pixels>,
     last_step: Option<Instant>,
 }
 
 impl CaretScroll {
-    /// Whether a caret-follow scroll animation is currently in progress.
+    /// Whether a caret-follow or outline jump scroll animation is currently in progress.
     pub(crate) fn is_active(&self) -> bool {
         self.active
+    }
+
+    /// Starts a smooth jump to the caret's current line (used when clicking an outline heading).
+    pub(crate) fn start_jump(&mut self, style: OutlineScrollStyle) {
+        self.active = true;
+        self.goal = ScrollGoal::Jump { style };
+        self.retry_frames = CLAMP_RETRY_FRAMES;
+        self.last_applied_y = None;
+        self.last_step = None;
     }
 
     /// Cancels any ongoing caret-follow scroll (e.g. when the user scrolls manually or switches
     /// notes).
     pub(crate) fn cancel(&mut self) {
         self.active = false;
+        self.goal = ScrollGoal::FollowCaret;
         self.retry_frames = 0;
         self.last_applied_y = None;
         self.last_step = None;
@@ -147,6 +266,7 @@ impl CaretScroll {
     ) -> ScrollStep {
         if trigger {
             self.active = true;
+            self.goal = ScrollGoal::FollowCaret;
             self.retry_frames = CLAMP_RETRY_FRAMES;
         } else if !self.active {
             return ScrollStep {
@@ -172,7 +292,7 @@ impl CaretScroll {
     }
 
     fn advance_with_dt(&mut self, frame: ScrollFrame, dt: f32, now: Instant) -> ScrollStep {
-        let Some(target) = compute_target(frame) else {
+        let Some(target) = compute_target(self.goal, frame) else {
             self.cancel();
             return ScrollStep {
                 next_y: None,
@@ -201,15 +321,54 @@ impl CaretScroll {
         }
 
         let view_height = frame.view_bottom - frame.view_top;
-        if diff.abs() > view_height * SNAP_VIEWPORT_MULTIPLIER {
-            self.cancel();
-            return ScrollStep {
-                next_y: Some(target.clamped),
-                needs_frame: false,
-            };
-        }
+        let min_y = -frame.max_scroll_y.max(Pixels::ZERO);
 
-        let factor = 1.0 - (-SCROLL_RESPONSE * dt).exp();
+        let response = match self.goal {
+            ScrollGoal::FollowCaret => {
+                if diff.abs() > view_height * SNAP_VIEWPORT_MULTIPLIER {
+                    self.cancel();
+                    return ScrollStep {
+                        next_y: Some(target.clamped),
+                        needs_frame: false,
+                    };
+                }
+                SCROLL_RESPONSE
+            }
+            ScrollGoal::Jump {
+                style: OutlineScrollStyle::Instant,
+            } => {
+                self.cancel();
+                return ScrollStep {
+                    next_y: Some(target.clamped),
+                    needs_frame: false,
+                };
+            }
+            ScrollGoal::Jump {
+                style: OutlineScrollStyle::Smart,
+            } => {
+                if diff.abs() > view_height * SMART_TELEPORT_THRESHOLD {
+                    // Pre-jump to ~1.2 viewports before the heading so we skip shaping thousands
+                    // of intermediate lines, then glide the final stretch smoothly.
+                    let sign = f32::from(diff).signum();
+                    let pre = (target.clamped - view_height * (SMART_GLIDE_DISTANCE * sign))
+                        .min(Pixels::ZERO)
+                        .max(min_y);
+                    self.retry_frames = 0;
+                    self.last_applied_y = Some(pre);
+                    self.last_step = Some(now);
+                    return ScrollStep {
+                        next_y: Some(pre),
+                        needs_frame: true,
+                    };
+                }
+                JUMP_SCROLL_RESPONSE
+            }
+            ScrollGoal::Jump {
+                style: OutlineScrollStyle::Full,
+            } => JUMP_SCROLL_RESPONSE,
+        };
+
+        let factor = 1.0 - (-response * dt).exp();
         let next = frame.current_y + diff * factor;
         if (target.clamped - next).abs() <= SETTLE_EPSILON {
             self.cancel();
@@ -470,5 +629,146 @@ mod tests {
     fn short_viewport_never_has_overlapping_margins() {
         let (top, bottom) = comfort_margins(px(60.0), px(28.0));
         assert!(top + bottom + px(28.0) <= px(60.01));
+    }
+
+    #[test]
+    fn smart_jump_prejumps_far_targets_then_glides_into_top_margin() {
+        let mut ctrl = CaretScroll::default();
+        ctrl.start_jump(OutlineScrollStyle::Smart);
+        let mut now = Instant::now();
+        let mut y = px(0.0);
+        // Heading at doc y = 4000 (> 2.5 * 600 viewports away)
+        let doc_caret_y = px(4000.0);
+
+        // First step should pre-jump close to the target (~1.2 viewports = 720px away)
+        let step1 = ctrl.advance(
+            false,
+            ScrollFrame {
+                caret_top: doc_caret_y + y,
+                current_y: y,
+                max_scroll_y: px(6000.0),
+                ..base_frame()
+            },
+            now,
+        );
+        let pre_y = step1.next_y.expect("should pre-jump on first step");
+        assert!(step1.needs_frame, "should continue gliding after pre-jump");
+        let target_y = -(doc_caret_y - JUMP_TOP_MARGIN);
+        assert!(
+            ((target_y - pre_y).abs() - px(600.0 * SMART_GLIDE_DISTANCE)).abs() < px(2.0),
+            "pre-jump should land ~1.2 viewports before target: pre_y={pre_y:?}, target_y={target_y:?}"
+        );
+        y = pre_y;
+
+        // Remaining frames glide smoothly into the 24px top margin
+        let mut glide_steps = 0;
+        for _ in 0..80 {
+            now += Duration::from_millis(16);
+            let step = ctrl.advance(
+                false,
+                ScrollFrame {
+                    caret_top: doc_caret_y + y,
+                    current_y: y,
+                    max_scroll_y: px(6000.0),
+                    ..base_frame()
+                },
+                now,
+            );
+            if let Some(next) = step.next_y {
+                y = next;
+                glide_steps += 1;
+            }
+            if !step.needs_frame {
+                break;
+            }
+        }
+        assert!(glide_steps > 5, "should glide smoothly after pre-jump");
+        assert!(
+            ((doc_caret_y + y) - JUMP_TOP_MARGIN).abs() <= px(1.0),
+            "heading should land at top breathing margin: got {:?}",
+            doc_caret_y + y
+        );
+    }
+
+    #[test]
+    fn full_jump_glides_entire_distance_without_prejump() {
+        let mut ctrl = CaretScroll::default();
+        ctrl.start_jump(OutlineScrollStyle::Full);
+        let now = Instant::now();
+        let step1 = ctrl.advance(
+            false,
+            ScrollFrame {
+                caret_top: px(4000.0),
+                current_y: px(0.0),
+                max_scroll_y: px(6000.0),
+                ..base_frame()
+            },
+            now,
+        );
+        let first_y = step1.next_y.unwrap();
+        assert!(step1.needs_frame);
+        // Full mode uses exponential damping on the first step rather than pre-jumping ~3200px
+        assert!(
+            first_y > px(-1500.0),
+            "full mode should glide from start without pre-jumping: first_y={first_y:?}"
+        );
+    }
+
+    #[test]
+    fn outline_jump_in_typewriter_mode_centers_heading() {
+        let mut ctrl = CaretScroll::default();
+        ctrl.start_jump(OutlineScrollStyle::Smart);
+        let mut now = Instant::now();
+        let mut y = px(0.0);
+        let doc_caret_y = px(900.0);
+
+        for _ in 0..80 {
+            let step = ctrl.advance(
+                false,
+                ScrollFrame {
+                    caret_top: doc_caret_y + y,
+                    current_y: y,
+                    max_scroll_y: px(3000.0),
+                    typewriter: true,
+                    ..base_frame()
+                },
+                now,
+            );
+            if let Some(next) = step.next_y {
+                y = next;
+            }
+            if !step.needs_frame {
+                break;
+            }
+            now += Duration::from_millis(16);
+        }
+
+        let heading_mid = doc_caret_y + y + px(14.0);
+        let expected_anchor = px(600.0 * TYPEWRITER_ANCHOR);
+        assert!(
+            (heading_mid - expected_anchor).abs() <= px(1.0),
+            "typewriter outline jump should center heading: got {heading_mid:?} vs {expected_anchor:?}"
+        );
+    }
+
+    #[test]
+    fn jump_flash_fades_in_holds_and_fades_out() {
+        let start = Instant::now();
+        let flash = JumpFlash::new(5, start);
+        assert_eq!(flash.alpha(start), Some(0.0));
+        let mid_in = flash.alpha(start + Duration::from_millis(50)).unwrap();
+        assert!(mid_in > 0.3 && mid_in < 0.7);
+        assert_eq!(flash.alpha(start + Duration::from_millis(150)), Some(1.0));
+        let mid_out = flash.alpha(start + Duration::from_millis(400)).unwrap();
+        assert!(mid_out > 0.0 && mid_out < 1.0);
+        assert_eq!(flash.alpha(start + Duration::from_millis(700)), None);
+    }
+
+    #[test]
+    fn outline_scroll_style_ids_round_trip() {
+        for style in OutlineScrollStyle::ALL {
+            assert_eq!(OutlineScrollStyle::from_id(style.id()), Some(style));
+        }
+        assert_eq!(OutlineScrollStyle::from_id("unknown"), None);
     }
 }
