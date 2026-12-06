@@ -13,7 +13,7 @@ use gpui::{ImageAssetLoader, Resource};
 
 use super::{
     Editor, Handle, TableHandle,
-    block_anim::{FoldPreview, SpawnPreview},
+    block_anim::{DeletePreview, FoldPreview, SpawnPreview},
     block_controls::Controls,
     drag::{DragMotion, card_offset},
     image::{self, ImageState, ImageStore},
@@ -138,6 +138,8 @@ struct PaintPass<'a> {
     spawn: Option<&'a SpawnPreview>,
     spawn_pass: bool,
     fold: Option<&'a FoldPreview>,
+    delete: Option<&'a DeletePreview>,
+    delete_pass: bool,
     layout: &'a EditorLayout,
 }
 
@@ -149,6 +151,8 @@ impl PaintPass<'_> {
             spawn.line_shift(line, self.spawn_pass)
         } else if let Some(fold) = self.fold {
             fold.line_shift(line)
+        } else if let Some(delete) = self.delete {
+            delete.line_shift(line, self.delete_pass)
         } else {
             Some(Pixels::ZERO)
         }
@@ -161,8 +165,15 @@ impl PaintPass<'_> {
     }
 
     fn highlight(self, quad: &PaintQuad, origin: Point<Pixels>) -> Option<PaintQuad> {
-        if self.preview.is_none() && self.spawn.is_none() && self.fold.is_none() {
+        if self.preview.is_none()
+            && self.spawn.is_none()
+            && self.fold.is_none()
+            && self.delete.is_none()
+        {
             return Some(quad.clone());
+        }
+        if self.delete_pass {
+            return None;
         }
         let local = quad.bounds.origin - origin;
         let line = self.layout.line_for_y(local.y)?;
@@ -1196,6 +1207,7 @@ impl Element for EditorElement {
             loading_pulse,
             spawn_preview,
             fold_preview,
+            delete_preview,
             needs_frame,
         ) = {
             let mut anim = anim_rc.borrow_mut();
@@ -1204,6 +1216,7 @@ impl Element for EditorElement {
             });
             if preview.is_some() || !live_mode || block_anim_style == super::BlockAnimStyle::Off {
                 anim.block_spawn = None;
+                anim.block_delete = None;
             }
             if preview.is_some() || !live_mode {
                 anim.callout_fold = None;
@@ -1232,6 +1245,23 @@ impl Element for EditorElement {
                 if fold.advance_frame(dt) {
                     if let Some(resolved) = FoldPreview::resolve(&fold, &prepaint.layout) {
                         anim.callout_fold = Some(fold);
+                        (Some(resolved), true)
+                    } else {
+                        (None, false)
+                    }
+                } else {
+                    (None, false)
+                }
+            } else {
+                (None, false)
+            };
+            let (delete_preview, delete_moving) = if spawn_preview.is_none()
+                && fold_preview.is_none()
+                && let Some(mut delete) = anim.block_delete.take()
+            {
+                if delete.advance_frame(dt) {
+                    if let Some(resolved) = DeletePreview::resolve(&mut delete, &prepaint.layout) {
+                        anim.block_delete = Some(delete);
                         (Some(resolved), true)
                     } else {
                         (None, false)
@@ -1295,6 +1325,10 @@ impl Element for EditorElement {
                     && let Some(caret_line) = prepaint.layout.line_for_index(caret_head)
                 {
                     target.origin.y += fp.caret_dy(caret_line);
+                } else if let Some(dp) = &delete_preview
+                    && let Some(caret_line) = prepaint.layout.line_for_index(caret_head)
+                {
+                    target.origin.y += dp.caret_dy(caret_line);
                 }
                 if !smooth_caret_on || dragging_selection {
                     anim.caret_visual = Some(target);
@@ -1338,7 +1372,8 @@ impl Element for EditorElement {
                 || blink_fading
                 || any_loading
                 || spawn_moving
-                || fold_moving;
+                || fold_moving
+                || delete_moving;
             anim.last_frame = if needs_frame { Some(now) } else { None };
             (
                 anim.handle,
@@ -1346,6 +1381,7 @@ impl Element for EditorElement {
                 loading_pulse,
                 spawn_preview,
                 fold_preview,
+                delete_preview,
                 needs_frame,
             )
         };
@@ -1419,6 +1455,8 @@ impl Element for EditorElement {
                     spawn: spawn_preview.as_ref(),
                     spawn_pass: false,
                     fold: fold_preview.as_ref(),
+                    delete: delete_preview.as_ref(),
+                    delete_pass: false,
                     layout: &prepaint.layout,
                 },
                 hovered_card,
@@ -1472,6 +1510,8 @@ impl Element for EditorElement {
                             spawn: Some(sp),
                             spawn_pass: true,
                             fold: None,
+                            delete: None,
+                            delete_pass: false,
                             layout: &prepaint.layout,
                         },
                         hovered_card,
@@ -1489,6 +1529,34 @@ impl Element for EditorElement {
                         &prepaint.metrics,
                         &palette,
                     );
+                });
+            }
+        }
+        if let Some(dp) = &delete_preview {
+            let outer_mask = window.content_mask().bounds;
+            let del_clip = dp.clip_mask(bounds).intersect(&outer_mask);
+            if del_clip.size.width > Pixels::ZERO && del_clip.size.height > Pixels::ZERO {
+                window.with_content_mask(Some(ContentMask { bounds: del_clip }), |window| {
+                    prepaint.paint_document(
+                        bounds,
+                        PaintPass {
+                            preview: None,
+                            floating: false,
+                            spawn: None,
+                            spawn_pass: false,
+                            fold: None,
+                            delete: Some(dp),
+                            delete_pass: true,
+                            layout: dp.prev_layout.as_ref(),
+                        },
+                        None,
+                        None,
+                        0.0,
+                        false,
+                        window,
+                        cx,
+                    );
+                    dp.paint_fade(window, del_clip, &palette);
                 });
             }
         }
@@ -1626,6 +1694,8 @@ impl Element for EditorElement {
                         spawn: None,
                         spawn_pass: false,
                         fold: None,
+                        delete: None,
+                        delete_pass: false,
                         layout: &prepaint.layout,
                     },
                     None,
@@ -1642,6 +1712,7 @@ impl Element for EditorElement {
             let layout_ref = &prepaint.layout;
             let spawn_ref = spawn_preview.as_ref();
             let fold_ref = fold_preview.as_ref();
+            let delete_ref = delete_preview.as_ref();
             let fold_chevron = fold_ref.map(|fp| (fp.start, fp.chevron_open));
             prepaint.controls.paint(
                 palette,
@@ -1651,6 +1722,8 @@ impl Element for EditorElement {
                         sp.control_dy(y_local, layout_ref)
                     } else if let Some(fp) = fold_ref {
                         fp.control_dy(y_local, layout_ref)
+                    } else if let Some(dp) = delete_ref {
+                        dp.control_dy(y_local, layout_ref)
                     } else {
                         Some(Pixels::ZERO)
                     }
@@ -1690,21 +1763,24 @@ impl Prepaint {
         cx: &mut gpui::App,
     ) {
         let visible = window.content_mask().bounds;
+        let layout = pass.layout;
         let (metrics, palette) = (self.metrics, self.palette);
         let (first, end) = if let Some(preview) = pass.preview.filter(|_| pass.floating) {
             (preview.geometry.first, preview.geometry.last + 1)
         } else if let Some(spawn) = pass.spawn.filter(|_| pass.spawn_pass) {
             (spawn.first, spawn.last + 1)
+        } else if let Some(delete) = pass.delete.filter(|_| pass.delete_pass) {
+            (delete.prev_first, delete.prev_last + 1)
         } else {
-            (0, self.layout.lines.len())
+            (0, layout.lines.len())
         };
         let visible_lines = (first..end).filter_map(|index| {
-            let line = &self.layout.lines[index];
+            let line = &layout.lines[index];
             let top = bounds.origin.y + line.y + pass.dy(index)?;
             (top + line.height >= visible.top() && top <= visible.bottom())
                 .then_some((index, line, top))
         });
-        for code_box in &self.layout.code_boxes {
+        for code_box in &layout.code_boxes {
             let Some(dy) = pass.dy(code_box.first) else {
                 continue;
             };
@@ -1726,7 +1802,7 @@ impl Prepaint {
             quad.border_widths = Edges::all(px(1.0));
             quad.border_color = palette.code_block_border;
             window.paint_quad(quad);
-            if diagram_rendering && self.layout.lines[code_box.first].diagram_block.is_some() {
+            if diagram_rendering && layout.lines[code_box.first].diagram_block.is_some() {
                 let mut sheen = fill(
                     Bounds::new(
                         point(bounds.origin.x, top),
@@ -1778,7 +1854,7 @@ impl Prepaint {
             }
         }
         // callout cards
-        for callout in &self.layout.callout_boxes {
+        for callout in &layout.callout_boxes {
             let Some(dy) = pass.dy(callout.first) else {
                 continue;
             };
@@ -1820,7 +1896,7 @@ impl Prepaint {
             {
                 let style = window.text_style();
                 let font_size = style.font_size.to_pixels(window.rem_size());
-                let header_h = self.layout.lines[callout.first].line_height.max(px(24.0));
+                let header_h = layout.lines[callout.first].line_height.max(px(24.0));
                 let header_y = bounds.origin.y + callout.header_top + dy;
                 // emoji / icon on the left
                 let icon_side = (font_size * 1.15).min(header_h * 0.9);
@@ -1902,8 +1978,7 @@ impl Prepaint {
             }
             let top = top + line.table_handle_band;
             let row_height = line.height - line.table_handle_band;
-            let first_row =
-                table.header || index == 0 || self.layout.lines[index - 1].table.is_none();
+            let first_row = table.header || index == 0 || layout.lines[index - 1].table.is_none();
             let mut left = bounds.origin.x;
             for (column, &width) in table.columns.iter().enumerate() {
                 let x = left;
@@ -2093,7 +2168,7 @@ impl Prepaint {
         // Rendered link cards (` ```card ` fenced blocks).
         {
             let text_color = window.text_style().color;
-            for cbox in &self.layout.card_boxes {
+            for cbox in &layout.card_boxes {
                 let Some(dy) = pass.dy(cbox.line) else {
                     continue;
                 };
@@ -2107,7 +2182,7 @@ impl Prepaint {
                 if rect.bottom() < visible.top() || rect.top() > visible.bottom() {
                     continue;
                 }
-                if let Some(slot) = &self.layout.lines[cbox.line].card {
+                if let Some(slot) = &layout.lines[cbox.line].card {
                     let selected = self.selected_card == Some(cbox.start);
                     let is_hovered = pass.preview.is_none() && hovered_card == Some(cbox.start);
                     super::card_paint::paint_card(

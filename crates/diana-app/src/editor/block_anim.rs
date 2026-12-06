@@ -1033,6 +1033,209 @@ impl FoldPreview {
     }
 }
 
+/// Exit animation style for a deleted block (subset of [`BlockAnimStyle`]: Clip or Spring).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeleteStyle {
+    Clip,
+    Spring,
+}
+
+impl DeleteStyle {
+    pub const fn from_block_anim(style: BlockAnimStyle) -> Option<Self> {
+        match style {
+            BlockAnimStyle::Off => None,
+            BlockAnimStyle::Spring => Some(Self::Spring),
+            BlockAnimStyle::Clip
+            | BlockAnimStyle::Wipe
+            | BlockAnimStyle::Stagger
+            | BlockAnimStyle::Pulse => Some(Self::Clip),
+        }
+    }
+
+    pub const fn duration_secs(self) -> f32 {
+        match self {
+            Self::Clip => 0.165,
+            Self::Spring => 0.210,
+        }
+    }
+}
+
+/// Cap on the vertical collapse distance when deleting very tall blocks so the transition stays
+/// snappy rather than dragging hundreds of pixels across the screen.
+const MAX_DELETE_COLLAPSE: f32 = 360.0;
+
+/// Active block deletion exit animation stored inside [`super::EditorAnim`].
+#[derive(Clone)]
+pub(crate) struct BlockDelete {
+    /// Layout snapshot taken right before the deletion edit.
+    pub prev_layout: Rc<EditorLayout>,
+    /// Inclusive line range of the deleted block in `prev_layout`.
+    pub prev_first: usize,
+    pub prev_last: usize,
+    /// First line index in the *new* layout that lies below the deletion site.
+    pub after_line: usize,
+    /// Vertical span of the deleted block in `prev_layout` (editor-local Y).
+    pub span_top: Pixels,
+    pub span_bottom: Pixels,
+    /// Total layout height before the deletion edit.
+    pub prev_total_height: Pixels,
+    /// Locked downstream collapse distance computed on the first post-deletion frame.
+    pub locked_removed: Option<Pixels>,
+    /// Linear progress `0.0..=1.0`.
+    pub progress: f32,
+    /// `true` before frame 0 has been painted at `progress = 0.0`.
+    pub fresh: bool,
+    pub style: DeleteStyle,
+}
+
+impl BlockDelete {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        prev_layout: Rc<EditorLayout>,
+        prev_first: usize,
+        prev_last: usize,
+        after_line: usize,
+        span_top: Pixels,
+        span_bottom: Pixels,
+        style: BlockAnimStyle,
+    ) -> Option<Self> {
+        let style = DeleteStyle::from_block_anim(style)?;
+        if prev_first > prev_last || prev_last >= prev_layout.lines.len() {
+            return None;
+        }
+        let prev_total_height = prev_layout.total_height;
+        Some(Self {
+            prev_layout,
+            prev_first,
+            prev_last,
+            after_line,
+            span_top,
+            span_bottom,
+            prev_total_height,
+            locked_removed: None,
+            progress: 0.0,
+            fresh: true,
+            style,
+        })
+    }
+
+    /// Advances the animation for one paint frame. Returns `true` while still animating.
+    pub fn advance_frame(&mut self, dt: f32) -> bool {
+        if self.fresh {
+            self.fresh = false;
+            return true;
+        }
+        self.step(dt)
+    }
+
+    /// Steps progress forward by `dt` seconds. Returns `true` while still animating.
+    pub fn step(&mut self, dt: f32) -> bool {
+        let dur = self.style.duration_secs();
+        self.progress = (self.progress + dt / dur).min(1.0);
+        self.progress < 1.0
+    }
+}
+
+/// Per-frame resolved geometry for an active [`BlockDelete`].
+pub(crate) struct DeletePreview {
+    pub prev_layout: Rc<EditorLayout>,
+    pub prev_first: usize,
+    pub prev_last: usize,
+    pub after_line: usize,
+    pub span_top: Pixels,
+    pub visible_height: Pixels,
+    pub inset_x: Pixels,
+    pub self_dy: Pixels,
+    pub downstream_dy: Pixels,
+    pub fade_alpha: f32,
+}
+
+impl DeletePreview {
+    pub fn resolve(delete: &mut BlockDelete, cur_layout: &EditorLayout) -> Option<Self> {
+        let span_h = (delete.span_bottom - delete.span_top)
+            .max(Pixels::ZERO)
+            .min(px(MAX_DELETE_COLLAPSE));
+        if span_h <= Pixels::ZERO {
+            return None;
+        }
+        let removed = *delete.locked_removed.get_or_insert_with(|| {
+            (delete.prev_total_height - cur_layout.total_height)
+                .max(Pixels::ZERO)
+                .min(px(MAX_DELETE_COLLAPSE))
+        });
+        let e = ease_out_cubic(delete.progress.clamp(0.0, 1.0));
+        let visible_height = span_h * (1.0 - e);
+        let downstream_dy = removed * (1.0 - e);
+        let (self_dy, inset_x, fade_alpha) = match delete.style {
+            DeleteStyle::Clip => (-px(6.0 * e), Pixels::ZERO, 0.92 * e),
+            DeleteStyle::Spring => (-px(4.0 * e), px(6.0 * e), 0.90 * e),
+        };
+        Some(Self {
+            prev_layout: delete.prev_layout.clone(),
+            prev_first: delete.prev_first,
+            prev_last: delete.prev_last,
+            after_line: delete.after_line,
+            span_top: delete.span_top,
+            visible_height,
+            inset_x,
+            self_dy,
+            downstream_dy,
+            fade_alpha,
+        })
+    }
+
+    /// Vertical displacement applied to line `line` during either the main pass (`delete_pass =
+    /// false`, shifting downstream lines upward smoothly) or the ghost exit pass (`delete_pass =
+    /// true`, painting only `prev_first..=prev_last` from `prev_layout`).
+    pub fn line_shift(&self, line: usize, delete_pass: bool) -> Option<Pixels> {
+        if delete_pass {
+            (self.prev_first..=self.prev_last)
+                .contains(&line)
+                .then_some(self.self_dy)
+        } else if line >= self.after_line {
+            Some(self.downstream_dy)
+        } else {
+            Some(Pixels::ZERO)
+        }
+    }
+
+    /// Clip rectangle (in window coordinates) for the collapsing deleted block.
+    pub fn clip_mask(&self, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+        let left = bounds.origin.x - px(4.0) + self.inset_x;
+        let width = (bounds.size.width + px(8.0) - self.inset_x * 2.0).max(Pixels::ZERO);
+        Bounds::new(
+            point(left, bounds.origin.y + self.span_top),
+            size(width, self.visible_height.max(Pixels::ZERO)),
+        )
+    }
+
+    /// Paints a page-background veil over the collapsing block so text, borders, and images fade
+    /// smoothly into the page.
+    pub fn paint_fade(&self, window: &mut Window, clip: Bounds<Pixels>, palette: &Palette) {
+        if self.fade_alpha <= 0.01 || clip.size.height <= Pixels::ZERO {
+            return;
+        }
+        let page_bg = Hsla {
+            a: 1.0,
+            ..palette.block_control_background
+        };
+        window.paint_quad(fill(clip, page_bg.opacity(self.fade_alpha)));
+    }
+
+    pub fn caret_dy(&self, line: usize) -> Pixels {
+        if line >= self.after_line {
+            self.downstream_dy
+        } else {
+            Pixels::ZERO
+        }
+    }
+
+    pub fn control_dy(&self, y_local: Pixels, layout: &EditorLayout) -> Option<Pixels> {
+        let line = layout.line_for_y(y_local)?;
+        Some(self.caret_dy(line))
+    }
+}
+
 pub(crate) fn ease_out_cubic(t: f32) -> f32 {
     let inv = 1.0 - t.clamp(0.0, 1.0);
     1.0 - inv * inv * inv
@@ -1171,5 +1374,22 @@ mod tests {
         assert!((out_full.h - solid.h).abs() < 1e-3);
         assert!((out_full.s - solid.s).abs() < 1e-3);
         assert!((out_full.l - solid.l).abs() < 1e-3);
+    }
+
+    #[test]
+    fn delete_style_maps_to_clip_spring_or_off() {
+        assert_eq!(DeleteStyle::from_block_anim(BlockAnimStyle::Off), None);
+        assert_eq!(
+            DeleteStyle::from_block_anim(BlockAnimStyle::Spring),
+            Some(DeleteStyle::Spring)
+        );
+        for style in [
+            BlockAnimStyle::Clip,
+            BlockAnimStyle::Wipe,
+            BlockAnimStyle::Stagger,
+            BlockAnimStyle::Pulse,
+        ] {
+            assert_eq!(DeleteStyle::from_block_anim(style), Some(DeleteStyle::Clip));
+        }
     }
 }

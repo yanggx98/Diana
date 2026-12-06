@@ -165,6 +165,8 @@ pub(crate) struct EditorAnim {
     pub(crate) block_spawn: Option<block_anim::BlockSpawn>,
     /// Active fold/unfold transition for a Callout card in Live mode.
     pub(crate) callout_fold: Option<block_anim::CalloutFoldAnim>,
+    /// Active exit animation for a deleted block in Live mode.
+    pub(crate) block_delete: Option<block_anim::BlockDelete>,
     /// Start time of the current async loading pulse (cards / diagrams), `None` when idle.
     pub(crate) loading_epoch: Option<Instant>,
 }
@@ -177,6 +179,7 @@ impl EditorAnim {
         self.checkboxes.clear();
         self.block_spawn = None;
         self.callout_fold = None;
+        self.block_delete = None;
         self.loading_epoch = None;
     }
 
@@ -1047,9 +1050,23 @@ impl Editor {
             TableHandle::Row(row) => (row, 0),
             TableHandle::Column(column) => (0, column),
         };
+        let pending_delete = (op == TableOp::DeleteTable)
+            .then(|| {
+                let layout = self.layout.as_ref()?;
+                let table = layout.table_starting_at(start)?;
+                let first = layout.line_for_index(table.start)?;
+                let last = first + table.rows.len();
+                let last = last.min(layout.lines.len().saturating_sub(1));
+                self.capture_block_delete(first, last, first, table.top(), table.bottom(), cx)
+            })
+            .flatten();
+        let prev_version = self.version;
         self.edit_block(cx, |text, spans| {
             table_edit::apply_at_cell(text, spans, start, row, column, op)
         });
+        if self.version != prev_version {
+            self.install_block_delete(pending_delete);
+        }
     }
 
     fn block_under_pointer(&self, position: Point<Pixels>) -> Option<(usize, bool)> {
@@ -1161,9 +1178,80 @@ impl Editor {
 
     /// Deletes a block as one undo step.
     pub fn delete_block(&mut self, index: usize, cx: &mut Context<Self>) {
+        let pending_delete = self.layout.as_ref().and_then(|layout| {
+            let b = layout.block_boxes.iter().find(|b| b.index == index)?;
+            let top = layout.lines.get(b.first).map_or(b.top, |l| l.y.min(b.top));
+            let bottom = layout
+                .lines
+                .get(b.last)
+                .map_or(b.bottom, |l| (l.y + l.height).max(b.bottom));
+            self.capture_block_delete(b.first, b.last, b.first, top, bottom, cx)
+        });
+        let prev_version = self.version;
         self.edit_block(cx, |text, spans| {
             block_edit::delete_block(text, spans, index)
         });
+        if self.version != prev_version {
+            self.install_block_delete(pending_delete);
+        }
+    }
+
+    fn capture_block_delete(
+        &self,
+        first: usize,
+        last: usize,
+        after_line: usize,
+        span_top: Pixels,
+        span_bottom: Pixels,
+        cx: &App,
+    ) -> Option<block_anim::BlockDelete> {
+        if !self.live {
+            return None;
+        }
+        let layout = self.layout.as_ref()?.clone();
+        let style = cx
+            .try_global::<block_anim::BlockAnim>()
+            .map(|b| b.0)
+            .unwrap_or_default();
+        block_anim::BlockDelete::new(
+            layout,
+            first,
+            last,
+            after_line,
+            span_top,
+            span_bottom,
+            style,
+        )
+    }
+
+    fn capture_block_delete_range(
+        &self,
+        start_byte: usize,
+        end_byte: usize,
+        keep_empty_line: bool,
+        cx: &App,
+    ) -> Option<block_anim::BlockDelete> {
+        let layout = self.layout.as_ref()?;
+        let first = layout.line_for_index(start_byte)?;
+        let last_probe = end_byte.saturating_sub(1).max(start_byte);
+        let last = layout
+            .line_for_index(last_probe)
+            .unwrap_or(first)
+            .max(first);
+        let top = layout.lines.get(first)?.y;
+        let last_line = layout.lines.get(last)?;
+        let bottom = last_line.y + last_line.height;
+        let after_line = if keep_empty_line { first + 1 } else { first };
+        self.capture_block_delete(first, last, after_line, top, bottom, cx)
+    }
+
+    fn install_block_delete(&self, delete: Option<block_anim::BlockDelete>) {
+        if let Some(delete) = delete {
+            let mut anim = self.anim.borrow_mut();
+            anim.block_spawn = None;
+            anim.callout_fold = None;
+            anim.block_delete = Some(delete);
+        }
     }
 
     fn move_block_by(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -1408,7 +1496,11 @@ impl Editor {
 
     fn changed_with(&mut self, callout_settings: Option<usize>, cx: &mut Context<Self>) {
         self.cancel_block_drag(cx);
-        self.anim.borrow_mut().callout_fold = None;
+        {
+            let mut anim = self.anim.borrow_mut();
+            anim.callout_fold = None;
+            anim.block_delete = None;
+        }
         self.hovered_block = None;
         self.hovered_table = None;
         self.version += 1;
@@ -1502,6 +1594,69 @@ impl Editor {
                     .then_some(marker.range.end)
             })?;
         Some((line.start, content_start..line.end))
+    }
+
+    /// Backspace inside an empty fenced code block deletes both the opening and closing fences
+    /// together, leaving an empty line at the block's start with a delete animation.
+    fn backspace_empty_code_block(&mut self, cx: &mut Context<Self>) -> bool {
+        let selection = self.doc.selection();
+        if !self.live || !selection.is_empty() {
+            return false;
+        }
+        let head = selection.head;
+        let Some(span_range) = self.spans().and_then(|spans| {
+            spans
+                .iter()
+                .find(|s| {
+                    s.kind == markdown::SpanKind::CodeBlock
+                        && head >= s.range.start
+                        && head <= s.range.end
+                })
+                .map(|s| s.range.clone())
+        }) else {
+            return false;
+        };
+        let text = self.doc.text();
+        let start = span_range.start;
+        let block_end = text[start..span_range.end].trim_end_matches('\n').len() + start;
+        let block = &text[start..block_end];
+        let Some(first_nl) = block.find('\n') else {
+            return false;
+        };
+        let open_end = start + first_nl;
+        let close_rel = block.rfind('\n').map_or(0, |i| i + 1);
+        let close_start = start + close_rel;
+        if close_start <= open_end {
+            return false;
+        }
+        let open_trimmed = block[..first_nl].trim_start();
+        let fence_char = if open_trimmed.starts_with("```") {
+            '`'
+        } else if open_trimmed.starts_with("~~~") {
+            '~'
+        } else {
+            return false;
+        };
+        let close_trimmed = block[close_rel..].trim();
+        if close_trimmed.len() < 3 || !close_trimmed.chars().all(|c| c == fence_char) {
+            return false;
+        }
+        // Only trigger when the caret is in the body (or at the very start of the opening fence)
+        // so Backspace on the language tag still edits the language normally.
+        if !(head == start || (head > open_end && head <= close_start)) {
+            return false;
+        }
+        let body = &text[open_end + 1..close_start];
+        if !body.trim().is_empty() {
+            return false;
+        }
+        let pending_delete = self.capture_block_delete_range(start, block_end, true, cx);
+        self.edit(cx, |d, now| {
+            d.replace(start..block_end, "", diana_core::EditKind::Delete, now);
+            d.set_selection(Selection::caret(start));
+        });
+        self.install_block_delete(pending_delete);
+        true
     }
 
     fn backspace_quote_prefix(&mut self, cx: &mut Context<Self>) -> bool {
@@ -1619,12 +1774,14 @@ impl Editor {
                     .lines()
                     .all(|l| l.trim().trim_start_matches('>').trim().is_empty());
                 if body_empty {
+                    let pending_delete = self.capture_block_delete_range(line, block_end, true, cx);
                     self.callout_folds.remove(&line);
                     self.callout_fold_rev = self.callout_fold_rev.wrapping_add(1);
                     self.edit(cx, |d, now| {
                         d.replace(line..block_end, "", diana_core::EditKind::Delete, now);
                         d.set_selection(Selection::caret(line));
                     });
+                    self.install_block_delete(pending_delete);
                     return true;
                 }
             }
@@ -1730,7 +1887,14 @@ impl Editor {
         else {
             return false;
         };
+        let pending_delete = (op == TableOp::DeleteTable)
+            .then(|| self.capture_block_delete_range(edit.range.start, edit.range.end, false, cx))
+            .flatten();
+        let prev_version = self.version;
         self.edit(cx, |d, now| d.apply_edit(edit, now));
+        if self.version != prev_version {
+            self.install_block_delete(pending_delete);
+        }
         true
     }
 
@@ -2041,6 +2205,7 @@ impl Editor {
         let Some(line) = self.picture_line() else {
             return false;
         };
+        let pending_delete = self.capture_block_delete_range(line.start, line.end, true, cx);
         self.marked_range = None;
         self.doc.replace(
             line.clone(),
@@ -2050,6 +2215,7 @@ impl Editor {
         );
         self.doc.set_selection(Selection::caret(line.start));
         self.changed(cx);
+        self.install_block_delete(pending_delete);
         true
     }
 
@@ -3211,6 +3377,8 @@ impl Editor {
         let Some(card) = self.card_at_offset(start) else {
             return;
         };
+        let pending_delete =
+            self.capture_block_delete_range(card.range.start, card.range.end, false, cx);
         let text = self.doc.text();
         let end = if text.as_bytes().get(card.range.end) == Some(&b'\n') {
             card.range.end + 1
@@ -3225,6 +3393,7 @@ impl Editor {
         );
         self.doc.set_selection(Selection::caret(card.range.start));
         self.changed(cx);
+        self.install_block_delete(pending_delete);
     }
 
     fn apply_format_edit(&mut self, edit: diana_core::FormatEdit, cx: &mut Context<Self>) {
@@ -3497,23 +3666,53 @@ impl Render for Editor {
                 }
                 let before = t.version();
                 if !t.delete_in_callout_title(motion::prev_grapheme, true, cx)
+                    && !t.backspace_empty_code_block(cx)
                     && !t.backspace_quote_prefix(cx)
                     && !t.delete_picture(cx)
                     && !t.delete_selected_card(cx)
                 {
+                    let pending_delete = (!sel.is_empty())
+                        .then(|| {
+                            let r = sel.range();
+                            let selected = &t.doc.text()[r.clone()];
+                            selected.contains('\n').then(|| {
+                                let keep_empty = !selected.ends_with('\n');
+                                t.capture_block_delete_range(r.start, r.end, keep_empty, cx)
+                            })
+                        })
+                        .flatten()
+                        .flatten();
                     t.edit(cx, |d, n| d.backspace(n));
+                    if t.version() != before {
+                        t.install_block_delete(pending_delete);
+                    }
                 }
                 if t.version() != before {
                     cx.emit(EditorEvent::TypeSound(TypeSoundKind::Backspace));
                 }
             }))
             .on_action(cx.listener(|t, _: &Delete, _, cx| {
+                let sel = t.doc.selection();
                 let before = t.version();
                 if !t.delete_in_callout_title(motion::next_grapheme, false, cx)
                     && !t.delete_picture(cx)
                     && !t.delete_selected_card(cx)
                 {
+                    let pending_delete = (!sel.is_empty())
+                        .then(|| {
+                            let r = sel.range();
+                            let selected = &t.doc.text()[r.clone()];
+                            selected.contains('\n').then(|| {
+                                let keep_empty = !selected.ends_with('\n');
+                                t.capture_block_delete_range(r.start, r.end, keep_empty, cx)
+                            })
+                        })
+                        .flatten()
+                        .flatten();
                     t.edit(cx, |d, n| d.delete_forward(n));
+                    if t.version() != before {
+                        t.install_block_delete(pending_delete);
+                    }
                 }
                 if t.version() != before {
                     cx.emit(EditorEvent::TypeSound(TypeSoundKind::Backspace));
@@ -6183,6 +6382,76 @@ b"
             )
         }));
         redraw(cx);
+    }
+
+    #[gpui::test]
+    fn block_delete_animates_with_clip_and_spring_and_respects_off(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("# Top\n\nMiddle block\n\nBottom block", cx);
+        redraw(cx);
+
+        // Clip style arms a Clip delete animation and paints cleanly.
+        cx.update(|_, cx| cx.set_global(BlockAnim(BlockAnimStyle::Clip)));
+        editor.update(cx, |e, cx| e.delete_block(1, cx));
+        assert!(editor.read_with(cx, |e, _| {
+            e.anim
+                .borrow()
+                .block_delete
+                .as_ref()
+                .is_some_and(|d| d.style == block_anim::DeleteStyle::Clip)
+        }));
+        redraw(cx);
+        cx.dispatch_action(Undo);
+        assert!(editor.read_with(cx, |e, _| e.anim.borrow().block_delete.is_none()));
+        redraw(cx);
+
+        // Spring style arms a Spring delete animation.
+        cx.update(|_, cx| cx.set_global(BlockAnim(BlockAnimStyle::Spring)));
+        editor.update(cx, |e, cx| e.delete_block(1, cx));
+        assert!(editor.read_with(cx, |e, _| {
+            e.anim
+                .borrow()
+                .block_delete
+                .as_ref()
+                .is_some_and(|d| d.style == block_anim::DeleteStyle::Spring)
+        }));
+        redraw(cx);
+        cx.dispatch_action(Undo);
+        redraw(cx);
+
+        // Off disables block deletion animations.
+        cx.update(|_, cx| cx.set_global(BlockAnim(BlockAnimStyle::Off)));
+        editor.update(cx, |e, cx| e.delete_block(1, cx));
+        assert!(editor.read_with(cx, |e, _| e.anim.borrow().block_delete.is_none()));
+    }
+
+    #[gpui::test]
+    fn backspace_deletes_empty_code_block_fences_with_animation(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("Before\n\n```rust\n\n```\n\nAfter", cx);
+        cx.update(|_, cx| cx.set_global(BlockAnim(BlockAnimStyle::Clip)));
+        redraw(cx);
+
+        // Backspace on the empty body line deletes both opening and closing fences together.
+        let body_pos = "Before\n\n```rust\n".len();
+        caret_to(&editor, body_pos, cx);
+        cx.dispatch_action(Backspace);
+        assert_eq!(text_of(&editor, cx), "Before\n\n\n\nAfter");
+        assert!(editor.read_with(cx, |e, _| e.anim.borrow().block_delete.is_some()));
+        redraw(cx);
+
+        // Undo restores the block; Backspace on the language tag only edits the tag.
+        cx.dispatch_action(Undo);
+        assert_eq!(text_of(&editor, cx), "Before\n\n```rust\n\n```\n\nAfter");
+        let lang_end = "Before\n\n```rust".len();
+        caret_to(&editor, lang_end, cx);
+        cx.dispatch_action(Backspace);
+        assert_eq!(text_of(&editor, cx), "Before\n\n```rus\n\n```\n\nAfter");
+
+        // Non-empty code block keeps its fences on Backspace.
+        let (editor2, cx2) = setup_live("```\nabc\n```", cx);
+        redraw(cx2);
+        caret_to(&editor2, "```\na".len(), cx2);
+        cx2.dispatch_action(Backspace);
+        assert_eq!(text_of(&editor2, cx2), "```\nbc\n```");
     }
 
     #[gpui::test]
