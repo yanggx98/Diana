@@ -381,6 +381,66 @@ fn target_folder(selected: Option<&Note>, root: &Path) -> PathBuf {
         .map_or_else(|| root.to_path_buf(), Path::to_path_buf)
 }
 
+/// Where an inline "new folder" row goes in the flattened sidebar tree: `(index, depth)`.
+fn new_folder_insert_pos(rows: &[TreeRow], parent: &Path, root: Option<&Path>) -> (usize, usize) {
+    if root.is_some_and(|r| parent == r) {
+        return (0, 0);
+    }
+    rows.iter()
+        .position(|r| matches!(r.kind, TreeRowKind::Folder { .. }) && r.path == parent)
+        .map_or((0, 0), |idx| (idx + 1, rows[idx].depth + 1))
+}
+
+#[derive(Clone)]
+enum SidebarRow {
+    Tree(TreeRow),
+    NewFolder {
+        depth: usize,
+        input: Entity<InputState>,
+    },
+}
+
+impl SidebarRow {
+    fn depth(&self) -> usize {
+        match self {
+            SidebarRow::Tree(r) => r.depth,
+            SidebarRow::NewFolder { depth, .. } => *depth,
+        }
+    }
+}
+
+/// Inclusive row range `(start, end)` of the active note's direct parent folder subtree in the
+/// flattened sidebar list. Returns `None` for root-level notes; if the direct parent is hidden
+/// inside a collapsed ancestor, falls back to the nearest visible ancestor folder.
+fn active_folder_range(
+    rows: &[SidebarRow],
+    selected_note: &Path,
+    vault_root: &Path,
+) -> Option<(usize, usize)> {
+    let mut dir = selected_note.parent();
+    let mut start = None;
+    while let Some(d) = dir.filter(|d| *d != vault_root) {
+        if let Some(idx) = rows.iter().position(|r| {
+            matches!(
+                r,
+                SidebarRow::Tree(tr)
+                    if matches!(tr.kind, TreeRowKind::Folder { .. }) && tr.path == d
+            )
+        }) {
+            start = Some(idx);
+            break;
+        }
+        dir = d.parent();
+    }
+    let start = start?;
+    let start_depth = rows[start].depth();
+    let mut end = start;
+    while end + 1 < rows.len() && rows[end + 1].depth() > start_depth {
+        end += 1;
+    }
+    Some((start, end))
+}
+
 /// The headings and word count of a note's text, kept until the text changes.
 struct OutlineCache {
     editor: EntityId,
@@ -391,7 +451,7 @@ struct OutlineCache {
     front: Option<Rc<FrontMatter>>,
 }
 
-/// What the name input (inline in the sidebar, or modal for a new folder) is for.
+/// What the inline name input in the sidebar is for.
 #[derive(Clone)]
 enum RenameTarget {
     Note(Note),
@@ -401,10 +461,6 @@ enum RenameTarget {
 }
 
 impl RenameTarget {
-    fn is_inline(&self) -> bool {
-        !matches!(self, RenameTarget::NewFolder(_))
-    }
-
     fn is_note_path(&self, path: &Path) -> bool {
         matches!(self, RenameTarget::Note(n) if n.path == path)
     }
@@ -425,7 +481,7 @@ impl RenameTarget {
     }
 }
 
-/// Active rename (inline in the sidebar for notes/folders, or a modal for a new folder).
+/// Active inline rename or new-folder input in the sidebar.
 struct Rename {
     target: RenameTarget,
     input: Entity<InputState>,
@@ -1304,8 +1360,18 @@ impl Workspace {
         self.open_name_dialog(RenameTarget::Folder(folder), name, false, window, cx);
     }
 
-    /// Asks for the name of a new folder inside `parent`.
+    /// Opens an inline name input in the sidebar to create a new folder inside `parent`.
     fn start_new_folder(&mut self, parent: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_tab = SidebarTab::Notes;
+        self.query.clear();
+        if self.vault.as_ref().is_some_and(|v| parent != v.root()) {
+            self.expanded.insert(parent.clone());
+            self.expand_ancestors(&parent);
+        }
+        let scroll_idx = self.tree.as_ref().map(|tree| {
+            let rows = visible_rows(tree, &self.expanded);
+            new_folder_insert_pos(&rows, &parent, self.vault.as_ref().map(Vault::root)).0
+        });
         self.open_name_dialog(
             RenameTarget::NewFolder(parent),
             String::new(),
@@ -1313,6 +1379,10 @@ impl Workspace {
             window,
             cx,
         );
+        if let Some(idx) = scroll_idx {
+            self.tree_scroll
+                .scroll_to_item(idx, gpui::ScrollStrategy::Nearest);
+        }
     }
 
     fn open_name_dialog(
@@ -1325,7 +1395,15 @@ impl Workspace {
     ) {
         self.menu = None;
         self.folder_menu = None;
-        let input = cx.new(|cx| InputState::new(window, cx));
+        let is_new_folder = matches!(target, RenameTarget::NewFolder(_));
+        let input = cx.new(|cx| {
+            let state = InputState::new(window, cx);
+            if is_new_folder {
+                state.placeholder(tr("new_folder"))
+            } else {
+                state
+            }
+        });
         input.update(cx, |input, cx| {
             input.set_value(name, window, cx);
             input.focus(window, cx);
@@ -1350,9 +1428,6 @@ impl Workspace {
         let Some(rename) = self.rename.as_ref() else {
             return;
         };
-        if !rename.target.is_inline() {
-            return;
-        }
         let value = rename.input.read(cx).value().to_string();
         let trimmed = value.trim();
         if trimmed.is_empty() || trimmed == rename.target.original_name() {
@@ -1372,7 +1447,6 @@ impl Workspace {
             || self.table_handle_menu.is_some()
             || self.emoji_picker.is_some()
             || self.search_panel.is_some()
-            || self.rename.as_ref().is_some_and(|r| !r.target.is_inline())
             || self.delete.is_some()
             || self.delete_folder.is_some()
             || self.lightbox.is_some()
@@ -1413,11 +1487,7 @@ impl Workspace {
                 Ok(created) => {
                     this.rename = None;
                     // show the new folder: open its parents (it is empty, so not itself)
-                    for dir in created.ancestors().skip(1) {
-                        if dir != vault.root() {
-                            this.expanded.insert(dir.to_path_buf());
-                        }
-                    }
+                    this.expand_ancestors(&created);
                     this.reload(cx);
                     cx.notify();
                 }
@@ -3819,41 +3889,6 @@ impl Workspace {
         )
     }
 
-    fn render_rename(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let rename = self.rename.as_ref().filter(|r| !r.target.is_inline())?;
-        let danger = cx.theme().danger;
-        let (title, ok_label) = (tr("new_folder"), tr("create"));
-        let content = v_flex()
-            .gap_3()
-            .child(div().font_medium().child(title))
-            .child(Input::new(&rename.input))
-            .when_some(rename.error.clone(), |d, e| {
-                d.child(div().text_sm().text_color(danger).child(e))
-            })
-            .child(
-                h_flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("rename-cancel")
-                            .ghost()
-                            .label(tr("cancel"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.rename = None;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("rename-ok")
-                            .primary()
-                            .label(ok_label)
-                            .on_click(cx.listener(|this, _, _, cx| this.commit_rename(cx))),
-                    ),
-            );
-        Some(self.modal(cx, content))
-    }
-
-    /// The right-click menu of a folder, over a backdrop that closes it when clicked.
     /// A table cell was right-clicked in the open note: the table menu opens there.
     fn on_table_menu(&mut self, cx: &mut Context<Self>) {
         let Some(editor) = self.editor.clone() else {
@@ -5086,6 +5121,45 @@ impl Workspace {
             .unwrap_or(vault_name)
     }
 
+    fn sidebar_row(&self, row: SidebarRow, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        match row {
+            SidebarRow::Tree(row) => self.tree_row(row, cx).into_any_element(),
+            SidebarRow::NewFolder { depth, input } => {
+                self.new_folder_row(depth, input, cx).into_any_element()
+            }
+        }
+    }
+
+    fn new_folder_row(
+        &self,
+        depth: usize,
+        input: Entity<InputState>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let t = cx.theme();
+        let row = h_flex()
+            .id("sidebar-new-folder")
+            .h(px(TREE_ROW_HEIGHT))
+            .w_full()
+            .pl(px(8.0 + depth as f32 * 14.0))
+            .pr_2()
+            .gap_2()
+            .items_center()
+            .rounded(t.radius)
+            .text_sm()
+            .text_color(t.sidebar_foreground)
+            .child(div().w(px(14.0)).flex_shrink_0())
+            .child(icon(IconName::Folder))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(Input::new(&input).xsmall()),
+            );
+        div().w_full().py(px(1.5)).child(row).into_any_element()
+    }
+
     fn tree_row(&self, row: TreeRow, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = cx.theme();
         let hover = t.list_hover;
@@ -5423,17 +5497,43 @@ impl Workspace {
             self.schedule_animation(window, cx);
         }
         let searching = !self.query.trim().is_empty();
-        let rows = match &self.tree {
+        let tree_rows = match &self.tree {
             Some(tree) if searching => filter_rows(tree, &self.query, &self.search_collapsed),
             Some(tree) => visible_rows(tree, &self.expanded),
             None => Vec::new(),
         };
+        let mut rows: Vec<SidebarRow> = tree_rows.iter().cloned().map(SidebarRow::Tree).collect();
+        if let Some(rename) = self.rename.as_ref()
+            && let RenameTarget::NewFolder(parent) = &rename.target
+        {
+            let (idx, depth) =
+                new_folder_insert_pos(&tree_rows, parent, self.vault.as_ref().map(Vault::root));
+            rows.insert(
+                idx,
+                SidebarRow::NewFolder {
+                    depth,
+                    input: rename.input.clone(),
+                },
+            );
+        }
         let row_count = rows.len();
+        let folder_tint_range = (!want_tags)
+            .then(|| {
+                let sel = self.selected.as_ref()?;
+                let root = self.vault.as_ref()?.root();
+                active_folder_range(&rows, &sel.path, root)
+            })
+            .flatten();
         let selected_idx = (!want_tags)
             .then(|| {
                 let sel = self.selected.as_ref()?;
-                rows.iter()
-                    .position(|r| matches!(r.kind, TreeRowKind::Note) && r.path == sel.path)
+                rows.iter().position(|r| {
+                    matches!(
+                        r,
+                        SidebarRow::Tree(tr)
+                            if matches!(tr.kind, TreeRowKind::Note) && tr.path == sel.path
+                    )
+                })
             })
             .flatten();
         let tree_sel_idx = match selected_idx {
@@ -5599,16 +5699,16 @@ impl Workspace {
                             .child(if self.sidebar_tab == SidebarTab::Tags {
                                 self.render_tag_list(cx)
                             } else {
-                                let inline_rename_error = self
-                                    .rename
-                                    .as_ref()
-                                    .filter(|r| r.target.is_inline())
-                                    .and_then(|r| r.error.clone());
+                                let inline_rename_error =
+                                    self.rename.as_ref().and_then(|r| r.error.clone());
                                 let danger = t.danger;
                                 let selected_bg = t.sidebar_accent;
+                                let folder_tint_bg = t.sidebar_accent.opacity(0.45);
                                 let radius = t.radius;
                                 let tree_scroll_paint = self.tree_scroll.clone();
-                                let sel_pill = tree_sel_idx.map(|sel_idx| {
+                                let sel_pill = (folder_tint_range.is_some()
+                                    || tree_sel_idx.is_some())
+                                .then(|| {
                                     canvas(
                                         |bounds, _, _| bounds,
                                         move |bounds, _, window, _| {
@@ -5623,27 +5723,53 @@ impl Workspace {
                                                 .filter(|h| *h > Pixels::ZERO)
                                                 .unwrap_or(px(TREE_ROW_STRIDE));
                                             drop(state);
-                                            let pill_top = bounds.origin.y
-                                                + stride * sel_idx
-                                                + px(TREE_ROW_PAD_Y)
-                                                + offset_y;
-                                            let pill_h = (stride - px(TREE_ROW_PAD_Y * 2.0))
-                                                .max(px(TREE_ROW_HEIGHT));
-                                            let pill = gpui::Bounds::new(
-                                                gpui::point(bounds.origin.x, pill_top),
-                                                gpui::size(bounds.size.width, pill_h),
-                                            );
-                                            if pill.bottom() < bounds.top()
-                                                || pill.top() > bounds.bottom()
-                                            {
-                                                return;
-                                            }
                                             window.with_content_mask(
                                                 Some(gpui::ContentMask { bounds }),
                                                 |window| {
-                                                    let mut q = gpui::fill(pill, selected_bg);
-                                                    q.corner_radii = gpui::Corners::all(radius);
-                                                    window.paint_quad(q);
+                                                    if let Some((start, end)) = folder_tint_range {
+                                                        let top = bounds.origin.y
+                                                            + stride * start as f32
+                                                            + px(TREE_ROW_PAD_Y)
+                                                            + offset_y;
+                                                        let h = (stride * (end - start + 1) as f32
+                                                            - px(TREE_ROW_PAD_Y * 2.0))
+                                                        .max(px(TREE_ROW_HEIGHT));
+                                                        let rect = gpui::Bounds::new(
+                                                            gpui::point(bounds.origin.x, top),
+                                                            gpui::size(bounds.size.width, h),
+                                                        );
+                                                        if rect.bottom() >= bounds.top()
+                                                            && rect.top() <= bounds.bottom()
+                                                        {
+                                                            let mut q =
+                                                                gpui::fill(rect, folder_tint_bg);
+                                                            q.corner_radii =
+                                                                gpui::Corners::all(radius);
+                                                            window.paint_quad(q);
+                                                        }
+                                                    }
+                                                    if let Some(sel_idx) = tree_sel_idx {
+                                                        let pill_top = bounds.origin.y
+                                                            + stride * sel_idx
+                                                            + px(TREE_ROW_PAD_Y)
+                                                            + offset_y;
+                                                        let pill_h = (stride
+                                                            - px(TREE_ROW_PAD_Y * 2.0))
+                                                        .max(px(TREE_ROW_HEIGHT));
+                                                        let pill = gpui::Bounds::new(
+                                                            gpui::point(bounds.origin.x, pill_top),
+                                                            gpui::size(bounds.size.width, pill_h),
+                                                        );
+                                                        if pill.bottom() >= bounds.top()
+                                                            && pill.top() <= bounds.bottom()
+                                                        {
+                                                            let mut q =
+                                                                gpui::fill(pill, selected_bg);
+                                                            q.corner_radii =
+                                                                gpui::Corners::all(radius);
+                                                            window.paint_quad(q);
+                                                        }
+                                                    }
                                                 },
                                             );
                                         },
@@ -5683,7 +5809,9 @@ impl Workspace {
                                                                 .filter_map(|i| {
                                                                     rows.get(i).cloned()
                                                                 })
-                                                                .map(|row| this.tree_row(row, cx))
+                                                                .map(|row| {
+                                                                    this.sidebar_row(row, cx)
+                                                                })
                                                                 .collect::<Vec<_>>()
                                                         },
                                                     ),
@@ -7345,10 +7473,8 @@ impl Render for Workspace {
             .track_focus(&self.root_focus)
             .capture_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
                 if e.keystroke.key == "escape" {
-                    if let Some(rename) = this.rename.take() {
-                        if rename.focus_editor_after || rename.target.is_inline() {
-                            this.focus_editor_or_root(window, cx);
-                        }
+                    if this.rename.take().is_some() {
+                        this.focus_editor_or_root(window, cx);
                         cx.stop_propagation();
                         cx.notify();
                     } else if this.block_menu.take().is_some()
@@ -7404,7 +7530,6 @@ impl Render for Workspace {
             .children(self.render_table_menu(cx))
             .children(self.render_block_menu(window, cx))
             .children(self.render_table_handle_menu(window, cx))
-            .children(self.render_rename(cx))
             .children(self.render_delete_folder(cx))
             .children(self.render_emoji_picker(window, cx))
             .children(self.render_search_panel(cx))
@@ -7537,7 +7662,6 @@ mod tests {
                 .as_ref()
                 .expect("new note should start inline rename");
             assert!(rename.target.is_note_path(&created));
-            assert!(rename.target.is_inline());
             assert!(!w.overlay_open());
             assert_eq!(rename.input.read(cx).value().as_ref(), "Untitled");
         });
@@ -7634,14 +7758,117 @@ mod tests {
             assert!(w.rename.is_none());
             assert_eq!(w.tree.as_ref().unwrap().folders[0].name, "Projects");
         });
-        // a taken name keeps the dialog open with the reason
+        // a taken name keeps the inline input open with the reason
         cx.update(|window, cx| {
             f.ws.update(cx, |w, cx| w.start_new_folder(root.clone(), window, cx))
         });
         confirm_name(&f, "Projects", cx);
         f.ws.read_with(cx, |w, _| {
             assert!(w.rename.as_ref().unwrap().error.is_some());
+            assert!(!w.overlay_open());
         });
+    }
+
+    #[gpui::test]
+    fn creating_nested_folder_expands_parents_inline_and_switches_to_notes_tab(
+        cx: &mut TestAppContext,
+    ) {
+        let (f, cx) = open_vault(&[("Work/a.md", b"a")], cx);
+        let root = f.dir.path().to_path_buf();
+        let work = root.join("Work");
+        f.ws.update(cx, |w, _| {
+            w.sidebar_tab = SidebarTab::Tags;
+            w.expanded.clear();
+        });
+        cx.update(|window, cx| {
+            f.ws.update(cx, |w, cx| w.start_new_folder(work.clone(), window, cx))
+        });
+        f.ws.read_with(cx, |w, _| {
+            assert!(w.sidebar_tab == SidebarTab::Notes);
+            assert!(w.expanded.contains(&work));
+            assert!(!w.overlay_open());
+            let rows = visible_rows(w.tree.as_ref().unwrap(), &w.expanded);
+            assert_eq!(new_folder_insert_pos(&rows, &root, Some(&root)), (0, 0));
+            assert_eq!(new_folder_insert_pos(&rows, &work, Some(&root)), (1, 1));
+        });
+        confirm_name(&f, "2026/Q4", cx);
+        let q4 = work.join("2026").join("Q4");
+        assert!(q4.is_dir());
+        f.ws.read_with(cx, |w, _| {
+            assert!(w.rename.is_none());
+            assert!(w.expanded.contains(&work));
+            assert!(w.expanded.contains(&work.join("2026")));
+            assert!(!w.expanded.contains(&root));
+            assert!(w.expanded.iter().all(|p| p.starts_with(&root)));
+        });
+        // blurring an empty new-folder input cancels it
+        cx.update(|window, cx| {
+            f.ws.update(cx, |w, cx| w.start_new_folder(work.clone(), window, cx))
+        });
+        f.ws.update(cx, |w, cx| w.on_rename_blur(cx));
+        f.ws.read_with(cx, |w, _| {
+            assert!(w.rename.is_none());
+        });
+    }
+
+    #[test]
+    fn active_folder_range_covers_direct_parent_and_collapses_to_visible_ancestor() {
+        let root = PathBuf::from("vault");
+        let work = root.join("Work");
+        let y2026 = work.join("2026");
+        let q4 = y2026.join("Q4.md");
+        let plan = y2026.join("plan.md");
+        let inbox = work.join("inbox.md");
+        let readme = root.join("readme.md");
+
+        let folder = |path: &PathBuf, depth: usize, expanded: bool| {
+            SidebarRow::Tree(TreeRow {
+                path: path.clone(),
+                label: path.file_name().unwrap().to_string_lossy().into_owned(),
+                depth,
+                kind: TreeRowKind::Folder { expanded },
+            })
+        };
+        let note = |path: &PathBuf, depth: usize| {
+            SidebarRow::Tree(TreeRow {
+                path: path.clone(),
+                label: path.file_stem().unwrap().to_string_lossy().into_owned(),
+                depth,
+                kind: TreeRowKind::Note,
+            })
+        };
+
+        // Expanded tree: Work(0), 2026(1), Q4(2), plan(2), inbox(1), readme(0)
+        let rows = vec![
+            folder(&work, 0, true),
+            folder(&y2026, 1, true),
+            note(&q4, 2),
+            note(&plan, 2),
+            note(&inbox, 1),
+            note(&readme, 0),
+        ];
+        assert_eq!(active_folder_range(&rows, &q4, &root), Some((1, 3)));
+        assert_eq!(active_folder_range(&rows, &inbox, &root), Some((0, 4)));
+        assert_eq!(active_folder_range(&rows, &readme, &root), None);
+
+        // Direct parent 2026 collapsed: Work(0), 2026(1), inbox(1), readme(0)
+        let collapsed_direct = vec![
+            folder(&work, 0, true),
+            folder(&y2026, 1, false),
+            note(&inbox, 1),
+            note(&readme, 0),
+        ];
+        assert_eq!(
+            active_folder_range(&collapsed_direct, &q4, &root),
+            Some((1, 1))
+        );
+
+        // Top ancestor Work collapsed: Work(0), readme(0)
+        let collapsed_top = vec![folder(&work, 0, false), note(&readme, 0)];
+        assert_eq!(
+            active_folder_range(&collapsed_top, &q4, &root),
+            Some((0, 0))
+        );
     }
 
     #[gpui::test]
