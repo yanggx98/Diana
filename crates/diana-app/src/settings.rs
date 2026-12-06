@@ -29,6 +29,9 @@ use crate::editor::{
     SmoothCaret, Typography, default_mono_font_family,
 };
 use crate::emoji_packs::{self, DownloadState};
+use crate::sound::{
+    self, SoundProfile, TypingSoundSettings, VOLUME_DEFAULT, VOLUME_STEP, clamp_volume,
+};
 use crate::update::{self, UpdateState};
 
 /// How far one mouse wheel step scrolls a note, relative to the usual (1.0).
@@ -566,6 +569,24 @@ pub fn init(cx: &mut App) {
         .and_then(BlockAnimStyle::from_id)
         .unwrap_or_default();
     cx.set_global(BlockAnim(b_anim));
+    let ts_enabled = config.typing_sound.unwrap_or(false);
+    let ts_profile = config
+        .typing_sound_profile
+        .as_deref()
+        .and_then(SoundProfile::from_id)
+        .unwrap_or_default();
+    let ts_volume = config
+        .typing_sound_volume
+        .map_or(VOLUME_DEFAULT, clamp_volume);
+    cx.set_global(TypingSoundSettings {
+        enabled: ts_enabled,
+        muted: false,
+        profile: ts_profile,
+        volume: ts_volume,
+    });
+    if ts_enabled {
+        sound::preload(ts_profile);
+    }
     install_themes(cx);
 }
 
@@ -661,6 +682,74 @@ fn set_block_anim(style: BlockAnimStyle, cx: &mut App) {
         }
     }
     cx.refresh_windows();
+}
+
+fn update_typing_sound(
+    cx: &mut App,
+    mutate: impl FnOnce(&mut TypingSoundSettings),
+    persist: impl FnOnce(&mut Config, &TypingSoundSettings),
+) -> TypingSoundSettings {
+    let mut current = sound::settings(cx);
+    mutate(&mut current);
+    cx.set_global(current);
+    if let Some(path) = config::default_path() {
+        let mut saved = Config::load_from(&path);
+        persist(&mut saved, &current);
+        if let Err(e) = saved.save_to(&path) {
+            eprintln!("cannot save typing_sound settings: {e}");
+        }
+    }
+    cx.refresh_windows();
+    current
+}
+
+fn set_typing_sound_enabled(enabled: bool, cx: &mut App) {
+    let current = update_typing_sound(
+        cx,
+        |s| {
+            s.enabled = enabled;
+            if enabled {
+                s.muted = false;
+            }
+        },
+        |c, s| c.typing_sound = Some(s.enabled),
+    );
+    if enabled {
+        sound::preload(current.profile);
+        sound::play_preview(
+            current.profile,
+            current.volume,
+            crate::editor::TypeSoundKind::Key,
+        );
+    }
+}
+
+fn set_typing_sound_profile(profile: SoundProfile, cx: &mut App) {
+    let current = update_typing_sound(
+        cx,
+        |s| s.profile = profile,
+        |c, s| c.typing_sound_profile = Some(s.profile.id().to_owned()),
+    );
+    sound::preload(current.profile);
+    sound::play_preview(
+        current.profile,
+        current.volume,
+        crate::editor::TypeSoundKind::Key,
+    );
+}
+
+fn set_typing_sound_volume(volume: f32, cx: &mut App) {
+    let volume = clamp_volume(volume);
+    let current = update_typing_sound(
+        cx,
+        |s| s.volume = volume,
+        |c, s| c.typing_sound_volume = Some(s.volume),
+    );
+    sound::play_preview(
+        current.profile,
+        current.volume,
+        crate::editor::TypeSoundKind::Key,
+    );
 }
 
 fn set_scroll_speed(speed: f32, cx: &mut App) {
@@ -2655,6 +2744,26 @@ impl Render for SettingsView {
                 set_smooth_caret(*checked, cx);
             });
 
+        let typing_sound = sound::settings(cx);
+        let typing_sound_switch = Switch::new("typing-sound")
+            .checked(typing_sound.enabled)
+            .accessibility_label(tr("typing_sound"))
+            .on_click(|checked, _, cx| {
+                set_typing_sound_enabled(*checked, cx);
+            });
+        let typing_sound_profile_control =
+            Self::segmented_box(cx).children(SoundProfile::ALL.iter().copied().map(|profile| {
+                let label = tr(match profile {
+                    SoundProfile::Mechanical => "typing_sound_mechanical",
+                });
+                Button::new(format!("typing-sound-profile-{}", profile.id()))
+                    .ghost()
+                    .xsmall()
+                    .label(label)
+                    .selected(typing_sound.profile == profile)
+                    .on_click(move |_, _, cx| set_typing_sound_profile(profile, cx))
+            }));
+
         let speed = scroll_speed(cx);
         let lh = line_height(cx);
         let typo = editor_typography(cx);
@@ -2736,6 +2845,31 @@ impl Render for SettingsView {
             |cx| set_scroll_speed(scroll_speed(cx) + SCROLL_SPEED_STEP, cx),
             cx,
         );
+        let typing_sound_volume_control = h_flex()
+            .gap_2()
+            .items_center()
+            .child(stepper(
+                "typing-sound-quieter",
+                "typing-sound-louder",
+                format!("{}%", (typing_sound.volume * 100.0).round()),
+                |cx| set_typing_sound_volume(sound::settings(cx).volume - VOLUME_STEP, cx),
+                |cx| set_typing_sound_volume(sound::settings(cx).volume + VOLUME_STEP, cx),
+                cx,
+            ))
+            .child(
+                Button::new("typing-sound-preview")
+                    .ghost()
+                    .xsmall()
+                    .label(tr("typing_sound_preview"))
+                    .on_click(|_, _, cx| {
+                        let s = sound::settings(cx);
+                        sound::play_preview(
+                            s.profile,
+                            s.volume,
+                            crate::editor::TypeSoundKind::Enter,
+                        );
+                    }),
+            );
         let font_size_control = stepper(
             "font-size-smaller",
             "font-size-larger",
@@ -2966,30 +3100,60 @@ impl Render for SettingsView {
                     ))
                     .child(Self::section(
                         Some(tr("settings_interaction")),
-                        vec![
-                            Self::row(
-                                tr("cursor_blink"),
-                                tr("cursor_blink_hint"),
-                                blink_control,
-                                cx,
-                            )
-                            .into_any_element(),
-                            Self::row(
-                                tr("smooth_caret"),
-                                tr("smooth_caret_hint"),
-                                smooth_caret_control,
-                                cx,
-                            )
-                            .into_any_element(),
-                            Self::block_anim_row(cx).into_any_element(),
-                            Self::row(
-                                tr("scroll_speed"),
-                                tr("scroll_speed_hint"),
-                                speed_control,
-                                cx,
-                            )
-                            .into_any_element(),
-                        ],
+                        {
+                            let mut rows = vec![
+                                Self::row(
+                                    tr("cursor_blink"),
+                                    tr("cursor_blink_hint"),
+                                    blink_control,
+                                    cx,
+                                )
+                                .into_any_element(),
+                                Self::row(
+                                    tr("smooth_caret"),
+                                    tr("smooth_caret_hint"),
+                                    smooth_caret_control,
+                                    cx,
+                                )
+                                .into_any_element(),
+                                Self::block_anim_row(cx).into_any_element(),
+                                Self::row(
+                                    tr("scroll_speed"),
+                                    tr("scroll_speed_hint"),
+                                    speed_control,
+                                    cx,
+                                )
+                                .into_any_element(),
+                                Self::row(
+                                    tr("typing_sound"),
+                                    tr("typing_sound_hint"),
+                                    typing_sound_switch,
+                                    cx,
+                                )
+                                .into_any_element(),
+                            ];
+                            if typing_sound.enabled {
+                                rows.push(
+                                    Self::row(
+                                        tr("typing_sound_profile"),
+                                        tr("typing_sound_profile_hint"),
+                                        typing_sound_profile_control,
+                                        cx,
+                                    )
+                                    .into_any_element(),
+                                );
+                                rows.push(
+                                    Self::row(
+                                        tr("typing_sound_volume"),
+                                        tr("typing_sound_volume_hint"),
+                                        typing_sound_volume_control,
+                                        cx,
+                                    )
+                                    .into_any_element(),
+                                );
+                            }
+                            rows
+                        },
                         cx,
                     ));
             }

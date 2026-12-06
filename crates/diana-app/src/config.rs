@@ -70,6 +70,12 @@ pub struct Config {
     pub smooth_caret: Option<bool>,
     /// Entrance animation style for newly created blocks in Live mode (`"off"`, `"clip"`, `"spring"`, `"wipe"`, `"stagger"`, `"pulse"`); `None` means `"clip"`.
     pub block_anim: Option<String>,
+    /// Whether typing sound effects are enabled; `None` means off (`false`).
+    pub typing_sound: Option<bool>,
+    /// Selected typing sound profile ID (e.g. `"mechanical"`); `None` means `"mechanical"`.
+    pub typing_sound_profile: Option<String>,
+    /// Typing sound volume in `0.1..=1.0`; `None` means default (`0.5`).
+    pub typing_sound_volume: Option<f32>,
 }
 
 /// How many recent emojis are kept.
@@ -200,6 +206,9 @@ mod tests {
             minimal_mode: Some(true),
             smooth_caret: Some(false),
             block_anim: Some("spring".into()),
+            typing_sound: Some(true),
+            typing_sound_profile: Some("mechanical".into()),
+            typing_sound_volume: Some(0.7),
         };
         config.save_to(&path).unwrap();
         assert_eq!(Config::load_from(&path), config);

@@ -19,6 +19,7 @@ mod search_panel;
 mod settings;
 mod single_instance;
 mod slash_menu;
+mod sound;
 mod update;
 mod workspace;
 

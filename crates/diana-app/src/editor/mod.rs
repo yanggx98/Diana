@@ -260,6 +260,19 @@ pub fn init(cx: &mut App) {
     ]);
 }
 
+/// The acoustic category of a typing action in the editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypeSoundKind {
+    /// Regular character keystroke (including IME composition keystrokes).
+    Key,
+    /// Space bar, Tab, or IME candidate commit confirmation.
+    Space,
+    /// Enter / Return key.
+    Enter,
+    /// Backspace / Delete / word deletion.
+    Backspace,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditorEvent {
     /// The text changed (not just the caret).
@@ -294,6 +307,8 @@ pub enum EditorEvent {
     CalloutIcon,
     /// The selection menu eligibility or range changed; query [`Editor::selection_anchor`].
     SelectionChanged,
+    /// The user performed a typing keystroke that may play a sound effect.
+    TypeSound(TypeSoundKind),
 }
 
 /// A key pressed while the slash menu is open.
@@ -1743,10 +1758,11 @@ impl Editor {
 
     /// Tab: next cell in a table, indents list lines, anywhere else inserts spaces.
     fn tab(&mut self, cx: &mut Context<Self>) {
-        if self.slash_key(SlashKey::Accept, cx)
-            || self.link_suggest_key(SlashKey::Accept, cx)
-            || self.table_tab(false, cx)
-        {
+        if self.slash_key(SlashKey::Accept, cx) || self.link_suggest_key(SlashKey::Accept, cx) {
+            return;
+        }
+        if self.table_tab(false, cx) {
+            cx.emit(EditorEvent::TypeSound(TypeSoundKind::Space));
             return;
         }
         self.unmark();
@@ -1755,16 +1771,19 @@ impl Editor {
         } else {
             self.edit(cx, |d, now| d.insert(TAB, now));
         }
+        cx.emit(EditorEvent::TypeSound(TypeSoundKind::Space));
     }
 
     /// Shift+Tab: previous cell in a table, outdents list lines, does nothing elsewhere.
     fn outdent(&mut self, cx: &mut Context<Self>) {
         if self.table_tab(true, cx) {
+            cx.emit(EditorEvent::TypeSound(TypeSoundKind::Space));
             return;
         }
         self.unmark();
         if self.doc.indent(true, Instant::now()) {
             self.changed(cx);
+            cx.emit(EditorEvent::TypeSound(TypeSoundKind::Space));
         }
     }
 
@@ -3476,6 +3495,7 @@ impl Render for Editor {
                 if min > 0 && sel.is_empty() && sel.head <= min {
                     return;
                 }
+                let before = t.version();
                 if !t.delete_in_callout_title(motion::prev_grapheme, true, cx)
                     && !t.backspace_quote_prefix(cx)
                     && !t.delete_picture(cx)
@@ -3483,13 +3503,20 @@ impl Render for Editor {
                 {
                     t.edit(cx, |d, n| d.backspace(n));
                 }
+                if t.version() != before {
+                    cx.emit(EditorEvent::TypeSound(TypeSoundKind::Backspace));
+                }
             }))
             .on_action(cx.listener(|t, _: &Delete, _, cx| {
+                let before = t.version();
                 if !t.delete_in_callout_title(motion::next_grapheme, false, cx)
                     && !t.delete_picture(cx)
                     && !t.delete_selected_card(cx)
                 {
                     t.edit(cx, |d, n| d.delete_forward(n));
+                }
+                if t.version() != before {
+                    cx.emit(EditorEvent::TypeSound(TypeSoundKind::Backspace));
                 }
             }))
             .on_action(cx.listener(|t, _: &DeleteWordBackward, _, cx| {
@@ -3498,14 +3525,22 @@ impl Render for Editor {
                 if min > 0 && sel.is_empty() && sel.head <= min {
                     return;
                 }
+                let before = t.version();
                 if !t.delete_in_callout_title(motion::prev_word, false, cx) {
                     t.edit(cx, |d, n| d.delete_word_backward(n));
                     t.clamp_selection_to_visible();
                 }
+                if t.version() != before {
+                    cx.emit(EditorEvent::TypeSound(TypeSoundKind::Backspace));
+                }
             }))
             .on_action(cx.listener(|t, _: &DeleteWordForward, _, cx| {
+                let before = t.version();
                 if !t.delete_in_callout_title(motion::next_word, false, cx) {
                     t.edit(cx, |d, n| d.delete_word_forward(n));
+                }
+                if t.version() != before {
+                    cx.emit(EditorEvent::TypeSound(TypeSoundKind::Backspace));
                 }
             }))
             .on_action(cx.listener(|t, _: &Enter, _, cx| {
@@ -3513,6 +3548,7 @@ impl Render for Editor {
                     return;
                 }
                 if t.enter_callout_body(cx) {
+                    cx.emit(EditorEvent::TypeSound(TypeSoundKind::Enter));
                     return;
                 }
                 // Enter on a picture or selected link card opens the next line
@@ -3521,6 +3557,7 @@ impl Render for Editor {
                 } else if !t.table_enter(cx) {
                     t.edit(cx, |d, n| d.enter(n));
                 }
+                cx.emit(EditorEvent::TypeSound(TypeSoundKind::Enter));
             }))
             .on_action(cx.listener(|t, _: &Escape, _, cx| {
                 // without a menu Escape is not ours: let the window handle it
@@ -5722,8 +5759,10 @@ body", cx,
         let changes = Rc::new(Cell::new(0));
         let seen = changes.clone();
         cx.update(|_, cx| {
-            cx.subscribe(&editor, move |_, _: &EditorEvent, _| {
-                seen.set(seen.get() + 1)
+            cx.subscribe(&editor, move |_, event: &EditorEvent, _| {
+                if matches!(event, EditorEvent::Changed { .. }) {
+                    seen.set(seen.get() + 1);
+                }
             })
             .detach();
         });
@@ -6247,5 +6286,65 @@ b"
         assert!(editor.read_with(cx, |e, _| {
             !e.layout.as_ref().unwrap().callout_boxes[0].folded
         }));
+    }
+
+    #[gpui::test]
+    fn typing_sound_events_match_keystrokes_and_stay_silent_on_non_typing(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("", cx);
+        let sounds = Rc::new(RefCell::new(Vec::<TypeSoundKind>::new()));
+        let recorded = Rc::clone(&sounds);
+        let _sub = cx.update(|_, cx| {
+            cx.subscribe(&editor, move |_, event: &EditorEvent, _| {
+                if let EditorEvent::TypeSound(kind) = *event {
+                    recorded.borrow_mut().push(kind);
+                }
+            })
+        });
+
+        cx.simulate_input("a");
+        cx.simulate_input(" ");
+        cx.dispatch_action(Enter);
+        cx.dispatch_action(Tab);
+        cx.dispatch_action(Backspace);
+        assert_eq!(
+            *sounds.borrow(),
+            vec![
+                TypeSoundKind::Key,
+                TypeSoundKind::Space,
+                TypeSoundKind::Enter,
+                TypeSoundKind::Space,
+                TypeSoundKind::Backspace,
+            ]
+        );
+
+        // Non-typing actions stay silent.
+        sounds.borrow_mut().clear();
+        cx.dispatch_action(Left);
+        cx.dispatch_action(Right);
+        cx.dispatch_action(Undo);
+        cx.dispatch_action(Redo);
+        cx.dispatch_action(FormatBold);
+        assert!(sounds.borrow().is_empty());
+
+        // IME composition: growing -> Key, shrinking -> Backspace, committing -> Space.
+        sounds.borrow_mut().clear();
+        cx.update(|window, cx| {
+            editor.update(cx, |e, cx| {
+                use gpui::EntityInputHandler as _;
+                e.replace_and_mark_text_in_range(None, "n", None, window, cx);
+                e.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+                e.replace_and_mark_text_in_range(None, "n", None, window, cx);
+                e.replace_text_in_range(None, "你", window, cx);
+            });
+        });
+        assert_eq!(
+            *sounds.borrow(),
+            vec![
+                TypeSoundKind::Key,
+                TypeSoundKind::Key,
+                TypeSoundKind::Backspace,
+                TypeSoundKind::Space,
+            ]
+        );
     }
 }

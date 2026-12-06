@@ -9,6 +9,7 @@ may change behaviour).
 
 ### Added
 
+- Add optional mechanical keyboard typing sound effects in Settings > Editor (off by default, with volume control, preview, Chinese IME composition/commit feedback, and a quick mute toggle in the note header when enabled; persisted as `typing_sound`, `typing_sound_profile`, and `typing_sound_volume` in `config.toml`).
 - Animate Callout card folding and unfolding with smooth height transitions, clipped body fading, downstream line sliding, and chevron rotation.
 
 ### Fixed
