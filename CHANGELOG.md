@@ -7,6 +7,8 @@ may change behaviour).
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-07
+
 ### Added
 
 - Add **Sylphy** (**希露菲**) as a desktop pet companion with a `16 × 12` Mascot mini white-haired elf dumpling style and a `16 × 16` Chibi long-elf-ear & braided-belt style, with exported sprite sheets in `assets/pet/sylphy/` and `assets/pet/chibi/sylphy/`.
@@ -240,7 +242,8 @@ built on gpui and gpui-kit.
 - Two fenced code blocks with nothing between them are drawn as two boxes.
 - The border and shadow of a picture as wide as the editor are no longer clipped at its edges.
 
-[Unreleased]: https://github.com/yanggx98/Diana/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/yanggx98/Diana/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/yanggx98/Diana/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/yanggx98/Diana/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/yanggx98/Diana/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/yanggx98/Diana/compare/v0.5.0...v0.6.0
