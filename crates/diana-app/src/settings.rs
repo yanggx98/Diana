@@ -606,7 +606,20 @@ pub fn init(cx: &mut App) {
     if ts_enabled {
         sound::preload(ts_profile);
     }
-    cx.set_global(crate::pet::ShowPet(config.show_pet.unwrap_or(true)));
+    let pet_species = config
+        .enabled_pets
+        .as_ref()
+        .map(|ids| {
+            diana_core::pet::PetSpecies::ALL
+                .into_iter()
+                .filter(|sp| ids.iter().any(|id| id == sp.id()))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_else(|| diana_core::pet::PetSpecies::ALL.to_vec());
+    cx.set_global(crate::pet::PetSettings {
+        enabled: config.show_pet.unwrap_or(true),
+        species: pet_species,
+    });
     install_themes(cx);
 }
 
@@ -702,12 +715,43 @@ fn set_smooth_caret(enabled: bool, cx: &mut App) {
 }
 
 fn set_show_pet(enabled: bool, cx: &mut App) {
-    cx.set_global(crate::pet::ShowPet(enabled));
+    let mut current = crate::pet::settings(cx);
+    current.enabled = enabled;
+    cx.set_global(current);
     if let Some(path) = config::default_path() {
         let mut saved = Config::load_from(&path);
         saved.show_pet = Some(enabled);
         if let Err(e) = saved.save_to(&path) {
             eprintln!("cannot save show_pet: {e}");
+        }
+    }
+    cx.refresh_windows();
+}
+
+fn toggle_pet_species(species: diana_core::pet::PetSpecies, cx: &mut App) {
+    let mut current = crate::pet::settings(cx);
+    if current.species.contains(&species) {
+        current.species.retain(|&sp| sp != species);
+    } else {
+        current.species.push(species);
+        current.species.sort_by_key(|sp| {
+            diana_core::pet::PetSpecies::ALL
+                .iter()
+                .position(|all| all == sp)
+                .unwrap_or(usize::MAX)
+        });
+    }
+    let saved_ids: Vec<String> = current
+        .species
+        .iter()
+        .map(|sp| sp.id().to_owned())
+        .collect();
+    cx.set_global(current);
+    if let Some(path) = config::default_path() {
+        let mut saved = Config::load_from(&path);
+        saved.enabled_pets = Some(saved_ids);
+        if let Err(e) = saved.save_to(&path) {
+            eprintln!("cannot save enabled_pets: {e}");
         }
     }
     cx.refresh_windows();
@@ -2917,13 +2961,30 @@ impl Render for SettingsView {
             .on_click(|checked, _, cx| {
                 set_typing_sound_enabled(*checked, cx);
             });
-        let show_pet = crate::pet::enabled(cx);
+        let pet_settings = crate::pet::settings(cx);
         let show_pet_switch = Switch::new("show-pet")
-            .checked(show_pet)
+            .checked(pet_settings.enabled)
             .accessibility_label(tr("show_pet"))
             .on_click(|checked, _, cx| {
                 set_show_pet(*checked, cx);
             });
+        let pet_roster_control = Self::segmented_box(cx).children(
+            diana_core::pet::PetSpecies::ALL.into_iter().map(|species| {
+                let label = tr(match species {
+                    diana_core::pet::PetSpecies::Gemini => "pet_gemini",
+                    diana_core::pet::PetSpecies::Claude => "pet_claude",
+                    diana_core::pet::PetSpecies::Whale => "pet_whale",
+                    diana_core::pet::PetSpecies::Gpt => "pet_gpt",
+                });
+                let active = pet_settings.species.contains(&species);
+                Button::new(format!("pet-species-{}", species.id()))
+                    .ghost()
+                    .xsmall()
+                    .label(label)
+                    .selected(active)
+                    .on_click(move |_, _, cx| toggle_pet_species(species, cx))
+            }),
+        );
         let typing_sound_profile_control =
             Self::segmented_box(cx).children(SoundProfile::ALL.iter().copied().map(|profile| {
                 let label = tr(match profile {
@@ -3429,6 +3490,17 @@ impl Render for SettingsView {
                                 Self::row(tr("show_pet"), tr("show_pet_hint"), show_pet_switch, cx)
                                     .into_any_element(),
                             );
+                            if pet_settings.enabled {
+                                rows.push(
+                                    Self::row(
+                                        tr("pet_roster"),
+                                        tr("pet_roster_hint"),
+                                        pet_roster_control,
+                                        cx,
+                                    )
+                                    .into_any_element(),
+                                );
+                            }
                             rows
                         },
                         cx,

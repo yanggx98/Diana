@@ -1,14 +1,15 @@
-//! GPUI overlay view for Diana's desktop pet (**Gemini**, the starlight cat).
+//! GPUI overlay view for Diana's desktop pets (**Gemini**, **Claude**, **大肥鱼**, **GPT**).
 //!
 //! Renders merged pixel runs directly with `window.paint_quad` (zero image assets, crisp at any
-//! DPI), supports click-to-poke, hold-to-pet, right-click feeding, drag-and-drop bounce physics,
-//! day/night habitat props, and drops to `0 fps` when dormant, hidden, or unfocused.
+//! DPI), supports multiple pets co-existing along the bottom rail of the note pane, independent
+//! poke/pet/feed/drag-bounce interactions, time-of-day habitat props, and drops to `0 fps` when
+//! dormant, hidden, or unfocused.
 
 use std::time::{Duration, Instant};
 
 use diana_core::pet::{
-    BUBBLE_ROWS, HabitatProp, PET_GRID_H, PET_GRID_W, PROP_GRID_H, PROP_GRID_W, PetState, PixelRun,
-    TickMode, render_prop_runs,
+    BUBBLE_ROWS, HabitatProp, PET_GRID_H, PET_GRID_W, PROP_GRID_H, PROP_GRID_W, PetSpecies,
+    PetState, PixelRun, TickMode, render_prop_runs,
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -18,14 +19,27 @@ use gpui::{
 };
 use gpui_kit::component::ActiveTheme as _;
 
-/// Global toggle for showing Gemini in the workspace (persisted in `config.toml`).
-pub struct ShowPet(pub bool);
+/// Global desktop pet settings (persisted in `config.toml`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PetSettings {
+    pub enabled: bool,
+    pub species: Vec<PetSpecies>,
+}
 
-impl Global for ShowPet {}
+impl Default for PetSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            species: PetSpecies::ALL.to_vec(),
+        }
+    }
+}
 
-/// Whether Gemini is enabled in settings (defaults to `true`).
-pub fn enabled(cx: &App) -> bool {
-    cx.try_global::<ShowPet>().is_none_or(|s| s.0)
+impl Global for PetSettings {}
+
+/// Current desktop pet settings (defaults to enabled with all 4 pets).
+pub fn settings(cx: &App) -> PetSettings {
+    cx.try_global::<PetSettings>().cloned().unwrap_or_default()
 }
 
 /// Logical pixel size in CSS px (`16×12` → `48×36` px).
@@ -35,21 +49,24 @@ const PET_H: f32 = (PET_GRID_H + BUBBLE_ROWS) as f32 * PX;
 const PROP_W: f32 = PROP_GRID_W as f32 * PX;
 const PROP_H: f32 = PROP_GRID_H as f32 * PX;
 
+/// Spacing between resting pets lined up along the bottom rail.
+const SLOT_SPACING: f32 = PET_W + 8.0;
 /// Inset from the right and bottom edges of the note pane.
 const RIGHT_MARGIN: f32 = 16.0;
 const BOTTOM_MARGIN: f32 = 10.0;
-/// Gap between Gemini's home spot and the habitat prop on its right.
+/// Gap between the rightmost pet's home spot and the habitat prop on its right.
 const PROP_GAP: f32 = 6.0;
-/// Distance from the right edge to Gemini's resting right edge.
+/// Distance from the right edge to the rightmost pet's resting right edge.
 const PET_HOME_RIGHT: f32 = RIGHT_MARGIN + PROP_W + PROP_GAP;
 /// Pointer movement threshold (px) before a press turns into a drag.
 const DRAG_THRESHOLD_PX: f32 = 5.0;
 /// Hold duration before a press turns into gentle petting.
 const PET_HOLD_DURATION: Duration = Duration::from_millis(360);
 /// Default horizontal rail travel when pane width has not been measured yet.
-const DEFAULT_MAX_TRAVEL_X: f32 = 320.0;
+const DEFAULT_MAX_TRAVEL_X: f32 = 420.0;
 
 struct DragSession {
+    species: PetSpecies,
     down_pos: Point<Pixels>,
     start_x: f32,
     start_y: f32,
@@ -61,11 +78,12 @@ struct DragSession {
     pet_triggered: bool,
 }
 
-/// Interactive GPUI view hosting Gemini and its time-of-day habitat prop.
+/// Interactive GPUI view hosting all enabled desktop pets and the time-of-day habitat prop.
 pub struct PetView {
-    state: PetState,
+    pets: Vec<PetState>,
     started_at: Instant,
     prop: HabitatProp,
+    prop_tick: u64,
     visible: bool,
     window_active: bool,
     tick_mode: TickMode,
@@ -77,11 +95,20 @@ pub struct PetView {
 
 impl PetView {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        let cfg = settings(cx);
+        let pets = cfg
+            .species
+            .iter()
+            .enumerate()
+            .map(|(i, &sp)| PetState::for_species(sp, 0, -(i as f32) * SLOT_SPACING))
+            .collect();
+        let visible = cfg.enabled && !cfg.species.is_empty();
         let mut view = Self {
-            state: PetState::new(0),
+            pets,
             started_at: Instant::now(),
             prop: HabitatProp::for_now(),
-            visible: enabled(cx),
+            prop_tick: 0,
+            visible,
             window_active: true,
             tick_mode: TickMode::Off,
             tick_task: None,
@@ -97,13 +124,42 @@ impl PetView {
         self.started_at.elapsed().as_millis() as u64
     }
 
-    /// Updates whether Gemini is currently visible (enabled in settings and not in minimal mode).
-    pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
-        if self.visible == visible {
+    /// Synchronizes visibility and active species list with settings and minimal mode.
+    pub fn sync_config(&mut self, visible: bool, species: &[PetSpecies], cx: &mut Context<Self>) {
+        let effective_visible = visible && !species.is_empty();
+        let species_changed = self.pets.len() != species.len()
+            || self
+                .pets
+                .iter()
+                .zip(species.iter())
+                .any(|(p, &s)| p.species != s);
+
+        if self.visible == effective_visible && !species_changed {
             return;
         }
-        self.visible = visible;
-        if !visible {
+
+        if species_changed {
+            let now = self.now_ms();
+            let mut next = Vec::with_capacity(species.len());
+            for (i, &sp) in species.iter().enumerate() {
+                if let Some(existing) = self.pets.iter().find(|p| p.species == sp) {
+                    next.push(existing.clone());
+                } else {
+                    let home_x = (-(i as f32) * SLOT_SPACING).max(-self.max_travel_x);
+                    next.push(PetState::for_species(sp, now, home_x));
+                }
+            }
+            if let Some(drag) = &self.drag
+                && !species.contains(&drag.species)
+            {
+                self.drag = None;
+                self.pet_hold_task = None;
+            }
+            self.pets = next;
+        }
+
+        self.visible = effective_visible;
+        if !effective_visible {
             self.cancel_drag();
         } else {
             self.prop = HabitatProp::for_now();
@@ -127,26 +183,40 @@ impl PetView {
         cx.notify();
     }
 
-    /// Notifies Gemini that the user typed or edited the note.
+    /// Notifies all active pets that the user typed or edited the note.
     pub fn on_typing(&mut self, cx: &mut Context<Self>) {
         if !self.visible {
             return;
         }
         let now = self.now_ms();
-        self.state.on_typing(now);
+        for pet in &mut self.pets {
+            pet.on_typing(now);
+        }
         self.sync_timer(cx);
         cx.notify();
     }
 
-    /// Notifies Gemini of a small writing milestone (note saved, task checked, etc.).
+    /// Notifies all active pets of a small writing milestone (note saved, etc.).
     pub fn on_celebrate(&mut self, cx: &mut Context<Self>) {
         if !self.visible {
             return;
         }
         let now = self.now_ms();
-        self.state.on_celebrate(now);
+        for pet in &mut self.pets {
+            pet.on_celebrate(now);
+        }
         self.sync_timer(cx);
         cx.notify();
+    }
+
+    fn pet_mut(&mut self, species: PetSpecies) -> Option<&mut PetState> {
+        self.pets.iter_mut().find(|p| p.species == species)
+    }
+
+    fn desired_tick_mode(&self) -> TickMode {
+        self.pets.iter().fold(TickMode::Off, |acc, p| {
+            acc.combine(p.tick_mode(self.visible, self.window_active))
+        })
     }
 
     fn cancel_drag(&mut self) {
@@ -155,17 +225,32 @@ impl PetView {
             && drag.moved
         {
             let now = self.now_ms();
-            self.state.end_drag(0.0, 0.0, now);
+            if let Some(pet) = self.pet_mut(drag.species) {
+                pet.end_drag(0.0, 0.0, now);
+            }
         }
     }
 
-    fn on_left_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+    fn on_left_down(
+        &mut self,
+        species: PetSpecies,
+        event: &MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
         let now = self.now_ms();
+        let Some(pet) = self.pet_mut(species) else {
+            return;
+        };
+        let start_x = pet.offset_x;
+        let start_y = pet.offset_y;
+        pet.last_activity_ms = now;
+
         self.prop = HabitatProp::for_now();
         self.drag = Some(DragSession {
+            species,
             down_pos: event.position,
-            start_x: self.state.offset_x,
-            start_y: self.state.offset_y,
+            start_x,
+            start_y,
             last_pos: event.position,
             last_at: Instant::now(),
             vx: 0.0,
@@ -173,68 +258,88 @@ impl PetView {
             moved: false,
             pet_triggered: false,
         });
-        // Start a gentle-pet timer; cancelled if the pointer starts dragging or lifts early.
         self.pet_hold_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PET_HOLD_DURATION).await;
             this.update(cx, |this, cx| {
-                if let Some(drag) = this.drag.as_mut()
-                    && !drag.moved
-                {
-                    drag.pet_triggered = true;
-                    let now = this.now_ms();
-                    this.state.on_pet(now);
-                    this.sync_timer(cx);
-                    cx.notify();
+                let Some(drag) = this.drag.as_mut() else {
+                    return;
+                };
+                if drag.moved || drag.species != species {
+                    return;
                 }
+                drag.pet_triggered = true;
+                let now = this.now_ms();
+                if let Some(pet) = this.pet_mut(species) {
+                    pet.on_pet(now);
+                }
+                this.sync_timer(cx);
+                cx.notify();
             })
             .ok();
         }));
-        self.state.last_activity_ms = now;
         self.sync_timer(cx);
         cx.notify();
     }
 
-    fn on_right_down(&mut self, cx: &mut Context<Self>) {
+    fn on_right_down(&mut self, species: PetSpecies, cx: &mut Context<Self>) {
         self.pet_hold_task = None;
         let now = self.now_ms();
         self.prop = HabitatProp::for_now();
-        self.state.on_feed(now);
+        if let Some(pet) = self.pet_mut(species) {
+            pet.on_feed(now);
+        }
         self.sync_timer(cx);
         cx.notify();
     }
 
     fn on_drag_move(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
         let now = self.now_ms();
-        let Some(drag) = self.drag.as_mut() else {
-            return;
+        let max_travel_x = self.max_travel_x;
+        let (species, started_now, target_x, target_y) = {
+            let Some(drag) = self.drag.as_mut() else {
+                return;
+            };
+            let dx_total = f32::from(pos.x - drag.down_pos.x);
+            let dy_total = f32::from(pos.y - drag.down_pos.y);
+
+            let mut started_now = false;
+            if !drag.moved && dx_total.hypot(dy_total) >= DRAG_THRESHOLD_PX {
+                drag.moved = true;
+                started_now = true;
+            }
+            if !drag.moved {
+                return;
+            }
+
+            let now_inst = Instant::now();
+            let dt = now_inst
+                .duration_since(drag.last_at)
+                .as_secs_f32()
+                .max(0.004);
+            let step_dx = f32::from(pos.x - drag.last_pos.x);
+            let step_dy = f32::from(pos.y - drag.last_pos.y);
+            drag.vx = drag.vx * 0.45 + (step_dx / dt) * 0.55;
+            drag.vy = drag.vy * 0.45 + (step_dy / dt) * 0.55;
+            drag.last_pos = pos;
+            drag.last_at = now_inst;
+
+            (
+                drag.species,
+                started_now,
+                drag.start_x + dx_total,
+                drag.start_y + dy_total,
+            )
         };
-        let dx_total = f32::from(pos.x - drag.down_pos.x);
-        let dy_total = f32::from(pos.y - drag.down_pos.y);
 
-        if !drag.moved && dx_total.hypot(dy_total) >= DRAG_THRESHOLD_PX {
-            drag.moved = true;
+        if started_now {
             self.pet_hold_task = None;
-            self.state.begin_drag(now);
+            if let Some(pet) = self.pet_mut(species) {
+                pet.begin_drag(now);
+            }
         }
-        if !drag.moved {
-            return;
+        if let Some(pet) = self.pet_mut(species) {
+            pet.drag_to(target_x, target_y, max_travel_x);
         }
-
-        let now_inst = Instant::now();
-        let dt = now_inst
-            .duration_since(drag.last_at)
-            .as_secs_f32()
-            .max(0.004);
-        let step_dx = f32::from(pos.x - drag.last_pos.x);
-        let step_dy = f32::from(pos.y - drag.last_pos.y);
-        drag.vx = drag.vx * 0.45 + (step_dx / dt) * 0.55;
-        drag.vy = drag.vy * 0.45 + (step_dy / dt) * 0.55;
-        drag.last_pos = pos;
-        drag.last_at = now_inst;
-
-        let target_x = drag.start_x + dx_total;
-        let target_y = drag.start_y + dy_total;
-        self.state.drag_to(target_x, target_y, self.max_travel_x);
         self.sync_timer(cx);
         cx.notify();
     }
@@ -246,23 +351,26 @@ impl PetView {
         };
         let now = self.now_ms();
         if drag.moved {
-            // Drop stale velocity if pointer paused before releasing.
             let stale = drag.last_at.elapsed() > Duration::from_millis(45);
             let (vx, vy) = if stale {
                 (0.0, 0.0)
             } else {
                 (drag.vx * 0.75, drag.vy * 0.75)
             };
-            self.state.end_drag(vx, vy, now);
-        } else if !drag.pet_triggered {
-            self.state.on_poke(now);
+            if let Some(pet) = self.pet_mut(drag.species) {
+                pet.end_drag(vx, vy, now);
+            }
+        } else if !drag.pet_triggered
+            && let Some(pet) = self.pet_mut(drag.species)
+        {
+            pet.on_poke(now);
         }
         self.sync_timer(cx);
         cx.notify();
     }
 
     fn sync_timer(&mut self, cx: &mut Context<Self>) {
-        let target = self.state.tick_mode(self.visible, self.window_active);
+        let target = self.desired_tick_mode();
         if target == self.tick_mode {
             return;
         }
@@ -282,18 +390,22 @@ impl PetView {
                 let keep_going = this
                     .update(cx, |this, cx| {
                         let now = this.now_ms();
-                        if this.state.airborne {
-                            this.state.step_physics(dt, this.max_travel_x);
+                        let max_travel = this.max_travel_x;
+                        let step_anim =
+                            this.tick_mode != TickMode::Physics || this.prop_tick.is_multiple_of(6);
+                        this.prop_tick = this.prop_tick.wrapping_add(1);
+                        for pet in &mut this.pets {
+                            if pet.airborne {
+                                pet.step_physics(dt, max_travel);
+                            }
+                            if step_anim {
+                                pet.step_tick(now);
+                            }
                         }
-                        if this.tick_mode != TickMode::Physics || this.state.tick.is_multiple_of(6)
-                        {
-                            this.state.step_tick(now);
-                        }
-                        // Refresh time-of-day prop roughly once a minute while awake.
-                        if this.state.tick.is_multiple_of(600) {
+                        if this.prop_tick.is_multiple_of(600) {
                             this.prop = HabitatProp::for_now();
                         }
-                        let next_mode = this.state.tick_mode(this.visible, this.window_active);
+                        let next_mode = this.desired_tick_mode();
                         cx.notify();
                         if next_mode != this.tick_mode {
                             this.sync_timer(cx);
@@ -326,28 +438,67 @@ fn paint_runs(runs: &[PixelRun], origin: Point<Pixels>, window: &mut Window) {
 
 impl Render for PetView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.visible {
+        if !self.visible || self.pets.is_empty() {
             return div().into_any_element();
         }
 
         let dark_theme = cx.theme().is_dark();
-        let pet_runs = self.state.render_runs(dark_theme);
         let prop = self.prop;
-        let prop_runs = render_prop_runs(prop, self.state.tick, dark_theme);
-        let dragging = self.drag.as_ref().is_some_and(|d| d.moved);
+        let prop_runs = render_prop_runs(prop, self.prop_tick, dark_theme);
+        let dragging_species = self.drag.as_ref().filter(|d| d.moved).map(|d| d.species);
         let has_drag_session = self.drag.is_some();
-
-        let pet_right = (PET_HOME_RIGHT - self.state.offset_x).max(RIGHT_MARGIN);
-        let pet_bottom = (BOTTOM_MARGIN - self.state.offset_y).max(BOTTOM_MARGIN);
 
         let entity_for_rail = cx.entity();
         let entity_for_drag = cx.entity();
 
+        let pet_nodes: Vec<_> = self
+            .pets
+            .iter()
+            .map(|pet| {
+                let species = pet.species;
+                let pet_runs = pet.render_runs(dark_theme);
+                let pet_right = (PET_HOME_RIGHT - pet.offset_x).max(RIGHT_MARGIN);
+                let pet_bottom = (BOTTOM_MARGIN - pet.offset_y).max(BOTTOM_MARGIN);
+                let is_dragging = dragging_species == Some(species);
+
+                div()
+                    .id(("diana-pet-actor", species as usize))
+                    .absolute()
+                    .right(px(pet_right))
+                    .bottom(px(pet_bottom))
+                    .w(px(PET_W))
+                    .h(px(PET_H))
+                    .when(is_dragging, |d| d.cursor_grabbing())
+                    .when(!is_dragging, |d| d.cursor_grab())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.on_left_down(species, event, cx);
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.on_right_down(species, cx);
+                        }),
+                    )
+                    .child(
+                        canvas(
+                            |bounds, _, _| bounds,
+                            move |bounds, _, window, _| {
+                                paint_runs(&pet_runs, bounds.origin, window);
+                            },
+                        )
+                        .size_full(),
+                    )
+            })
+            .collect();
+
         div()
             .absolute()
             .inset_0()
-            // Measure note-pane width so horizontal drag stays comfortably inside the pane,
-            // and capture window-level pointer move/up while a drag session is active.
             .child(
                 canvas(
                     move |bounds, _, cx| {
@@ -355,6 +506,11 @@ impl Render for PetView {
                             .max(40.0);
                         entity_for_rail.update(cx, |this, _| {
                             this.max_travel_x = avail;
+                            for pet in &mut this.pets {
+                                if pet.offset_x < -avail {
+                                    pet.offset_x = -avail;
+                                }
+                            }
                         });
                     },
                     move |_, _, window, _| {
@@ -382,7 +538,7 @@ impl Render for PetView {
                 .absolute()
                 .inset_0(),
             )
-            // Time-of-day habitat prop (fixed beside Gemini's home spot)
+            // Time-of-day habitat prop (fixed beside the rightmost home spot)
             .child(
                 div()
                     .absolute()
@@ -425,41 +581,7 @@ impl Render for PetView {
                         .size_full(),
                     ),
             )
-            // Interactive Gemini sprite
-            .child(
-                div()
-                    .id("gemini-pet-actor")
-                    .absolute()
-                    .right(px(pet_right))
-                    .bottom(px(pet_bottom))
-                    .w(px(PET_W))
-                    .h(px(PET_H))
-                    .when(dragging, |d| d.cursor_grabbing())
-                    .when(!dragging, |d| d.cursor_grab())
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            this.on_left_down(event, cx);
-                        }),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.on_right_down(cx);
-                        }),
-                    )
-                    .child(
-                        canvas(
-                            |bounds, _, _| bounds,
-                            move |bounds, _, window, _| {
-                                paint_runs(&pet_runs, bounds.origin, window);
-                            },
-                        )
-                        .size_full(),
-                    ),
-            )
+            .children(pet_nodes)
             .into_any_element()
     }
 }

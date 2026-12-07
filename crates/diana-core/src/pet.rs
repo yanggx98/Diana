@@ -1,27 +1,27 @@
-//! UI-free model for Diana's desktop pet (**Gemini**, the starlight cat):
+//! UI-free model for Diana's desktop pets (**Gemini**, **Claude**, **大肥鱼**, **GPT**):
 //! pixel-art sprite frames, day/night habitat props, animation & sleep state machine,
-//! and simple drag/bounce physics.
+//! and multi-pet drag/bounce physics.
 
 use chrono::Timelike as _;
 
-/// Logical pixel width of the pet sprite grid.
+/// Logical pixel width of every pet sprite grid.
 pub const PET_GRID_W: usize = 16;
-/// Logical pixel height of the pet sprite grid.
+/// Logical pixel height of every pet sprite grid.
 pub const PET_GRID_H: usize = 12;
-/// Extra logical rows reserved above the pet for emotion bubbles (`heart`, `star`, `Zzz`).
+/// Extra logical rows reserved above a pet for emotion bubbles (`heart`, `star`, `spout`, `Zzz`).
 pub const BUBBLE_ROWS: usize = 5;
 /// Logical pixel width of a habitat prop sprite.
 pub const PROP_GRID_W: usize = 8;
 /// Logical pixel height of a habitat prop sprite.
 pub const PROP_GRID_H: usize = 9;
 
-/// Idle time before Gemini yawns and curls up to sleep (45 s).
+/// Idle time before a pet yawns and curls up to sleep (45 s).
 pub const DOZE_AFTER_MS: u64 = 45_000;
 /// Time spent softly breathing in `Sleep` before entering `0fps` `Dormant` mode (25 s).
 pub const DORMANT_AFTER_SLEEP_MS: u64 = 25_000;
 /// Duration of the yawn transition before entering `Sleep`.
 pub const YAWN_MS: u64 = 1_200;
-/// How long typing keeps Gemini in the `Writing` pose after the last edit.
+/// How long typing keeps pets in the `Writing` pose after the last edit.
 pub const WRITING_HOLD_MS: u64 = 1_500;
 /// Default duration of a happy celebration (poke / save / task toggle).
 pub const HAPPY_MS: u64 = 1_100;
@@ -38,8 +38,67 @@ const BOUNCE_DAMPING: f32 = 0.34;
 const MIN_BOUNCE_VY: f32 = 95.0;
 /// Horizontal drag factor per second while airborne.
 const AIR_FRICTION: f32 = 2.8;
-/// Maximum height (negative Y) the pet can be lifted above its resting rail.
+/// Maximum height (negative Y) a pet can be lifted above its resting rail.
 pub const MAX_LIFT_PX: f32 = 160.0;
+
+/// Supported desktop pet species in Diana.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PetSpecies {
+    /// Starlight cat (C1 no-bow clean version).
+    Gemini,
+    /// Sunburst terracotta crab (Crab 1 classic version).
+    Claude,
+    /// Clean ahoge chubby whale (Whale 2 — 大肥鱼).
+    Whale,
+    /// Spread-wing frost-white dragon (GPT 2).
+    Gpt,
+}
+
+impl PetSpecies {
+    /// All built-in species in display order.
+    pub const ALL: [Self; 4] = [Self::Gemini, Self::Claude, Self::Whale, Self::Gpt];
+
+    /// Stable identifier saved in `config.toml`.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Gemini => "gemini",
+            Self::Claude => "claude",
+            Self::Whale => "whale",
+            Self::Gpt => "gpt",
+        }
+    }
+
+    /// Parses a species ID from `config.toml`.
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "gemini" => Some(Self::Gemini),
+            "claude" => Some(Self::Claude),
+            "whale" => Some(Self::Whale),
+            "gpt" => Some(Self::Gpt),
+            _ => None,
+        }
+    }
+
+    /// Default celebration emotion icon for this species.
+    pub fn celebration_emotion(self) -> Emotion {
+        match self {
+            Self::Gemini => Emotion::Star,
+            Self::Claude => Emotion::Sun,
+            Self::Whale => Emotion::Spout,
+            Self::Gpt => Emotion::Frost,
+        }
+    }
+
+    /// Initial phase offset in ticks so co-present pets breathe naturally out of lockstep.
+    pub fn initial_tick_offset(self) -> u64 {
+        match self {
+            Self::Gemini => 0,
+            Self::Claude => 3,
+            Self::Whale => 7,
+            Self::Gpt => 11,
+        }
+    }
+}
 
 /// A single horizontal run of identical-color pixels in logical grid coordinates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,15 +110,18 @@ pub struct PixelRun {
     pub rgba: u32,
 }
 
-/// Floating emotion icon shown above the pet.
+/// Floating emotion icon shown above a pet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Emotion {
     Heart,
     Star,
+    Sun,
+    Spout,
+    Frost,
     Zzz,
 }
 
-/// Small pixel prop placed beside Gemini, chosen from the local time of day.
+/// Small pixel prop placed beside the pets, chosen from the local time of day.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HabitatProp {
     /// 06:00–11:59: steaming morning coffee cup.
@@ -117,9 +179,19 @@ impl TickMode {
             Self::Off => None,
         }
     }
+
+    /// Returns the faster (more urgent) of two tick modes.
+    pub fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Physics, _) | (_, Self::Physics) => Self::Physics,
+            (Self::Active, _) | (_, Self::Active) => Self::Active,
+            (Self::Sleep, _) | (_, Self::Sleep) => Self::Sleep,
+            (Self::Off, Self::Off) => Self::Off,
+        }
+    }
 }
 
-/// Current behavioral state of Gemini.
+/// Current behavioral state of a pet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PetMood {
     Idle,
@@ -133,9 +205,10 @@ pub enum PetMood {
     Dormant,
 }
 
-/// Complete UI-free state of Gemini (animation, sleep lifecycle, and drag/bounce physics).
+/// Complete UI-free state of a single desktop pet (species, animation, sleep lifecycle, physics).
 #[derive(Clone, Debug)]
 pub struct PetState {
+    pub species: PetSpecies,
     pub mood: PetMood,
     pub tick: u64,
     pub last_activity_ms: u64,
@@ -156,11 +229,16 @@ impl Default for PetState {
 
 impl PetState {
     pub fn new(now_ms: u64) -> Self {
+        Self::for_species(PetSpecies::Gemini, now_ms, 0.0)
+    }
+
+    pub fn for_species(species: PetSpecies, now_ms: u64, home_offset_x: f32) -> Self {
         Self {
+            species,
             mood: PetMood::Idle,
-            tick: 0,
+            tick: species.initial_tick_offset(),
             last_activity_ms: now_ms,
-            offset_x: 0.0,
+            offset_x: home_offset_x.min(0.0),
             offset_y: 0.0,
             vx: 0.0,
             vy: 0.0,
@@ -186,7 +264,7 @@ impl PetState {
         }
     }
 
-    /// Wakes Gemini if sleeping/dormant and marks recent user activity.
+    /// Wakes the pet if sleeping/dormant and marks recent user activity.
     fn touch_activity(&mut self, now_ms: u64) {
         self.last_activity_ms = now_ms;
         if matches!(
@@ -216,7 +294,7 @@ impl PetState {
         }
         self.mood = PetMood::Happy {
             until_ms: now_ms.saturating_add(HAPPY_MS),
-            emotion: Emotion::Star,
+            emotion: self.species.celebration_emotion(),
         };
     }
 
@@ -229,7 +307,7 @@ impl PetState {
         };
     }
 
-    /// Called after holding the pointer on Gemini for a gentle pet.
+    /// Called after holding the pointer on the pet for a gentle pet.
     pub fn on_pet(&mut self, now_ms: u64) {
         self.touch_activity(now_ms);
         self.mood = PetMood::Petting {
@@ -237,7 +315,7 @@ impl PetState {
         };
     }
 
-    /// Called on right-click to feed a starlight treat.
+    /// Called on right-click to feed a snack.
     pub fn on_feed(&mut self, now_ms: u64) {
         self.touch_activity(now_ms);
         self.mood = PetMood::Feeding {
@@ -245,7 +323,7 @@ impl PetState {
         };
     }
 
-    /// Starts dragging Gemini with the pointer.
+    /// Starts dragging this pet with the pointer.
     pub fn begin_drag(&mut self, now_ms: u64) {
         self.touch_activity(now_ms);
         self.mood = PetMood::Dragging;
@@ -254,7 +332,7 @@ impl PetState {
         self.vy = 0.0;
     }
 
-    /// Updates Gemini's position while being dragged.
+    /// Updates position while being dragged.
     pub fn drag_to(&mut self, offset_x: f32, offset_y: f32, max_travel_x: f32) {
         let lo_x = -max_travel_x.max(0.0);
         self.offset_x = offset_x.clamp(lo_x, 0.0);
@@ -357,78 +435,120 @@ impl PetState {
         self.airborne
     }
 
-    /// Resolves the current pet sprite frame and optional floating emotion bubble.
+    /// Resolves the current sprite frame and optional floating emotion bubble.
     pub fn current_frame(&self) -> (&'static [&'static str], Option<(Emotion, i32)>) {
+        let bank = species_bank(self.species);
         let t = self.tick;
         match self.mood {
             PetMood::Idle => {
                 if t % 36 == 35 {
-                    (FRAME_BLINK, None)
+                    (bank.blink, None)
                 } else if (t / 6).is_multiple_of(2) {
-                    (FRAME_IDLE_0, None)
+                    (bank.idle0, None)
                 } else {
-                    (FRAME_IDLE_1, None)
+                    (bank.idle1, None)
                 }
             }
             PetMood::Writing { .. } => {
-                if (t / 2).is_multiple_of(2) {
-                    (FRAME_TYPING_0, None)
+                let frame = if (t / 2).is_multiple_of(2) {
+                    bank.typing0
                 } else {
-                    (FRAME_TYPING_1, None)
-                }
+                    bank.typing1
+                };
+                // The whale gently sprays water droplets while writing.
+                let sym = matches!(self.species, PetSpecies::Whale).then_some((Emotion::Spout, 0));
+                (frame, sym)
             }
             PetMood::Happy { emotion, .. } => {
                 let bob = if (t / 2).is_multiple_of(2) { 0 } else { 1 };
-                let frame = if bob == 0 {
-                    FRAME_HAPPY_0
-                } else {
-                    FRAME_HAPPY_1
-                };
+                let frame = if bob == 0 { bank.happy0 } else { bank.happy1 };
                 (frame, Some((emotion, bob)))
             }
             PetMood::Petting { .. } => {
                 let bob = if (t / 3).is_multiple_of(2) { 0 } else { 1 };
-                let frame = if bob == 0 { FRAME_PET_0 } else { FRAME_PET_1 };
+                let frame = if bob == 0 { bank.pet0 } else { bank.pet1 };
                 (frame, Some((Emotion::Heart, bob)))
             }
             PetMood::Feeding { .. } => {
                 let bob = if (t / 3).is_multiple_of(2) { 0 } else { 1 };
-                let frame = if bob == 0 { FRAME_FEED_0 } else { FRAME_FEED_1 };
+                let frame = if bob == 0 { bank.feed0 } else { bank.feed1 };
                 (frame, Some((Emotion::Heart, bob)))
             }
             PetMood::Dragging => {
                 let frame = if (t / 2).is_multiple_of(2) {
-                    FRAME_DRAG_0
+                    bank.drag0
                 } else {
-                    FRAME_DRAG_1
+                    bank.drag1
                 };
                 (frame, None)
             }
-            PetMood::Yawn { .. } => (FRAME_YAWN, None),
+            PetMood::Yawn { .. } => (bank.yawn, None),
             PetMood::Sleep { .. } => {
                 let bob = if (t / 3).is_multiple_of(2) { 1 } else { 0 };
-                let frame = if bob == 1 {
-                    FRAME_SLEEP_0
-                } else {
-                    FRAME_SLEEP_1
-                };
+                let frame = if bob == 1 { bank.sleep0 } else { bank.sleep1 };
                 (frame, Some((Emotion::Zzz, bob)))
             }
-            PetMood::Dormant => (FRAME_SLEEP_0, None),
+            PetMood::Dormant => (bank.sleep0, None),
         }
     }
 
-    /// Emits horizontal `PixelRun`s for Gemini (and any active emotion bubble) in the
+    /// Emits horizontal `PixelRun`s for this pet (and any active emotion bubble) in the
     /// `PET_GRID_W × (PET_GRID_H + BUBBLE_ROWS)` logical canvas.
     pub fn render_runs(&self, dark_theme: bool) -> Vec<PixelRun> {
         let mut runs = Vec::with_capacity(96);
         let (frame, bubble) = self.current_frame();
-        emit_sprite_runs(frame, 0, BUBBLE_ROWS as i32, dark_theme, &mut runs);
+        emit_sprite_runs(
+            frame,
+            0,
+            BUBBLE_ROWS as i32,
+            |ch| species_palette_rgba(self.species, ch, dark_theme),
+            &mut runs,
+        );
         if let Some((emotion, dy)) = bubble {
+            let spout_alt = (self.tick / 2).is_multiple_of(2);
             match emotion {
-                Emotion::Heart => emit_sprite_runs(SYM_HEART, 5, dy, dark_theme, &mut runs),
-                Emotion::Star => emit_sprite_runs(SYM_STAR, 5, dy, dark_theme, &mut runs),
-                Emotion::Zzz => emit_sprite_runs(SYM_ZZZ, 12, 1 + dy, dark_theme, &mut runs),
+                Emotion::Heart => emit_sprite_runs(
+                    SYM_HEART,
+                    5,
+                    dy,
+                    |ch| shared_palette_rgba(ch, dark_theme),
+                    &mut runs,
+                ),
+                Emotion::Star => emit_sprite_runs(
+                    SYM_STAR,
+                    5,
+                    dy,
+                    |ch| shared_palette_rgba(ch, dark_theme),
+                    &mut runs,
+                ),
+                Emotion::Sun => emit_sprite_runs(
+                    SYM_SUN,
+                    5,
+                    dy,
+                    |ch| shared_palette_rgba(ch, dark_theme),
+                    &mut runs,
+                ),
+                Emotion::Spout => emit_sprite_runs(
+                    if spout_alt { SYM_SPOUT_0 } else { SYM_SPOUT_1 },
+                    4,
+                    1,
+                    |ch| shared_palette_rgba(ch, dark_theme),
+                    &mut runs,
+                ),
+                Emotion::Frost => emit_sprite_runs(
+                    SYM_FROST,
+                    5,
+                    dy,
+                    |ch| shared_palette_rgba(ch, dark_theme),
+                    &mut runs,
+                ),
+                Emotion::Zzz => emit_sprite_runs(
+                    SYM_ZZZ,
+                    12,
+                    1 + dy,
+                    |ch| shared_palette_rgba(ch, dark_theme),
+                    &mut runs,
+                ),
             }
         }
         runs
@@ -456,25 +576,25 @@ pub fn render_prop_runs(prop: HabitatProp, tick: u64, dark_theme: bool) -> Vec<P
             }
         }
     };
-    emit_sprite_runs(rows, 0, 0, dark_theme, &mut runs);
+    emit_sprite_runs(
+        rows,
+        0,
+        0,
+        |ch| shared_palette_rgba(ch, dark_theme),
+        &mut runs,
+    );
     runs
 }
 
-/// Resolves a palette character to packed `0xRRGGBBAA`.
-pub fn palette_rgba(ch: u8, dark_theme: bool) -> Option<u32> {
+/// Shared palette for emotion symbols and habitat props.
+pub fn shared_palette_rgba(ch: u8, dark_theme: bool) -> Option<u32> {
     Some(match ch {
-        // Gemini (C1 Starlight Cat · No Bow Clean Version)
-        b'a' => 0x6f84_ffff, // periwinkle-blue top fur
-        b'b' => 0x9c78_f7ff, // mid violet fur
-        b'c' => 0xe697_ffff, // pastel lavender-pink lower fur
-        b'd' => 0x4f5a_c4ff, // deep periwinkle ear/shade
-        b'e' => 0xf9a8_d4ff, // pink inner ear & happy blush
-        b'L' => 0xec29_7bff, // left eye: ruby pink heterochromia
-        b'R' => 0xf59e_0bff, // right eye: golden amber heterochromia
-        b'w' => 0xf8fa_fcff, // white muzzle, belly, paws & star core
-        b's' => 0x8be9_fdff, // crystal star cyan glow
-        b'r' => 0xf43f_5eff, // heart ruby
-        b'y' => 0xf7d5_77ff, // warm gold (star treat / lamp glow)
+        b'w' => 0xf8fa_fcff,
+        b's' => 0x8be9_fdff,
+        b'c' => 0x38bd_f8ff,
+        b'a' => 0xa5b4_fcff,
+        b'r' => 0xf43f_5eff,
+        b'y' => 0xf7d5_77ff,
         b'k' => {
             if dark_theme {
                 0x94a3_b8ff
@@ -489,40 +609,99 @@ pub fn palette_rgba(ch: u8, dark_theme: bool) -> Option<u32> {
                 0x0f17_2a24
             }
         }
-        // Habitat prop colors
         b'm' => {
             if dark_theme {
                 0x94a3_b888
             } else {
                 0x6474_8b77
             }
-        } // coffee steam
-        b'n' => 0x8b5e_3cff, // coffee / terracotta pot
-        b'g' => 0x52b7_88ff, // succulent green
-        b'G' => 0x2d6a_4fff, // succulent shadow
-        b't' => 0xcbd5_e1ff, // mug ceramic
-        b'T' => 0x94a3_b8ff, // mug shade / lamp stand
-        b'B' => 0x5b8f_b9ff, // blue book cover
-        b'P' => 0xd977_57ff, // warm book cover
-        b'V' => 0xfff3_c4ff, // lamp bright bulb core
-        b'z' => 0x4755_69ff, // lamp base
+        }
+        b'n' => 0x8b5e_3cff,
+        b'g' => 0x52b7_88ff,
+        b'G' => 0x2d6a_4fff,
+        b't' => 0xcbd5_e1ff,
+        b'T' => 0x94a3_b8ff,
+        b'B' => 0x5b8f_b9ff,
+        b'P' => 0xd977_57ff,
+        b'V' => 0xfff3_c4ff,
+        b'z' => 0x4755_69ff,
         _ => return None,
     })
 }
 
+/// Per-species palette lookup returning packed `0xRRGGBBAA`.
+pub fn species_palette_rgba(species: PetSpecies, ch: u8, dark_theme: bool) -> Option<u32> {
+    if ch == b'h' {
+        return shared_palette_rgba(b'h', dark_theme);
+    }
+    match species {
+        PetSpecies::Gemini => Some(match ch {
+            b'a' => 0x6f84_ffff, // periwinkle-blue top fur
+            b'b' => 0x9c78_f7ff, // mid violet fur
+            b'c' => 0xe697_ffff, // pastel lavender-pink lower fur
+            b'd' => 0x4f5a_c4ff, // deep periwinkle ear/shade
+            b'e' => 0xf9a8_d4ff, // pink inner ear & happy blush
+            b'L' => 0xec29_7bff, // left eye: ruby pink
+            b'R' => 0xf59e_0bff, // right eye: golden amber
+            b'w' => 0xf8fa_fcff, // white muzzle, belly, paws & star core
+            b's' => 0x8be9_fdff, // crystal star cyan glow
+            b'y' => 0xf7d5_77ff, // starlight treat gold
+            _ => return None,
+        }),
+        PetSpecies::Claude => Some(match ch {
+            b'o' => 0xe07a_52ff, // warm terracotta orange crab body
+            b's' => 0xbf5b_37ff, // shaded terracotta claws/legs
+            b'w' => 0xfbf5_ecff, // parchment ivory daisy petals
+            b'k' => 0x2e26_23ff, // espresso charcoal ribbon
+            b'e' => 0xf9a8_a0ff, // soft peach blush
+            b'y' => 0xf6c4_53ff, // sunburst gold daisy center / book emblem
+            b'b' => 0x6e2c_26ff, // burgundy leather notebook
+            b'E' => 0x1e19_16ff, // crisp dark eyes
+            _ => return None,
+        }),
+        PetSpecies::Whale => Some(match ch {
+            b'b' => 0x3b6c_f2ff, // vibrant ocean-cobalt blue whale
+            b'd' => 0x263d_82ff, // deep navy tail / fins / shade
+            b'l' => 0x70b5_ffff, // sky-blue ribbon & highlight
+            b'w' => 0xf8fa_fcff, // crisp white belly
+            b's' => 0xcfe2_ffff, // soft ice-blue underside
+            b'E' => 0x1318_26ff, // crisp dark eyes
+            b'e' => 0xfda4_afff, // soft pink blush
+            b'y' => 0xf7d5_77ff, // snack biscuit gold
+            _ => return None,
+        }),
+        PetSpecies::Gpt => Some(match ch {
+            b'w' => 0xf4f5_fcff, // frost white belly & ahoge
+            b'l' => 0xdadc_f2ff, // soft silver-lavender dragon body
+            b's' => 0x9ca1_ccff, // lavender-silver wings & horns
+            b'd' => 0x6f75_a8ff, // deeper silver-violet accents
+            b'v' => 0x7c6c_f0ff, // violet dragon eyes
+            b'p' => 0xf5b8_d8ff, // soft blush
+            b'y' => 0xf7d5_77ff, // golden snack
+            _ => return None,
+        }),
+    }
+}
+
 /// Converts a row-based pixel sprite into merged horizontal `PixelRun`s.
-fn emit_sprite_runs(rows: &[&str], ox: i32, oy: i32, dark_theme: bool, out: &mut Vec<PixelRun>) {
+fn emit_sprite_runs(
+    rows: &[&str],
+    ox: i32,
+    oy: i32,
+    color_of: impl Fn(u8) -> Option<u32>,
+    out: &mut Vec<PixelRun>,
+) {
     for (ry, row) in rows.iter().enumerate() {
         let bytes = row.as_bytes();
         let mut rx = 0;
         while rx < bytes.len() {
-            let Some(rgba) = palette_rgba(bytes[rx], dark_theme) else {
+            let Some(rgba) = color_of(bytes[rx]) else {
                 rx += 1;
                 continue;
             };
             let start = rx;
             rx += 1;
-            while rx < bytes.len() && palette_rgba(bytes[rx], dark_theme) == Some(rgba) {
+            while rx < bytes.len() && color_of(bytes[rx]) == Some(rgba) {
                 rx += 1;
             }
             out.push(PixelRun {
@@ -535,249 +714,957 @@ fn emit_sprite_runs(rows: &[&str], ox: i32, oy: i32, dark_theme: bool, out: &mut
     }
 }
 
+struct SpriteBank {
+    idle0: &'static [&'static str],
+    idle1: &'static [&'static str],
+    blink: &'static [&'static str],
+    typing0: &'static [&'static str],
+    typing1: &'static [&'static str],
+    happy0: &'static [&'static str],
+    happy1: &'static [&'static str],
+    pet0: &'static [&'static str],
+    pet1: &'static [&'static str],
+    feed0: &'static [&'static str],
+    feed1: &'static [&'static str],
+    drag0: &'static [&'static str],
+    drag1: &'static [&'static str],
+    yawn: &'static [&'static str],
+    sleep0: &'static [&'static str],
+    sleep1: &'static [&'static str],
+}
+
+fn species_bank(species: PetSpecies) -> &'static SpriteBank {
+    match species {
+        PetSpecies::Gemini => &BANK_GEMINI,
+        PetSpecies::Claude => &BANK_CLAUDE,
+        PetSpecies::Whale => &BANK_WHALE,
+        PetSpecies::Gpt => &BANK_GPT,
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Gemini (C1 Starlight Cat · No Bow Clean Version) — 16×12 Pixel Frames
+// 1. Gemini (C1 Starlight Cat · No Bow Clean Version) — 16×12
 // ---------------------------------------------------------------------------
 
-const FRAME_IDLE_0: &[&str] = &[
-    ".......a........",
-    "..da........ad..",
-    "..daeaaaaaaawd..",
-    "..daaaaaaaaasw..",
-    "..aaLaaaaaaRaa..",
-    "..baLbbwwbbRab..",
-    "..bbbbwwwwbbbb.a",
-    "..bcccwwwwcccbab",
-    "..ccccwwwwccccbc",
-    "...cccccccccc.c.",
-    "...ww......ww...",
-    "..hhhhhhhhhhhh..",
-];
+const BANK_GEMINI: SpriteBank = SpriteBank {
+    idle0: &[
+        ".......a........",
+        "..da........ad..",
+        "..daeaaaaaaawd..",
+        "..daaaaaaaaasw..",
+        "..aaLaaaaaaRaa..",
+        "..baLbbwwbbRab..",
+        "..bbbbwwwwbbbb.a",
+        "..bcccwwwwcccbab",
+        "..ccccwwwwccccbc",
+        "...cccccccccc.c.",
+        "...ww......ww...",
+        "..hhhhhhhhhhhh..",
+    ],
+    idle1: &[
+        "................",
+        ".......a........",
+        "..da........ad..",
+        "..daeaaaaaaawd..",
+        "..daaaaaaaaasw..",
+        "..aaLaaaaaaRaa..",
+        "..baLbbwwbbRab.a",
+        "..bbbbwwwwbbbbab",
+        "..bcccwwwwccccbc",
+        "...cccccccccc.c.",
+        "...ww......ww...",
+        "..hhhhhhhhhhhh..",
+    ],
+    blink: &[
+        ".......a........",
+        "..da........ad..",
+        "..daeaaaaaaawd..",
+        "..daaaaaaaaasw..",
+        "..aaaaaaaaaaaa..",
+        "..baddbwwbddab..",
+        "..bbbbwwwwbbbb.a",
+        "..bcccwwwwcccbab",
+        "..ccccwwwwccccbc",
+        "...cccccccccc.c.",
+        "...ww......ww...",
+        "..hhhhhhhhhhhh..",
+    ],
+    typing0: &[
+        ".......a........",
+        "..da........ad..",
+        "..daeaaaaaaawd..",
+        "..daaaaaaaaasw..",
+        "..aaLaaaaaaRaa..",
+        "..baLbbwwbbRab..",
+        "..bbbbwwwwbbbb.a",
+        "..wcccwwwwcccbab",
+        "..ccccwwwwccccbc",
+        "...ww.cccc.ww.c.",
+        "....ww....ww....",
+        "..hhhhhhhhhhhh..",
+    ],
+    typing1: &[
+        "................",
+        ".......a........",
+        "..da........ad..",
+        "..daeaaaaaaawd..",
+        "..daaaaaaaaasw..",
+        "..aaLaaaaaaRaa..",
+        "..baLbbwwbbRaba.",
+        "..bbbbwwwwbbbbab",
+        "..bcccwwwwccccbc",
+        "...cccccccccc.c.",
+        "..ww........ww..",
+        "..hhhhhhhhhhhh..",
+    ],
+    happy0: &[
+        "..da........ad..",
+        "..daeaaaaaaawd..",
+        "..daaaaaaaaasw..",
+        "..aaLaaaaaaRaa..",
+        "..beabbwwbbabe.a",
+        ".wbbbbwwwwbbbbab",
+        "..bcccwwwwccccbc",
+        "..ccccwwwwcccc.c",
+        "...cccccccccc...",
+        "...ww......ww...",
+        "................",
+        "..hhhhhhhhhhhh..",
+    ],
+    happy1: &[
+        ".......a........",
+        "..da........ad..",
+        "..daeaaaaaaawd..",
+        "..daaaaaaaaasw..",
+        "..aaLaaaaaaRaa..",
+        "..beabbwwbbabe..",
+        "..bbbbwwwwbbbb.a",
+        "..bcccwwwwcccbab",
+        "..ccccwwwwccccbc",
+        "...ww......ww...",
+        "...ww......ww...",
+        ".hhhhhhhhhhhhhh.",
+    ],
+    pet0: &[
+        "................",
+        ".......a........",
+        "..da........ad..",
+        ".ddaeaaaaaaawdd.",
+        ".daaaaaaaaaaswd.",
+        ".beddbbwwbddeb..",
+        ".bbbbbwwwwbbbb.a",
+        "..bcccwwwwcccbab",
+        "..ccccwwwwccccbc",
+        "...cccccccccc.c.",
+        "...ww......ww...",
+        ".hhhhhhhhhhhhhh.",
+    ],
+    pet1: &[
+        "................",
+        ".......a........",
+        "..da........ad..",
+        "..daeaaaaaaawd..",
+        "..daaaaaaaaasw..",
+        "..beddbwwbddeb.a",
+        "..bbbbwwwwbbbbab",
+        "..bcccwwwwccccbc",
+        "..ccccwwwwcccc.c",
+        "...cccccccccc...",
+        "...ww......ww...",
+        "..hhhhhhhhhhhh..",
+    ],
+    feed0: &[
+        ".......a........",
+        "..da........ad..",
+        "..daeaaaaaaawd..",
+        "..daaaaaaaaasw..",
+        "..aaLaaaaaaRaa..",
+        "..beLbbwwbbReb..",
+        "..bbbbwwwwbbby.a",
+        "..bcccwwwwccyyyb",
+        "..ccccwwwwcccybc",
+        "...cccccccccc.c.",
+        "...ww......ww...",
+        "..hhhhhhhhhhhh..",
+    ],
+    feed1: &[
+        "................",
+        ".......a........",
+        "..da........ad..",
+        "..daeaaaaaaawd..",
+        "..daaaaaaaaasw..",
+        "..beddbwwbddeb..",
+        "..bbbbwwwwbbby.a",
+        "..bcccwwwwcccyab",
+        "..ccccwwwwccccbc",
+        "...cccccccccc.c.",
+        "...ww......ww...",
+        "..hhhhhhhhhhhh..",
+    ],
+    drag0: &[
+        ".......a........",
+        "..da........ad..",
+        "..daeaaaaaaawd..",
+        "..daaaaaaaaasw..",
+        "..aaLaaaaaaRaa..",
+        "..baLbbwwbbRab..",
+        "..bbbbwwwwbbbb..",
+        "..bcccwwwwcccb.a",
+        "..ccccwwwwccccab",
+        "...ww......ww.bc",
+        "...ww......ww.c.",
+        "................",
+    ],
+    drag1: &[
+        ".......a........",
+        "..da........ad..",
+        "..daeaaaaaaawd..",
+        "..daaaaaaaaasw..",
+        "..aaLaaaaaaRaa..",
+        "..baLbbwwbbRab..",
+        "..bbbbwwwwbbbb..",
+        "..bcccwwwwcccba.",
+        "..ccccwwwwccccbc",
+        "..ww........wwc.",
+        "..ww........ww..",
+        "................",
+    ],
+    yawn: &[
+        "................",
+        ".......a........",
+        "..da........ad..",
+        "..daeaaaaaaawd..",
+        "..daaaaaaaaasw..",
+        "..baddbeebddab..",
+        "..bbbbbeebbbbb.a",
+        "..bcccwwwwcccbab",
+        "..ccccwwwwccccbc",
+        "...cccccccccc.c.",
+        "...ww......ww...",
+        "..hhhhhhhhhhhh..",
+    ],
+    sleep0: &[
+        "................",
+        "................",
+        "................",
+        "..da........ad..",
+        "..daeaaaaaaawd..",
+        ".daaaaaaaaaaswd.",
+        ".baddbbwwbbddab.",
+        ".bbbbbwwwwbbbbb.",
+        ".bccccwwwwccccba",
+        "..ccccccccccccbc",
+        "..wwww....wwwwc.",
+        ".hhhhhhhhhhhhhh.",
+    ],
+    sleep1: &[
+        "................",
+        "................",
+        "................",
+        "................",
+        "..da........ad..",
+        ".ddaeaaaaaaaswd.",
+        ".baddbbwwbbddab.",
+        ".bbbbbwwwwbbbbb.",
+        ".bccccwwwwccccba",
+        "..ccccccccccccbc",
+        "..wwww....wwwwc.",
+        ".hhhhhhhhhhhhhh.",
+    ],
+};
 
-const FRAME_IDLE_1: &[&str] = &[
-    "................",
-    ".......a........",
-    "..da........ad..",
-    "..daeaaaaaaawd..",
-    "..daaaaaaaaasw..",
-    "..aaLaaaaaaRaa..",
-    "..baLbbwwbbRab.a",
-    "..bbbbwwwwbbbbab",
-    "..bcccwwwwccccbc",
-    "...cccccccccc.c.",
-    "...ww......ww...",
-    "..hhhhhhhhhhhh..",
-];
+// ---------------------------------------------------------------------------
+// 2. Claude (Crab 1 · Pure Terracotta + Sunburst Daisy) — 16×12
+// ---------------------------------------------------------------------------
 
-const FRAME_BLINK: &[&str] = &[
-    ".......a........",
-    "..da........ad..",
-    "..daeaaaaaaawd..",
-    "..daaaaaaaaasw..",
-    "..aaaaaaaaaaaa..",
-    "..baddbwwbddab..",
-    "..bbbbwwwwbbbb.a",
-    "..bcccwwwwcccbab",
-    "..ccccwwwwccccbc",
-    "...cccccccccc.c.",
-    "...ww......ww...",
-    "..hhhhhhhhhhhh..",
-];
+const BANK_CLAUDE: SpriteBank = SpriteBank {
+    idle0: &[
+        "................",
+        "...........w....",
+        "..ooooooooowyw..",
+        "..ooooooooowok..",
+        "..ooEooooooEoo..",
+        "..ooEooooooEoo..",
+        "oooooooooooooooo",
+        "ssooooooooooooss",
+        "..oooooooooooo..",
+        "...o.o....o.o...",
+        "...o.o....o.o...",
+        "..hhhhhhhhhhhh..",
+    ],
+    idle1: &[
+        "................",
+        "................",
+        "...........w....",
+        "..ooooooooowyw..",
+        "..ooEoooooowok..",
+        "..ooEooooooEoo..",
+        "oooooooooooooooo",
+        "ssooooooooooooss",
+        "..oooooooooooo..",
+        "...o.o....o.o...",
+        "...o.o....o.o...",
+        "..hhhhhhhhhhhh..",
+    ],
+    blink: &[
+        "................",
+        "...........w....",
+        "..ooooooooowyw..",
+        "..ooooooooowok..",
+        "..oooooooooooo..",
+        "..oEEooooooEEo..",
+        "oooooooooooooooo",
+        "ssooooooooooooss",
+        "..oooooooooooo..",
+        "...o.o....o.o...",
+        "...o.o....o.o...",
+        "..hhhhhhhhhhhh..",
+    ],
+    typing0: &[
+        "................",
+        "...........w....",
+        "..ooooooooowyw..",
+        "..ooooooooowok..",
+        "..ooEooooooEoo..",
+        "..ooEooooooEoo..",
+        "ooooooooooooobbb",
+        "ssooooooooooobyb",
+        "..ooooooooooobbb",
+        "...o.o....o.o...",
+        "...s.o....o.s...",
+        "..hhhhhhhhhhhh..",
+    ],
+    typing1: &[
+        "................",
+        "................",
+        "...........w....",
+        "..ooooooooowyw..",
+        "..ooEoooooowok..",
+        "..ooEooooooEobbb",
+        "ooooooooooooobyb",
+        "ssooooooooooobbb",
+        "..oooooooooooo..",
+        "...o.s....s.o...",
+        "...o.o....o.o...",
+        "..hhhhhhhhhhhh..",
+    ],
+    happy0: &[
+        "oo.........w..oo",
+        "oo.oooooooowywoo",
+        ".o.oooooooowoko.",
+        "..ooEooooooEoo..",
+        "..oeoooooooooe..",
+        "..oooooooooooo..",
+        "..oooooooooooo..",
+        "...o.o....o.o...",
+        "...o.o....o.o...",
+        "................",
+        "................",
+        "..hhhhhhhhhhhh..",
+    ],
+    happy1: &[
+        "................",
+        "...........w....",
+        "..ooooooooowyw..",
+        "..ooooooooowok..",
+        "..ooEooooooEoo..",
+        "..oeoooooooooe..",
+        "oooooooooooooooo",
+        "ssooooooooooooss",
+        "..oooooooooooo..",
+        "...o.o....o.o...",
+        "...o.o....o.o...",
+        ".hhhhhhhhhhhhhh.",
+    ],
+    pet0: &[
+        "................",
+        "................",
+        "...........w....",
+        ".oooooooooowyw..",
+        ".oooooooooowok..",
+        ".oeEEooooooEEeo.",
+        "oooooooooooooooo",
+        "ssooooooooooooss",
+        "..oooooooooooo..",
+        "...o.o....o.o...",
+        "...o.o....o.o...",
+        ".hhhhhhhhhhhhhh.",
+    ],
+    pet1: &[
+        "................",
+        "................",
+        "...........w....",
+        "..ooooooooowyw..",
+        "..ooooooooowok..",
+        "..oeEEooooEEeo..",
+        "oooooooooooooooo",
+        "ssooooooooooooss",
+        "..oooooooooooo..",
+        "...o.o....o.o...",
+        "...o.o....o.o...",
+        "..hhhhhhhhhhhh..",
+    ],
+    feed0: &[
+        "................",
+        "...........w....",
+        "..ooooooooowyw..",
+        "..ooooooooowok..",
+        "..ooEooooooEoo..",
+        "..oeEooooooEeo..",
+        "oooooooooooooy..",
+        "ssooooooooooyyy.",
+        "..oooooooooooy..",
+        "...o.o....o.o...",
+        "...o.o....o.o...",
+        "..hhhhhhhhhhhh..",
+    ],
+    feed1: &[
+        "................",
+        "................",
+        "...........w....",
+        "..ooooooooowyw..",
+        "..ooooooooowok..",
+        "..oeEEooooEEeo..",
+        "oooooooooooooy..",
+        "ssoooooooooooy..",
+        "..oooooooooooo..",
+        "...o.o....o.o...",
+        "...o.o....o.o...",
+        "..hhhhhhhhhhhh..",
+    ],
+    drag0: &[
+        "................",
+        "...........w....",
+        "..ooooooooowyw..",
+        "..ooooooooowok..",
+        "..ooEooooooEoo..",
+        "..ooEooooooEoo..",
+        "oooooooooooooooo",
+        "ssooooooooooooss",
+        "..oooooooooooo..",
+        "...o.o....o.o...",
+        "..o...o..o...o..",
+        "................",
+    ],
+    drag1: &[
+        "................",
+        "...........w....",
+        "..ooooooooowyw..",
+        "..ooooooooowok..",
+        "..ooEooooooEoo..",
+        "..ooEooooooEoo..",
+        "oooooooooooooooo",
+        "ssooooooooooooss",
+        "..oooooooooooo..",
+        "..o.o......o.o..",
+        "...o.o....o.o...",
+        "................",
+    ],
+    yawn: &[
+        "................",
+        "................",
+        "...........w....",
+        "..ooooooooowyw..",
+        "..ooooooooowok..",
+        "..oEEoeeooEEo...",
+        "ooooooeeoooooooo",
+        "ssooooooooooooss",
+        "..oooooooooooo..",
+        "...o.o....o.o...",
+        "...o.o....o.o...",
+        "..hhhhhhhhhhhh..",
+    ],
+    sleep0: &[
+        "................",
+        "................",
+        "................",
+        "................",
+        "...........w....",
+        ".oooooooooowyw..",
+        ".oosssoooossok..",
+        "oooooooooooooooo",
+        "ssooooooooooooss",
+        "..oooooooooooo..",
+        "...o.o....o.o...",
+        ".hhhhhhhhhhhhhh.",
+    ],
+    sleep1: &[
+        "................",
+        "................",
+        "................",
+        "................",
+        "................",
+        ".oooooooooowyw..",
+        ".oosssoooossok..",
+        "oooooooooooooooo",
+        "ssooooooooooooss",
+        "..oooooooooooo..",
+        "...o.o....o.o...",
+        ".hhhhhhhhhhhhhh.",
+    ],
+};
 
-const FRAME_TYPING_0: &[&str] = &[
-    ".......a........",
-    "..da........ad..",
-    "..daeaaaaaaawd..",
-    "..daaaaaaaaasw..",
-    "..aaLaaaaaaRaa..",
-    "..baLbbwwbbRab..",
-    "..bbbbwwwwbbbb.a",
-    "..wcccwwwwcccbab",
-    "..ccccwwwwccccbc",
-    "...ww.cccc.ww.c.",
-    "....ww....ww....",
-    "..hhhhhhhhhhhh..",
-];
+// ---------------------------------------------------------------------------
+// 3. 大肥鱼 (Whale 2 · Clean Ahoge Chubby Whale) — 16×12
+// ---------------------------------------------------------------------------
 
-const FRAME_TYPING_1: &[&str] = &[
-    "................",
-    ".......a........",
-    "..da........ad..",
-    "..daeaaaaaaawd..",
-    "..daaaaaaaaasw..",
-    "..aaLaaaaaaRaa..",
-    "..baLbbwwbbRaba.",
-    "..bbbbwwwwbbbbab",
-    "..bcccwwwwccccbc",
-    "...cccccccccc.c.",
-    "..ww........ww..",
-    "..hhhhhhhhhhhh..",
-];
+const BANK_WHALE: SpriteBank = SpriteBank {
+    idle0: &[
+        "......bb........",
+        "...bbbbbbbb.....",
+        "..bbbbbbbbbl.d.d",
+        ".bbbbbbbbbbbbddd",
+        ".bbEbbbbbbEbb.d.",
+        "dbbEbbbbbbEbbdd.",
+        "dbbwwwwwwwwbbdd.",
+        ".bbwwwwwwwwbbb..",
+        ".bbwwwwwwwwbb...",
+        "..dssssssssd....",
+        "...dddddddd.....",
+        "..hhhhhhhhhhhh..",
+    ],
+    idle1: &[
+        "................",
+        "......bb........",
+        "...bbbbbbbb..d.d",
+        "..bbbbbbbbbl.ddd",
+        ".bbEbbbbbbEbb.d.",
+        "dbbEbbbbbbEbbdd.",
+        "dbbwwwwwwwwbbdd.",
+        ".bbwwwwwwwwbbb..",
+        ".bbwwwwwwwwbb...",
+        "..dssssssssd....",
+        "...dddddddd.....",
+        "..hhhhhhhhhhhh..",
+    ],
+    blink: &[
+        "......bb........",
+        "...bbbbbbbb.....",
+        "..bbbbbbbbbl.d.d",
+        ".bbbbbbbbbbbbddd",
+        ".bbbbbbbbbbbb.d.",
+        "dbddbbbbbbddbdd.",
+        "dbbwwwwwwwwbbdd.",
+        ".bbwwwwwwwwbbb..",
+        ".bbwwwwwwwwbb...",
+        "..dssssssssd....",
+        "...dddddddd.....",
+        "..hhhhhhhhhhhh..",
+    ],
+    typing0: &[
+        "......bb........",
+        "...bbbbbbbb..d.d",
+        "..bbbbbbbbbl.ddd",
+        ".bbbbbbbbbbbb.d.",
+        ".bbEbbbbbbEbbdd.",
+        "dbbEbbbbbbEbbdd.",
+        ".dbwwwwwwwwbb...",
+        "dd.wwwwwwwwbbb..",
+        ".bbwwwwwwwwbb...",
+        "..dssssssssd....",
+        "...dddddddd.....",
+        "..hhhhhhhhhhhh..",
+    ],
+    typing1: &[
+        "................",
+        "......bb........",
+        "...bbbbbbbb.....",
+        "..bbbbbbbbbl.d.d",
+        ".bbEbbbbbbEbbddd",
+        "dbbEbbbbbbEbb.d.",
+        "dbbwwwwwwwwbbdd.",
+        ".bbwwwwwwwwbbb..",
+        "dd.wwwwwwwwbb...",
+        "..dssssssssd....",
+        "...dddddddd.....",
+        "..hhhhhhhhhhhh..",
+    ],
+    happy0: &[
+        "...bbbbbbbb.....",
+        "..bbbbbbbbbl.d.d",
+        ".bbbbbbbbbbbbddd",
+        ".bbEbbbbbbEbb.d.",
+        "dbebbbbbbbebbdd.",
+        "dbbwwwwwwwwbbdd.",
+        ".bbwwwwwwwwbbb..",
+        "..dssssssssd....",
+        "...dddddddd.....",
+        "................",
+        "................",
+        "..hhhhhhhhhhhh..",
+    ],
+    happy1: &[
+        "......bb........",
+        "...bbbbbbbb..d.d",
+        "..bbbbbbbbbl.ddd",
+        ".bbbbbbbbbbbb.d.",
+        ".bbEbbbbbbEbbdd.",
+        "dbebbbbbbbebbdd.",
+        "dbbwwwwwwwwbbb..",
+        ".bbwwwwwwwwbb...",
+        "..dssssssssd....",
+        "...dddddddd.....",
+        "...dddddddd.....",
+        ".hhhhhhhhhhhhhh.",
+    ],
+    pet0: &[
+        "................",
+        "......bb........",
+        "...bbbbbbbb.....",
+        "..bbbbbbbbbl.d.d",
+        ".bbbbbbbbbbbbddd",
+        "dbeddbbbbddbe.d.",
+        "dbbwwwwwwwwbbdd.",
+        ".bbwwwwwwwwbbb..",
+        ".bbwwwwwwwwbb...",
+        "..dssssssssd....",
+        "...dddddddd.....",
+        ".hhhhhhhhhhhhhh.",
+    ],
+    pet1: &[
+        "................",
+        "......bb........",
+        "...bbbbbbbb..d.d",
+        "..bbbbbbbbbl.ddd",
+        ".bbbbbbbbbbbb.d.",
+        "dbeddbbbbddbedd.",
+        "dbbwwwwwwwwbbdd.",
+        ".bbwwwwwwwwbbb..",
+        ".bbwwwwwwwwbb...",
+        "..dssssssssd....",
+        "...dddddddd.....",
+        "..hhhhhhhhhhhh..",
+    ],
+    feed0: &[
+        "......bb........",
+        "...bbbbbbbb.....",
+        "..bbbbbbbbbl.d.d",
+        ".bbbbbbbbbbbbddd",
+        ".bbEbbbbbbEbb.d.",
+        "dbebbbbbbbebbdd.",
+        "dbbwwwwwwwwbyyd.",
+        ".bbwwwwwwwwbyy..",
+        ".bbwwwwwwwwbb...",
+        "..dssssssssd....",
+        "...dddddddd.....",
+        "..hhhhhhhhhhhh..",
+    ],
+    feed1: &[
+        "................",
+        "......bb........",
+        "...bbbbbbbb..d.d",
+        "..bbbbbbbbbl.ddd",
+        ".bbbbbbbbbbbb.d.",
+        "dbeddbbbbddbedd.",
+        "dbbwwwwwwwwbydd.",
+        ".bbwwwwwwwwbbb..",
+        ".bbwwwwwwwwbb...",
+        "..dssssssssd....",
+        "...dddddddd.....",
+        "..hhhhhhhhhhhh..",
+    ],
+    drag0: &[
+        "......bb........",
+        "...bbbbbbbb.....",
+        "..bbbbbbbbbl.d.d",
+        ".bbbbbbbbbbbbddd",
+        ".bbEbbbbbbEbb.d.",
+        "dbbEbbbbbbEbbdd.",
+        "dbbwwwwwwwwbbdd.",
+        ".bbwwwwwwwwbbb..",
+        ".bbwwwwwwwwbb...",
+        "..dssssssssd....",
+        "...dddddddd.....",
+        "................",
+    ],
+    drag1: &[
+        "......bb........",
+        "...bbbbbbbb..d.d",
+        "..bbbbbbbbbl.ddd",
+        ".bbbbbbbbbbbb.d.",
+        ".bbEbbbbbbEbbdd.",
+        "dbbEbbbbbbEbbdd.",
+        "dbbwwwwwwwwbbb..",
+        ".bbwwwwwwwwbb...",
+        ".bbwwwwwwwwbb...",
+        "..dssssssssd....",
+        "...dddddddd.....",
+        "................",
+    ],
+    yawn: &[
+        "................",
+        "......bb........",
+        "...bbbbbbbb.....",
+        "..bbbbbbbbbl.d.d",
+        ".bbbbbbbbbbbbddd",
+        "dbddbeebbbddb.d.",
+        "dbbwwweewwwbbdd.",
+        ".bbwwwwwwwwbbb..",
+        ".bbwwwwwwwwbb...",
+        "..dssssssssd....",
+        "...dddddddd.....",
+        "..hhhhhhhhhhhh..",
+    ],
+    sleep0: &[
+        "................",
+        "................",
+        "................",
+        "................",
+        "...bbbbbbbb.....",
+        "..bbbbbbbbbl....",
+        ".bddbbbbbbddb.d.",
+        ".bbwwwwwwwwbbddd",
+        "dbbwwwwwwwwbb.d.",
+        ".bdssssssssdb...",
+        "..dddddddddd....",
+        ".hhhhhhhhhhhhhh.",
+    ],
+    sleep1: &[
+        "................",
+        "................",
+        "................",
+        "................",
+        "................",
+        "..bbbbbbbbbl....",
+        ".bddbbbbbbddb.d.",
+        ".bbwwwwwwwwbbddd",
+        "dbbwwwwwwwwbb.d.",
+        ".bdssssssssdb...",
+        "..dddddddddd....",
+        ".hhhhhhhhhhhhhh.",
+    ],
+};
 
-const FRAME_HAPPY_0: &[&str] = &[
-    "..da........ad..",
-    "..daeaaaaaaawd..",
-    "..daaaaaaaaasw..",
-    "..aaLaaaaaaRaa..",
-    "..beabbwwbbabe.a",
-    ".wbbbbwwwwbbbbab",
-    "..bcccwwwwccccbc",
-    "..ccccwwwwcccc.c",
-    "...cccccccccc...",
-    "...ww......ww...",
-    "................",
-    "..hhhhhhhhhhhh..",
-];
+// ---------------------------------------------------------------------------
+// 4. GPT (GPT 2 · Spread-Wing Frost-White Dragon) — 16×12
+// ---------------------------------------------------------------------------
 
-const FRAME_HAPPY_1: &[&str] = &[
-    ".......a........",
-    "..da........ad..",
-    "..daeaaaaaaawd..",
-    "..daaaaaaaaasw..",
-    "..aaLaaaaaaRaa..",
-    "..beabbwwbbabe..",
-    "..bbbbwwwwbbbb.a",
-    "..bcccwwwwcccbab",
-    "..ccccwwwwccccbc",
-    "...ww......ww...",
-    "...ww......ww...",
-    ".hhhhhhhhhhhhhh.",
-];
-
-const FRAME_PET_0: &[&str] = &[
-    "................",
-    ".......a........",
-    "..da........ad..",
-    ".ddaeaaaaaaawdd.",
-    ".daaaaaaaaaaswd.",
-    ".beddbbwwbddeb..",
-    ".bbbbbwwwwbbbb.a",
-    "..bcccwwwwcccbab",
-    "..ccccwwwwccccbc",
-    "...cccccccccc.c.",
-    "...ww......ww...",
-    ".hhhhhhhhhhhhhh.",
-];
-
-const FRAME_PET_1: &[&str] = &[
-    "................",
-    ".......a........",
-    "..da........ad..",
-    "..daeaaaaaaawd..",
-    "..daaaaaaaaasw..",
-    "..beddbwwbddeb.a",
-    "..bbbbwwwwbbbbab",
-    "..bcccwwwwccccbc",
-    "..ccccwwwwcccc.c",
-    "...cccccccccc...",
-    "...ww......ww...",
-    "..hhhhhhhhhhhh..",
-];
-
-const FRAME_FEED_0: &[&str] = &[
-    ".......a........",
-    "..da........ad..",
-    "..daeaaaaaaawd..",
-    "..daaaaaaaaasw..",
-    "..aaLaaaaaaRaa..",
-    "..beLbbwwbbReb..",
-    "..bbbbwwwwbbby.a",
-    "..bcccwwwwccyyyb",
-    "..ccccwwwwcccybc",
-    "...cccccccccc.c.",
-    "...ww......ww...",
-    "..hhhhhhhhhhhh..",
-];
-
-const FRAME_FEED_1: &[&str] = &[
-    "................",
-    ".......a........",
-    "..da........ad..",
-    "..daeaaaaaaawd..",
-    "..daaaaaaaaasw..",
-    "..beddbwwbddeb..",
-    "..bbbbwwwwbbby.a",
-    "..bcccwwwwcccyab",
-    "..ccccwwwwccccbc",
-    "...cccccccccc.c.",
-    "...ww......ww...",
-    "..hhhhhhhhhhhh..",
-];
-
-const FRAME_DRAG_0: &[&str] = &[
-    ".......a........",
-    "..da........ad..",
-    "..daeaaaaaaawd..",
-    "..daaaaaaaaasw..",
-    "..aaLaaaaaaRaa..",
-    "..baLbbwwbbRab..",
-    "..bbbbwwwwbbbb..",
-    "..bcccwwwwcccb.a",
-    "..ccccwwwwccccab",
-    "...ww......ww.bc",
-    "...ww......ww.c.",
-    "................",
-];
-
-const FRAME_DRAG_1: &[&str] = &[
-    ".......a........",
-    "..da........ad..",
-    "..daeaaaaaaawd..",
-    "..daaaaaaaaasw..",
-    "..aaLaaaaaaRaa..",
-    "..baLbbwwbbRab..",
-    "..bbbbwwwwbbbb..",
-    "..bcccwwwwcccba.",
-    "..ccccwwwwccccbc",
-    "..ww........wwc.",
-    "..ww........ww..",
-    "................",
-];
-
-const FRAME_YAWN: &[&str] = &[
-    "................",
-    ".......a........",
-    "..da........ad..",
-    "..daeaaaaaaawd..",
-    "..daaaaaaaaasw..",
-    "..baddbeebddab..",
-    "..bbbbbeebbbbb.a",
-    "..bcccwwwwcccbab",
-    "..ccccwwwwccccbc",
-    "...cccccccccc.c.",
-    "...ww......ww...",
-    "..hhhhhhhhhhhh..",
-];
-
-const FRAME_SLEEP_0: &[&str] = &[
-    "................",
-    "................",
-    "................",
-    "..da........ad..",
-    "..daeaaaaaaawd..",
-    ".daaaaaaaaaaswd.",
-    ".baddbbwwbbddab.",
-    ".bbbbbwwwwbbbbb.",
-    ".bccccwwwwccccba",
-    "..ccccccccccccbc",
-    "..wwww....wwwwc.",
-    ".hhhhhhhhhhhhhh.",
-];
-
-const FRAME_SLEEP_1: &[&str] = &[
-    "................",
-    "................",
-    "................",
-    "................",
-    "..da........ad..",
-    ".ddaeaaaaaaaswd.",
-    ".baddbbwwbbddab.",
-    ".bbbbbwwwwbbbbb.",
-    ".bccccwwwwccccba",
-    "..ccccccccccccbc",
-    "..wwww....wwwwc.",
-    ".hhhhhhhhhhhhhh.",
-];
+const BANK_GPT: SpriteBank = SpriteBank {
+    idle0: &[
+        ".ds....w.....sd.",
+        "..sd........ds..",
+        "..slllllllllls..",
+        "dd.llwwwwwwll.dd",
+        "dswlvwwwwwwvlwsd",
+        "d.slvwwwwwwvls.d",
+        "...llwwwwwwll.ds",
+        "..sllwwwwwwllsd.",
+        "..sllwwwwwwlls..",
+        "...ssllllllss...",
+        "...dd......dd...",
+        "..hhhhhhhhhhhh..",
+    ],
+    idle1: &[
+        "................",
+        ".ds....w.....sd.",
+        "..sd........ds..",
+        "..slllllllllls..",
+        "ddslvwwwwwwvlsdd",
+        "d.slvwwwwwwvls.d",
+        "...llwwwwwwllsd.",
+        "..sllwwwwwwlls..",
+        "..sllwwwwwwlls..",
+        "...ssllllllss...",
+        "...dd......dd...",
+        "..hhhhhhhhhhhh..",
+    ],
+    blink: &[
+        ".ds....w.....sd.",
+        "..sd........ds..",
+        "..slllllllllls..",
+        "dd.llwwwwwwll.dd",
+        "dswlwwwwwwwwlwsd",
+        "d.slddwwwwddls.d",
+        "...llwwwwwwll.ds",
+        "..sllwwwwwwllsd.",
+        "..sllwwwwwwlls..",
+        "...ssllllllss...",
+        "...dd......dd...",
+        "..hhhhhhhhhhhh..",
+    ],
+    typing0: &[
+        ".ds....w.....sd.",
+        "..sd........ds..",
+        "dd.slllllllllsdd",
+        "dswllwwwwwwllwsd",
+        "..slvwwwwwwvls..",
+        "..slvwwwwwwvls..",
+        "..sllwwwwwwllsd.",
+        "..sllwwwwwwlls..",
+        "...dd.llll.dd...",
+        "....dd....dd....",
+        "................",
+        "..hhhhhhhhhhhh..",
+    ],
+    typing1: &[
+        "................",
+        ".ds....w.....sd.",
+        "..sd........ds..",
+        "..slllllllllls..",
+        "ddslvwwwwwwvlsdd",
+        "d.slvwwwwwwvls.d",
+        "..sllwwwwwwll.ds",
+        "..sllwwwwwwllsd.",
+        "...ssllllllss...",
+        "..dd........dd..",
+        "................",
+        "..hhhhhhhhhhhh..",
+    ],
+    happy0: &[
+        ".ds..........sd.",
+        "ddsd........dsdd",
+        "dswslllllllllswd",
+        "..slvwwwwwwvls..",
+        "..slpwwwwwwpls..",
+        "..sllwwwwwwllsd.",
+        "...ssllllllss...",
+        "...dd......dd...",
+        "................",
+        "................",
+        "................",
+        "..hhhhhhhhhhhh..",
+    ],
+    happy1: &[
+        ".ds....w.....sd.",
+        "..sd........ds..",
+        "..slllllllllls..",
+        "dd.llwwwwwwll.dd",
+        "dswlvwwwwwwvlwsd",
+        "d.slpwwwwwwpls.d",
+        "..sllwwwwwwllsd.",
+        "...dd......dd...",
+        "...dd......dd...",
+        "................",
+        "................",
+        ".hhhhhhhhhhhhhh.",
+    ],
+    pet0: &[
+        "................",
+        ".ds....w.....sd.",
+        "..sd........ds..",
+        ".ssllllllllllss.",
+        "ds.lpddwwddplsd.",
+        "d..llwwwwwwll.d.",
+        "..sllwwwwwwllsd.",
+        "..sllwwwwwwlls..",
+        "...ssllllllss...",
+        "...dd......dd...",
+        "................",
+        ".hhhhhhhhhhhhhh.",
+    ],
+    pet1: &[
+        "................",
+        ".ds....w.....sd.",
+        "..sd........ds..",
+        "..slllllllllls..",
+        "ds.lpddwwddplsd.",
+        "d..llwwwwwwll.d.",
+        "..sllwwwwwwll.ds",
+        "..sllwwwwwwllsd.",
+        "...ssllllllss...",
+        "...dd......dd...",
+        "................",
+        "..hhhhhhhhhhhh..",
+    ],
+    feed0: &[
+        ".ds....w.....sd.",
+        "..sd........ds..",
+        "..slllllllllls..",
+        "dd.llwwwwwwll.dd",
+        "dswlvwwwwwwvlwsd",
+        "d.slpwwwwwwpls.d",
+        "...llwwwwwwlyy.s",
+        "..sllwwwwwwlyysd",
+        "..sllwwwwwwlls..",
+        "...ssllllllss...",
+        "...dd......dd...",
+        "..hhhhhhhhhhhh..",
+    ],
+    feed1: &[
+        "................",
+        ".ds....w.....sd.",
+        "..sd........ds..",
+        "..slllllllllls..",
+        "ddslpddwwddplsdd",
+        "d.sllwwwwwwlls.d",
+        "...llwwwwwwlysd.",
+        "..sllwwwwwwlls..",
+        "..sllwwwwwwlls..",
+        "...ssllllllss...",
+        "...dd......dd...",
+        "..hhhhhhhhhhhh..",
+    ],
+    drag0: &[
+        ".ds....w.....sd.",
+        "..sd........ds..",
+        "dd.slllllllllsdd",
+        "dswllwwwwwwllwsd",
+        "d.slvwwwwwwvls.d",
+        "..slvwwwwwwvls..",
+        "...llwwwwwwll.ds",
+        "..sllwwwwwwllsd.",
+        "...ssllllllss...",
+        "...dd......dd...",
+        "...dd......dd...",
+        "................",
+    ],
+    drag1: &[
+        ".ds....w.....sd.",
+        "..sd........ds..",
+        "..slllllllllls..",
+        "dd.llwwwwwwll.dd",
+        "dswlvwwwwwwvlwsd",
+        "d.slvwwwwwwvls.d",
+        "...llwwwwwwllsd.",
+        "..sllwwwwwwlls..",
+        "...ssllllllss...",
+        "..dd........dd..",
+        "..dd........dd..",
+        "................",
+    ],
+    yawn: &[
+        "................",
+        ".ds....w.....sd.",
+        "..sd........ds..",
+        "..slllllllllls..",
+        "dd.lddppppddll.d",
+        "d..llwppppwll..d",
+        "..sllwwwwwwllsd.",
+        "..sllwwwwwwlls..",
+        "...ssllllllss...",
+        "...dd......dd...",
+        "................",
+        "..hhhhhhhhhhhh..",
+    ],
+    sleep0: &[
+        "................",
+        "................",
+        "................",
+        ".ds..........sd.",
+        "..sd........ds..",
+        ".ssllllllllllss.",
+        "ds.lddwwwwddlsd.",
+        "d..llwwwwwwll.d.",
+        "..sllwwwwwwllsd.",
+        "...ssllllllss...",
+        "..dddd....dddd..",
+        ".hhhhhhhhhhhhhh.",
+    ],
+    sleep1: &[
+        "................",
+        "................",
+        "................",
+        "................",
+        ".ds..........sd.",
+        ".dsdlllllllldsd.",
+        "ds.lddwwwwddlsd.",
+        "d..llwwwwwwll.d.",
+        "..sllwwwwwwllsd.",
+        "...ssllllllss...",
+        "..dddd....dddd..",
+        ".hhhhhhhhhhhhhh.",
+    ],
+};
 
 // ---------------------------------------------------------------------------
 // Emotion Symbols
@@ -786,6 +1673,14 @@ const FRAME_SLEEP_1: &[&str] = &[
 const SYM_HEART: &[&str] = &[".r.r.", "rrrrr", ".rrr.", "..r.."];
 
 const SYM_STAR: &[&str] = &["..s..", ".sws.", "swwws", ".sws.", "..s.."];
+
+const SYM_SUN: &[&str] = &["..y..", ".ywy.", "ywwwy", ".ywy.", "..y.."];
+
+const SYM_SPOUT_0: &[&str] = &["..c.c..", ".c.w.c.", "...c...", "...c..."];
+
+const SYM_SPOUT_1: &[&str] = &[".c...c.", "c.w.w.c", "..c.c..", "...c..."];
+
+const SYM_FROST: &[&str] = &["..a..", ".awa.", "awwwa", ".awa.", "..a.."];
 
 const SYM_ZZZ: &[&str] = &["kkk", ".k.", "kkk"];
 
@@ -828,29 +1723,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_pet_frames_match_grid_dimensions() {
-        let frames = [
-            FRAME_IDLE_0,
-            FRAME_IDLE_1,
-            FRAME_BLINK,
-            FRAME_TYPING_0,
-            FRAME_TYPING_1,
-            FRAME_HAPPY_0,
-            FRAME_HAPPY_1,
-            FRAME_PET_0,
-            FRAME_PET_1,
-            FRAME_FEED_0,
-            FRAME_FEED_1,
-            FRAME_DRAG_0,
-            FRAME_DRAG_1,
-            FRAME_YAWN,
-            FRAME_SLEEP_0,
-            FRAME_SLEEP_1,
-        ];
-        for frame in frames {
-            assert_eq!(frame.len(), PET_GRID_H);
-            for row in frame {
-                assert_eq!(row.len(), PET_GRID_W);
+    fn all_species_frames_match_grid_dimensions() {
+        for species in PetSpecies::ALL {
+            let bank = species_bank(species);
+            let frames = [
+                bank.idle0,
+                bank.idle1,
+                bank.blink,
+                bank.typing0,
+                bank.typing1,
+                bank.happy0,
+                bank.happy1,
+                bank.pet0,
+                bank.pet1,
+                bank.feed0,
+                bank.feed1,
+                bank.drag0,
+                bank.drag1,
+                bank.yawn,
+                bank.sleep0,
+                bank.sleep1,
+            ];
+            for (idx, frame) in frames.iter().enumerate() {
+                assert_eq!(
+                    frame.len(),
+                    PET_GRID_H,
+                    "{species:?} frame #{idx} height mismatch"
+                );
+                for (row_idx, row) in frame.iter().enumerate() {
+                    assert_eq!(
+                        row.len(),
+                        PET_GRID_W,
+                        "{species:?} frame #{idx} row {row_idx} width mismatch: {row:?}"
+                    );
+                }
             }
         }
     }
@@ -873,31 +1779,34 @@ mod tests {
     }
 
     #[test]
+    fn species_ids_round_trip() {
+        for species in PetSpecies::ALL {
+            assert_eq!(PetSpecies::from_id(species.id()), Some(species));
+        }
+        assert_eq!(PetSpecies::from_id("unknown"), None);
+    }
+
+    #[test]
     fn idle_transitions_through_yawn_and_sleep_to_zero_fps_dormant() {
         let mut pet = PetState::new(0);
         assert_eq!(pet.tick_mode(true, true), TickMode::Active);
 
-        // Before doze threshold: still Idle
         pet.step_tick(DOZE_AFTER_MS - 1);
         assert_eq!(pet.mood, PetMood::Idle);
 
-        // Crosses doze threshold: Yawn
         pet.step_tick(DOZE_AFTER_MS);
         assert!(matches!(pet.mood, PetMood::Yawn { .. }));
         assert_eq!(pet.tick_mode(true, true), TickMode::Active);
 
-        // Yawn finishes: Sleep (400 ms cadence)
         let sleep_start = DOZE_AFTER_MS + YAWN_MS;
         pet.step_tick(sleep_start);
         assert!(matches!(pet.mood, PetMood::Sleep { .. }));
         assert_eq!(pet.tick_mode(true, true), TickMode::Sleep);
 
-        // Sleep settles into Dormant (0 fps)
         pet.step_tick(sleep_start + DORMANT_AFTER_SLEEP_MS);
         assert_eq!(pet.mood, PetMood::Dormant);
         assert_eq!(pet.tick_mode(true, true), TickMode::Off);
 
-        // Typing wakes Gemini immediately
         pet.on_typing(sleep_start + DORMANT_AFTER_SLEEP_MS + 500);
         assert!(matches!(pet.mood, PetMood::Writing { .. }));
         assert_eq!(pet.tick_mode(true, true), TickMode::Active);
@@ -944,10 +1853,13 @@ mod tests {
     }
 
     #[test]
-    fn render_runs_merges_adjacent_pixels() {
-        let pet = PetState::new(0);
-        let runs = pet.render_runs(true);
-        assert!(!runs.is_empty());
-        assert!(runs.iter().any(|r| r.len > 1));
+    fn render_runs_works_for_every_species() {
+        for species in PetSpecies::ALL {
+            let mut pet = PetState::for_species(species, 0, 0.0);
+            pet.on_celebrate(10);
+            let runs = pet.render_runs(true);
+            assert!(!runs.is_empty());
+            assert!(runs.iter().any(|r| r.len > 1));
+        }
     }
 }
