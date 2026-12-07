@@ -13,6 +13,7 @@ mod find_bar;
 mod git_panel;
 mod i18n;
 mod link_card;
+mod pet;
 mod popover;
 mod save;
 mod search_panel;

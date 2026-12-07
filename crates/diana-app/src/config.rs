@@ -88,6 +88,8 @@ pub struct Config {
     pub typing_sound_profile: Option<String>,
     /// Typing sound volume in `0.1..=1.0`; `None` means default (`0.5`).
     pub typing_sound_volume: Option<f32>,
+    /// Whether the desktop pet (Gemini) is shown in the note pane; `None` means on (`true`).
+    pub show_pet: Option<bool>,
 }
 
 /// How many recent emojis are kept.
@@ -227,6 +229,7 @@ mod tests {
             typing_sound: Some(true),
             typing_sound_profile: Some("mechanical".into()),
             typing_sound_volume: Some(0.7),
+            show_pet: Some(false),
         };
         config.save_to(&path).unwrap();
         assert_eq!(Config::load_from(&path), config);

@@ -389,3 +389,5 @@
 "typing_sound_preview" = "Preview"
 "typing_sound_mute" = "Mute typing sound"
 "typing_sound_unmute" = "Unmute typing sound"
+"show_pet" = "Desktop pet (Gemini)"
+"show_pet_hint" = "Show Gemini the starlight cat in the bottom-right corner of the note pane (hidden in minimal mode)."

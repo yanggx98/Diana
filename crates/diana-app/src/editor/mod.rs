@@ -1664,6 +1664,17 @@ impl Editor {
         self.scroll = Some(handle);
     }
 
+    /// Records a programmatic scroll adjustment made by the workspace (such as compensating for
+    /// minimal-mode chrome transitions) so it is not treated as a manual scrollbar drag.
+    pub fn sync_scroll_y(&mut self, y: Pixels) {
+        self.last_scroll_y = y;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_bounds(&self) -> Option<gpui::Bounds<Pixels>> {
+        self.last_bounds
+    }
+
     /// Replaces the document (for example after the file was reloaded from disk).
     pub fn set_document(&mut self, doc: Document, cx: &mut Context<Self>) {
         self.block_controls.clear();

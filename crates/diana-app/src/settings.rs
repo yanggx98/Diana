@@ -606,6 +606,7 @@ pub fn init(cx: &mut App) {
     if ts_enabled {
         sound::preload(ts_profile);
     }
+    cx.set_global(crate::pet::ShowPet(config.show_pet.unwrap_or(true)));
     install_themes(cx);
 }
 
@@ -695,6 +696,18 @@ fn set_smooth_caret(enabled: bool, cx: &mut App) {
         saved.smooth_caret = Some(enabled);
         if let Err(e) = saved.save_to(&path) {
             eprintln!("cannot save smooth_caret: {e}");
+        }
+    }
+    cx.refresh_windows();
+}
+
+fn set_show_pet(enabled: bool, cx: &mut App) {
+    cx.set_global(crate::pet::ShowPet(enabled));
+    if let Some(path) = config::default_path() {
+        let mut saved = Config::load_from(&path);
+        saved.show_pet = Some(enabled);
+        if let Err(e) = saved.save_to(&path) {
+            eprintln!("cannot save show_pet: {e}");
         }
     }
     cx.refresh_windows();
@@ -2904,6 +2917,13 @@ impl Render for SettingsView {
             .on_click(|checked, _, cx| {
                 set_typing_sound_enabled(*checked, cx);
             });
+        let show_pet = crate::pet::enabled(cx);
+        let show_pet_switch = Switch::new("show-pet")
+            .checked(show_pet)
+            .accessibility_label(tr("show_pet"))
+            .on_click(|checked, _, cx| {
+                set_show_pet(*checked, cx);
+            });
         let typing_sound_profile_control =
             Self::segmented_box(cx).children(SoundProfile::ALL.iter().copied().map(|profile| {
                 let label = tr(match profile {
@@ -3405,6 +3425,10 @@ impl Render for SettingsView {
                                     .into_any_element(),
                                 );
                             }
+                            rows.push(
+                                Self::row(tr("show_pet"), tr("show_pet_hint"), show_pet_switch, cx)
+                                    .into_any_element(),
+                            );
                             rows
                         },
                         cx,

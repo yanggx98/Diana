@@ -9,6 +9,7 @@ may change behaviour).
 
 ### Added
 
+- Add the optional pixel-art desktop pet **Gemini** (a starlight cat with time-of-day habitat props) in the bottom-right corner of the note pane, featuring typing/save reactions, poke/pet/feed interactions, drag-and-bounce physics, automatic `0 fps` dormancy when idle or unfocused, automatic hiding in minimal mode, and a Settings > Editor toggle (`show_pet` in `config.toml`), along with exported sprite sheets in `assets/pet/gemini/`.
 - Double-tap `Ctrl` inside the editor to select the block under the caret and toggle its block action menu (with the paper-lift highlight), and navigate or confirm block menu items with arrow keys (`Up` / `Down` / `Right` / `Left`) and `Enter`.
 - Support creating folders inline in the sidebar tree (including multi-level paths like `a/b/c`) and highlight the active note's direct parent folder subtree with a subtle background tint.
 - Add optional mechanical keyboard typing sound effects in Settings > Editor (off by default, with volume control, preview, Chinese IME composition/commit feedback, and a quick mute toggle in the note header when enabled; persisted as `typing_sound`, `typing_sound_profile`, and `typing_sound_volume` in `config.toml`).
@@ -24,6 +25,7 @@ may change behaviour).
 
 ### Fixed
 
+- Prevent the editor from jumping vertically when toggling between minimal (focus) mode and normal mode by accounting for the collapsing header chrome in scroll compensation and matching minimal-mode top padding to the header plus normal top padding.
 - Fix the dark mode window close button hover and active colors to use deep red with a white `×` icon instead of the component library's low-contrast red-on-pink default.
 - Keep fenced code blocks rendered inside their box with monospace styling and IME underline while composing text with an input method (including on the opening fence line).
 - Keep ATX heading font size, bold weight, and spacing stable while composing text with an input method after `# `.

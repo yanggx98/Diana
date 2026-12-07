@@ -84,9 +84,10 @@ const WATCH_TICK: Duration = Duration::from_millis(400);
 const MINIMAL_SECONDS: f32 = 0.22;
 const PEEK_SECONDS: f32 = 0.16;
 /// Space above the note's text (and the outline) in normal and in minimal mode; the latter
-/// keeps clear of the window buttons.
+/// matches `HEADER_HEIGHT + NOTE_TOP` so the chrome collapse and top padding cancel out cleanly
+/// while clearing the window buttons.
 const NOTE_TOP: f32 = 16.0;
-const NOTE_TOP_MINIMAL: f32 = 44.0;
+const NOTE_TOP_MINIMAL: f32 = HEADER_HEIGHT + NOTE_TOP;
 /// Height of the note's name block in minimal mode (the name and the gap under it).
 const TITLE_BLOCK_HEIGHT: f32 = 72.0;
 
@@ -985,6 +986,8 @@ pub struct Workspace {
     watcher: Option<VaultWatcher>,
     /// Collects what the watcher saw every `WATCH_TICK` and acts on it.
     watch_task: Option<Task<()>>,
+    /// Desktop pet (Gemini) floating in the bottom-right corner of the note pane.
+    pet: Entity<crate::pet::PetView>,
 }
 
 impl Workspace {
@@ -1102,6 +1105,7 @@ impl Workspace {
             watching: false,
             watcher: None,
             watch_task: None,
+            pet: cx.new(crate::pet::PetView::new),
         };
         match vault {
             Some(Ok(vault)) => {
@@ -1114,7 +1118,9 @@ impl Workspace {
         // save when the window loses focus; look for outside changes when it gets it back
         window.focus(&this.root_focus, cx);
         this._activation = Some(cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
+            let active = window.is_window_active();
+            this.pet.update(cx, |p, cx| p.set_window_active(active, cx));
+            if active {
                 this.check_external(cx);
             } else {
                 // a menu left open would still be there, floating, when the user comes back
@@ -2879,6 +2885,7 @@ impl Workspace {
         if self.save != SaveState::Conflict {
             self.schedule_save(cx);
         }
+        self.pet.update(cx, |p, cx| p.on_typing(cx));
         cx.notify();
     }
 
@@ -2947,6 +2954,7 @@ impl Workspace {
                 self.refresh_tags_of(vec![note.path.clone()], cx);
                 editor.update(cx, |e, _| e.doc_mut().mark_saved(text, &bytes, hash));
                 self.close_warned = false;
+                self.pet.update(cx, |p, cx| p.on_celebrate(cx));
                 if current {
                     let modified = editor.read(cx).doc().is_modified();
                     self.save = SaveState::after_write(modified);
@@ -7049,7 +7057,7 @@ impl Workspace {
 
     /// Moves the transitions on by `dt` seconds. Returns whether any is still going.
     fn advance_animations(&mut self, dt: f32, cx: &mut Context<Self>) -> bool {
-        let before = self.lead_height(cx);
+        let before = self.note_top_in_window(cx);
         let moving_minimal = self.minimal.step(dt);
         let moving_peek = self.peek.step(dt);
         let moving_outline = self.outline_anim.step(dt);
@@ -7085,12 +7093,16 @@ impl Workspace {
         } else {
             false
         };
-        // a note scrolled down keeps what it shows while the space above its text changes
-        let shift = self.lead_height(cx) - before;
+        // a note scrolled down keeps its text at the same screen Y while chrome, padding and the
+        // title block above it change height
+        let shift = self.note_top_in_window(cx) - before;
         let mut offset = self.note_scroll.offset();
         if shift != 0.0 && offset.y < Pixels::ZERO {
             offset.y = (offset.y - px(shift)).min(Pixels::ZERO);
             self.note_scroll.set_offset(offset);
+            if let Some(editor) = &self.editor {
+                editor.update(cx, |e, _| e.sync_scroll_y(offset.y));
+            }
         }
         cx.notify();
         moving_minimal
@@ -7121,9 +7133,16 @@ impl Workspace {
         }
     }
 
-    /// The space above the note's text: its top padding and the title block.
+    /// The space above the note's text inside the scroll container: its top padding and the title
+    /// block.
     fn lead_height(&self, cx: &App) -> f32 {
         note_top_padding(self.minimal.eased()) + self.title_block_height(cx)
+    }
+
+    /// Distance from the top of the window to the top of the note's text (ignoring scroll): the
+    /// visible part of the header chrome plus the padding and title block inside the scroll area.
+    fn note_top_in_window(&self, cx: &App) -> f32 {
+        HEADER_HEIGHT * (1.0 - self.minimal.eased()) + self.lead_height(cx)
     }
 
     // ---- the note pane -----------------------------------------------------------------
@@ -7640,12 +7659,17 @@ impl Workspace {
             .h(px(12.0))
         });
 
+        let bg = t.background;
+        let show_pet = crate::pet::enabled(cx) && !self.minimal.target_on();
+        self.pet.update(cx, |p, cx| p.set_visible(show_pet, cx));
+        let pet_view = show_pet.then(|| self.pet.clone());
+
         v_flex()
             .relative()
             .flex_1()
             .min_w(px(0.0))
             .h_full()
-            .bg(t.background)
+            .bg(bg)
             .children(chrome)
             .child(
                 h_flex()
@@ -7662,6 +7686,7 @@ impl Workspace {
                             .flex_col()
                             .child(body)
                             .children(scroll_shadow)
+                            .children(pet_view)
                             .when_some(self.find_bar.as_ref(), |d, fb| {
                                 let base_top = 8.0 + 36.0 * m;
                                 d.child(
@@ -8978,20 +9003,58 @@ mod tests {
     fn the_transition_keeps_a_scrolled_note_where_it_is(cx: &mut TestAppContext) {
         // long enough to scroll, or the draw puts the offset back to 0
         let long = "line\n".repeat(300);
-        let (f, cx) = open_vault(&[("a.md", long.as_bytes())], cx);
+        let dup_long = format!("# b\n{long}");
+        let (f, cx) = open_vault(
+            &[("a.md", long.as_bytes()), ("b.md", dup_long.as_bytes())],
+            cx,
+        );
         open_note(&f, "a.md", cx);
-        f.ws.update(cx, |w, _| {
+        let editor_y = |f: &Fixture, cx: &mut VisualTestContext| -> Pixels {
+            cx.run_until_parked();
+            f.ws.read_with(cx, |w, cx| {
+                w.editor
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .last_bounds()
+                    .unwrap()
+                    .origin
+                    .y
+            })
+        };
+        f.ws.update(cx, |w, cx| {
             w.note_scroll.set_offset(gpui::point(px(0.0), px(-200.0)));
+            cx.notify();
         });
-        minimal(&f, true, cx);
+        let y_normal = editor_y(&f, cx);
+        // midway through the transition and once settled, the editor stays at the same screen Y
+        cx.update(|window, cx| f.ws.update(cx, |w, cx| w.set_minimal(true, window, cx)));
+        f.ws.update(cx, |w, cx| w.advance_animations(MINIMAL_SECONDS * 0.5, cx));
+        let y_mid = editor_y(&f, cx);
+        assert!(
+            (y_mid - y_normal).abs() < px(0.5),
+            "midway jump: y_normal={y_normal:?}, y_mid={y_mid:?}"
+        );
+        f.ws.update(cx, |w, cx| w.advance_animations(10.0, cx));
         let offset = f.ws.read_with(cx, |w, _| w.note_scroll.offset().y);
-        // the name block and the wider top padding pushed the text down; the offset made up
-        let grown = TITLE_BLOCK_HEIGHT + NOTE_TOP_MINIMAL - NOTE_TOP;
+        // chrome shrank by HEADER_HEIGHT while top_pad + title_block grew; net screen shift is
+        // TITLE_BLOCK_HEIGHT + (NOTE_TOP_MINIMAL - NOTE_TOP - HEADER_HEIGHT) = TITLE_BLOCK_HEIGHT
+        let grown = TITLE_BLOCK_HEIGHT + NOTE_TOP_MINIMAL - NOTE_TOP - HEADER_HEIGHT;
         assert_eq!(offset, px(-200.0 - grown));
+        let y_minimal = editor_y(&f, cx);
+        assert!(
+            (y_minimal - y_normal).abs() < px(0.5),
+            "minimal jump: y_normal={y_normal:?}, y_minimal={y_minimal:?}"
+        );
         minimal(&f, false, cx);
         assert_eq!(
             f.ws.read_with(cx, |w, _| w.note_scroll.offset().y),
             px(-200.0)
+        );
+        let y_back = editor_y(&f, cx);
+        assert!(
+            (y_back - y_normal).abs() < px(0.5),
+            "return jump: y_normal={y_normal:?}, y_back={y_back:?}"
         );
         // a note at the top stays at the top
         f.ws.update(cx, |w, _| {
@@ -8999,6 +9062,14 @@ mod tests {
         });
         minimal(&f, true, cx);
         assert_eq!(f.ws.read_with(cx, |w, _| w.note_scroll.offset().y), px(0.0));
+        minimal(&f, false, cx);
+        // a note whose first heading duplicates its title does not move vertically even at y = 0
+        open_note(&f, "b.md", cx);
+        let y_dup_normal = editor_y(&f, cx);
+        minimal(&f, true, cx);
+        assert!((editor_y(&f, cx) - y_dup_normal).abs() < px(0.5));
+        minimal(&f, false, cx);
+        assert!((editor_y(&f, cx) - y_dup_normal).abs() < px(0.5));
     }
 
     #[gpui::test]
