@@ -513,7 +513,7 @@ struct PropEdit {
     _sub: Subscription,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum BlockMenuPage {
     #[default]
     Actions,
@@ -659,6 +659,98 @@ fn place_block_menu(
     }
 }
 
+/// One keyboard-selectable row inside the open block menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BlockMenuItem {
+    CardOpen(String),
+    CardCopy(String),
+    CardEdit(usize),
+    CardRefresh(usize),
+    CardStyleMenu,
+    CardToLink(usize),
+    CalloutSettings,
+    TurnIntoMenu,
+    MoveUp(usize),
+    MoveDown(usize),
+    CopyBlock(usize),
+    DeleteBlock(usize),
+    Back(BlockMenuPage),
+    TurnInto(usize, diana_core::block_edit::TurnInto),
+    SetCardStyle(usize, Option<diana_core::card::CardStyle>),
+}
+
+const CARD_STYLE_CHOICES: [Option<diana_core::card::CardStyle>; 6] = [
+    None,
+    Some(diana_core::card::CardStyle::Classic),
+    Some(diana_core::card::CardStyle::Compact),
+    Some(diana_core::card::CardStyle::Banner),
+    Some(diana_core::card::CardStyle::Media),
+    Some(diana_core::card::CardStyle::Minimal),
+];
+
+const TURN_INTO_TARGETS: [(&str, IconName, &str, diana_core::block_edit::TurnInto); 10] = [
+    (
+        "turn-p",
+        IconName::Pilcrow,
+        "turn_paragraph",
+        diana_core::block_edit::TurnInto::Paragraph,
+    ),
+    (
+        "turn-h1",
+        IconName::Heading1,
+        "slash.h1",
+        diana_core::block_edit::TurnInto::Heading(1),
+    ),
+    (
+        "turn-h2",
+        IconName::Heading2,
+        "slash.h2",
+        diana_core::block_edit::TurnInto::Heading(2),
+    ),
+    (
+        "turn-h3",
+        IconName::Heading3,
+        "slash.h3",
+        diana_core::block_edit::TurnInto::Heading(3),
+    ),
+    (
+        "turn-ul",
+        IconName::List,
+        "slash.bullet",
+        diana_core::block_edit::TurnInto::Bullet,
+    ),
+    (
+        "turn-ol",
+        IconName::ListOrdered,
+        "slash.numbered",
+        diana_core::block_edit::TurnInto::Numbered,
+    ),
+    (
+        "turn-task",
+        IconName::ListChecks,
+        "slash.task",
+        diana_core::block_edit::TurnInto::Task,
+    ),
+    (
+        "turn-quote",
+        IconName::Quote,
+        "slash.quote",
+        diana_core::block_edit::TurnInto::Quote,
+    ),
+    (
+        "turn-callout",
+        IconName::Info,
+        "slash.callout",
+        diana_core::block_edit::TurnInto::Callout,
+    ),
+    (
+        "turn-code",
+        IconName::Code,
+        "slash.code",
+        diana_core::block_edit::TurnInto::CodeBlock,
+    ),
+];
+
 fn block_menu_row(
     id: impl Into<ElementId>,
     icon_name: IconName,
@@ -769,6 +861,8 @@ pub struct Workspace {
     table_menu: Option<Point<Pixels>>,
     block_menu: Option<(usize, Point<Pixels>)>,
     block_menu_page: BlockMenuPage,
+    /// Highlighted row index inside the open block menu (for Up / Down / Enter navigation).
+    block_menu_selected: usize,
     /// Bumped each time `block_menu` opens so its pop-out animation replays cleanly.
     block_menu_seq: usize,
     table_handle_menu: Option<(usize, TableHandle, Point<Pixels>)>,
@@ -934,6 +1028,7 @@ impl Workspace {
             table_menu: None,
             block_menu: None,
             block_menu_page: BlockMenuPage::Actions,
+            block_menu_selected: 0,
             block_menu_seq: 0,
             table_handle_menu: None,
             delete_folder: None,
@@ -2278,6 +2373,7 @@ impl Workspace {
                             .as_ref()
                             .and_then(|editor| editor.update(cx, |e, _| e.take_block_menu()));
                         this.block_menu_page = BlockMenuPage::Actions;
+                        this.block_menu_selected = 0;
                         if this.block_menu.is_some() {
                             this.block_menu_seq = this.block_menu_seq.wrapping_add(1);
                         }
@@ -4343,6 +4439,7 @@ impl Workspace {
                     .child(tr("block_menu_back"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.block_menu_page = BlockMenuPage::Actions;
+                        this.block_menu_selected = 0;
                         cx.notify();
                     })),
             )
@@ -4355,38 +4452,275 @@ impl Workspace {
                     .truncate()
                     .child(tr("card_menu_style")),
             );
-        let style_choices = [
-            None,
-            Some(diana_core::card::CardStyle::Classic),
-            Some(diana_core::card::CardStyle::Compact),
-            Some(diana_core::card::CardStyle::Banner),
-            Some(diana_core::card::CardStyle::Media),
-            Some(diana_core::card::CardStyle::Minimal),
-        ];
+        let selected_row = self.block_menu_selected;
         v_flex()
             .child(head)
             .child(div().my_1().h(px(1.0)).bg(border))
-            .children(style_choices.into_iter().enumerate().map(|(idx, choice)| {
-                let selected = active_style == choice;
-                block_menu_row(
-                    ("block-card-style", idx),
-                    IconName::LayoutDashboard,
-                    tr(card_style_label(choice)),
-                    cx,
-                )
-                .when(selected, |row| {
-                    row.child(icon(IconName::Check).size(px(14.0)))
-                })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.block_menu = None;
-                    if let Some(editor) = this.editor.clone() {
-                        editor.update(cx, |e, cx| e.set_card_style(start, choice, cx));
-                    }
-                    this.focus_editor_or_root(window, cx);
-                    cx.notify();
-                }))
-            }))
+            .children(
+                CARD_STYLE_CHOICES
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, choice)| {
+                        let selected = active_style == choice;
+                        let focused = idx == selected_row;
+                        block_menu_row(
+                            ("block-card-style", idx),
+                            IconName::LayoutDashboard,
+                            tr(card_style_label(choice)),
+                            cx,
+                        )
+                        .when(focused, |row| row.bg(hover))
+                        .when(selected, |row| {
+                            row.child(icon(IconName::Check).size(px(14.0)))
+                        })
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.block_menu = None;
+                                if let Some(editor) = this.editor.clone() {
+                                    editor.update(cx, |e, cx| e.set_card_style(start, choice, cx));
+                                }
+                                this.focus_editor_or_root(window, cx);
+                                cx.notify();
+                            },
+                        ))
+                    }),
+            )
             .into_any_element()
+    }
+
+    /// Returns the ordered keyboard-selectable items for the currently open block menu page.
+    fn block_menu_items(&self, cx: &App) -> Vec<BlockMenuItem> {
+        let Some((index, _)) = self.block_menu else {
+            return Vec::new();
+        };
+        let Some(editor) = self.editor.as_ref().map(|e| e.read(cx)) else {
+            return Vec::new();
+        };
+        let (up, down) = editor.block_moves(index);
+        let convertible = editor.block_can_turn_into(index);
+        let callout = editor.callout_for_block(index);
+        let card = editor.card_for_block(index);
+        match self.block_menu_page {
+            BlockMenuPage::Convert if convertible => {
+                let mut items = vec![BlockMenuItem::Back(BlockMenuPage::Actions)];
+                items.extend(
+                    TURN_INTO_TARGETS
+                        .iter()
+                        .map(|(_, _, _, target)| BlockMenuItem::TurnInto(index, *target)),
+                );
+                items
+            }
+            BlockMenuPage::CardStyle => {
+                if let Some(card) = card {
+                    CARD_STYLE_CHOICES
+                        .iter()
+                        .map(|choice| BlockMenuItem::SetCardStyle(card.range.start, *choice))
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            }
+            BlockMenuPage::Callout | BlockMenuPage::CalloutType | BlockMenuPage::CalloutFold
+                if callout.is_some() =>
+            {
+                Vec::new()
+            }
+            _ => {
+                let mut items = Vec::new();
+                if let Some(card) = card {
+                    items.push(BlockMenuItem::CardOpen(card.data.url.clone()));
+                    items.push(BlockMenuItem::CardCopy(card.data.url));
+                    items.push(BlockMenuItem::CardEdit(card.range.start));
+                    items.push(BlockMenuItem::CardRefresh(card.range.start));
+                    items.push(BlockMenuItem::CardStyleMenu);
+                    items.push(BlockMenuItem::CardToLink(card.range.start));
+                }
+                if callout.is_some() {
+                    items.push(BlockMenuItem::CalloutSettings);
+                }
+                if convertible {
+                    items.push(BlockMenuItem::TurnIntoMenu);
+                }
+                if up {
+                    items.push(BlockMenuItem::MoveUp(index));
+                }
+                if down {
+                    items.push(BlockMenuItem::MoveDown(index));
+                }
+                items.push(BlockMenuItem::CopyBlock(index));
+                items.push(BlockMenuItem::DeleteBlock(index));
+                items
+            }
+        }
+    }
+
+    fn run_block_menu_item(
+        &mut self,
+        item: BlockMenuItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match item {
+            BlockMenuItem::CardOpen(url) => {
+                self.block_menu = None;
+                cx.open_url(&url);
+            }
+            BlockMenuItem::CardCopy(url) => {
+                self.block_menu = None;
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(url));
+            }
+            BlockMenuItem::CardEdit(start) => {
+                self.block_menu = None;
+                if let Some(editor) = self.editor.clone() {
+                    editor.update(cx, |e, cx| e.edit_card_source(start, cx));
+                }
+                self.focus_editor_or_root(window, cx);
+            }
+            BlockMenuItem::CardRefresh(start) => {
+                self.block_menu = None;
+                if let Some(editor) = self.editor.clone() {
+                    editor.update(cx, |e, cx| e.refresh_card(start, cx));
+                }
+            }
+            BlockMenuItem::CardStyleMenu => {
+                self.block_menu_page = BlockMenuPage::CardStyle;
+                self.block_menu_selected = 0;
+            }
+            BlockMenuItem::CardToLink(start) => {
+                self.block_menu = None;
+                if let Some(editor) = self.editor.clone() {
+                    editor.update(cx, |e, cx| e.convert_card_to_link(start, cx));
+                }
+                self.focus_editor_or_root(window, cx);
+            }
+            BlockMenuItem::CalloutSettings => {
+                self.block_menu_page = BlockMenuPage::Callout;
+                self.block_menu_selected = 0;
+            }
+            BlockMenuItem::TurnIntoMenu => {
+                self.block_menu_page = BlockMenuPage::Convert;
+                self.block_menu_selected = 1;
+            }
+            BlockMenuItem::MoveUp(index) => {
+                self.block_menu = None;
+                if let Some(editor) = self.editor.clone() {
+                    editor.update(cx, |e, cx| e.move_block(index, index.saturating_sub(1), cx));
+                }
+                self.focus_editor_or_root(window, cx);
+            }
+            BlockMenuItem::MoveDown(index) => {
+                self.block_menu = None;
+                if let Some(editor) = self.editor.clone() {
+                    editor.update(cx, |e, cx| e.move_block(index, index + 2, cx));
+                }
+                self.focus_editor_or_root(window, cx);
+            }
+            BlockMenuItem::CopyBlock(index) => {
+                self.block_menu = None;
+                if let Some(editor) = self.editor.clone() {
+                    editor.update(cx, |e, cx| {
+                        e.copy_block(index, cx);
+                    });
+                }
+                self.focus_editor_or_root(window, cx);
+            }
+            BlockMenuItem::DeleteBlock(index) => {
+                self.block_menu = None;
+                if let Some(editor) = self.editor.clone() {
+                    editor.update(cx, |e, cx| e.delete_block(index, cx));
+                }
+                self.focus_editor_or_root(window, cx);
+            }
+            BlockMenuItem::Back(page) => {
+                self.block_menu_page = page;
+                self.block_menu_selected = 0;
+            }
+            BlockMenuItem::TurnInto(index, target) => {
+                self.block_menu = None;
+                if let Some(editor) = self.editor.clone() {
+                    editor.update(cx, |e, cx| e.turn_block_into(index, target, cx));
+                }
+                self.focus_editor_or_root(window, cx);
+            }
+            BlockMenuItem::SetCardStyle(start, choice) => {
+                self.block_menu = None;
+                if let Some(editor) = self.editor.clone() {
+                    editor.update(cx, |e, cx| e.set_card_style(start, choice, cx));
+                }
+                self.focus_editor_or_root(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_block_menu_key(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.block_menu.is_none() {
+            return false;
+        }
+        match key {
+            "up" | "down" => {
+                let items = self.block_menu_items(cx);
+                if items.is_empty() {
+                    return false;
+                }
+                let len = items.len();
+                let cur = self.block_menu_selected.min(len - 1);
+                self.block_menu_selected = if key == "up" {
+                    (cur + len - 1) % len
+                } else {
+                    (cur + 1) % len
+                };
+                cx.notify();
+                true
+            }
+            "enter" => {
+                let items = self.block_menu_items(cx);
+                if let Some(item) = items
+                    .get(self.block_menu_selected.min(items.len().saturating_sub(1)))
+                    .cloned()
+                {
+                    self.run_block_menu_item(item, window, cx);
+                    return true;
+                }
+                false
+            }
+            "right" => {
+                let items = self.block_menu_items(cx);
+                if let Some(
+                    item @ (BlockMenuItem::TurnIntoMenu
+                    | BlockMenuItem::CardStyleMenu
+                    | BlockMenuItem::CalloutSettings),
+                ) = items
+                    .get(self.block_menu_selected.min(items.len().saturating_sub(1)))
+                    .cloned()
+                {
+                    self.run_block_menu_item(item, window, cx);
+                    return true;
+                }
+                false
+            }
+            "left" => {
+                let back = match self.block_menu_page {
+                    BlockMenuPage::Actions => return false,
+                    BlockMenuPage::Convert | BlockMenuPage::CardStyle | BlockMenuPage::Callout => {
+                        BlockMenuPage::Actions
+                    }
+                    BlockMenuPage::CalloutType | BlockMenuPage::CalloutFold => {
+                        BlockMenuPage::Callout
+                    }
+                };
+                self.block_menu_page = back;
+                self.block_menu_selected = 0;
+                cx.notify();
+                true
+            }
+            _ => false,
+        }
     }
 
     fn render_block_menu(
@@ -4401,10 +4735,12 @@ impl Workspace {
         let callout = editor.callout_for_block(index);
         let card = editor.card_for_block(index);
         let t = cx.theme();
-        let (border, muted) = (t.border, t.muted_foreground);
-        let action_row = |id, icon_name, label, cx: &mut Context<Self>| {
-            block_menu_row(id, icon_name, label, cx).on_click(cx.listener(
-                move |this, _, window, cx| {
+        let (border, muted, hover) = (t.border, t.muted_foreground, t.list_hover);
+        let selected_row = self.block_menu_selected;
+        let action_row = |id, icon_name, label, focused: bool, cx: &mut Context<Self>| {
+            block_menu_row(id, icon_name, label, cx)
+                .when(focused, |row| row.bg(hover))
+                .on_click(cx.listener(move |this, _, window, cx| {
                     this.block_menu = None;
                     if let Some(editor) = this.editor.clone() {
                         editor.update(cx, |editor, cx| match id {
@@ -4418,16 +4754,27 @@ impl Workspace {
                     }
                     this.focus_editor_or_root(window, cx);
                     cx.notify();
-                },
-            ))
+                }))
         };
         let actions = |cx: &mut Context<Self>| {
+            let mut row_idx = 0usize;
+            let mut next_focused = || {
+                let is_sel = row_idx == selected_row;
+                row_idx += 1;
+                is_sel
+            };
             v_flex()
                 .when_some(card.clone(), |menu, card| {
                     let start = card.range.start;
                     let url_open = card.data.url.clone();
                     let url_copy = card.data.url.clone();
                     let style_label = tr(card_style_label(card.data.style));
+                    let f_open = next_focused();
+                    let f_copy = next_focused();
+                    let f_edit = next_focused();
+                    let f_refresh = next_focused();
+                    let f_style = next_focused();
+                    let f_link = next_focused();
                     menu.child(
                         block_menu_row(
                             "block-card-open",
@@ -4435,6 +4782,7 @@ impl Workspace {
                             tr("card_menu_open"),
                             cx,
                         )
+                        .when(f_open, |row| row.bg(hover))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.block_menu = None;
                             cx.open_url(&url_open);
@@ -4443,6 +4791,7 @@ impl Workspace {
                     )
                     .child(
                         block_menu_row("block-card-copy", IconName::Copy, tr("card_menu_copy"), cx)
+                            .when(f_copy, |row| row.bg(hover))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.block_menu = None;
                                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(
@@ -4453,6 +4802,7 @@ impl Workspace {
                     )
                     .child(
                         block_menu_row("block-card-edit", IconName::Code, tr("card_menu_edit"), cx)
+                            .when(f_edit, |row| row.bg(hover))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.block_menu = None;
                                 if let Some(editor) = this.editor.clone() {
@@ -4469,6 +4819,7 @@ impl Workspace {
                             tr("card_menu_refresh"),
                             cx,
                         )
+                        .when(f_refresh, |row| row.bg(hover))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.block_menu = None;
                             if let Some(editor) = this.editor.clone() {
@@ -4484,6 +4835,7 @@ impl Workspace {
                             tr("card_menu_style"),
                             cx,
                         )
+                        .when(f_style, |row| row.bg(hover))
                         .child(
                             div()
                                 .text_xs()
@@ -4499,6 +4851,7 @@ impl Workspace {
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.block_menu_page = BlockMenuPage::CardStyle;
+                            this.block_menu_selected = 0;
                             cx.notify();
                         })),
                     )
@@ -4509,6 +4862,7 @@ impl Workspace {
                             tr("card_menu_to_link"),
                             cx,
                         )
+                        .when(f_link, |row| row.bg(hover))
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
                                 this.block_menu = None;
@@ -4522,6 +4876,7 @@ impl Workspace {
                     )
                 })
                 .when(callout.is_some(), |menu| {
+                    let focused = next_focused();
                     menu.child(
                         block_menu_row(
                             "block-callout-settings",
@@ -4529,19 +4884,24 @@ impl Workspace {
                             tr("block_callout_style"),
                             cx,
                         )
+                        .when(focused, |row| row.bg(hover))
                         .child(icon(IconName::ChevronRight))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.block_menu_page = BlockMenuPage::Callout;
+                            this.block_menu_selected = 0;
                             cx.notify();
                         })),
                     )
                 })
                 .when(convertible, |menu| {
+                    let focused = next_focused();
                     menu.child(
                         block_menu_row("block-convert", IconName::RefreshCw, tr("turn_into"), cx)
+                            .when(focused, |row| row.bg(hover))
                             .child(icon(IconName::ChevronRight))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.block_menu_page = BlockMenuPage::Convert;
+                                this.block_menu_selected = 1;
                                 cx.notify();
                             })),
                     )
@@ -4550,96 +4910,44 @@ impl Workspace {
                     menu.child(div().my_1().h(px(1.0)).bg(border))
                 })
                 .when(up, |menu| {
-                    menu.child(action_row("block-up", IconName::ArrowUp, tr("move_up"), cx))
+                    let focused = next_focused();
+                    menu.child(action_row(
+                        "block-up",
+                        IconName::ArrowUp,
+                        tr("move_up"),
+                        focused,
+                        cx,
+                    ))
                 })
                 .when(down, |menu| {
+                    let focused = next_focused();
                     menu.child(action_row(
                         "block-down",
                         IconName::ArrowDown,
                         tr("move_down"),
+                        focused,
                         cx,
                     ))
                 })
-                .child(action_row(
-                    "block-clip",
-                    IconName::Copy,
-                    tr("copy_block"),
-                    cx,
-                ))
+                .child({
+                    let focused = next_focused();
+                    action_row("block-clip", IconName::Copy, tr("copy_block"), focused, cx)
+                })
                 .child(div().my_1().h(px(1.0)).bg(border))
-                .child(action_row(
-                    "block-delete",
-                    IconName::Trash,
-                    tr("delete_block"),
-                    cx,
-                ))
+                .child({
+                    let focused = next_focused();
+                    action_row(
+                        "block-delete",
+                        IconName::Trash,
+                        tr("delete_block"),
+                        focused,
+                        cx,
+                    )
+                })
                 .into_any_element()
         };
         let page = self.block_menu_page;
         let content = if page == BlockMenuPage::Convert && convertible {
-            use diana_core::block_edit::TurnInto;
-            let targets = [
-                (
-                    "turn-p",
-                    IconName::Pilcrow,
-                    tr("turn_paragraph"),
-                    TurnInto::Paragraph,
-                ),
-                (
-                    "turn-h1",
-                    IconName::Heading1,
-                    tr("slash.h1"),
-                    TurnInto::Heading(1),
-                ),
-                (
-                    "turn-h2",
-                    IconName::Heading2,
-                    tr("slash.h2"),
-                    TurnInto::Heading(2),
-                ),
-                (
-                    "turn-h3",
-                    IconName::Heading3,
-                    tr("slash.h3"),
-                    TurnInto::Heading(3),
-                ),
-                (
-                    "turn-ul",
-                    IconName::List,
-                    tr("slash.bullet"),
-                    TurnInto::Bullet,
-                ),
-                (
-                    "turn-ol",
-                    IconName::ListOrdered,
-                    tr("slash.numbered"),
-                    TurnInto::Numbered,
-                ),
-                (
-                    "turn-task",
-                    IconName::ListChecks,
-                    tr("slash.task"),
-                    TurnInto::Task,
-                ),
-                (
-                    "turn-quote",
-                    IconName::Quote,
-                    tr("slash.quote"),
-                    TurnInto::Quote,
-                ),
-                (
-                    "turn-callout",
-                    IconName::Info,
-                    tr("slash.callout"),
-                    TurnInto::Callout,
-                ),
-                (
-                    "turn-code",
-                    IconName::Code,
-                    tr("slash.code"),
-                    TurnInto::CodeBlock,
-                ),
-            ];
             v_flex()
                 .child(
                     block_menu_row(
@@ -4648,24 +4956,28 @@ impl Workspace {
                         tr("block_menu_back"),
                         cx,
                     )
+                    .when(selected_row == 0, |row| row.bg(hover))
                     .child(div().text_sm().child(tr("turn_into")))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.block_menu_page = BlockMenuPage::Actions;
+                        this.block_menu_selected = 0;
                         cx.notify();
                     })),
                 )
-                .children(targets.into_iter().map(|(id, icon_name, label, target)| {
-                    block_menu_row(id, icon_name, label, cx).on_click(cx.listener(
-                        move |this, _, window, cx| {
-                            this.block_menu = None;
-                            if let Some(editor) = this.editor.clone() {
-                                editor.update(cx, |e, cx| e.turn_block_into(index, target, cx));
-                            }
-                            this.focus_editor_or_root(window, cx);
-                            cx.notify();
-                        },
-                    ))
-                }))
+                .children(TURN_INTO_TARGETS.into_iter().enumerate().map(
+                    |(idx, (id, icon_name, label_key, target))| {
+                        block_menu_row(id, icon_name, tr(label_key), cx)
+                            .when(selected_row == idx + 1, |row| row.bg(hover))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.block_menu = None;
+                                if let Some(editor) = this.editor.clone() {
+                                    editor.update(cx, |e, cx| e.turn_block_into(index, target, cx));
+                                }
+                                this.focus_editor_or_root(window, cx);
+                                cx.notify();
+                            }))
+                    },
+                ))
                 .into_any_element()
         } else if matches!(
             page,
@@ -7663,6 +7975,14 @@ impl Render for Workspace {
                         cx.stop_propagation();
                         cx.notify();
                     }
+                } else if this.rename.is_none()
+                    && !e.keystroke.modifiers.control
+                    && !e.keystroke.modifiers.alt
+                    && !e.keystroke.modifiers.platform
+                    && !e.keystroke.modifiers.shift
+                    && this.handle_block_menu_key(e.keystroke.key.as_str(), window, cx)
+                {
+                    cx.stop_propagation();
                 }
             }))
             .on_action(cx.listener(|this, _: &Save, _, cx| this.flush_save(cx)))
@@ -9757,5 +10077,39 @@ mod tests {
             centered_y > top_aligned_y + px(80.0),
             "typewriter mode should center the heading lower in the viewport: top={top_aligned_y:?}, centered={centered_y:?}"
         );
+    }
+
+    #[gpui::test]
+    fn block_menu_supports_arrow_navigation_and_enter_confirm(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("Note.md", b"First paragraph\n\nSecond paragraph\n")], cx);
+        open_note(&f, "Note.md", cx);
+        f.ws.update(cx, |w, cx| {
+            w.block_menu = Some((0, gpui::point(px(40.0), px(80.0))));
+            w.block_menu_page = BlockMenuPage::Actions;
+            w.block_menu_selected = 0;
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        // First row on a convertible block is "Turn into": Right/Enter opens the Convert submenu.
+        cx.simulate_keystrokes("right");
+        assert!(f.ws.read_with(cx, |w, _| {
+            w.block_menu_page == BlockMenuPage::Convert && w.block_menu_selected == 1
+        }));
+
+        // Left returns to Actions.
+        cx.simulate_keystrokes("left");
+        assert!(f.ws.read_with(cx, |w, _| {
+            w.block_menu_page == BlockMenuPage::Actions && w.block_menu_selected == 0
+        }));
+
+        // Enter opens Convert (selected = 1 = Paragraph), Down moves to Heading 1, Enter converts.
+        cx.simulate_keystrokes("enter down enter");
+        cx.run_until_parked();
+        assert!(f.ws.read_with(cx, |w, _| w.block_menu.is_none()));
+        let text = f.ws.read_with(cx, |w, cx| {
+            w.editor.as_ref().unwrap().read(cx).doc().text().to_owned()
+        });
+        assert_eq!(text, "# First paragraph\n\nSecond paragraph\n");
     }
 }

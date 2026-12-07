@@ -47,9 +47,9 @@ use diana_core::{
 };
 use gpui::{
     App, ClipboardEntry, ClipboardItem, Context, CursorStyle, EventEmitter, ExternalPaths,
-    FocusHandle, Focusable, Global, IntoElement, KeyBinding, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, Window, actions, div, point,
-    prelude::*, px,
+    FocusHandle, Focusable, Global, IntoElement, KeyBinding, KeyDownEvent, Modifiers,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, ScrollHandle, Window, actions, div, point, prelude::*, px,
 };
 
 use self::block_controls::{Action as BlockAction, Button as BlockButton, HoveredBlocks};
@@ -366,6 +366,63 @@ struct Drag {
     click_count: usize,
 }
 
+/// Maximum time between the first and second solo Ctrl tap releases to trigger block selection.
+const DOUBLE_CTRL_WINDOW: Duration = Duration::from_millis(320);
+/// Maximum hold duration for a single Ctrl press to count as a tap.
+const DOUBLE_CTRL_MAX_HOLD: Duration = Duration::from_millis(260);
+
+/// Detects a clean double-tap of the `Ctrl` key without firing on `Ctrl+<key>`, `Ctrl+<mod>`,
+/// `Ctrl+Click`, or long holds.
+#[derive(Default)]
+struct CtrlDoubleTap {
+    down_at: Option<Instant>,
+    first_tap_at: Option<Instant>,
+    tainted: bool,
+}
+
+impl CtrlDoubleTap {
+    fn on_modifiers(&mut self, modifiers: Modifiers, now: Instant) -> bool {
+        let other = modifiers.alt || modifiers.shift || modifiers.platform || modifiers.function;
+        if other {
+            self.down_at = None;
+            self.first_tap_at = None;
+            self.tainted = modifiers.control;
+            return false;
+        }
+        if modifiers.control {
+            if self.down_at.is_none() && !self.tainted {
+                self.down_at = Some(now);
+            }
+            return false;
+        }
+        // Ctrl was just released.
+        let triggered = if let Some(pressed_at) = self.down_at.take()
+            && !self.tainted
+            && now.duration_since(pressed_at) <= DOUBLE_CTRL_MAX_HOLD
+        {
+            if let Some(first) = self.first_tap_at.take()
+                && now.duration_since(first) <= DOUBLE_CTRL_WINDOW
+            {
+                true
+            } else {
+                self.first_tap_at = Some(now);
+                false
+            }
+        } else {
+            self.first_tap_at = None;
+            false
+        };
+        self.tainted = false;
+        triggered
+    }
+
+    fn cancel(&mut self, ctrl_down: bool) {
+        self.down_at = None;
+        self.first_tap_at = None;
+        self.tainted = ctrl_down;
+    }
+}
+
 pub struct Editor {
     pub(crate) doc: Document,
     focus: FocusHandle,
@@ -420,6 +477,7 @@ pub struct Editor {
     hovered_table: Option<(usize, Option<TableHandle>)>,
     table_handle_menu_at: Option<(usize, TableHandle, Point<Pixels>)>,
     block_menu_at: Option<(usize, Point<Pixels>)>,
+    ctrl_tap: CtrlDoubleTap,
     block_drag: Option<BlockDrag>,
     block_drag_focus: Option<gpui::Subscription>,
     block_drag_frame_pending: bool,
@@ -639,6 +697,7 @@ impl Editor {
             hovered_table: None,
             table_handle_menu_at: None,
             block_menu_at: None,
+            ctrl_tap: CtrlDoubleTap::default(),
             block_drag: None,
             block_drag_focus: None,
             block_drag_frame_pending: false,
@@ -1286,6 +1345,46 @@ impl Editor {
             anim.callout_fold = None;
             anim.block_delete = Some(delete);
         }
+    }
+
+    /// Selects the top-level block containing the caret (opening its block menu and lift
+    /// highlight), or closes it if a block is already selected.
+    fn select_current_block(&mut self, cx: &mut Context<Self>) {
+        if self.highlighted_block.is_some() {
+            self.block_menu_at = None;
+            cx.emit(EditorEvent::BlockMenu);
+            return;
+        }
+        if !self.handles_visible() || self.marked_range.is_some() {
+            return;
+        }
+        let (Some(bounds), Some(layout)) = (self.last_bounds, self.layout.as_ref()) else {
+            return;
+        };
+        let Some(line) = layout.line_for_index(self.doc.selection().head) else {
+            return;
+        };
+        let Some(block) = layout
+            .block_boxes
+            .iter()
+            .find(|b| b.first <= line && line <= b.last)
+        else {
+            return;
+        };
+        if self
+            .blocks()
+            .and_then(|blocks| blocks.get(block.index).map(|b| b.kind))
+            == Some(BlockKind::FrontMatter)
+        {
+            return;
+        }
+        let (h_top, h_bottom) = layout.handle_band(block);
+        let position = point(
+            bounds.origin.x - px(BlockMetrics::HANDLE_WIDTH * 0.5 + 3.0),
+            bounds.origin.y + (h_top + h_bottom) * 0.5,
+        );
+        self.block_menu_at = Some((block.index, position));
+        cx.emit(EditorEvent::BlockMenu);
     }
 
     fn move_block_by(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -2652,6 +2751,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.ctrl_tap.cancel(event.modifiers.control);
         if let Some(action) = BlockButton::hit(&self.block_controls, event.position) {
             self.pressed_control = Some(action);
             self.last_diagram_click = None;
@@ -3750,6 +3850,16 @@ impl Render for Editor {
             }))
             .on_action(cx.listener(|t, _: &MoveBlockUp, _, cx| t.move_block_by(-1, cx)))
             .on_action(cx.listener(|t, _: &MoveBlockDown, _, cx| t.move_block_by(1, cx)))
+            .capture_key_down(cx.listener(|t, e: &KeyDownEvent, _, _| {
+                if e.keystroke.key != "control" {
+                    t.ctrl_tap.cancel(e.keystroke.modifiers.control);
+                }
+            }))
+            .on_modifiers_changed(cx.listener(|t, e: &ModifiersChangedEvent, _, cx| {
+                if t.ctrl_tap.on_modifiers(e.modifiers, Instant::now()) {
+                    t.select_current_block(cx);
+                }
+            }))
             .on_action(cx.listener(|t, _: &Backspace, _, cx| {
                 let min = t.visible_start();
                 let sel = t.doc.selection();
@@ -4182,6 +4292,63 @@ mod gpui_tests {
             Some((0, position))
         );
         assert_eq!(editor.read_with(cx, |e, _| e.doc.selection().head), head);
+    }
+
+    #[gpui::test]
+    fn double_ctrl_toggles_block_menu_and_ignores_chords(cx: &mut TestAppContext) {
+        // State machine unit checks: solo double-tap triggers; chords, holds, and timeouts do not.
+        let t0 = Instant::now();
+        let ctrl = Modifiers::control();
+        let none = Modifiers::none();
+        let mut tap = CtrlDoubleTap::default();
+        assert!(!tap.on_modifiers(ctrl, t0));
+        assert!(!tap.on_modifiers(none, t0 + Duration::from_millis(60)));
+        assert!(!tap.on_modifiers(ctrl, t0 + Duration::from_millis(140)));
+        assert!(tap.on_modifiers(none, t0 + Duration::from_millis(200)));
+
+        // Ctrl+C chord taints the press and never triggers double-Ctrl.
+        let mut chord = CtrlDoubleTap::default();
+        assert!(!chord.on_modifiers(ctrl, t0));
+        chord.cancel(true);
+        assert!(!chord.on_modifiers(none, t0 + Duration::from_millis(60)));
+        assert!(!chord.on_modifiers(ctrl, t0 + Duration::from_millis(140)));
+        assert!(!chord.on_modifiers(none, t0 + Duration::from_millis(200)));
+
+        // Too slow between taps does not trigger.
+        let mut slow = CtrlDoubleTap::default();
+        assert!(!slow.on_modifiers(ctrl, t0));
+        assert!(!slow.on_modifiers(none, t0 + Duration::from_millis(50)));
+        assert!(!slow.on_modifiers(ctrl, t0 + Duration::from_millis(500)));
+        assert!(!slow.on_modifiers(none, t0 + Duration::from_millis(560)));
+
+        // End-to-end Editor test: double-tap Ctrl selects the block under the caret and toggles off.
+        let (editor, cx) = setup_live("# First\n\nSecond paragraph\n", cx);
+        cx.simulate_keystrokes("down down");
+        redraw(cx);
+        let events = Rc::new(Cell::new(0usize));
+        let seen = events.clone();
+        let _subscription = cx.update(|_, cx| {
+            cx.subscribe(&editor, move |_, event, _| {
+                if matches!(event, EditorEvent::BlockMenu) {
+                    seen.set(seen.get() + 1);
+                }
+            })
+        });
+        cx.simulate_modifiers_change(ctrl);
+        cx.simulate_modifiers_change(none);
+        cx.simulate_modifiers_change(ctrl);
+        cx.simulate_modifiers_change(none);
+        assert_eq!(events.get(), 1);
+        let opened = editor.update(cx, |e, _| e.take_block_menu());
+        assert_eq!(opened.map(|(index, _)| index), Some(1));
+
+        editor.update(cx, |e, cx| e.set_highlighted_block(Some(1), cx));
+        cx.simulate_modifiers_change(ctrl);
+        cx.simulate_modifiers_change(none);
+        cx.simulate_modifiers_change(ctrl);
+        cx.simulate_modifiers_change(none);
+        assert_eq!(events.get(), 2);
+        assert_eq!(editor.update(cx, |e, _| e.take_block_menu()), None);
     }
 
     #[gpui::test]

@@ -9,6 +9,7 @@ may change behaviour).
 
 ### Added
 
+- Double-tap `Ctrl` inside the editor to select the block under the caret and toggle its block action menu (with the paper-lift highlight), and navigate or confirm block menu items with arrow keys (`Up` / `Down` / `Right` / `Left`) and `Enter`.
 - Support creating folders inline in the sidebar tree (including multi-level paths like `a/b/c`) and highlight the active note's direct parent folder subtree with a subtle background tint.
 - Add optional mechanical keyboard typing sound effects in Settings > Editor (off by default, with volume control, preview, Chinese IME composition/commit feedback, and a quick mute toggle in the note header when enabled; persisted as `typing_sound`, `typing_sound_profile`, and `typing_sound_volume` in `config.toml`).
 - Animate Callout card folding and unfolding with smooth height transitions, clipped body fading, downstream line sliding, and chevron rotation.
