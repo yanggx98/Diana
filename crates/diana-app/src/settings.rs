@@ -3042,6 +3042,9 @@ impl Render for SettingsView {
                     diana_core::pet::PetSpecies::Claude => "pet_claude",
                     diana_core::pet::PetSpecies::Whale => "pet_whale",
                     diana_core::pet::PetSpecies::Gpt => "pet_gpt",
+                    diana_core::pet::PetSpecies::Roxy => "pet_roxy",
+                    diana_core::pet::PetSpecies::Eris => "pet_eris",
+                    diana_core::pet::PetSpecies::Sylphy => "pet_sylphy",
                 });
                 let active = pet_settings.species.contains(&species);
                 Button::new(format!("pet-species-{}", species.id()))
@@ -3656,69 +3659,72 @@ impl Render for SettingsView {
                 let preview_scale = 3.0_f32;
                 let sprite_w = diana_core::pet::PET_GRID_W as f32 * preview_scale;
                 let sprite_h = preview_style.grid_height() as f32 * preview_scale;
-                let preview_cards =
-                    h_flex()
-                        .gap_2()
-                        .children(diana_core::pet::PetSpecies::ALL.into_iter().map(|species| {
-                            let active =
-                                pet_settings.enabled && pet_settings.species.contains(&species);
-                            let label = tr(match species {
-                                diana_core::pet::PetSpecies::Gemini => "pet_gemini",
-                                diana_core::pet::PetSpecies::Claude => "pet_claude",
-                                diana_core::pet::PetSpecies::Whale => "pet_whale",
-                                diana_core::pet::PetSpecies::Gpt => "pet_gpt",
-                            });
-                            v_flex()
-                                .id(format!("pet-preview-card-{}", species.id()))
-                                .flex_1()
-                                .items_center()
-                                .gap_1p5()
-                                .py_3()
-                                .px_2()
-                                .rounded(t.radius)
-                                .border_1()
-                                .border_color(if active { t.primary } else { t.border })
-                                .bg(if active { t.secondary } else { t.background })
-                                .when(!active, |d| d.opacity(0.45))
-                                .cursor_pointer()
-                                .on_click(move |_, _, cx| toggle_pet_species(species, cx))
-                                .child(
-                                    div()
+                let preview_cards = h_flex().flex_wrap().gap_2().children(
+                    diana_core::pet::PetSpecies::ALL.into_iter().map(|species| {
+                        let active =
+                            pet_settings.enabled && pet_settings.species.contains(&species);
+                        let label = tr(match species {
+                            diana_core::pet::PetSpecies::Gemini => "pet_gemini",
+                            diana_core::pet::PetSpecies::Claude => "pet_claude",
+                            diana_core::pet::PetSpecies::Whale => "pet_whale",
+                            diana_core::pet::PetSpecies::Gpt => "pet_gpt",
+                            diana_core::pet::PetSpecies::Roxy => "pet_roxy",
+                            diana_core::pet::PetSpecies::Eris => "pet_eris",
+                            diana_core::pet::PetSpecies::Sylphy => "pet_sylphy",
+                        });
+                        v_flex()
+                            .id(format!("pet-preview-card-{}", species.id()))
+                            .flex_1()
+                            .min_w(px(86.0))
+                            .items_center()
+                            .gap_1p5()
+                            .py_3()
+                            .px_2()
+                            .rounded(t.radius)
+                            .border_1()
+                            .border_color(if active { t.primary } else { t.border })
+                            .bg(if active { t.secondary } else { t.background })
+                            .when(!active, |d| d.opacity(0.45))
+                            .cursor_pointer()
+                            .on_click(move |_, _, cx| toggle_pet_species(species, cx))
+                            .child(
+                                div()
+                                    .w(px(sprite_w))
+                                    .h(px(48.0))
+                                    .flex()
+                                    .items_end()
+                                    .justify_center()
+                                    .child(
+                                        gpui::canvas(
+                                            |bounds, _, _| bounds,
+                                            move |bounds, _, window, _| {
+                                                crate::pet::paint_preview(
+                                                    species,
+                                                    preview_style,
+                                                    dark,
+                                                    preview_scale,
+                                                    bounds.origin,
+                                                    window,
+                                                );
+                                            },
+                                        )
                                         .w(px(sprite_w))
-                                        .h(px(48.0))
-                                        .flex()
-                                        .items_end()
-                                        .justify_center()
-                                        .child(
-                                            gpui::canvas(
-                                                |bounds, _, _| bounds,
-                                                move |bounds, _, window, _| {
-                                                    crate::pet::paint_preview(
-                                                        species,
-                                                        preview_style,
-                                                        dark,
-                                                        preview_scale,
-                                                        bounds.origin,
-                                                        window,
-                                                    );
-                                                },
-                                            )
-                                            .w(px(sprite_w))
-                                            .h(px(sprite_h)),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_medium()
-                                        .text_color(if active {
-                                            t.foreground
-                                        } else {
-                                            t.muted_foreground
-                                        })
-                                        .child(label),
-                                )
-                        }));
+                                        .h(px(sprite_h)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(if active {
+                                        t.foreground
+                                    } else {
+                                        t.muted_foreground
+                                    })
+                                    .child(label),
+                            )
+                    }),
+                );
 
                 let preview_row = v_flex()
                     .gap_2()

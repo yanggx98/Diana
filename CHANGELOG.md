@@ -9,6 +9,8 @@ may change behaviour).
 
 ### Added
 
+- Add **Sylphy** (**希露菲**) as a desktop pet companion with a `16 × 12` Mascot mini white-haired elf dumpling style and a `16 × 16` Chibi long-elf-ear & braided-belt style, with exported sprite sheets in `assets/pet/sylphy/` and `assets/pet/chibi/sylphy/`.
+- Add **Eris** (**艾莉丝**) as a desktop pet companion with a dual-form `16 × 12` Mascot style (mini boxy dumpling when calm, transforming into a fiery "Mad Dog" crimson wildcat while typing, jumping happily, or being dragged) and a `16 × 16` Chibi swordswoman style, with exported sprite sheets in `assets/pet/eris/` and `assets/pet/chibi/eris/`.
 - Automatically insert spaces between CJK characters and ASCII letters/digits while typing in Live mode (enabled by default, configurable as `auto_space` in Settings > Editor), and add a one-step formatting command via `Alt+Shift+F` or the editor right-click menu that skips code, URLs, images, tags, front matter, and math.
 - Add syntax highlighting for `powershell` (`pwsh`, `ps`, `ps1`, `psm1`, `psd1`) fenced code blocks and case-insensitive syntax name fallback.
 
@@ -24,6 +26,7 @@ may change behaviour).
 - Hide leading indentation on list continuation lines and avoid applying list-item spacing between an item and its own continuation lines.
 - Properly indent, highlight, and align fenced code blocks, link cards (`card`), and diagram blocks (`mermaid`, `plantuml`, `math`) nested inside list items, and preserve list indentation on `Enter` and single-press `Backspace` inside indented code blocks.
 - Allow pressing `Backspace` right after a list marker or task box to remove the empty list row (or strip the marker) in one press.
+- Reserve left padding for macOS traffic light window buttons in the sidebar header and minimal-mode note header so they no longer overlap UI controls.
 
 ## [0.8.0] - 2026-12-07
 
