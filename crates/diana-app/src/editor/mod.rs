@@ -172,6 +172,8 @@ pub(crate) struct EditorAnim {
     pub(crate) caret_visual: Option<gpui::Bounds<Pixels>>,
     /// Block drag handle fade: `(block_index, hovered, alpha)`.
     pub(crate) handle: Option<(usize, bool, f32)>,
+    /// Selected block paper-lift transition: `(block_index, linear progress 0..=1)`.
+    pub(crate) block_lift: Option<(usize, f32)>,
     /// Active task-checkbox toggle animations: `(zero_based_line, progress 0..=1, target_checked)`.
     pub(crate) checkboxes: Vec<(usize, f32, bool)>,
     /// Active entrance animation for a newly created block in Live mode.
@@ -195,6 +197,7 @@ impl EditorAnim {
         self.last_frame = None;
         self.caret_visual = None;
         self.handle = None;
+        self.block_lift = None;
         self.checkboxes.clear();
         self.block_spawn = None;
         self.callout_fold = None;

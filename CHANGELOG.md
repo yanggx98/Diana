@@ -18,6 +18,7 @@ may change behaviour).
 
 ### Changed
 
+- Replace the flat block selection highlight (when opening a block handle menu) with a subtle paper-lift effect that raises the selected block and its handle by 2 px over a soft two-layer drop shadow and crisp 1 px border.
 - Animate switching between the sidebar Notes tree and Tags view (as well as drilling into and back out of a tag's notes) with synchronized full-width horizontal slide transitions, smoothly blended tab labels, and preserved scroll positions.
 
 ### Fixed

@@ -142,6 +142,8 @@ struct PaintPass<'a> {
     fold: Option<&'a FoldPreview>,
     delete: Option<&'a DeletePreview>,
     delete_pass: bool,
+    /// `(first_line, last_line, dy)` when a block is lifted on selection.
+    lift: Option<(usize, usize, Pixels)>,
     layout: &'a EditorLayout,
 }
 
@@ -155,6 +157,11 @@ impl PaintPass<'_> {
             fold.line_shift(line)
         } else if let Some(delete) = self.delete {
             delete.line_shift(line, self.delete_pass)
+        } else if let Some((first, last, dy)) = self.lift
+            && line >= first
+            && line <= last
+        {
+            Some(dy)
         } else {
             Some(Pixels::ZERO)
         }
@@ -171,6 +178,7 @@ impl PaintPass<'_> {
             && self.spawn.is_none()
             && self.fold.is_none()
             && self.delete.is_none()
+            && self.lift.is_none()
         {
             return Some(quad.clone());
         }
@@ -1367,10 +1375,12 @@ impl Element for EditorElement {
                 .iter()
                 .any(|cb| prepaint.layout.lines[cb.first].diagram_block.is_some());
         let any_loading = has_loading_card || has_loading_diagram;
+        let highlighted_block = editor.highlighted_block;
         let anim_rc = editor.anim.clone();
         let now = std::time::Instant::now();
         let (
             handle_draw,
+            block_lift_draw,
             caret_draw_bounds,
             loading_pulse,
             spawn_preview,
@@ -1466,6 +1476,45 @@ impl Element for EditorElement {
                 }
                 (None, None) => false,
             };
+            // Selected block paper-lift transition (160ms up, 150ms settle back down)
+            let lift_target = if preview.is_none() {
+                highlighted_block
+            } else {
+                None
+            };
+            let block_lift_moving = if preview.is_some() {
+                anim.block_lift = None;
+                false
+            } else {
+                match (lift_target, anim.block_lift) {
+                    (Some(idx), Some((prev_idx, p))) if prev_idx == idx => {
+                        let next = (p + dt / 0.16).min(1.0);
+                        anim.block_lift = Some((idx, next));
+                        next < 1.0
+                    }
+                    (Some(idx), _) => {
+                        let next = (dt / 0.16).min(1.0);
+                        anim.block_lift = Some((idx, next));
+                        next < 1.0
+                    }
+                    (None, Some((prev_idx, p))) => {
+                        let next = p - dt / 0.15;
+                        if next <= 0.0 {
+                            anim.block_lift = None;
+                            false
+                        } else {
+                            anim.block_lift = Some((prev_idx, next));
+                            true
+                        }
+                    }
+                    (None, None) => false,
+                }
+            };
+            // Symmetric smoothstep so both lifting up and settling back down land softly.
+            let block_lift_draw = anim.block_lift.map(|(idx, p)| {
+                let p = p.clamp(0.0, 1.0);
+                (idx, p * p * (3.0 - 2.0 * p))
+            });
             // Task checkbox toggle progress (140ms check, 110ms uncheck)
             anim.checkboxes.retain_mut(|(_, p, target)| {
                 if *target {
@@ -1550,6 +1599,7 @@ impl Element for EditorElement {
                 anim.focus_dim
                     .step(focus_dim_enabled, focus_target_band, dt);
             let needs_frame = handle_moving
+                || block_lift_moving
                 || checkbox_moving
                 || caret_moving
                 || blink_fading
@@ -1563,6 +1613,7 @@ impl Element for EditorElement {
             anim.last_frame = if needs_frame { Some(now) } else { None };
             (
                 anim.handle,
+                block_lift_draw,
                 caret_local,
                 loading_pulse,
                 spawn_preview,
@@ -1578,9 +1629,12 @@ impl Element for EditorElement {
             && let Some(block) = prepaint.layout.block_boxes.get(index)
         {
             let (h_top, h_bottom) = prepaint.layout.handle_band(block);
+            let handle_lift_dy = block_lift_draw
+                .filter(|&(lift_idx, _)| lift_idx == index)
+                .map_or(Pixels::ZERO, |(_, t)| -px(2.0 * t));
             let center = point(
                 bounds.origin.x - px(BlockMetrics::HANDLE_WIDTH * 0.5 + 3.0),
-                bounds.origin.y + (h_top + h_bottom) * 0.5,
+                bounds.origin.y + (h_top + h_bottom) * 0.5 + handle_lift_dy,
             );
             if editor.highlighted_block == Some(index) || hover {
                 let mut pill = fill(
@@ -1633,7 +1687,71 @@ impl Element for EditorElement {
             }
         }
         let hovered_card = editor.hovered_card;
-        let highlighted_block = editor.highlighted_block;
+        let block_lift_pass = block_lift_draw.and_then(|(index, t)| {
+            if preview.is_some() || t <= 0.005 {
+                return None;
+            }
+            let block = prepaint.layout.block_boxes.get(index)?;
+            let lift_dy = -px(2.0 * t);
+            let card = Bounds::new(
+                point(
+                    bounds.origin.x - px(6.0),
+                    bounds.origin.y + block.top - px(3.0) + lift_dy,
+                ),
+                size(
+                    bounds.size.width + px(12.0),
+                    (block.bottom - block.top).max(px(1.0)) + px(6.0),
+                ),
+            );
+            let radii = Corners::all(px(8.0));
+            let (near_a, far_a) = if palette.dark {
+                (0.24, 0.36)
+            } else {
+                (0.08, 0.13)
+            };
+            window.paint_drop_shadows(
+                card,
+                radii,
+                &[
+                    BoxShadow {
+                        color: hsla(0.0, 0.0, 0.0, near_a * t),
+                        offset: point(px(0.0), px(1.0 * t)),
+                        blur_radius: px(3.0),
+                        spread_radius: px(0.0),
+                        inset: false,
+                    },
+                    BoxShadow {
+                        color: hsla(0.0, 0.0, 0.0, far_a * t),
+                        offset: point(px(0.0), px(6.0 * t)),
+                        blur_radius: px(16.0),
+                        spread_radius: px(-4.0),
+                        inset: false,
+                    },
+                ],
+            );
+            // Keep the lifted surface opaque (`background` blended toward the lifted tint) so the
+            // drop shadow painted underneath never bleeds through the card interior while fading.
+            let lift_tint = if palette.dark {
+                hsla(0.0, 0.0, 1.0, 0.045 * t)
+            } else {
+                hsla(0.0, 0.0, 1.0, 0.72 * t)
+            };
+            let surface = palette.background.blend(lift_tint);
+            let border = if palette.dark {
+                hsla(0.0, 0.0, 1.0, 0.14 * t)
+            } else {
+                hsla(0.0, 0.0, 0.0, 0.12 * t)
+            };
+            window.paint_quad(quad(
+                card,
+                radii,
+                surface,
+                Edges::all(px(1.0)),
+                border,
+                BorderStyle::Solid,
+            ));
+            Some((block.first, block.last, lift_dy))
+        });
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             prepaint.paint_document(
                 bounds,
@@ -1645,6 +1763,7 @@ impl Element for EditorElement {
                     fold: fold_preview.as_ref(),
                     delete: delete_preview.as_ref(),
                     delete_pass: false,
+                    lift: block_lift_pass,
                     layout: &prepaint.layout,
                 },
                 hovered_card,
@@ -1700,6 +1819,7 @@ impl Element for EditorElement {
                             fold: None,
                             delete: None,
                             delete_pass: false,
+                            lift: None,
                             layout: &prepaint.layout,
                         },
                         hovered_card,
@@ -1735,6 +1855,7 @@ impl Element for EditorElement {
                             fold: None,
                             delete: Some(dp),
                             delete_pass: true,
+                            lift: None,
                             layout: dp.prev_layout.as_ref(),
                         },
                         None,
@@ -1810,27 +1931,6 @@ impl Element for EditorElement {
             );
             flash.corner_radii = Corners::all(px(6.0));
             window.paint_quad(flash);
-        }
-
-        if preview.is_none()
-            && let Some(index) = highlighted_block
-            && let Some(block) = prepaint.layout.block_boxes.get(index)
-        {
-            let mut highlight = fill(
-                Bounds::new(
-                    point(
-                        bounds.origin.x - px(6.0),
-                        bounds.origin.y + block.top - px(2.0),
-                    ),
-                    size(
-                        bounds.size.width + px(12.0),
-                        (block.bottom - block.top).max(px(1.0)) + px(4.0),
-                    ),
-                ),
-                palette.selection,
-            );
-            highlight.corner_radii = Corners::all(px(8.0));
-            window.paint_quad(highlight);
         }
 
         if let Some(preview) = &preview {
@@ -1914,6 +2014,7 @@ impl Element for EditorElement {
                         fold: None,
                         delete: None,
                         delete_pass: false,
+                        lift: None,
                         layout: &prepaint.layout,
                     },
                     None,
