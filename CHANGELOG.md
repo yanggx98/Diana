@@ -7,6 +7,8 @@ may change behaviour).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-07
+
 ### Added
 
 - Add optional multi-pet pixel-art desktop companions (**Gemini**, **Claude**, **DeepSeek**, and **GPT**, with clickable time-of-day habitat props) in the bottom-right corner of the note pane, supporting two switchable pixel styles (`16 × 12` boxy mascot and `16 × 16` big-head 9px-body chibi), co-presence, 4-high tower stacking (dragging a lower pet tumbles riders above), gentle autonomous strolling and bump/greet encounters, typing/save reactions, poke/pet/feed interactions, drag-and-bounce physics, automatic `0 fps` dormancy when idle or unfocused, automatic hiding in minimal mode, and a dedicated **Settings > Pets** tab with live pixel previews (`show_pet`, `enabled_pets`, `pet_prop`, and `pet_style` in `config.toml`), along with exported sprite sheets in `assets/pet/`.
@@ -217,7 +219,8 @@ built on gpui and gpui-kit.
 - Two fenced code blocks with nothing between them are drawn as two boxes.
 - The border and shadow of a picture as wide as the editor are no longer clipped at its edges.
 
-[Unreleased]: https://github.com/yanggx98/Diana/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/yanggx98/Diana/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/yanggx98/Diana/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/yanggx98/Diana/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/yanggx98/Diana/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/yanggx98/Diana/compare/v0.4.0...v0.5.0
