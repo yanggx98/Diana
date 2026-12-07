@@ -673,6 +673,15 @@ pub fn install_themes(cx: &mut App) {
         c.muted_foreground = Some("#9a9aa2".into());
         c.primary_foreground = Some("#1b1b1e".into());
 
+        // Window close hover (`TitleBar` uses `danger` / `danger_active` / `danger_foreground`)
+        // and danger buttons: replace gpui-component's dark default (red-400 bg + red-600 fg)
+        // with native deep red + crisp white icon, while keeping danger button text legible.
+        c.danger = Some("#c42b1c".into());
+        c.danger_hover = Some("#d43526".into());
+        c.danger_active = Some("#a82417".into());
+        c.danger_foreground = Some("#ffffff".into());
+        c.button_danger_foreground = Some("#f87171".into());
+
         theme.mode
     });
     Theme::change(mode, None, cx);

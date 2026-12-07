@@ -26,7 +26,7 @@ use gpui::{
     ExternalPaths, FocusHandle, Focusable, IntoElement, KeyBinding, MouseButton, MouseDownEvent,
     MouseMoveEvent, PathPromptOptions, Pixels, Point, Render, ScrollEvent, ScrollHandle,
     SharedString, Subscription, Task, UniformListScrollHandle, Window, WindowControlArea, actions,
-    canvas, div, ease_in_out, img, prelude::*, px, uniform_list,
+    canvas, div, ease_in_out, img, prelude::*, px, relative, uniform_list,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -66,7 +66,7 @@ const OUTLINE_SECONDS: f32 = 0.22;
 const TREE_ROW_HEIGHT: f32 = 28.0;
 const TREE_ROW_PAD_Y: f32 = 1.0;
 const TREE_ROW_STRIDE: f32 = TREE_ROW_HEIGHT + TREE_ROW_PAD_Y * 2.0;
-const SIDEBAR_TAB_SECONDS: f32 = 0.16;
+const SIDEBAR_TAB_SECONDS: f32 = 0.20;
 const SIDEBAR_TAB_WIDTH: f32 = 48.0;
 /// Height of the title bar of the note pane. The peek over the note in minimal mode is the title
 /// bar only.
@@ -853,6 +853,10 @@ pub struct Workspace {
     sidebar_tab_anim: Anim,
     /// Scroll handle for the sidebar note tree, used to lock the sliding selection pill on scroll.
     tree_scroll: UniformListScrollHandle,
+    /// Scroll handle for the Tags overview list so switching tabs preserves scroll position.
+    tag_scroll: UniformListScrollHandle,
+    /// Scroll handle for the selected tag's notes list.
+    tag_notes_scroll: UniformListScrollHandle,
     /// Smoothed row index of the selected note highlight pill (multiplied by `uniform_list`'s
     /// actual measured row height at paint time so DPI rounding never causes vertical drift).
     tree_sel_idx: Option<f32>,
@@ -860,6 +864,10 @@ pub struct Workspace {
     tree_sel_row_count: usize,
     /// The tag whose notes the Tags tab lists.
     selected_tag: Option<String>,
+    /// Retained during the Pop transition back to the tag list so the outgoing detail view stays visible.
+    last_selected_tag: Option<String>,
+    /// Push/Pop slide inside the Tags tab (0 = tag list, 1 = selected tag's notes).
+    tag_drill_anim: Anim,
     /// A tag was clicked in the text; the sidebar shows it on the next frame (it needs the window).
     pending_tag: Option<String>,
     /// A picture shown large over the note (clicked in the text), and whether it still has to
@@ -979,10 +987,14 @@ impl Workspace {
             sidebar_tab: SidebarTab::Notes,
             sidebar_tab_anim: Anim::new(SIDEBAR_TAB_SECONDS),
             tree_scroll: UniformListScrollHandle::new(),
+            tag_scroll: UniformListScrollHandle::new(),
+            tag_notes_scroll: UniformListScrollHandle::new(),
             tree_sel_idx: None,
             tree_sel_target: 0.0,
             tree_sel_row_count: 0,
             selected_tag: None,
+            last_selected_tag: None,
+            tag_drill_anim: Anim::new(SIDEBAR_TAB_SECONDS),
             pending_tag: None,
             lightbox: None,
             pending_lightbox_focus: false,
@@ -3680,7 +3692,10 @@ impl Workspace {
                 self.tag_index = TagIndex::default();
                 self.backlink_index = diana_core::link::BacklinkIndex::default();
                 self.sidebar_tab = SidebarTab::Notes;
+                self.sidebar_tab_anim.reset();
                 self.selected_tag = None;
+                self.last_selected_tag = None;
+                self.tag_drill_anim.reset();
                 self.tree = None;
                 self.expanded.clear();
                 self.search_collapsed.clear();
@@ -5284,6 +5299,11 @@ impl Workspace {
         let tab_t = self.sidebar_tab_anim.eased();
         let tab_item = |id: &'static str, label: &'static str, tab: SidebarTab| {
             let active = self.sidebar_tab == tab;
+            let weight = if tab == SidebarTab::Tags {
+                tab_t
+            } else {
+                1.0 - tab_t
+            };
             div()
                 .id(id)
                 .flex()
@@ -5294,7 +5314,7 @@ impl Workspace {
                 .rounded(px(4.5))
                 .cursor_pointer()
                 .text_xs()
-                .text_color(if active { fg } else { muted })
+                .text_color(muted.blend(fg.opacity(weight)))
                 .when(!active, |d| d.hover(move |d| d.text_color(fg)))
                 .child(label)
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -5328,34 +5348,15 @@ impl Workspace {
 
     /// What the Tags tab lists: the tags (filtered by the sidebar's search box), or, once one is
     /// chosen, a way back and the notes that carry it.
+    #[cfg(test)]
     fn side_rows(&self) -> Vec<SideRow> {
         if let Some(tag) = &self.selected_tag {
-            let notes = self.tag_index.notes_with(tag);
-            let mut rows = vec![SideRow::Back(tag.clone(), notes.len())];
-            for path in notes {
-                let note = self
-                    .tree
-                    .as_ref()
-                    .and_then(|t| t.find_note(&path))
-                    .cloned()
-                    .unwrap_or_else(|| Note {
-                        title: path
-                            .file_stem()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_default(),
-                        path: path.clone(),
-                    });
-                let folder = self
-                    .vault
-                    .as_ref()
-                    .and_then(|v| path.strip_prefix(v.root()).ok())
-                    .and_then(Path::parent)
-                    .map(|p| p.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_default();
-                rows.push(SideRow::Note(note, folder));
-            }
-            return rows;
+            return self.tag_detail_rows(tag);
         }
+        self.tag_overview_rows()
+    }
+
+    fn tag_overview_rows(&self) -> Vec<SideRow> {
         let query = self.query.trim().to_lowercase();
         self.tag_index
             .tags()
@@ -5365,37 +5366,145 @@ impl Workspace {
             .collect()
     }
 
-    fn render_tag_list(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let rows = Rc::new(self.side_rows());
-        let count = rows.len();
+    fn tag_detail_rows(&self, tag: &str) -> Vec<SideRow> {
+        let notes = self.tag_index.notes_with(tag);
+        let mut rows = vec![SideRow::Back(tag.to_owned(), notes.len())];
+        for path in notes {
+            let note = self
+                .tree
+                .as_ref()
+                .and_then(|t| t.find_note(&path))
+                .cloned()
+                .unwrap_or_else(|| Note {
+                    title: path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    path: path.clone(),
+                });
+            let folder = self
+                .vault
+                .as_ref()
+                .and_then(|v| path.strip_prefix(v.root()).ok())
+                .and_then(Path::parent)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            rows.push(SideRow::Note(note, folder));
+        }
+        rows
+    }
+
+    fn render_tag_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let want_detail = self.selected_tag.is_some();
+        if let Some(tag) = self.selected_tag.as_ref() {
+            self.last_selected_tag = Some(tag.clone());
+        }
+        if self.tag_drill_anim.target_on() != want_detail {
+            self.tag_drill_anim.set_target(want_detail);
+            self.schedule_animation(window, cx);
+        }
+        let drill_t = self.tag_drill_anim.eased();
+        let detail_tag = self
+            .selected_tag
+            .as_deref()
+            .or(self.last_selected_tag.as_deref());
+        let moving = drill_t > 0.0 && drill_t < 1.0 && detail_tag.is_some();
         let t = cx.theme();
-        let empty = (self.selected_tag.is_none() && count == 0).then(|| {
-            div()
-                .px_2()
-                .py_2()
-                .text_sm()
-                .text_color(t.muted_foreground)
-                .child(tr("no_tags"))
-        });
-        v_flex()
-            .flex_1()
-            .min_h(px(0.0))
-            .child(
-                uniform_list(
-                    "tag-list",
-                    count,
-                    cx.processor(move |this, range: Range<usize>, _, cx| {
-                        range
-                            .filter_map(|i| rows.get(i).cloned())
-                            .map(|row| this.side_row(row, cx))
-                            .collect::<Vec<_>>()
-                    }),
-                )
+        let muted = t.muted_foreground;
+
+        let build_overview = |this: &Self, cx: &mut Context<Self>| {
+            let rows = Rc::new(this.tag_overview_rows());
+            let count = rows.len();
+            let empty = (count == 0).then(|| {
+                div()
+                    .px_2()
+                    .py_2()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(tr("no_tags"))
+            });
+            v_flex()
                 .flex_1()
-                .min_h(px(0.0)),
-            )
-            .children(empty)
-            .into_any_element()
+                .min_h(px(0.0))
+                .child(
+                    uniform_list(
+                        "tag-list",
+                        count,
+                        cx.processor(move |this, range: Range<usize>, _, cx| {
+                            range
+                                .filter_map(|i| rows.get(i).cloned())
+                                .map(|row| this.side_row(row, cx))
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .track_scroll(&this.tag_scroll)
+                    .flex_1()
+                    .min_h(px(0.0)),
+                )
+                .children(empty)
+                .into_any_element()
+        };
+
+        let build_detail = |this: &Self, tag: &str, cx: &mut Context<Self>| {
+            let rows = Rc::new(this.tag_detail_rows(tag));
+            let count = rows.len();
+            v_flex()
+                .flex_1()
+                .min_h(px(0.0))
+                .child(
+                    uniform_list(
+                        "tag-notes-list",
+                        count,
+                        cx.processor(move |this, range: Range<usize>, _, cx| {
+                            range
+                                .filter_map(|i| rows.get(i).cloned())
+                                .map(|row| this.side_row(row, cx))
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .track_scroll(&this.tag_notes_scroll)
+                    .flex_1()
+                    .min_h(px(0.0)),
+                )
+                .into_any_element()
+        };
+
+        if moving {
+            let overview = build_overview(self, cx);
+            let detail = build_detail(self, detail_tag.unwrap_or_default(), cx);
+            div()
+                .relative()
+                .flex_1()
+                .min_h(px(0.0))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(relative(-drill_t))
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .child(overview),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(relative(1.0 - drill_t))
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .child(detail),
+                )
+                .into_any_element()
+        } else if let Some(tag) = detail_tag.filter(|_| drill_t >= 1.0) {
+            build_detail(self, tag, cx)
+        } else {
+            build_overview(self, cx)
+        }
     }
 
     fn side_row(&self, row: SideRow, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -5419,9 +5528,11 @@ impl Workspace {
                 let name = tag.name.clone();
                 base(SharedString::from(format!("tag-{}", tag.name)))
                     .hover(move |d| d.bg(hover))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.selected_tag = Some(name.clone());
-                        cx.notify();
+                        this.last_selected_tag = Some(name.clone());
+                        this.tag_drill_anim.set_target(true);
+                        this.kick_animation(window, cx);
                     }))
                     .child(
                         div()
@@ -5440,9 +5551,10 @@ impl Workspace {
             }
             SideRow::Back(tag, count) => base(SharedString::from("tag-back"))
                 .hover(move |d| d.bg(hover))
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_click(cx.listener(|this, _, window, cx| {
                     this.selected_tag = None;
-                    cx.notify();
+                    this.tag_drill_anim.set_target(false);
+                    this.kick_animation(window, cx);
                 }))
                 .child(icon(IconName::ChevronLeft))
                 .child(
@@ -5497,14 +5609,21 @@ impl Workspace {
             self.sidebar_tab_anim.set_target(want_tags);
             self.schedule_animation(window, cx);
         }
+        let tab_t = self.sidebar_tab_anim.eased();
+        let show_notes = tab_t < 1.0;
+        let show_tags = tab_t > 0.0;
+        let tags_pane = show_tags.then(|| self.render_tag_list(window, cx));
         let searching = !self.query.trim().is_empty();
         let tree_rows = match &self.tree {
-            Some(tree) if searching => filter_rows(tree, &self.query, &self.search_collapsed),
-            Some(tree) => visible_rows(tree, &self.expanded),
-            None => Vec::new(),
+            Some(tree) if show_notes && searching => {
+                filter_rows(tree, &self.query, &self.search_collapsed)
+            }
+            Some(tree) if show_notes => visible_rows(tree, &self.expanded),
+            _ => Vec::new(),
         };
         let mut rows: Vec<SidebarRow> = tree_rows.iter().cloned().map(SidebarRow::Tree).collect();
-        if let Some(rename) = self.rename.as_ref()
+        if show_notes
+            && let Some(rename) = self.rename.as_ref()
             && let RenameTarget::NewFolder(parent) = &rename.target
         {
             let (idx, depth) =
@@ -5518,14 +5637,14 @@ impl Workspace {
             );
         }
         let row_count = rows.len();
-        let folder_tint_range = (!want_tags)
+        let folder_tint_range = show_notes
             .then(|| {
                 let sel = self.selected.as_ref()?;
                 let root = self.vault.as_ref()?.root();
                 active_folder_range(&rows, &sel.path, root)
             })
             .flatten();
-        let selected_idx = (!want_tags)
+        let selected_idx = show_notes
             .then(|| {
                 let sel = self.selected.as_ref()?;
                 rows.iter().position(|r| {
@@ -5691,24 +5810,16 @@ impl Workspace {
                                     ),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h(px(0.0))
-                            .flex()
-                            .flex_col()
-                            .child(if self.sidebar_tab == SidebarTab::Tags {
-                                self.render_tag_list(cx)
-                            } else {
-                                let inline_rename_error =
-                                    self.rename.as_ref().and_then(|r| r.error.clone());
-                                let danger = t.danger;
-                                let selected_bg = t.sidebar_accent;
-                                let folder_tint_bg = t.sidebar_accent.opacity(0.45);
-                                let radius = t.radius;
-                                let tree_scroll_paint = self.tree_scroll.clone();
-                                let sel_pill = (folder_tint_range.is_some()
-                                    || tree_sel_idx.is_some())
+                    .child({
+                        let notes_pane = show_notes.then(|| {
+                            let inline_rename_error =
+                                self.rename.as_ref().and_then(|r| r.error.clone());
+                            let danger = t.danger;
+                            let selected_bg = t.sidebar_accent;
+                            let folder_tint_bg = t.sidebar_accent.opacity(0.45);
+                            let radius = t.radius;
+                            let tree_scroll_paint = self.tree_scroll.clone();
+                            let sel_pill = (folder_tint_range.is_some() || tree_sel_idx.is_some())
                                 .then(|| {
                                     canvas(
                                         |bounds, _, _| bounds,
@@ -5778,64 +5889,91 @@ impl Workspace {
                                     .absolute()
                                     .inset_0()
                                 });
-                                v_flex()
-                                    .flex_1()
-                                    .min_h(px(0.0))
-                                    .when_some(inline_rename_error, |d, err| {
-                                        d.child(
-                                            div()
-                                                .px_2()
-                                                .py_1()
-                                                .text_xs()
-                                                .text_color(danger)
-                                                .child(err),
-                                        )
-                                    })
-                                    // only the rows in view are built, however big the vault is
-                                    .child(
-                                        div()
-                                            .relative()
-                                            .flex_1()
-                                            .min_h(px(0.0))
-                                            .flex()
-                                            .flex_col()
-                                            .children(sel_pill)
-                                            .child(
-                                                uniform_list(
-                                                    "tree-list",
-                                                    row_count,
-                                                    cx.processor(
-                                                        move |this, range: Range<usize>, _, cx| {
-                                                            range
-                                                                .filter_map(|i| {
-                                                                    rows.get(i).cloned()
-                                                                })
-                                                                .map(|row| {
-                                                                    this.sidebar_row(row, cx)
-                                                                })
-                                                                .collect::<Vec<_>>()
-                                                        },
-                                                    ),
-                                                )
-                                                .track_scroll(&self.tree_scroll)
-                                                .flex_1()
-                                                .min_h(px(0.0)),
-                                            ),
+                            v_flex()
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .when_some(inline_rename_error, |d, err| {
+                                    d.child(
+                                        div().px_2().py_1().text_xs().text_color(danger).child(err),
                                     )
-                                    .when(empty, |d| d.child(hint(empty_text)))
-                                    .when(loading, |d| d.child(hint("Loading…")))
-                                    .into_any_element()
-                            })
-                            .with_animation(
-                                (
-                                    "sidebar-tab-body",
-                                    usize::from(self.sidebar_tab == SidebarTab::Tags),
-                                ),
-                                Animation::new(Duration::from_millis(90))
-                                    .with_easing(crate::popover::ease_out_cubic),
-                                |el, delta| el.opacity(delta),
-                            ),
-                    ),
+                                })
+                                // only the rows in view are built, however big the vault is
+                                .child(
+                                    div()
+                                        .relative()
+                                        .flex_1()
+                                        .min_h(px(0.0))
+                                        .flex()
+                                        .flex_col()
+                                        .children(sel_pill)
+                                        .child(
+                                            uniform_list(
+                                                "tree-list",
+                                                row_count,
+                                                cx.processor(
+                                                    move |this, range: Range<usize>, _, cx| {
+                                                        range
+                                                            .filter_map(|i| rows.get(i).cloned())
+                                                            .map(|row| this.sidebar_row(row, cx))
+                                                            .collect::<Vec<_>>()
+                                                    },
+                                                ),
+                                            )
+                                            .track_scroll(&self.tree_scroll)
+                                            .flex_1()
+                                            .min_h(px(0.0)),
+                                        ),
+                                )
+                                .when(empty, |d| d.child(hint(empty_text)))
+                                .when(loading, |d| d.child(hint("Loading…")))
+                                .into_any_element()
+                        });
+                        match (notes_pane, tags_pane) {
+                            (Some(notes), Some(tags)) => div()
+                                .relative()
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .bottom_0()
+                                        .left(relative(-tab_t))
+                                        .w_full()
+                                        .flex()
+                                        .flex_col()
+                                        .child(notes),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .bottom_0()
+                                        .left(relative(1.0 - tab_t))
+                                        .w_full()
+                                        .flex()
+                                        .flex_col()
+                                        .child(tags),
+                                )
+                                .into_any_element(),
+                            (Some(notes), None) => div()
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .child(notes)
+                                .into_any_element(),
+                            (None, Some(tags)) => div()
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .child(tags)
+                                .into_any_element(),
+                            (None, None) => div().flex_1().min_h(px(0.0)).into_any_element(),
+                        }
+                    }),
             )
             // the same height as the status bar beside it, so the two line up
             .child(
@@ -6551,6 +6689,10 @@ impl Workspace {
         let moving_peek = self.peek.step(dt);
         let moving_outline = self.outline_anim.step(dt);
         let moving_sidebar_tab = self.sidebar_tab_anim.step(dt);
+        let moving_tag_drill = self.tag_drill_anim.step(dt);
+        if !moving_tag_drill && self.selected_tag.is_none() {
+            self.last_selected_tag = None;
+        }
         let moving_lightbox = self.lightbox.as_mut().is_some_and(|lb| lb.advance(dt));
         let moving_tree_sel = if let Some(cur) = self.tree_sel_idx.as_mut() {
             let diff = self.tree_sel_target - *cur;
@@ -6590,6 +6732,7 @@ impl Workspace {
             || moving_peek
             || moving_outline
             || moving_sidebar_tab
+            || moving_tag_drill
             || moving_lightbox
             || moving_tree_sel
             || moving_indicator
@@ -7422,7 +7565,10 @@ impl Render for Workspace {
         }
         if let Some(tag) = self.pending_tag.take() {
             self.sidebar_tab = SidebarTab::Tags;
+            self.last_selected_tag = Some(tag.clone());
             self.selected_tag = Some(tag);
+            // Jump straight to the tag's notes so only the primary Notes -> Tags slide plays.
+            self.tag_drill_anim.snap(true);
             // the sidebar is folded away in minimal mode: bring it back to show the tag
             if self.minimal.target_on() {
                 self.set_minimal(false, window, cx);

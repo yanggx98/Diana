@@ -16,8 +16,13 @@ may change behaviour).
 - Smoothly glide the viewport when typing, wrapping, or pressing Enter with dynamic comfort margins and generous bottom overscroll (~40% viewport height), and add an optional Typewriter scrolling toggle in Settings > Editor (persisted as `typewriter_mode` in `config.toml`) with configurable unfocused-block dimming (`typewriter_dim`, `typewriter_dim_opacity`, `typewriter_dim_shade`, and `typewriter_dim_divider`) featuring crisp midpoint boundaries, tinted surface contrast, optional 1 px divider lines, and automatic fade-out while browsing with the wheel or touchpad.
 - Smoothly scroll to headings when clicking the note outline with a subtle fade-out highlight pulse on the destination heading (centering the heading in Typewriter mode), and add an Outline jump scrolling selector (`Smart` / `Full` / `Instant`, persisted as `outline_scroll` in `config.toml`) in Settings > Editor.
 
+### Changed
+
+- Animate switching between the sidebar Notes tree and Tags view (as well as drilling into and back out of a tag's notes) with synchronized full-width horizontal slide transitions, smoothly blended tab labels, and preserved scroll positions.
+
 ### Fixed
 
+- Fix the dark mode window close button hover and active colors to use deep red with a white `×` icon instead of the component library's low-contrast red-on-pink default.
 - Keep fenced code blocks rendered inside their box with monospace styling and IME underline while composing text with an input method (including on the opening fence line).
 - Keep ATX heading font size, bold weight, and spacing stable while composing text with an input method after `# `.
 - Allow Backspace at an empty Callout title (when the body is also empty) to delete the Callout block cleanly instead of getting stuck.
