@@ -502,6 +502,7 @@ impl CalloutBox {
 /// is left out).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CodeBox {
+    pub left: Pixels,
     pub top: Pixels,
     pub bottom: Pixels,
     /// The block's first and last line (indexes into [`EditorLayout::lines`]).
@@ -583,7 +584,7 @@ fn line_box(block: Option<&LineBlock>, width: Pixels, m: &BlockMetrics) -> (Pixe
         Pixels::ZERO
     };
     let (x, right) = if b.code != CodeLine::None {
-        (m.code_padding_x, m.code_padding_x)
+        (list + m.code_padding_x, m.code_padding_x)
     } else if let Some(callout) = &b.callout {
         let mut x = m.callout_padding_x + list;
         let mut right = m.callout_padding_x;
@@ -815,7 +816,25 @@ impl LayoutCache {
                 None
             };
             let block = display.as_ref().map(|d| &d.block);
-            let (x, mut wrap_width) = line_box(block, input.width, &metrics);
+            let (mut x, mut wrap_width) = line_box(block, input.width, &metrics);
+            if card_start.is_some() || diagram_start.is_some() {
+                let list_depth: u8 = active
+                    .iter()
+                    .filter_map(|s| match s.kind {
+                        SpanKind::ListItem { depth, .. }
+                            if s.range.start <= start && end <= s.range.end =>
+                        {
+                            Some(depth + 1)
+                        }
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or(0);
+                if list_depth > 0 {
+                    x = metrics.indent_per_level * f32::from(list_depth - 1) + metrics.gutter_width;
+                    wrap_width = (input.width - x).max(px(20.0));
+                }
+            }
             let has_code = block.is_some_and(|block| block.code != CodeLine::None);
             let opening_diagram_source =
                 diagram.is_some_and(|(_, at, _, _, _)| at >= start) && !rendered_only;
@@ -865,7 +884,7 @@ impl LayoutCache {
                 let natural = data.size(0);
                 let (width, height) = fit(
                     (natural.width.0 as f32 / 1.5, natural.height.0 as f32 / 1.5),
-                    input.width - px(2.0 * super::image::INSET),
+                    (input.width - x - px(2.0 * super::image::INSET)).max(px(120.0)),
                     metrics.image_max_height,
                 );
                 image = Some(ImageSlot {
@@ -897,7 +916,12 @@ impl LayoutCache {
                         .as_deref()
                         .map(str::trim)
                         .is_some_and(|s| !s.is_empty());
-                    let avail = input.width - px(2.0 * super::image::INSET);
+                    let inset = if x > Pixels::ZERO {
+                        Pixels::ZERO
+                    } else {
+                        px(2.0 * super::image::INSET)
+                    };
+                    let avail = (input.width - x - inset).max(px(120.0));
                     let (width, height) = card_dimensions(style, avail, has_desc, cover.is_some());
                     CardSlot {
                         start: c.range.start,
@@ -1720,6 +1744,14 @@ impl EditorLayout {
                     && l.display.as_ref().is_some_and(|d| d.block.indent > 0)
             })
             .collect();
+        let list_item_start: Vec<bool> = self
+            .lines
+            .iter()
+            .enumerate()
+            .map(|(idx, l)| {
+                is_list[idx] && l.display.as_ref().is_some_and(|d| d.block.gutter.is_some())
+            })
+            .collect();
         let is_quote: Vec<bool> = self
             .lines
             .iter()
@@ -1875,8 +1907,10 @@ impl EditorLayout {
             } else if live && line.rule {
                 bm * 0.6
             } else if live && is_list[i] {
-                if i + 1 < n && is_list[i + 1] {
-                    list_gap
+                if i + 1 < n && list_item_start[i + 1] {
+                    if line.len > 0 { list_gap } else { Pixels::ZERO }
+                } else if i + 1 < n && is_list[i + 1] {
+                    Pixels::ZERO
                 } else if i + 1 < n && !is_empty[i + 1] {
                     bm * 0.6
                 } else {
@@ -2138,6 +2172,7 @@ impl EditorLayout {
                 None => {
                     open = true;
                     boxes.push(CodeBox {
+                        left: (line.x - metrics.code_padding_x).max(Pixels::ZERO),
                         top: line.y + metrics.code_margin,
                         bottom,
                         first: i,
@@ -2203,7 +2238,12 @@ impl EditorLayout {
             .enumerate()
             .filter_map(|(i, line)| {
                 let slot = line.card.as_ref()?;
-                let origin = point(line.x + px(super::image::INSET), line.y + line.pad_top);
+                let inset = if line.x > Pixels::ZERO {
+                    Pixels::ZERO
+                } else {
+                    px(super::image::INSET)
+                };
+                let origin = point(line.x + inset, line.y + line.pad_top);
                 Some(CardBox {
                     start: slot.start,
                     line: i,
@@ -2337,7 +2377,7 @@ impl EditorLayout {
         }
         self.code_boxes
             .iter()
-            .find(|b| b.top <= at.y && at.y <= b.bottom)
+            .find(|b| b.left <= at.x && b.top <= at.y && at.y <= b.bottom)
     }
 
     pub fn copy_button_bounds(&self, code: &CodeBox, width: Pixels) -> Bounds<Pixels> {

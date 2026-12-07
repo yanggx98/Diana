@@ -25,10 +25,11 @@ use gpui_kit::component::{
 
 use crate::config::{self, Config};
 use crate::editor::{
-    BlockAnim, BlockAnimStyle, CaretBlink, FOCUS_DIM_OPACITY_DEFAULT, FOCUS_DIM_OPACITY_STEP,
-    FOCUS_SHADE_OPACITY_DEFAULT, FOCUS_SHADE_OPACITY_STEP, HighlightColor, HighlightPreview,
-    HighlightStyle, OutlineScroll, OutlineScrollStyle, SmoothCaret, TypewriterDim, TypewriterMode,
-    Typography, clamp_focus_dim_opacity, clamp_focus_shade_opacity, default_mono_font_family,
+    AutoSpace, BlockAnim, BlockAnimStyle, CaretBlink, FOCUS_DIM_OPACITY_DEFAULT,
+    FOCUS_DIM_OPACITY_STEP, FOCUS_SHADE_OPACITY_DEFAULT, FOCUS_SHADE_OPACITY_STEP, HighlightColor,
+    HighlightPreview, HighlightStyle, OutlineScroll, OutlineScrollStyle, SmoothCaret,
+    TypewriterDim, TypewriterMode, Typography, clamp_focus_dim_opacity, clamp_focus_shade_opacity,
+    default_mono_font_family,
 };
 use crate::emoji_packs::{self, DownloadState};
 use crate::sound::{
@@ -565,6 +566,7 @@ pub fn init(cx: &mut App) {
         cache_rev: 0,
     });
     cx.set_global(SmoothCaret(config.smooth_caret.unwrap_or(true)));
+    cx.set_global(AutoSpace(config.auto_space.unwrap_or(true)));
     cx.set_global(TypewriterMode(config.typewriter_mode.unwrap_or(false)));
     cx.set_global(TypewriterDim {
         enabled: config.typewriter_dim.unwrap_or(true),
@@ -721,6 +723,18 @@ fn set_smooth_caret(enabled: bool, cx: &mut App) {
         saved.smooth_caret = Some(enabled);
         if let Err(e) = saved.save_to(&path) {
             eprintln!("cannot save smooth_caret: {e}");
+        }
+    }
+    cx.refresh_windows();
+}
+
+fn set_auto_space(enabled: bool, cx: &mut App) {
+    cx.set_global(AutoSpace(enabled));
+    if let Some(path) = config::default_path() {
+        let mut saved = Config::load_from(&path);
+        saved.auto_space = Some(enabled);
+        if let Err(e) = saved.save_to(&path) {
+            eprintln!("cannot save auto_space: {e}");
         }
     }
     cx.refresh_windows();
@@ -2898,6 +2912,7 @@ impl Render for SettingsView {
         let dark = cx.theme().is_dark();
         let blink = cx.try_global::<CaretBlink>().is_none_or(|b| b.0);
         let smooth_caret = cx.try_global::<SmoothCaret>().is_none_or(|s| s.0);
+        let auto_space = cx.try_global::<AutoSpace>().is_none_or(|a| a.0);
         let typewriter_mode = cx.try_global::<TypewriterMode>().is_some_and(|t| t.0);
         let typewriter_dim = cx
             .try_global::<TypewriterDim>()
@@ -2959,6 +2974,13 @@ impl Render for SettingsView {
             .accessibility_label(tr("smooth_caret"))
             .on_click(|checked, _, cx| {
                 set_smooth_caret(*checked, cx);
+            });
+
+        let auto_space_control = Switch::new("auto-space")
+            .checked(auto_space)
+            .accessibility_label(tr("auto_space"))
+            .on_click(|checked, _, cx| {
+                set_auto_space(*checked, cx);
             });
 
         let typewriter_mode_control = Switch::new("typewriter-mode")
@@ -3470,6 +3492,13 @@ impl Render for SettingsView {
                                     tr("smooth_caret"),
                                     tr("smooth_caret_hint"),
                                     smooth_caret_control,
+                                    cx,
+                                )
+                                .into_any_element(),
+                                Self::row(
+                                    tr("auto_space"),
+                                    tr("auto_space_hint"),
+                                    auto_space_control,
                                     cx,
                                 )
                                 .into_any_element(),

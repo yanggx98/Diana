@@ -28,9 +28,34 @@ pub enum BlockKind {
     FrontMatter,
 }
 
-/// Collects top-level blocks in source order, leaving blank separators outside them.
+/// Collects structural blocks (including individual list items and nested blocks inside list
+/// items) in disjoint source order, leaving blank separators outside them.
 pub fn blocks(text: &str, spans: &[Span]) -> Vec<Block> {
-    let mut structural = Vec::new();
+    let line_span = |range: &Range<usize>| -> Range<usize> {
+        let start = text[..range.start].rfind('\n').map_or(0, |i| i + 1);
+        let last = text[range.clone()].trim_end_matches('\n').len() + range.start;
+        let end = text[last..].find('\n').map_or(text.len(), |i| last + i + 1);
+        start..end
+    };
+
+    // Quotes / callouts and front matter stay atomic: nested lists or code blocks inside a
+    // blockquote carry `> ` prefixes on every line and move with the quote.
+    let mut atomic: Vec<Range<usize>> = Vec::new();
+    for span in spans {
+        if matches!(
+            span.kind,
+            SpanKind::FrontMatter | SpanKind::BlockQuote { .. }
+        ) {
+            atomic.push(line_span(&span.range));
+        }
+    }
+    let inside_atomic = |r: &Range<usize>| {
+        atomic
+            .iter()
+            .any(|a| a.start <= r.start && r.end <= a.end && (a.start < r.start || r.end < a.end))
+    };
+
+    let mut raw_spans: Vec<(Range<usize>, BlockKind)> = Vec::new();
     for span in spans {
         let kind = match span.kind {
             SpanKind::Heading(_) => BlockKind::Heading,
@@ -43,18 +68,51 @@ pub fn blocks(text: &str, spans: &[Span]) -> Vec<Block> {
             SpanKind::FrontMatter => BlockKind::FrontMatter,
             _ => continue,
         };
-        let start = text[..span.range.start].rfind('\n').map_or(0, |i| i + 1);
-        let last = text[span.range.clone()].trim_end_matches('\n').len() + span.range.start;
-        let end = text[last..].find('\n').map_or(text.len(), |i| last + i + 1);
-        if kind == BlockKind::Image && text[start..end].trim() != &text[span.range.clone()] {
+        let r = line_span(&span.range);
+        if kind == BlockKind::Image && text[r.clone()].trim() != &text[span.range.clone()] {
             continue;
+        }
+        if inside_atomic(&r) {
+            continue;
+        }
+        raw_spans.push((r, kind));
+    }
+
+    // Trim each list item's range before its first nested structural child (nested list item,
+    // code block, card, table, quote, standalone image, or rule) so nested blocks are their own
+    // independently controllable blocks.
+    let child_starts: Vec<usize> = raw_spans.iter().map(|(r, _)| r.start).collect();
+    let mut structural = Vec::with_capacity(raw_spans.len());
+    for (mut r, kind) in raw_spans {
+        if kind == BlockKind::List
+            && let Some(first_child) = child_starts
+                .iter()
+                .copied()
+                .filter(|&cs| cs > r.start && cs < r.end)
+                .min()
+        {
+            // Trim trailing blank lines between the list item's text and its first child block.
+            let mut trimmed = first_child;
+            while trimmed > r.start {
+                let prev_end = trimmed - 1; // byte before '\n'
+                let prev_start = text[..prev_end].rfind('\n').map_or(0, |i| i + 1);
+                if text[prev_start..prev_end].trim().is_empty() && prev_start >= r.start {
+                    trimmed = prev_start;
+                } else {
+                    break;
+                }
+            }
+            if trimmed > r.start {
+                r.end = trimmed;
+            }
         }
         let priority = match kind {
             BlockKind::FrontMatter => 0,
-            BlockKind::Quote | BlockKind::List => 1,
-            _ => 2,
+            BlockKind::Quote => 1,
+            BlockKind::List => 2,
+            _ => 3,
         };
-        structural.push((start, priority, std::cmp::Reverse(end), kind));
+        structural.push((r.start, priority, std::cmp::Reverse(r.end), kind));
     }
     structural.sort_by_key(|&(start, priority, end, _)| (start, priority, end));
 
@@ -66,8 +124,8 @@ pub fn blocks(text: &str, spans: &[Span]) -> Vec<Block> {
         }
         if let Some(previous) = result.last_mut()
             && previous.kind == kind
-            && ((kind == BlockKind::List && text[at..start].trim().is_empty())
-                || (kind == BlockKind::Table && at == start))
+            && kind == BlockKind::Table
+            && at == start
         {
             previous.range.end = end;
         } else {
@@ -120,6 +178,90 @@ pub fn move_block(text: &str, spans: &[Span], from: usize, to: usize) -> Option<
     move_in(text, &blocks(text, spans), from, to)
 }
 
+fn leading_ws(s: &str) -> &str {
+    let n = s.bytes().take_while(|b| matches!(b, b' ' | b'\t')).count();
+    &s[..n]
+}
+
+fn ws_cols(s: &str) -> usize {
+    s.chars().map(|c| if c == '\t' { 4 } else { 1 }).sum()
+}
+
+/// Re-indents every non-empty line of `raw` from `old_indent` to `new_indent`.
+fn reindent_block(raw: &str, old_indent: &str, new_indent: &str) -> String {
+    if old_indent == new_indent {
+        return raw.to_owned();
+    }
+    let old_cols = ws_cols(old_indent);
+    raw.split('\n')
+        .map(|line| {
+            if line.trim().is_empty() {
+                return String::new();
+            }
+            let stripped = if let Some(rest) = line.strip_prefix(old_indent) {
+                rest
+            } else {
+                let mut cols = 0usize;
+                let mut cut = 0usize;
+                for (rel, ch) in line.char_indices() {
+                    let step = match ch {
+                        ' ' => 1,
+                        '\t' => 4,
+                        _ => break,
+                    };
+                    if cols + step > old_cols {
+                        break;
+                    }
+                    cols += step;
+                    cut = rel + ch.len_utf8();
+                    if cols == old_cols {
+                        break;
+                    }
+                }
+                &line[cut..]
+            };
+            format!("{new_indent}{stripped}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Computes the target indentation for block `from` when moved to slot `to`.
+fn target_indent_for_move<'a>(text: &'a str, blocks: &[Block], from: usize, to: usize) -> &'a str {
+    let moved = &blocks[from];
+    let old_indent = leading_ws(&text[moved.range.clone()]);
+    let prev = (0..to).rev().find(|&i| i != from).map(|i| &blocks[i]);
+    let next = (to..blocks.len()).find(|&i| i != from).map(|i| &blocks[i]);
+
+    if moved.kind == BlockKind::List {
+        // If a nested list item is moved to a position with no list neighbor above it, flatten
+        // its indent to top level; otherwise keep its own indent.
+        if !old_indent.is_empty()
+            && prev.is_none_or(|b| {
+                b.kind != BlockKind::List && leading_ws(&text[b.range.clone()]).is_empty()
+            })
+        {
+            return "";
+        }
+        return old_indent;
+    }
+
+    let next_indent = next
+        .filter(|b| b.kind != BlockKind::List)
+        .map_or("", |b| leading_ws(&text[b.range.clone()]));
+    let prev_indent = prev
+        .filter(|b| b.kind != BlockKind::List)
+        .map_or("", |b| leading_ws(&text[b.range.clone()]));
+
+    if !next_indent.is_empty() {
+        next_indent
+    } else if !prev_indent.is_empty() && !old_indent.is_empty() {
+        prev_indent
+    } else {
+        ""
+    }
+}
+
 fn move_in(text: &str, blocks: &[Block], from: usize, to: usize) -> Option<FormatEdit> {
     if blocks.get(from)?.kind == BlockKind::FrontMatter
         || to > blocks.len()
@@ -131,6 +273,9 @@ fn move_in(text: &str, blocks: &[Block], from: usize, to: usize) -> Option<Forma
     {
         return None;
     }
+    let old_indent = leading_ws(&text[blocks[from].range.clone()]);
+    let new_indent = target_indent_for_move(text, blocks, from, to);
+
     let first = from.min(to);
     let end = (from + 1).max(to);
     let mut order: Vec<_> = (first..end).filter(|&index| index != from).collect();
@@ -141,8 +286,11 @@ fn move_in(text: &str, blocks: &[Block], from: usize, to: usize) -> Option<Forma
     let start = before.map_or(blocks[first].range.start, |block| block.range.end);
     let limit = after.map_or(text.len(), |block| block.range.start);
     let mut replacement = String::new();
-    if before.is_some() {
-        replacement.push('\n');
+    if let Some(prev_blk) = before {
+        let first_moved = &blocks[order[0]];
+        if !(prev_blk.kind == BlockKind::List && first_moved.kind == BlockKind::List) {
+            replacement.push('\n');
+        }
     }
     let mut selection = start;
     for (position, index) in order.iter().copied().enumerate() {
@@ -150,18 +298,28 @@ fn move_in(text: &str, blocks: &[Block], from: usize, to: usize) -> Option<Forma
             let previous = order[position - 1];
             if previous + 1 == index {
                 replacement.push_str(&text[blocks[previous].range.end..blocks[index].range.start]);
-            } else {
+            } else if !(blocks[previous].kind == BlockKind::List
+                && blocks[index].kind == BlockKind::List)
+            {
                 replacement.push('\n');
             }
         }
         if index == from {
             selection += replacement.len();
         }
-        replacement.push_str(text[blocks[index].range.clone()].trim_end_matches('\n'));
+        let body = text[blocks[index].range.clone()].trim_end_matches('\n');
+        if index == from && old_indent != new_indent {
+            replacement.push_str(&reindent_block(body, old_indent, new_indent));
+        } else {
+            replacement.push_str(body);
+        }
         replacement.push('\n');
     }
-    if after.is_some() {
-        replacement.push('\n');
+    if let Some(next_blk) = after {
+        let last_moved = &blocks[*order.last().unwrap()];
+        if !(last_moved.kind == BlockKind::List && next_blk.kind == BlockKind::List) {
+            replacement.push('\n');
+        }
     }
     Some(edit(text, start..limit, replacement, selection))
 }
@@ -233,9 +391,15 @@ pub fn turn_into(text: &str, spans: &[Span], index: usize, target: TurnInto) -> 
         return None;
     }
     let raw = &text[block.range.clone()];
+    let indent = leading_ws(raw);
     let has_trailing_nl = raw.ends_with('\n');
     let body = raw.strip_suffix('\n').unwrap_or(raw);
-    let inner_lines = strip_block_syntax(block.kind, body);
+    let dedented = if indent.is_empty() {
+        body.to_owned()
+    } else {
+        reindent_block(body, indent, "")
+    };
+    let inner_lines = strip_block_syntax(block.kind, &dedented);
 
     let mut converted = match target {
         TurnInto::Paragraph => inner_lines.join("\n"),
@@ -290,6 +454,9 @@ pub fn turn_into(text: &str, spans: &[Span], index: usize, target: TurnInto) -> 
         }
         TurnInto::CodeBlock => format!("```\n{}\n```", inner_lines.join("\n")),
     };
+    if !indent.is_empty() {
+        converted = reindent_block(&converted, "", indent);
+    }
     if has_trailing_nl {
         converted.push('\n');
     }
@@ -453,7 +620,7 @@ mod tests {
     #[test]
     fn mixed_blocks_keep_their_source_lines() {
         use BlockKind::*;
-        let expected = [
+        let pieces = [
             (FrontMatter, "---\ntags: [test]\n---\n"),
             (Heading, "# Heading\n"),
             (Paragraph, "Two\nlines\n"),
@@ -465,8 +632,106 @@ mod tests {
             (Rule, "***\n"),
             (Paragraph, "an inline ![alt](local.png) and text"),
         ];
-        let text = expected.map(|(_, source)| source).join("\n");
+        let text = pieces.map(|(_, source)| source).join("\n");
+        let expected = [
+            (FrontMatter, "---\ntags: [test]\n---\n"),
+            (Heading, "# Heading\n"),
+            (Paragraph, "Two\nlines\n"),
+            (CodeBlock, "```\na\n\nb\n```\n"),
+            (Quote, "> A\n>\n> B\n"),
+            (List, "- one\n"),
+            (List, "  - child\n"),
+            (List, "- two\n  continuation\n"),
+            (Table, "| A |\n|---|\n| B |\n"),
+            (Image, "![alt](local.png)\n"),
+            (Rule, "***\n"),
+            (Paragraph, "an inline ![alt](local.png) and text"),
+        ];
         assert_eq!(split(&text), expected);
+    }
+
+    #[test]
+    fn nested_blocks_inside_list_items_are_independent_and_reindent_on_move() {
+        use BlockKind::*;
+        let doc = "\
+- Linux
+- Windows
+
+    ```c++
+    void main()
+    ```
+
+    ```card
+    url: https://example.com
+    ```
+";
+        let spans = parse(doc);
+        assert_eq!(
+            split(doc),
+            [
+                (List, "- Linux\n"),
+                (List, "- Windows\n"),
+                (CodeBlock, "    ```c++\n    void main()\n    ```\n"),
+                (
+                    CodeBlock,
+                    "    ```card\n    url: https://example.com\n    ```\n"
+                ),
+            ]
+        );
+
+        // Deleting the nested code block leaves `- Windows` and the sibling card intact.
+        assert_eq!(
+            apply(doc, delete_block(doc, &spans, 2)).0,
+            "\
+- Linux
+- Windows
+
+    ```card
+    url: https://example.com
+    ```
+"
+        );
+
+        // Moving the nested code block to top level (above `- Linux`) strips its 4-space indent.
+        assert_eq!(
+            apply(doc, move_block(doc, &spans, 2, 0)).0,
+            "\
+```c++
+void main()
+```
+
+- Linux
+- Windows
+
+    ```card
+    url: https://example.com
+    ```
+"
+        );
+
+        // Reordering the nested code block below its sibling nested card keeps its 4-space indent.
+        assert_eq!(
+            apply(doc, move_block(doc, &spans, 2, 4)).0,
+            "\
+- Linux
+- Windows
+
+    ```card
+    url: https://example.com
+    ```
+
+    ```c++
+    void main()
+    ```
+"
+        );
+
+        // Reordering tight list items keeps them tight (no blank line inserted).
+        let tight = "- a\n- b\n- c\n";
+        assert_eq!(
+            apply(tight, move_block(tight, &parse(tight), 0, 2)).0,
+            "- b\n- a\n- c\n"
+        );
     }
 
     #[test]
@@ -569,10 +834,7 @@ mod tests {
         assert_eq!(apply_turn("Hello\n", TurnInto::Heading(2)), "## Hello\n");
         assert_eq!(apply_turn("## Hello\n", TurnInto::Paragraph), "Hello\n");
         assert_eq!(apply_turn("one\ntwo\n", TurnInto::Bullet), "- one\n- two\n");
-        assert_eq!(
-            apply_turn("- [x] one\n- [ ] two\n", TurnInto::Numbered),
-            "1. one\n2. two\n"
-        );
+        assert_eq!(apply_turn("- [x] one\n", TurnInto::Numbered), "1. one\n");
         assert_eq!(apply_turn("> quoted\n", TurnInto::Task), "- [ ] quoted\n");
         assert_eq!(
             apply_turn("let x = 1;\n", TurnInto::CodeBlock),

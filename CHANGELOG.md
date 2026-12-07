@@ -7,6 +7,24 @@ may change behaviour).
 
 ## [Unreleased]
 
+### Added
+
+- Automatically insert spaces between CJK characters and ASCII letters/digits while typing in Live mode (enabled by default, configurable as `auto_space` in Settings > Editor), and add a one-step formatting command via `Alt+Shift+F` or the editor right-click menu that skips code, URLs, images, tags, front matter, and math.
+- Add syntax highlighting for `powershell` (`pwsh`, `ps`, `ps1`, `psm1`, `psd1`) fenced code blocks and case-insensitive syntax name fallback.
+
+### Changed
+
+- Default Tab and list indentation to 4 spaces (instead of 2) so a single Tab reliably nests ordered and unordered list items in CommonMark.
+- Automatically renumber ordered list items (and affected siblings) on `Tab`, `Shift+Tab`, and `Enter` outdent.
+- Split lists into individual list-item and nested-block handles (`block_edit`) so nested code blocks, link cards, diagrams, and individual list items can be deleted, copied, converted, or dragged across nesting levels with automatic re-indentation.
+- Keep desktop pets visible in minimal (focus) mode when enabled.
+
+### Fixed
+
+- Hide leading indentation on list continuation lines and avoid applying list-item spacing between an item and its own continuation lines.
+- Properly indent, highlight, and align fenced code blocks, link cards (`card`), and diagram blocks (`mermaid`, `plantuml`, `math`) nested inside list items, and preserve list indentation on `Enter` and single-press `Backspace` inside indented code blocks.
+- Allow pressing `Backspace` right after a list marker or task box to remove the empty list row (or strip the marker) in one press.
+
 ## [0.8.0] - 2026-12-07
 
 ### Added

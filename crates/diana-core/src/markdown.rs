@@ -517,8 +517,9 @@ fn parse_once(text: &str) -> Vec<Span> {
 }
 
 /// The highlighted ranges of the code between the fences of the block `range` (absolute in
-/// `body`). Blocks whose lines carry a prefix (inside a quote or a deep list) are left plain:
-/// the prefix would be read as code.
+/// `body`). Indented fenced blocks inside list items have their common list-prefix whitespace
+/// stripped before highlighting and mapped back to `body` offsets; blocks inside quotes are
+/// left plain.
 fn code_tokens(
     body: &str,
     range: &Range<usize>,
@@ -529,13 +530,12 @@ fn code_tokens(
     };
     let first_end = line_end(body, range.start).min(range.end);
     let opening = &body[range.start..first_end];
-    let indent = opening.len() - opening.trim_start_matches(' ').len();
-    // whatever stands before the fence on its line (`> `, a list marker, deep indent) would be
-    // read as code on the following lines too
+    let indent_bytes = opening.len() - opening.trim_start_matches([' ', '\t']).len();
+    // Whatever stands before `range.start` on its line must be pure whitespace (not `> ` or a
+    // list marker); indented fenced blocks inside lists expand `range.start` to `line_start`.
     let before = &body[line_start(body, range.start)..range.start];
-    if !before.chars().all(|c| c == ' ')
-        || before.len() + indent > 3
-        || !opening[indent..].starts_with(['`', '~'])
+    if !before.bytes().all(|b| matches!(b, b' ' | b'\t'))
+        || !opening[indent_bytes..].starts_with(['`', '~'])
     {
         return Vec::new();
     }
@@ -549,13 +549,69 @@ fn code_tokens(
     if start >= end {
         return Vec::new();
     }
-    match crate::highlight::highlight(language, &body[start..end]) {
-        Some(tokens) => tokens
-            .iter()
-            .map(|(r, t)| (r.start + start..r.end + start, *t))
-            .collect(),
-        None => Vec::new(),
+    let prefix_cols: usize = before
+        .chars()
+        .chain(opening[..indent_bytes].chars())
+        .map(|c| if c == '\t' { 4 } else { 1 })
+        .sum();
+    if prefix_cols == 0 {
+        return match crate::highlight::highlight(language, &body[start..end]) {
+            Some(tokens) => tokens
+                .iter()
+                .map(|(r, t)| (r.start + start..r.end + start, *t))
+                .collect(),
+            None => Vec::new(),
+        };
     }
+
+    // Strip up to `prefix_cols` leading spaces/tabs from each content line before highlighting,
+    // recording `(stripped_start, body_content_start)` per line to map tokens back to `body`.
+    let mut stripped = String::with_capacity(end - start);
+    let mut line_map: Vec<(usize, usize)> = Vec::new();
+    let mut pos = start;
+    while pos < end {
+        let le = line_end(body, pos).min(end);
+        let mut cols = 0usize;
+        let mut ws_end = pos;
+        for (rel, ch) in body[pos..le].char_indices() {
+            let step = match ch {
+                ' ' => 1,
+                '\t' => 4,
+                _ => break,
+            };
+            if cols + step > prefix_cols {
+                break;
+            }
+            cols += step;
+            ws_end = pos + rel + ch.len_utf8();
+            if cols == prefix_cols {
+                break;
+            }
+        }
+        line_map.push((stripped.len(), ws_end));
+        stripped.push_str(&body[ws_end..le]);
+        if le < end && body.as_bytes()[le] == b'\n' {
+            stripped.push('\n');
+            pos = le + 1;
+        } else {
+            pos = le;
+        }
+    }
+
+    let Some(tokens) = crate::highlight::highlight(language, &stripped) else {
+        return Vec::new();
+    };
+    tokens
+        .iter()
+        .filter_map(|(r, t)| {
+            let idx = line_map
+                .partition_point(|&(s, _)| s <= r.start)
+                .checked_sub(1)?;
+            let (stripped_line_start, body_line_start) = line_map[idx];
+            let delta = body_line_start - stripped_line_start;
+            Some((r.start + delta..r.end + delta, *t))
+        })
+        .collect()
 }
 
 /// Pushes the finished span(s) of a container; ranges are relative to `body`.
@@ -563,13 +619,64 @@ fn finish(body: &str, kind: SpanKind, open: &Open, out: &mut Vec<Span>) {
     let range = open.range.clone();
     match kind {
         SpanKind::CodeBlock => {
-            let range = trim_newlines(body, &range);
+            let mut range = trim_newlines(body, &range);
+            let orig_start = range.start;
+            let first_line_start = line_start(body, orig_start);
+            let before_fence = &body[first_line_start..orig_start];
+            // Include leading whitespace before an indented opening fence (e.g. inside a list
+            // item) so live rendering treats the opening line as part of the code block.
+            if open.fenced
+                && !before_fence.is_empty()
+                && before_fence.bytes().all(|b| matches!(b, b' ' | b'\t'))
+            {
+                range.start = first_line_start;
+            }
             let mut markers = Vec::new();
             if open.fenced {
-                let first = range.start..line_end(body, range.start).min(range.end);
-                markers.push(marker(first.clone()));
+                let first_end = line_end(body, range.start).min(range.end);
+                markers.push(marker(range.start..first_end));
                 let last_start = line_start(body, range.end);
-                if last_start > range.start && is_fence_line(&body[last_start..range.end]) {
+                let has_closing =
+                    last_start > range.start && is_fence_line(&body[last_start..range.end]);
+                // Hide the list-item indentation prefix on content lines when the fenced block
+                // is nested inside a list (either indented or starting after a list marker).
+                let prefix_cols: usize = before_fence
+                    .chars()
+                    .map(|c| if c == '\t' { 4 } else { 1 })
+                    .sum();
+                if prefix_cols > 0 {
+                    let content_end = if has_closing { last_start } else { range.end };
+                    let mut pos = first_end;
+                    while pos < content_end {
+                        pos += 1;
+                        if pos >= content_end {
+                            break;
+                        }
+                        let le = line_end(body, pos).min(content_end);
+                        let mut cols = 0usize;
+                        let mut ws_end = pos;
+                        for (rel, ch) in body[pos..le].char_indices() {
+                            let step = match ch {
+                                ' ' => 1,
+                                '\t' => 4,
+                                _ => break,
+                            };
+                            if cols + step > prefix_cols {
+                                break;
+                            }
+                            cols += step;
+                            ws_end = pos + rel + ch.len_utf8();
+                            if cols == prefix_cols {
+                                break;
+                            }
+                        }
+                        if ws_end > pos {
+                            markers.push(marker(pos..ws_end));
+                        }
+                        pos = le;
+                    }
+                }
+                if has_closing {
                     markers.push(marker(last_start..range.end));
                 }
             }
@@ -649,7 +756,31 @@ fn finish(body: &str, kind: SpanKind, open: &Open, out: &mut Vec<Span>) {
                 return;
             };
             let end = trim_newlines(body, &range).end.max(marker_end);
-            out.push(Span::new(kind, start..end, vec![marker(start..marker_end)]));
+            let mut markers = vec![marker(start..marker_end)];
+            // Hide leading indentation on continuation lines of the item (outside code blocks),
+            // since Live mode already indents the line via `LineBlock::indent`.
+            let mut pos = line_end(body, start);
+            while pos < end {
+                pos += 1;
+                let le = line_end(body, pos).min(end);
+                let in_child_block = out.iter().any(|s| {
+                    matches!(s.kind, SpanKind::CodeBlock | SpanKind::ListItem { .. })
+                        && s.range.start <= pos
+                        && pos < s.range.end
+                });
+                if !in_child_block {
+                    let line = &body[pos..le];
+                    let ws_len = line
+                        .bytes()
+                        .take_while(|b| matches!(b, b' ' | b'\t'))
+                        .count();
+                    if ws_len > 0 && ws_len < line.len() {
+                        markers.push(marker(pos..pos + ws_len));
+                    }
+                }
+                pos = le;
+            }
+            out.push(Span::new(kind, start..end, markers));
         }
         SpanKind::BlockQuote { .. } => {
             let start = line_start(body, range.start);
@@ -699,7 +830,7 @@ fn finish(body: &str, kind: SpanKind, open: &Open, out: &mut Vec<Span>) {
 
 /// Whether `line` is a code fence (three or more backticks or tildes, nothing else).
 fn is_fence_line(line: &str) -> bool {
-    let line = line.trim_start_matches(' ').trim_end();
+    let line = line.trim_start_matches([' ', '\t']).trim_end();
     let Some(first) = line.chars().next().filter(|c| *c == '`' || *c == '~') else {
         return false;
     };
@@ -806,7 +937,7 @@ pub fn image_destination(src: &str) -> Option<String> {
     Some(url.to_owned())
 }
 
-/// Width of the first indentation of a list line in `text`, 2 if there is none; a tab counts
+/// Width of the first indentation of a list line in `text`, 4 if there is none; a tab counts
 /// as 4. This is the unit the file already uses to nest lists.
 pub fn indent_unit(text: &str) -> usize {
     for line in text.lines() {
@@ -824,7 +955,7 @@ pub fn indent_unit(text: &str) -> usize {
             return width;
         }
     }
-    2
+    4
 }
 
 #[cfg(test)]
@@ -1003,7 +1134,7 @@ mod block_tests {
         let items = items(&spans);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].range, 0..10);
-        assert_eq!(markers(items[0]), vec![0..2]);
+        assert_eq!(markers(items[0]), vec![0..2, 4..6]);
     }
 
     #[test]
@@ -1182,7 +1313,7 @@ mod block_tests {
     #[test]
     fn indent_unit_reads_the_first_indentation() {
         assert_eq!(indent_unit("- a\n    - b"), 4);
-        assert_eq!(indent_unit("- a"), 2);
+        assert_eq!(indent_unit("- a"), 4);
         assert_eq!(indent_unit("- a\n\t- b"), 4);
         assert_eq!(indent_unit("- a\n  - b\n      - c"), 2);
     }

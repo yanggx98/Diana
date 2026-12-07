@@ -37,6 +37,8 @@ pub struct SlashTrigger {
     pub in_list: bool,
     /// The list item already has a task box.
     pub in_task: bool,
+    /// Opened from the editor's right-click context menu rather than by typing `/`.
+    pub context_menu: bool,
 }
 
 /// What a command does.
@@ -64,6 +66,9 @@ pub enum SlashAction {
     Properties,
     /// Not a text edit: the app opens the emoji picker.
     Emoji,
+    /// Not a slash-insertion edit: formats CJK ↔ ASCII letter/digit spacing in the selection or
+    /// the whole document (shown only in the right-click context menu).
+    FormatSpacing,
 }
 
 impl SlashAction {
@@ -71,7 +76,12 @@ impl SlashAction {
     pub fn is_block(self) -> bool {
         !matches!(
             self,
-            Self::Image | Self::Attachment | Self::Link | Self::Properties | Self::Emoji
+            Self::Image
+                | Self::Attachment
+                | Self::Link
+                | Self::Properties
+                | Self::Emoji
+                | Self::FormatSpacing
         )
     }
 }
@@ -263,6 +273,13 @@ static COMMANDS: &[SlashCommand] = &[
         keywords: &["emoji", "emoticon", "smile", "表情"],
         action: SlashAction::Emoji,
     },
+    SlashCommand {
+        id: "format_spacing",
+        title: "Format CJK spacing",
+        hint: "Alt+Shift+F",
+        keywords: &["space", "spacing", "pangu", "format", "空格", "格式化"],
+        action: SlashAction::FormatSpacing,
+    },
 ];
 
 /// Every command, in menu order.
@@ -313,6 +330,7 @@ pub fn trigger(text: &str, caret: usize, spans: &[Span]) -> Option<SlashTrigger>
         block_ok,
         in_list: list.is_some_and(|l| l.marker_end.is_some()),
         in_task: list.is_some_and(|l| l.task_box),
+        context_menu: false,
     })
 }
 
@@ -336,6 +354,7 @@ pub fn trigger_at(text: &str, caret: usize, spans: &[Span]) -> Option<SlashTrigg
         block_ok,
         in_list: list.is_some_and(|l| l.marker_end.is_some()),
         in_task: list.is_some_and(|l| l.task_box),
+        context_menu: true,
     })
 }
 
@@ -411,18 +430,22 @@ fn blocks_menu(span: &Span, at: usize) -> bool {
 /// that start with it first, then names that contain it, each group in menu order. Block
 /// commands are left out unless `block_ok`.
 pub fn filter(query: &str, block_ok: bool) -> Vec<&'static SlashCommand> {
-    filter_with(query, block_ok, |_| None)
+    filter_with(query, block_ok, false, |_| None)
 }
 
 fn filter_with(
     query: &str,
     block_ok: bool,
+    context_menu: bool,
     translated_title: impl Fn(&SlashCommand) -> Option<&'static str>,
 ) -> Vec<&'static SlashCommand> {
     let q = query.to_lowercase();
     let mut hits: Vec<(u8, &SlashCommand)> = COMMANDS
         .iter()
-        .filter(|c| block_ok || !c.action.is_block())
+        .filter(|c| {
+            (block_ok || !c.action.is_block())
+                && (context_menu || c.action != SlashAction::FormatSpacing)
+        })
         .filter_map(|c| {
             let names = || {
                 std::iter::once(c.title)
@@ -453,7 +476,12 @@ pub fn filter_for_with(
     trigger: &SlashTrigger,
     translated_title: impl Fn(&SlashCommand) -> Option<&'static str>,
 ) -> Vec<&'static SlashCommand> {
-    let mut hits = filter_with(&trigger.query, trigger.block_ok, translated_title);
+    let mut hits = filter_with(
+        &trigger.query,
+        trigger.block_ok,
+        trigger.context_menu,
+        translated_title,
+    );
     hits.retain(|c| match c.action {
         SlashAction::Divider => !trigger.in_list,
         SlashAction::Task => !trigger.in_task,
@@ -473,7 +501,10 @@ pub fn apply(
 ) -> Option<FormatEdit> {
     if matches!(
         action,
-        SlashAction::Emoji | SlashAction::Attachment | SlashAction::Properties
+        SlashAction::Emoji
+            | SlashAction::Attachment
+            | SlashAction::Properties
+            | SlashAction::FormatSpacing
     ) || (action.is_block() && !trigger.block_ok)
         || (action == SlashAction::Divider && trigger.in_list)
         || (action == SlashAction::Task && trigger.in_task)
@@ -541,7 +572,10 @@ pub fn apply(
         SlashAction::Divider => return Some(divider(text, trigger, caret, &line, p)),
         SlashAction::Image => ("![]()".into(), 2..2),
         SlashAction::Link => ("[]()".into(), 1..1),
-        SlashAction::Emoji | SlashAction::Attachment | SlashAction::Properties => return None,
+        SlashAction::Emoji
+        | SlashAction::Attachment
+        | SlashAction::Properties
+        | SlashAction::FormatSpacing => return None,
     };
     Some(FormatEdit {
         selection: Selection {
@@ -799,7 +833,13 @@ mod tests {
 
     #[test]
     fn an_empty_query_lists_everything_and_inline_only_drops_blocks() {
-        assert_eq!(filter("", true).len(), COMMANDS.len());
+        assert_eq!(
+            filter("", true).len(),
+            COMMANDS
+                .iter()
+                .filter(|c| c.action != SlashAction::FormatSpacing)
+                .count()
+        );
         let inline: Vec<_> = filter("", false).iter().map(|c| c.id).collect();
         assert_eq!(
             inline,

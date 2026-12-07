@@ -7661,7 +7661,7 @@ impl Workspace {
 
         let bg = t.background;
         let pet_cfg = crate::pet::settings(cx);
-        let show_pet = pet_cfg.enabled && !pet_cfg.species.is_empty() && !self.minimal.target_on();
+        let show_pet = pet_cfg.enabled && !pet_cfg.species.is_empty();
         self.pet.update(cx, |p, cx| {
             p.sync_config(
                 show_pet,

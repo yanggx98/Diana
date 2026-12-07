@@ -17,6 +17,7 @@ enum Bullet {
 /// (the spaces after it included).
 struct Marker {
     indent_len: usize,
+    bullet_len: usize,
     bullet: Bullet,
     len: usize,
 }
@@ -45,9 +46,50 @@ fn parse_marker(line: &str) -> Option<Marker> {
     let spaces = after.len() - after.trim_start_matches([' ', '\t']).len();
     Some(Marker {
         indent_len,
+        bullet_len,
         bullet,
         len: indent_len + bullet_len + spaces,
     })
+}
+
+/// Finds the number of the nearest preceding ordered list item at `target_indent` columns
+/// before `before_line_start`, skipping deeper nested items and continuation lines.
+fn prev_ordered_number(
+    text: &str,
+    before_line_start: usize,
+    target_indent: usize,
+    delimiter: char,
+) -> Option<u64> {
+    let mut pos = before_line_start;
+    while pos > 0 {
+        let prev_end = pos - 1; // byte before '\n'
+        let prev_start = text[..prev_end].rfind('\n').map_or(0, |i| i + 1);
+        let line = &text[prev_start..prev_end];
+        if line.trim().is_empty() {
+            return None;
+        }
+        if let Some(m) = parse_marker(line) {
+            let w = indent_width(&line[..m.indent_len]);
+            if w > target_indent {
+                pos = prev_start;
+                continue;
+            }
+            if w < target_indent {
+                return None;
+            }
+            return match m.bullet {
+                Bullet::Number { n, delimiter: d } if d == delimiter => Some(n),
+                _ => None,
+            };
+        }
+        let ws = line.len() - line.trim_start_matches([' ', '\t']).len();
+        if indent_width(&line[..ws]) > target_indent {
+            pos = prev_start;
+            continue;
+        }
+        return None;
+    }
+    None
 }
 
 fn covers(span: &Span, line: &std::ops::Range<usize>) -> bool {
@@ -70,13 +112,45 @@ pub fn enter_edit(text: &str, selection: Selection) -> Option<FormatEdit> {
     let line_range = motion::line_range(text, range.start);
     let line = &text[line_range.clone()];
     let spans = markdown::parse(text);
+    if let Some(code_span) = spans
+        .iter()
+        .find(|s| s.kind == SpanKind::CodeBlock && covers(s, &line_range))
+    {
+        // Inside an indented fenced code block (e.g. nested under a list item), pressing Enter
+        // before the closing fence preserves the block's list-level indentation so the new line
+        // does not break out of the list item and terminate the code block.
+        let closing_start = (code_span.markers.len() >= 2)
+            .then(|| code_span.markers.last())
+            .flatten()
+            .filter(|m| m.range.end == code_span.range.end)
+            .map(|m| m.range.start);
+        let on_closing_fence = closing_start.is_some_and(|cs| line_range.start >= cs);
+        if !on_closing_fence {
+            let open_line = motion::line_range(text, code_span.range.start);
+            let open_src = &text[open_line];
+            let fence_pos = open_src
+                .find("```")
+                .or_else(|| open_src.find("~~~"))
+                .unwrap_or(0);
+            if fence_pos > 0 {
+                let prefix: String = open_src[..fence_pos]
+                    .chars()
+                    .map(|c| if c == '\t' { '\t' } else { ' ' })
+                    .collect();
+                let replacement = format!("\n{prefix}");
+                return Some(FormatEdit {
+                    selection: Selection::caret(range.start + replacement.len()),
+                    range,
+                    replacement,
+                });
+            }
+        }
+        return None;
+    }
     if spans.iter().any(|s| {
         matches!(
             s.kind,
-            SpanKind::CodeBlock
-                | SpanKind::TableRow { .. }
-                | SpanKind::TableDelimiter
-                | SpanKind::FrontMatter
+            SpanKind::TableRow { .. } | SpanKind::TableDelimiter | SpanKind::FrontMatter
         ) && covers(s, &line_range)
     }) {
         return None;
@@ -139,6 +213,24 @@ pub fn enter_edit(text: &str, selection: Selection) -> Option<FormatEdit> {
             } else {
                 indent.chars().take_while(|&c| c == ' ').count().min(unit)
             };
+            if let Bullet::Number { delimiter, .. } = marker.bullet {
+                let new_indent = &indent[n..];
+                let new_num = prev_ordered_number(
+                    text,
+                    line_range.start,
+                    indent_width(new_indent),
+                    delimiter,
+                )
+                .map_or(1, |prev| prev + 1);
+                let old_prefix_len = marker.indent_len + marker.bullet_len;
+                let new_prefix = format!("{new_indent}{new_num}{delimiter}");
+                let new_head = range.start + new_prefix.len() - old_prefix_len;
+                return Some(FormatEdit {
+                    range: line_range.start..line_range.start + old_prefix_len,
+                    replacement: new_prefix,
+                    selection: Selection::caret(new_head),
+                });
+            }
             return Some(FormatEdit {
                 range: line_range.start..line_range.start + n,
                 replacement: String::new(),
@@ -168,6 +260,98 @@ pub fn enter_edit(text: &str, selection: Selection) -> Option<FormatEdit> {
     })
 }
 
+/// The edit Backspace makes in Live mode on:
+/// 1. the visual start of a line inside an indented fenced code block (deletes the hidden
+///    list-prefix indentation together with the preceding newline in one press), or
+/// 2. right after a list marker / task box (`- `, `1. `, `- [ ] `, indented or top-level):
+///    deletes the entire empty list row (including its preceding newline when not on the first
+///    line), or removes the list marker while keeping any trailing text on the line.
+///
+/// Returns `None` when Backspace should perform a normal single-grapheme deletion.
+pub fn backspace_edit(text: &str, selection: Selection) -> Option<FormatEdit> {
+    if !selection.is_empty() {
+        return None;
+    }
+    let caret = selection.head;
+    let line_range = motion::line_range(text, caret);
+    let spans = markdown::parse(text);
+
+    // 1. Inside an indented fenced code block: delete `\n` + hidden list-prefix whitespace at once.
+    if let Some(code_span) = spans
+        .iter()
+        .find(|s| s.kind == SpanKind::CodeBlock && covers(s, &line_range))
+    {
+        if line_range.start > code_span.range.start && line_range.start > 0 {
+            let open_line = motion::line_range(text, code_span.range.start);
+            let open_src = &text[open_line];
+            let fence_pos = open_src
+                .find("```")
+                .or_else(|| open_src.find("~~~"))
+                .unwrap_or(0);
+            let prefix_cols = indent_width(&open_src[..fence_pos]);
+            let before = &text[line_range.start..caret];
+            if prefix_cols > 0
+                && !before.is_empty()
+                && before.bytes().all(|b| matches!(b, b' ' | b'\t'))
+                && indent_width(before) <= prefix_cols
+            {
+                let start = line_range.start - 1;
+                return Some(FormatEdit {
+                    range: start..caret,
+                    replacement: String::new(),
+                    selection: Selection::caret(start),
+                });
+            }
+        }
+        return None;
+    }
+
+    if spans.iter().any(|s| {
+        matches!(
+            s.kind,
+            SpanKind::TableRow { .. }
+                | SpanKind::TableDelimiter
+                | SpanKind::FrontMatter
+                | SpanKind::BlockQuote { .. }
+        ) && covers(s, &line_range)
+    }) {
+        return None;
+    }
+
+    // 2. Right after a list marker (or task box).
+    let line = &text[line_range.clone()];
+    let marker = parse_marker(line)?;
+    let content = &line[marker.len..];
+    let mut marker_end = marker.len;
+    if ["[ ]", "[x]", "[X]"].iter().any(|t| content.starts_with(t))
+        && (content.len() == 3 || content[3..].starts_with([' ', '\t']))
+    {
+        let after_box = &content[3..];
+        let ws = after_box.len() - after_box.trim_start_matches([' ', '\t']).len();
+        marker_end += 3 + ws;
+    }
+    if caret != line_range.start + marker_end {
+        return None;
+    }
+    if line[marker_end..].trim().is_empty() {
+        let remove_start = if line_range.start > 0 {
+            line_range.start - 1
+        } else {
+            0
+        };
+        return Some(FormatEdit {
+            range: remove_start..line_range.end,
+            replacement: String::new(),
+            selection: Selection::caret(remove_start),
+        });
+    }
+    Some(FormatEdit {
+        range: line_range.start..caret,
+        replacement: String::new(),
+        selection: Selection::caret(line_range.start),
+    })
+}
+
 /// The edit Tab (`outdent` false) or Shift+Tab makes on list lines: every selected line gains
 /// or loses one indentation unit. `None` unless all the selected lines are list items.
 pub fn indent_edit(text: &str, selection: Selection, outdent: bool) -> Option<FormatEdit> {
@@ -187,34 +371,138 @@ pub fn indent_edit(text: &str, selection: Selection, outdent: bool) -> Option<Fo
         return None;
     }
     let unit = markdown::indent_unit(text);
-    let edits: Vec<PrefixEdit> = lines
-        .iter()
-        .map(|l| {
-            let line = &text[l.clone()];
-            if outdent {
-                let n = if line.starts_with('\t') {
-                    1
-                } else {
-                    line.chars().take_while(|&c| c == ' ').count().min(unit)
-                };
-                PrefixEdit {
-                    line_start: l.start,
-                    old_len: n,
-                    new: String::new(),
-                }
+    let mut all_lines = lines.clone();
+    let mut edits: Vec<PrefixEdit> = Vec::with_capacity(lines.len());
+    // Track the latest assigned number at each (indent_width, delimiter) for ordered items.
+    let mut counters: Vec<(usize, char, u64)> = Vec::new();
+    let mut touched_old_levels: Vec<(usize, char)> = Vec::new();
+    let mut any_indent_change = false;
+
+    let set_counter = |counters: &mut Vec<(usize, char, u64)>, w: usize, d: char, val: u64| {
+        if let Some(entry) = counters.iter_mut().find(|(iw, id, _)| *iw == w && *id == d) {
+            entry.2 = val;
+        } else {
+            counters.push((w, d, val));
+        }
+    };
+    let get_counter = |counters: &[(usize, char, u64)], w: usize, d: char| -> Option<u64> {
+        counters
+            .iter()
+            .find(|(iw, id, _)| *iw == w && *id == d)
+            .map(|(_, _, v)| *v)
+    };
+
+    for l in &lines {
+        let line = &text[l.clone()];
+        let m = parse_marker(line)?;
+        let old_indent = &line[..m.indent_len];
+        let old_width = indent_width(old_indent);
+        let (remove_len, add_str, new_indent): (usize, String, String) = if outdent {
+            let n = if line.starts_with('\t') {
+                1
             } else {
-                PrefixEdit {
-                    line_start: l.start,
-                    old_len: 0,
-                    new: " ".repeat(unit),
-                }
+                line.chars().take_while(|&c| c == ' ').count().min(unit)
+            };
+            if n > 0 {
+                any_indent_change = true;
             }
-        })
-        .collect();
-    if outdent && edits.iter().all(|e| e.old_len == 0) {
+            (n, String::new(), old_indent[n..].to_owned())
+        } else {
+            any_indent_change = true;
+            let added = " ".repeat(unit);
+            let combined = format!("{added}{old_indent}");
+            (0, added, combined)
+        };
+        let new_width = indent_width(&new_indent);
+
+        if let Bullet::Number { delimiter, .. } = m.bullet {
+            if !touched_old_levels
+                .iter()
+                .any(|&(w, d)| w == old_width && d == delimiter)
+            {
+                let before_old =
+                    prev_ordered_number(text, lines[0].start, old_width, delimiter).unwrap_or(0);
+                set_counter(&mut counters, old_width, delimiter, before_old);
+                touched_old_levels.push((old_width, delimiter));
+            }
+            let next_num = match get_counter(&counters, new_width, delimiter) {
+                Some(prev) => prev + 1,
+                None => prev_ordered_number(text, l.start, new_width, delimiter)
+                    .map_or(1, |prev| prev + 1),
+            };
+            set_counter(&mut counters, new_width, delimiter, next_num);
+            // Reset deeper counters whenever we emit an item at `new_width`.
+            counters.retain(|(iw, _, _)| *iw <= new_width);
+            edits.push(PrefixEdit {
+                line_start: l.start,
+                old_len: m.indent_len + m.bullet_len,
+                new: format!("{new_indent}{next_num}{delimiter}"),
+            });
+        } else {
+            edits.push(PrefixEdit {
+                line_start: l.start,
+                old_len: remove_len,
+                new: add_str,
+            });
+        }
+    }
+    if outdent && !any_indent_change {
         return None;
     }
-    Some(apply_prefixes(text, &lines, &edits, selection))
+
+    // Renumber contiguous following sibling ordered items affected by the indent change.
+    if !counters.is_empty()
+        && let Some(last) = lines.last()
+    {
+        let min_level = counters.iter().map(|(w, _, _)| *w).min().unwrap_or(0);
+        let mut pos = last.end;
+        while pos < text.len() {
+            if text.as_bytes()[pos] != b'\n' {
+                break;
+            }
+            pos += 1;
+            let le = text[pos..].find('\n').map_or(text.len(), |i| pos + i);
+            let line = &text[pos..le];
+            if line.trim().is_empty() {
+                break;
+            }
+            if let Some(m) = parse_marker(line) {
+                let w = indent_width(&line[..m.indent_len]);
+                if w < min_level {
+                    break;
+                }
+                if let Bullet::Number { n, delimiter } = m.bullet
+                    && let Some(prev) = get_counter(&counters, w, delimiter)
+                {
+                    let expected = prev + 1;
+                    set_counter(&mut counters, w, delimiter, expected);
+                    counters.retain(|(iw, _, _)| *iw <= w);
+                    if n != expected {
+                        all_lines.push(pos..le);
+                        edits.push(PrefixEdit {
+                            line_start: pos,
+                            old_len: m.indent_len + m.bullet_len,
+                            new: format!("{}{expected}{delimiter}", &line[..m.indent_len]),
+                        });
+                    }
+                } else {
+                    // An unordered item at `w` resets any ordered counter at `w` or deeper.
+                    counters.retain(|(iw, _, _)| *iw < w);
+                    if counters.is_empty() {
+                        break;
+                    }
+                }
+            } else {
+                let ws = line.len() - line.trim_start_matches([' ', '\t']).len();
+                if indent_width(&line[..ws]) <= min_level {
+                    break;
+                }
+            }
+            pos = le;
+        }
+    }
+
+    Some(apply_prefixes(text, &all_lines, &edits, selection))
 }
 
 #[cfg(test)]
@@ -245,6 +533,11 @@ mod tests {
     fn indent(src: &str, outdent: bool) -> Option<String> {
         let (text, at) = caret(src);
         indent_edit(&text, Selection::caret(at), outdent).map(|e| after(&text, &e))
+    }
+
+    fn backspace(src: &str) -> Option<String> {
+        let (text, at) = caret(src);
+        backspace_edit(&text, Selection::caret(at)).map(|e| after(&text, &e))
     }
 
     #[test]
@@ -287,6 +580,47 @@ mod tests {
     }
 
     #[test]
+    fn enter_inside_indented_code_block_preserves_list_indent() {
+        assert_eq!(
+            enter("1. Macos\n    ```bash\n    ‸xcode-select --install\n    ```").as_deref(),
+            Some("1. Macos\n    ```bash\n    \n    ‸xcode-select --install\n    ```")
+        );
+        // After the closing fence, Enter inserts a plain newline to exit the block.
+        assert_eq!(
+            enter("1. Macos\n    ```bash\n    xcode-select --install\n    ```‸"),
+            None
+        );
+    }
+
+    #[test]
+    fn backspace_in_indented_code_block_joins_lines_in_one_press() {
+        assert_eq!(
+            backspace("1. Macos\n    ```bash\n    line1\n    ‸line2\n    ```").as_deref(),
+            Some("1. Macos\n    ```bash\n    line1‸line2\n    ```")
+        );
+        // Extra indentation owned by the code itself still deletes one space normally.
+        assert_eq!(
+            backspace("1. Macos\n    ```bash\n    line1\n        ‸line2\n    ```"),
+            None
+        );
+    }
+
+    #[test]
+    fn backspace_on_list_marker_deletes_empty_row_or_strips_marker() {
+        assert_eq!(backspace("1. Linux\n2. ‸").as_deref(), Some("1. Linux‸"));
+        assert_eq!(
+            backspace("1. Linux\n    1. ‸").as_deref(),
+            Some("1. Linux‸")
+        );
+        assert_eq!(backspace("- ‸").as_deref(), Some("‸"));
+        assert_eq!(backspace("1. Linux\n- [ ] ‸").as_deref(), Some("1. Linux‸"));
+        assert_eq!(
+            backspace("1. Linux\n2. ‸Macos").as_deref(),
+            Some("1. Linux\n‸Macos")
+        );
+    }
+
+    #[test]
     fn enter_with_a_selection_replaces_it_first() {
         let edit = enter_edit("- abc", Selection { anchor: 3, head: 4 }).unwrap();
         assert_eq!(after("- abc", &edit), "- a\n- ‸c");
@@ -294,14 +628,38 @@ mod tests {
 
     #[test]
     fn tab_indents_list_lines_only() {
-        assert_eq!(indent("- a‸", false).as_deref(), Some("  - a‸"));
-        // the file already indents by four, so Tab does too
+        assert_eq!(indent("- a‸", false).as_deref(), Some("    - a‸"));
+        // the file already indents by two, so Tab keeps two
         assert_eq!(
-            indent("- a‸\n    - b", false).as_deref(),
-            Some("    - a‸\n    - b")
+            indent("- a‸\n  - b", false).as_deref(),
+            Some("  - a‸\n  - b")
         );
         assert_eq!(indent("x‸", false), None);
-        assert_eq!(indent("1. a‸", false).as_deref(), Some("  1. a‸"));
+        assert_eq!(indent("1. a‸", false).as_deref(), Some("    1. a‸"));
+    }
+
+    #[test]
+    fn tab_and_shift_tab_renumber_ordered_lists() {
+        // Indenting `2. ` after `1. Linux` creates a 4-space nested `1. `
+        assert_eq!(
+            indent("1. Linux\n2. ‸", false).as_deref(),
+            Some("1. Linux\n    1. ‸")
+        );
+        // Indenting middle item renumbers following siblings too
+        assert_eq!(
+            indent("1. Linux\n2. Ubuntu‸\n3. Macos", false).as_deref(),
+            Some("1. Linux\n    1. Ubuntu‸\n2. Macos")
+        );
+        // Outdenting restores numbering
+        assert_eq!(
+            indent("1. Linux\n    1. Ubuntu‸\n2. Macos", true).as_deref(),
+            Some("1. Linux\n2. Ubuntu‸\n3. Macos")
+        );
+        // Enter on empty nested ordered item outdents and renumbers to parent's next
+        assert_eq!(
+            enter("1. Linux\n2. Macos\n    1. ‸").as_deref(),
+            Some("1. Linux\n2. Macos\n3. ‸")
+        );
     }
 
     #[test]
@@ -314,8 +672,8 @@ mod tests {
         let edit = indent_edit(text, sel, false).unwrap();
         let mut out = text.to_owned();
         out.replace_range(edit.range.clone(), &edit.replacement);
-        assert_eq!(out, "  - a\n  - b\n  - c");
-        assert_eq!(&out[edit.selection.range()], "- a\n  - b\n  - c");
+        assert_eq!(out, "    - a\n    - b\n    - c");
+        assert_eq!(&out[edit.selection.range()], "- a\n    - b\n    - c");
         // a selection that mixes list and other lines is left alone
         let mixed = "- a\nx\n- c";
         let sel = Selection {
@@ -349,7 +707,7 @@ mod tests {
         // Tab and Shift+Tab through the document
         d.set_selection(Selection::caret(0));
         assert!(d.indent(false, now));
-        assert_eq!(d.text(), "  - 你好");
+        assert_eq!(d.text(), "    - 你好");
         assert!(d.indent(true, now));
         assert_eq!(d.text(), "- 你好");
         assert!(!d.indent(true, now));

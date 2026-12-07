@@ -72,6 +72,7 @@ fn icon_for(action: SlashAction) -> IconName {
         SlashAction::Link => IconName::Link,
         SlashAction::Properties => IconName::Tag,
         SlashAction::Emoji => IconName::Sticker,
+        SlashAction::FormatSpacing => IconName::Sparkles,
     }
 }
 

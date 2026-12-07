@@ -83,6 +83,21 @@ impl EntityInputHandler for Editor {
             new_text
         };
         let (new_text, _) = self.prepare_callout_input(&mut range, new_text);
+        let auto_space = self.live && cx.try_global::<super::AutoSpace>().is_none_or(|a| a.0);
+        let (new_text, caret_after) = if auto_space {
+            let spans = self.spans().unwrap_or_default();
+            let adj = diana_core::spacing::adjust_input(
+                self.doc.text(),
+                &spans,
+                range.clone(),
+                &new_text,
+            );
+            let caret_after =
+                (adj.caret_offset < adj.text.len()).then_some(range.start + adj.caret_offset);
+            (std::borrow::Cow::Owned(adj.text), caret_after)
+        } else {
+            (new_text, None)
+        };
         let now = Instant::now();
         if composing {
             // committing a composition belongs to the undo step it opened
@@ -92,6 +107,9 @@ impl EntityInputHandler for Editor {
         } else {
             self.doc
                 .replace(range, &new_text, diana_core::EditKind::Other, now);
+        }
+        if let Some(pos) = caret_after {
+            self.doc.set_selection(Selection::caret(pos));
         }
         self.marked_range = None;
         self.changed(cx);

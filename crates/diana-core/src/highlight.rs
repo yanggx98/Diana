@@ -64,6 +64,7 @@ fn alias(language: &str) -> String {
     match lower.as_str() {
         "jsx" | "mjs" | "cjs" => "js".into(),
         "shell" | "console" | "zsh" | "bash" | "sh" | "shellscript" => "sh".into(),
+        "powershell" | "pwsh" | "ps" | "ps1" | "psm1" | "psd1" => "powershell".into(),
         "csharp" | "c#" => "cs".into(),
         "golang" => "go".into(),
         "py" | "python3" => "py".into(),
@@ -73,8 +74,21 @@ fn alias(language: &str) -> String {
     }
 }
 
+fn find_syntax<'a>(
+    set: &'a SyntaxSet,
+    language: &str,
+) -> Option<&'a syntect::parsing::SyntaxReference> {
+    let token = alias(language);
+    set.find_syntax_by_token(&token).or_else(|| {
+        set.syntaxes()
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(&token))
+    })
+}
+
 fn is_known(set: &SyntaxSet, language: &str) -> bool {
-    set.find_syntax_by_token(&alias(language)).is_some()
+    let token = alias(language);
+    token == "powershell" || find_syntax(set, language).is_some()
 }
 
 /// Whether `language` has a syntax (without loading anything else than the syntax set).
@@ -200,8 +214,11 @@ fn run(language: &str, code: &str) -> Option<Vec<(Range<usize>, Token)>> {
     if code.lines().count() > MAX_LINES {
         return None;
     }
+    if alias(language) == "powershell" {
+        return Some(highlight_powershell(code));
+    }
     let set = syntaxes();
-    let syntax = set.find_syntax_by_token(&alias(language))?;
+    let syntax = find_syntax(set, language)?;
     let scopes = scopes()?;
     let mut state = ParseState::new(syntax);
     let mut stack = ScopeStack::new();
@@ -237,6 +254,210 @@ fn run(language: &str, code: &str) -> Option<Vec<(Range<usize>, Token)>> {
         line_start += line.len();
     }
     Some(out)
+}
+
+/// Lightweight PowerShell highlighter (since `two_face`'s bundled syntax set omits PowerShell).
+/// Emits sorted, non-overlapping tokens that never cross line endings.
+fn highlight_powershell(code: &str) -> Vec<(Range<usize>, Token)> {
+    const KEYWORDS: &[&str] = &[
+        "begin",
+        "break",
+        "catch",
+        "class",
+        "continue",
+        "data",
+        "do",
+        "dynamicparam",
+        "else",
+        "elseif",
+        "end",
+        "enum",
+        "exit",
+        "filter",
+        "finally",
+        "for",
+        "foreach",
+        "from",
+        "function",
+        "if",
+        "in",
+        "param",
+        "process",
+        "return",
+        "switch",
+        "throw",
+        "trap",
+        "try",
+        "until",
+        "using",
+        "while",
+    ];
+    let bytes = code.as_bytes();
+    let mut out: Vec<(Range<usize>, Token)> = Vec::new();
+    let mut in_block_comment = false;
+    let mut line_start = 0;
+
+    for raw_line in code.split_inclusive('\n') {
+        let line_len = raw_line.trim_end_matches(['\r', '\n']).len();
+        let line_end = line_start + line_len;
+        let mut i = line_start;
+
+        while i < line_end {
+            if in_block_comment {
+                if let Some(rel) = code[i..line_end].find("#>") {
+                    let end = i + rel + 2;
+                    out.push((i..end, Token::Comment));
+                    in_block_comment = false;
+                    i = end;
+                } else {
+                    out.push((i..line_end, Token::Comment));
+                    i = line_end;
+                }
+                continue;
+            }
+
+            let b = bytes[i];
+            if b.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            // Block comment `<# ... #>`
+            if b == b'<' && bytes.get(i + 1) == Some(&b'#') {
+                if let Some(rel) = code[i + 2..line_end].find("#>") {
+                    let end = i + 2 + rel + 2;
+                    out.push((i..end, Token::Comment));
+                    i = end;
+                } else {
+                    out.push((i..line_end, Token::Comment));
+                    in_block_comment = true;
+                    i = line_end;
+                }
+                continue;
+            }
+            // Line comment `# ...`
+            if b == b'#' {
+                out.push((i..line_end, Token::Comment));
+                break;
+            }
+            // Strings `"..."` and `'...'` (PowerShell escapes with backtick `` ` `` in double quotes)
+            if b == b'"' || b == b'\'' {
+                let quote = b;
+                let mut j = i + 1;
+                while j < line_end {
+                    if quote == b'"' && bytes[j] == b'`' && j + 1 < line_end {
+                        j += 2;
+                        continue;
+                    }
+                    if bytes[j] == quote {
+                        j += 1;
+                        if quote == b'\'' && bytes.get(j) == Some(&b'\'') {
+                            j += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    j += 1;
+                }
+                out.push((i..j, Token::String));
+                i = j;
+                continue;
+            }
+            // Variables `$foo`, `$env:PATH`, `$_`, `$true`, `$false`, `$null`
+            if b == b'$' {
+                let mut j = i + 1;
+                while j < line_end
+                    && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b':'))
+                {
+                    j += 1;
+                }
+                if j > i + 1 {
+                    out.push((i..j, Token::Constant));
+                    i = j;
+                    continue;
+                }
+            }
+            // Type literals `[string]`, `[int]`, `[System.IO.Path]`
+            if b == b'['
+                && let Some(rel) = code[i + 1..line_end].find(']')
+                && rel > 0
+                && code[i + 1..i + 1 + rel]
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_'))
+            {
+                let close = i + 1 + rel;
+                out.push((i..i + 1, Token::Punctuation));
+                out.push((i + 1..close, Token::Type));
+                out.push((close..close + 1, Token::Punctuation));
+                i = close + 1;
+                continue;
+            }
+            // Numbers
+            if b.is_ascii_digit() {
+                let mut j = i + 1;
+                while j < line_end
+                    && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'.' | b'_'))
+                {
+                    j += 1;
+                }
+                out.push((i..j, Token::Number));
+                i = j;
+                continue;
+            }
+            // Dash operators (`-eq`, `-ne`, `-gt`, `-and`, ...) or cmdlet parameters (`-Path`)
+            if b == b'-' && bytes.get(i + 1).is_some_and(u8::is_ascii_alphabetic) {
+                let mut j = i + 1;
+                while j < line_end && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                out.push((i..j, Token::Operator));
+                i = j;
+                continue;
+            }
+            // Identifiers, keywords, and `Verb-Noun` cmdlets
+            if b.is_ascii_alphabetic() || b == b'_' {
+                let mut j = i + 1;
+                let mut has_hyphen = false;
+                while j < line_end
+                    && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'-'))
+                {
+                    if bytes[j] == b'-' {
+                        has_hyphen = true;
+                    }
+                    j += 1;
+                }
+                let word = &code[i..j];
+                if has_hyphen {
+                    out.push((i..j, Token::Function));
+                } else if KEYWORDS.iter().any(|k| word.eq_ignore_ascii_case(k)) {
+                    out.push((i..j, Token::Keyword));
+                }
+                i = j;
+                continue;
+            }
+            // Operators and punctuation
+            if matches!(
+                b,
+                b'|' | b'=' | b'+' | b'-' | b'*' | b'/' | b'!' | b'<' | b'>' | b'&'
+            ) {
+                out.push((i..i + 1, Token::Operator));
+                i += 1;
+                continue;
+            }
+            if matches!(
+                b,
+                b'(' | b')' | b'{' | b'}' | b'[' | b']' | b',' | b';' | b'.'
+            ) {
+                out.push((i..i + 1, Token::Punctuation));
+                i += 1;
+                continue;
+            }
+            // Advance by one UTF-8 character.
+            i += code[i..line_end].chars().next().map_or(1, char::len_utf8);
+        }
+
+        line_start += raw_line.len();
+    }
+    out
 }
 
 #[cfg(test)]
@@ -324,6 +545,9 @@ mod tests {
             "jsx",
             "sh",
             "bash",
+            "powershell",
+            "pwsh",
+            "ps1",
             "json",
             "py",
             "html",
@@ -340,6 +564,9 @@ mod tests {
         assert!(has(&t, "\"diana\"", Token::String), "{t:?}");
         let t = tokens_of("ts", "const n: number = 1;\n");
         assert!(has(&t, "const", Token::Keyword), "{t:?}");
+        let t = tokens_of("powershell", "Write-Host \"hello\" # note\n");
+        assert!(has(&t, "\"hello\"", Token::String), "{t:?}");
+        assert!(has(&t, "# note", Token::Comment), "{t:?}");
         assert!(!knows("brainfuck-2"));
         assert!(highlight("brainfuck-2", "+++").is_none());
         assert!(highlight("rust", "").is_none());

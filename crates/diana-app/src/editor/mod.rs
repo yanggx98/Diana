@@ -107,12 +107,13 @@ actions!(
         FormatHighlight,
         FormatCode,
         FormatLink,
+        FormatSpacing,
     ]
 );
 
 const CONTEXT: &str = "DianaEditor";
 /// Spaces inserted by Tab.
-const TAB: &str = "  ";
+const TAB: &str = "    ";
 
 /// A key binding string for `keys` with the platform's command key in front (Cmd on macOS,
 /// Ctrl elsewhere); gpui 0.3 no longer has a `secondary` modifier in keystroke strings.
@@ -138,6 +139,13 @@ impl Global for CaretBlink {}
 pub struct SmoothCaret(pub bool);
 
 impl Global for SmoothCaret {}
+
+/// Whether typing automatically inserts spaces between CJK characters and ASCII letters/digits.
+/// The app sets it (see [`init`] for the default, on).
+#[derive(Clone, Copy)]
+pub struct AutoSpace(pub bool);
+
+impl Global for AutoSpace {}
 
 /// Whether the active line stays gently centered in the viewport while editing (typewriter mode).
 /// The app sets it (see [`init`] for the default, off).
@@ -233,6 +241,9 @@ pub fn init(cx: &mut App) {
     if !cx.has_global::<SmoothCaret>() {
         cx.set_global(SmoothCaret(true));
     }
+    if !cx.has_global::<AutoSpace>() {
+        cx.set_global(AutoSpace(true));
+    }
     if !cx.has_global::<TypewriterMode>() {
         cx.set_global(TypewriterMode(false));
     }
@@ -294,6 +305,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new(command!("shift-h"), FormatHighlight, c),
         KeyBinding::new(command!("e"), FormatCode, c),
         KeyBinding::new(command!("k"), FormatLink, c),
+        KeyBinding::new("alt-shift-f", FormatSpacing, c),
     ]);
 }
 
@@ -1015,6 +1027,14 @@ impl Editor {
             return false;
         };
         let caret = self.doc.selection().head;
+        if action == SlashAction::FormatSpacing {
+            self.slash = None;
+            self.slash_at_mouse = None;
+            cx.emit(EditorEvent::Slash);
+            self.sync_selection_menu(cx);
+            self.format_spacing(cx);
+            return true;
+        }
         if matches!(
             action,
             SlashAction::Emoji | SlashAction::Attachment | SlashAction::Properties
@@ -1884,6 +1904,27 @@ impl Editor {
         true
     }
 
+    fn backspace_list_or_code(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.live {
+            return false;
+        }
+        let Some(edit) =
+            diana_core::list_edit::backspace_edit(self.doc.text(), self.doc.selection())
+        else {
+            return false;
+        };
+        self.edit(cx, |d, now| {
+            d.replace(
+                edit.range,
+                &edit.replacement,
+                diana_core::EditKind::Other,
+                now,
+            );
+            d.set_selection(edit.selection);
+        });
+        true
+    }
+
     fn backspace_quote_prefix(&mut self, cx: &mut Context<Self>) -> bool {
         let selection = self.doc.selection();
         if !selection.is_empty() {
@@ -2615,7 +2656,9 @@ impl Editor {
         }
         window.focus(&self.focus, cx);
         self.unmark();
-        self.doc.set_selection(Selection::caret(index));
+        if self.doc.selection().is_empty() || !self.doc.selection().range().contains(&index) {
+            self.doc.set_selection(Selection::caret(index));
+        }
         self.moved(cx);
         if let Some(trigger) = self
             .spans()
@@ -2954,6 +2997,30 @@ impl Editor {
     /// Applies a toolbar format to the selection (one undo step).
     pub fn apply_format(&mut self, format: diana_core::Format, cx: &mut Context<Self>) {
         self.edit(cx, |d, now| d.apply_format(format, now));
+    }
+
+    /// Formats CJK ↔ ASCII letter/digit spacing in the selection (or the whole note when the
+    /// selection is empty) as one undo step. Returns the number of spaces inserted.
+    pub fn format_spacing(&mut self, cx: &mut Context<Self>) -> usize {
+        let spans = self
+            .spans()
+            .unwrap_or_else(|| Rc::new(markdown::parse(self.doc.text())));
+        let Some(res) =
+            diana_core::spacing::format_spacing(self.doc.text(), &spans, self.doc.selection())
+        else {
+            return 0;
+        };
+        let insertions = res.insertions;
+        self.edit(cx, |d, now| {
+            d.replace(
+                res.edit.range,
+                &res.edit.replacement,
+                diana_core::EditKind::Other,
+                now,
+            );
+            d.set_selection(res.edit.selection);
+        });
+        insertions
     }
 
     /// Selects `range` (clamped to the text, moved to character boundaries) and scrolls it into
@@ -3903,6 +3970,7 @@ impl Render for Editor {
                 let before = t.version();
                 if !t.delete_in_callout_title(motion::prev_grapheme, true, cx)
                     && !t.backspace_empty_code_block(cx)
+                    && !t.backspace_list_or_code(cx)
                     && !t.backspace_quote_prefix(cx)
                     && !t.delete_picture(cx)
                     && !t.delete_selected_card(cx)
@@ -4087,6 +4155,9 @@ impl Render for Editor {
             )
             .on_action(cx.listener(|t, _: &FormatCode, _, cx| t.apply_format(Format::Code, cx)))
             .on_action(cx.listener(|t, _: &FormatLink, _, cx| t.apply_format(Format::Link, cx)))
+            .on_action(cx.listener(|t, _: &FormatSpacing, _, cx| {
+                t.format_spacing(cx);
+            }))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -4478,7 +4549,12 @@ mod gpui_tests {
         assert!(editor.update(cx, |e, cx| e.copy_block(2, cx)));
         assert_eq!(
             cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
-            Some("- a\n- b")
+            Some("- a")
+        );
+        assert!(editor.update(cx, |e, cx| e.copy_block(3, cx)));
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some("- b")
         );
         assert!(!editor.update(cx, |e, cx| e.copy_block(9, cx)));
         // the note itself is untouched
@@ -4838,11 +4914,59 @@ body", cx,
         }
         assert_eq!(offsets, [1, 2, 5, 8]);
         cx.simulate_input("x");
-        assert_eq!(text(&editor, cx), "**你好x😀** t");
+        assert_eq!(text(&editor, cx), "**你好 x😀** t");
         redraw(cx);
-        assert_eq!(shown(&editor, cx), ["**你好x😀** t"]);
-        caret_to(&editor, 17, cx);
-        assert_eq!(shown(&editor, cx), ["你好x😀 t"]);
+        assert_eq!(shown(&editor, cx), ["**你好 x😀** t"]);
+        caret_to(&editor, 18, cx);
+        assert_eq!(shown(&editor, cx), ["你好 x😀 t"]);
+    }
+
+    #[gpui::test]
+    fn auto_space_on_typing_and_respects_toggle(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("使用语言", cx);
+        caret_to(&editor, "使用".len(), cx);
+        cx.simulate_input("R");
+        cx.simulate_input("u");
+        cx.simulate_input("s");
+        cx.simulate_input("t");
+        assert_eq!(text(&editor, cx), "使用 Rust 语言");
+
+        // Turning AutoSpace off inserts raw text without spacing.
+        cx.update(|_, app| app.set_global(AutoSpace(false)));
+        let (editor2, cx) = setup_live("第章", cx);
+        caret_to(&editor2, "第".len(), cx);
+        cx.simulate_input("1");
+        assert_eq!(text(&editor2, cx), "第1章");
+    }
+
+    #[gpui::test]
+    fn format_spacing_action_and_single_undo(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("用Rust写第1个程序，跳过`msvc-build-tools`。", cx);
+        cx.dispatch_action(FormatSpacing);
+        assert_eq!(
+            text(&editor, cx),
+            "用 Rust 写第 1 个程序，跳过`msvc-build-tools`。"
+        );
+        cx.dispatch_action(Undo);
+        assert_eq!(
+            text(&editor, cx),
+            "用Rust写第1个程序，跳过`msvc-build-tools`。"
+        );
+
+        // Slash typing does not expose FormatSpacing; right-click context menu does.
+        let spans = markdown::parse("hello");
+        let typed = slash::trigger("/space", 6, &spans).unwrap();
+        assert!(
+            !slash::filter_for(&typed)
+                .iter()
+                .any(|c| c.action == SlashAction::FormatSpacing)
+        );
+        let ctx_menu = slash::trigger_at("hello", 0, &spans).unwrap();
+        assert!(
+            slash::filter_for(&ctx_menu)
+                .iter()
+                .any(|c| c.action == SlashAction::FormatSpacing)
+        );
     }
 
     #[gpui::test]
@@ -5556,7 +5680,7 @@ body", cx,
     fn tab_and_shift_tab_on_a_list_line(cx: &mut TestAppContext) {
         let (editor, cx) = setup("- a", cx);
         cx.dispatch_action(Tab);
-        assert_eq!(text(&editor, cx), "  - a");
+        assert_eq!(text(&editor, cx), "    - a");
         cx.dispatch_action(OutdentLine);
         assert_eq!(text(&editor, cx), "- a");
         cx.dispatch_action(OutdentLine);
@@ -5567,9 +5691,9 @@ body", cx,
     fn tab_on_a_plain_line_inserts_spaces_and_shift_tab_does_nothing(cx: &mut TestAppContext) {
         let (editor, cx) = setup("x", cx);
         cx.dispatch_action(Tab);
-        assert_eq!(text(&editor, cx), "  x");
+        assert_eq!(text(&editor, cx), "    x");
         cx.dispatch_action(OutdentLine);
-        assert_eq!(text(&editor, cx), "  x");
+        assert_eq!(text(&editor, cx), "    x");
     }
 
     #[gpui::test]
@@ -5577,7 +5701,7 @@ body", cx,
         let (editor, cx) = setup("- a\n- b\n- c", cx);
         cx.dispatch_action(SelectAll);
         cx.dispatch_action(Tab);
-        assert_eq!(text(&editor, cx), "  - a\n  - b\n  - c");
+        assert_eq!(text(&editor, cx), "    - a\n    - b\n    - c");
     }
 
     #[gpui::test]
@@ -6536,7 +6660,7 @@ b"
         cx.dispatch_action(Up);
         assert_eq!(selection_of(&editor, cx).head, 1);
         cx.dispatch_action(Tab);
-        assert_eq!(text(&editor, cx), "a  \nb");
+        assert_eq!(text(&editor, cx), "a    \nb");
         assert!(
             seen.borrow()
                 .iter()
