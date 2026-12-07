@@ -22,8 +22,9 @@ use diana_core::{
 };
 use gpui::{App, Global, Image, ImageFormat, ImageSource, RenderImage, SvgSize};
 
-/// Pixel size used when rasterizing vector (SVG) emoji packs so icons stay sharp on HiDPI displays.
-const SVG_RASTER_PX: i32 = 128;
+/// Minimum/maximum physical pixel size accepted when rasterizing or resizing emoji assets.
+const MIN_RASTER_PX: u32 = 16;
+const MAX_RASTER_PX: u32 = 256;
 
 use crate::config::{self, Config};
 
@@ -88,11 +89,13 @@ struct ActiveDownload {
     cancel: Arc<AtomicBool>,
 }
 
+type EmojiImageCache = HashMap<(String, u32), Option<Arc<RenderImage>>>;
+
 /// Global state for the active emoji pack, decoded image cache, and in-flight downloads.
 pub struct EmojiPackState {
     active_id: Option<String>,
     active_pack: Option<Arc<EmojiPack>>,
-    images: RefCell<HashMap<String, Option<Arc<RenderImage>>>>,
+    images: RefCell<EmojiImageCache>,
     downloads: HashMap<&'static str, ActiveDownload>,
 }
 
@@ -178,44 +181,86 @@ pub fn active_pack_key(cx: &App) -> u64 {
     h.finish().max(1)
 }
 
-/// Returns the cached `Arc<RenderImage>` for `emoji` from the active pack, or `None` to fall back
-/// to the system font.
-///
-/// SVG emoji assets are rasterized at high resolution ([`SVG_RASTER_PX`]) via GPUI's `SvgRenderer`
-/// instead of using their small intrinsic `viewBox` (e.g. 32×32), keeping them crisp on HiDPI
-/// displays, in the editor body, and in large note title headers.
-pub fn render_image_for(emoji_str: &str, cx: &App) -> Option<Arc<RenderImage>> {
+/// Computes the exact physical pixel target for an emoji drawn at `logical_size` px on a display
+/// with `scale_factor`.
+fn target_physical_px(logical_size: f32, scale_factor: f32) -> u32 {
+    (logical_size * scale_factor.max(1.0))
+        .round()
+        .clamp(MIN_RASTER_PX as f32, MAX_RASTER_PX as f32) as u32
+}
+
+/// Resizes PNG bytes to `target_px × target_px` using Lanczos3 when the source image is larger
+/// than the destination, avoiding GPUI's non-mipmapped bilinear downsampling aliasing.
+fn resize_png_for_display(bytes: Vec<u8>, target_px: u32) -> Vec<u8> {
+    let Ok(img) = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png) else {
+        return bytes;
+    };
+    let (w, h) = (img.width(), img.height());
+    if w <= target_px && h <= target_px {
+        return bytes;
+    }
+    let scale = (target_px as f32 / w.max(h) as f32).min(1.0);
+    let new_w = ((w as f32 * scale).round() as u32).max(1);
+    let new_h = ((h as f32 * scale).round() as u32).max(1);
+    let resized = img.resize_exact(new_w, new_h, image::imageops::FilterType::Lanczos3);
+    let mut out = Vec::new();
+    let mut cursor = std::io::Cursor::new(&mut out);
+    if resized
+        .write_to(&mut cursor, image::ImageFormat::Png)
+        .is_ok()
+    {
+        out
+    } else {
+        bytes
+    }
+}
+
+/// Returns the cached `Arc<RenderImage>` for `emoji` rasterized/resized to match its exact
+/// on-screen physical pixel size (`logical_size * scale_factor`), avoiding GPU downsampling
+/// aliasing while staying crisp on HiDPI displays.
+pub fn render_image_for_size(
+    emoji_str: &str,
+    logical_size: f32,
+    scale_factor: f32,
+    cx: &App,
+) -> Option<Arc<RenderImage>> {
     let state = cx.try_global::<EmojiPackState>()?;
     let pack = state.active_pack.as_ref()?;
-    if let Some(cached) = state.images.borrow().get(emoji_str) {
+    let target_px = target_physical_px(logical_size, scale_factor);
+    let key = (emoji_str.to_owned(), target_px);
+    if let Some(cached) = state.images.borrow().get(&key) {
         return cached.clone();
     }
     let svg = cx.svg_renderer();
     let loaded = pack.get(emoji_str).and_then(|bytes| {
         if bytes.starts_with(b"\x89PNG") {
-            Image::from_bytes(ImageFormat::Png, bytes)
+            let fitted = resize_png_for_display(bytes, target_px);
+            Image::from_bytes(ImageFormat::Png, fitted)
                 .to_image_data(svg)
                 .ok()
         } else {
             let parsed = svg.parse_svg(&bytes).ok()?;
+            let dim = target_px as i32;
             svg.render_parsed(
                 &parsed,
-                SvgSize::ExactSize(gpui::size(SVG_RASTER_PX.into(), SVG_RASTER_PX.into())),
+                SvgSize::ExactSize(gpui::size(dim.into(), dim.into())),
             )
             .ok()
         }
     });
-    state
-        .images
-        .borrow_mut()
-        .insert(emoji_str.to_owned(), loaded.clone());
+    state.images.borrow_mut().insert(key, loaded.clone());
     loaded
 }
 
-/// Returns the cached `ImageSource` for `emoji` from the active pack, or `None` to fall back to
-/// the system font.
-pub fn image_for(emoji_str: &str, cx: &App) -> Option<ImageSource> {
-    render_image_for(emoji_str, cx).map(ImageSource::Render)
+/// Returns the cached `ImageSource` for `emoji` at `logical_size` × `scale_factor`, or `None` to
+/// fall back to the system font.
+pub fn image_for_size(
+    emoji_str: &str,
+    logical_size: f32,
+    scale_factor: f32,
+    cx: &App,
+) -> Option<ImageSource> {
+    render_image_for_size(emoji_str, logical_size, scale_factor, cx).map(ImageSource::Render)
 }
 
 /// Switches the active emoji source (`None` for the system font) and persists it.

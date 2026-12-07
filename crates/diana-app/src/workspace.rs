@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use diana_core::callout::{BUILTIN_TYPES, CalloutColor, CalloutFold, CalloutHeader, CalloutUpdate};
 use diana_core::slash::SlashAction;
 use diana_core::{
     Document, Folder, Format, Heading, Note, TreeRow, TreeRowKind, Vault, VaultDb, VaultError,
@@ -24,8 +25,8 @@ use gpui::{
     Animation, AnimationExt, App, Context, DispatchPhase, ElementId, Entity, EntityId,
     ExternalPaths, FocusHandle, Focusable, IntoElement, KeyBinding, MouseButton, MouseDownEvent,
     MouseMoveEvent, PathPromptOptions, Pixels, Point, Render, ScrollEvent, ScrollHandle,
-    SharedString, Subscription, Task, Window, WindowControlArea, actions, canvas, div, ease_in_out,
-    img, prelude::*, px, uniform_list,
+    SharedString, Subscription, Task, UniformListScrollHandle, Window, WindowControlArea, actions,
+    canvas, div, ease_in_out, img, prelude::*, px, relative, uniform_list,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -38,7 +39,7 @@ use gpui_kit::component::{
 
 use crate::anim::Anim;
 use crate::config::{self, Config};
-use crate::editor::{Editor, EditorEvent, Enlarged, Palette, SlashKey, TableHandle};
+use crate::editor::{BlockMenuKey, Editor, EditorEvent, Enlarged, Palette, SlashKey, TableHandle};
 use crate::emoji_picker::{EmojiPicker, PickerEvent};
 use crate::find_bar::{FindBar, FindBarEvent};
 use crate::git_panel::{GitPanel, GitPanelEvent};
@@ -60,6 +61,13 @@ const SCROLL_FRICTION: f32 = 7.0;
 const SCROLL_MAX_SPEED: f32 = 15_000.0;
 const OUTLINE_COLLAPSED: f32 = 26.0;
 const OUTLINE_EXPANDED: f32 = 150.0;
+const OUTLINE_ROW_HEIGHT: f32 = 26.0;
+const OUTLINE_SECONDS: f32 = 0.22;
+const TREE_ROW_HEIGHT: f32 = 28.0;
+const TREE_ROW_PAD_Y: f32 = 1.0;
+const TREE_ROW_STRIDE: f32 = TREE_ROW_HEIGHT + TREE_ROW_PAD_Y * 2.0;
+const SIDEBAR_TAB_SECONDS: f32 = 0.20;
+const SIDEBAR_TAB_WIDTH: f32 = 48.0;
 /// Height of the title bar of the note pane. The peek over the note in minimal mode is the title
 /// bar only.
 const HEADER_HEIGHT: f32 = 34.0;
@@ -76,9 +84,10 @@ const WATCH_TICK: Duration = Duration::from_millis(400);
 const MINIMAL_SECONDS: f32 = 0.22;
 const PEEK_SECONDS: f32 = 0.16;
 /// Space above the note's text (and the outline) in normal and in minimal mode; the latter
-/// keeps clear of the window buttons.
+/// matches `HEADER_HEIGHT + NOTE_TOP` so the chrome collapse and top padding cancel out cleanly
+/// while clearing the window buttons.
 const NOTE_TOP: f32 = 16.0;
-const NOTE_TOP_MINIMAL: f32 = 44.0;
+const NOTE_TOP_MINIMAL: f32 = HEADER_HEIGHT + NOTE_TOP;
 /// Height of the note's name block in minimal mode (the name and the gap under it).
 const TITLE_BLOCK_HEIGHT: f32 = 72.0;
 
@@ -157,10 +166,95 @@ enum SidebarTab {
     Tags,
 }
 
-/// A picture of the note shown large over it. It takes the focus, so Escape closes it.
+/// State of the floating note-link completion popup (`[[query` or `[label](query`).
+struct OpenLinkMenu {
+    matches: Vec<Note>,
+    selected: usize,
+}
+
+/// A picture (or gallery of pictures) of the note shown large over the window. It takes the focus,
+/// so Escape, arrow keys and zoom shortcuts work directly.
 struct Lightbox {
-    image: Enlarged,
+    images: Vec<Enlarged>,
+    index: usize,
+    /// Target zoom factor relative to fit-to-window size (`1.0` = fit).
+    zoom: f32,
+    /// Smoothed zoom factor actually painted.
+    zoom_visual: f32,
+    /// Target pan offset in logical pixels relative to center.
+    pan: (f32, f32),
+    /// Smoothed pan offset actually painted (locked 1:1 to `pan` while dragging).
+    pan_visual: (f32, f32),
+    /// Bumped on prev/next image switch so the slide+fade transition replays.
+    switch_seq: usize,
+    /// Direction of the last switch (`+1.0` = next, `-1.0` = prev).
+    switch_dir: f32,
+    /// Active drag state: `(mouse_start, pan_start)`.
+    drag: Option<(Point<Pixels>, (f32, f32))>,
     focus: FocusHandle,
+}
+
+impl Lightbox {
+    const MIN_ZOOM: f32 = 0.25;
+    const MAX_ZOOM: f32 = 5.0;
+
+    fn current(&self) -> &Enlarged {
+        &self.images[self.index]
+    }
+
+    fn reset_view(&mut self) {
+        self.zoom = 1.0;
+        self.pan = (0.0, 0.0);
+        self.drag = None;
+    }
+
+    fn step(&mut self, delta: isize) {
+        let len = self.images.len();
+        if len <= 1 {
+            return;
+        }
+        self.index = (self.index as isize + delta).rem_euclid(len as isize) as usize;
+        self.reset_view();
+        self.zoom_visual = 1.0;
+        self.pan_visual = (0.0, 0.0);
+        self.switch_seq = self.switch_seq.wrapping_add(1);
+        self.switch_dir = if delta >= 0 { 1.0 } else { -1.0 };
+    }
+
+    fn zoom_by(&mut self, factor: f32) {
+        let next = (self.zoom * factor).clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
+        self.zoom = next;
+        if next <= 1.0 {
+            self.pan = (0.0, 0.0);
+        }
+    }
+
+    /// Advances smooth zoom and pan interpolation. Returns whether motion is still active.
+    fn advance(&mut self, dt: f32) -> bool {
+        let factor = 1.0 - (-20.0 * dt).exp();
+        let mut moving = false;
+        let dz = self.zoom - self.zoom_visual;
+        if dz.abs() < 0.002 {
+            self.zoom_visual = self.zoom;
+        } else {
+            self.zoom_visual += dz * factor;
+            moving = true;
+        }
+        if self.drag.is_some() {
+            self.pan_visual = self.pan;
+        } else {
+            let dx = self.pan.0 - self.pan_visual.0;
+            let dy = self.pan.1 - self.pan_visual.1;
+            if dx.abs() < 0.25 && dy.abs() < 0.25 {
+                self.pan_visual = self.pan;
+            } else {
+                self.pan_visual.0 += dx * factor;
+                self.pan_visual.1 += dy * factor;
+                moving = true;
+            }
+        }
+        moving
+    }
 }
 
 /// One row of the Tags tab.
@@ -187,8 +281,11 @@ fn editor_palette(cx: &App) -> Palette {
     let veil = if t.is_dark() { 0.07 } else { 0.045 };
     Palette {
         dark: t.is_dark(),
+        background: t.background,
+        block_control_background: t.background,
         highlight_style: crate::settings::highlight_style(cx),
         highlight_color: crate::settings::highlight_color(cx),
+        card_style: crate::settings::card_style(cx),
         link: t.link,
         code_background: t.muted,
         marker: t.muted_foreground,
@@ -223,13 +320,14 @@ fn editor_palette(cx: &App) -> Palette {
 const ICON_BUTTON_SIZE: f32 = 24.0;
 
 /// An emoji icon from the active pack, or the system-font glyph when none is installed.
-fn emoji_icon(emoji: String, cx: &App) -> gpui::AnyElement {
-    emoji_icon_sized(emoji, 14.0, cx)
+fn emoji_icon(emoji: String, scale: f32, cx: &App) -> gpui::AnyElement {
+    emoji_icon_sized(emoji, 16.0, scale, cx)
 }
 
-/// [`emoji_icon`] drawn in a square of `size` px.
-fn emoji_icon_sized(emoji: String, size: f32, cx: &App) -> gpui::AnyElement {
-    match crate::emoji_packs::image_for(&emoji, cx) {
+/// [`emoji_icon`] drawn in a square of `size` px, rasterized/resized at `size * scale` physical
+/// pixels so it stays crisp without GPU downsampling aliasing.
+fn emoji_icon_sized(emoji: String, size: f32, scale: f32, cx: &App) -> gpui::AnyElement {
+    match crate::emoji_packs::image_for_size(&emoji, size, scale, cx) {
         Some(image) => img(image)
             .size(px(size))
             .object_fit(gpui::ObjectFit::Contain)
@@ -238,7 +336,7 @@ fn emoji_icon_sized(emoji: String, size: f32, cx: &App) -> gpui::AnyElement {
         None => div()
             .w(px(size))
             .flex_none()
-            .text_size(px(size - 1.0))
+            .text_size(px(size - 2.0))
             .child(emoji)
             .into_any_element(),
     }
@@ -285,6 +383,66 @@ fn target_folder(selected: Option<&Note>, root: &Path) -> PathBuf {
         .map_or_else(|| root.to_path_buf(), Path::to_path_buf)
 }
 
+/// Where an inline "new folder" row goes in the flattened sidebar tree: `(index, depth)`.
+fn new_folder_insert_pos(rows: &[TreeRow], parent: &Path, root: Option<&Path>) -> (usize, usize) {
+    if root.is_some_and(|r| parent == r) {
+        return (0, 0);
+    }
+    rows.iter()
+        .position(|r| matches!(r.kind, TreeRowKind::Folder { .. }) && r.path == parent)
+        .map_or((0, 0), |idx| (idx + 1, rows[idx].depth + 1))
+}
+
+#[derive(Clone)]
+enum SidebarRow {
+    Tree(TreeRow),
+    NewFolder {
+        depth: usize,
+        input: Entity<InputState>,
+    },
+}
+
+impl SidebarRow {
+    fn depth(&self) -> usize {
+        match self {
+            SidebarRow::Tree(r) => r.depth,
+            SidebarRow::NewFolder { depth, .. } => *depth,
+        }
+    }
+}
+
+/// Inclusive row range `(start, end)` of the active note's direct parent folder subtree in the
+/// flattened sidebar list. Returns `None` for root-level notes; if the direct parent is hidden
+/// inside a collapsed ancestor, falls back to the nearest visible ancestor folder.
+fn active_folder_range(
+    rows: &[SidebarRow],
+    selected_note: &Path,
+    vault_root: &Path,
+) -> Option<(usize, usize)> {
+    let mut dir = selected_note.parent();
+    let mut start = None;
+    while let Some(d) = dir.filter(|d| *d != vault_root) {
+        if let Some(idx) = rows.iter().position(|r| {
+            matches!(
+                r,
+                SidebarRow::Tree(tr)
+                    if matches!(tr.kind, TreeRowKind::Folder { .. }) && tr.path == d
+            )
+        }) {
+            start = Some(idx);
+            break;
+        }
+        dir = d.parent();
+    }
+    let start = start?;
+    let start_depth = rows[start].depth();
+    let mut end = start;
+    while end + 1 < rows.len() && rows[end + 1].depth() > start_depth {
+        end += 1;
+    }
+    Some((start, end))
+}
+
 /// The headings and word count of a note's text, kept until the text changes.
 struct OutlineCache {
     editor: EntityId,
@@ -295,7 +453,7 @@ struct OutlineCache {
     front: Option<Rc<FrontMatter>>,
 }
 
-/// What the name input (inline in the sidebar, or modal for a new folder) is for.
+/// What the inline name input in the sidebar is for.
 #[derive(Clone)]
 enum RenameTarget {
     Note(Note),
@@ -305,10 +463,6 @@ enum RenameTarget {
 }
 
 impl RenameTarget {
-    fn is_inline(&self) -> bool {
-        !matches!(self, RenameTarget::NewFolder(_))
-    }
-
     fn is_note_path(&self, path: &Path) -> bool {
         matches!(self, RenameTarget::Note(n) if n.path == path)
     }
@@ -329,7 +483,7 @@ impl RenameTarget {
     }
 }
 
-/// Active rename (inline in the sidebar for notes/folders, or a modal for a new folder).
+/// Active inline rename or new-folder input in the sidebar.
 struct Rename {
     target: RenameTarget,
     input: Entity<InputState>,
@@ -358,6 +512,267 @@ struct PropEdit {
     kind: PropEditKind,
     input: Entity<InputState>,
     _sub: Subscription,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum BlockMenuPage {
+    #[default]
+    Actions,
+    Convert,
+    Callout,
+    CalloutType,
+    CalloutFold,
+    CardStyle,
+}
+
+fn card_style_label(style: Option<diana_core::card::CardStyle>) -> &'static str {
+    match style {
+        None => "card_menu_style_default",
+        Some(diana_core::card::CardStyle::Classic) => "card_style_classic",
+        Some(diana_core::card::CardStyle::Compact) => "card_style_compact",
+        Some(diana_core::card::CardStyle::Banner) => "card_style_banner",
+        Some(diana_core::card::CardStyle::Media) => "card_style_media",
+        Some(diana_core::card::CardStyle::Minimal) => "card_style_minimal",
+    }
+}
+
+fn callout_fold_label(fold: CalloutFold) -> &'static str {
+    match fold {
+        CalloutFold::None => "callout_fold_none",
+        CalloutFold::Expanded => "callout_fold_expanded",
+        CalloutFold::Collapsed => "callout_fold_collapsed",
+    }
+}
+
+fn callout_kind_label(kind: &str) -> SharedString {
+    let key = format!("callout_kind.{}", kind.to_ascii_lowercase());
+    i18n::translation(&key).map_or_else(|| kind.to_owned().into(), SharedString::from)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BlockMenuY {
+    Top(Pixels),
+    Bottom(Pixels),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BlockMenuPlacement {
+    x: Pixels,
+    y: BlockMenuY,
+    max_height: Pixels,
+    slide_x: Pixels,
+    slide_y: Pixels,
+}
+
+fn place_block_menu(
+    at: Point<Pixels>,
+    block_bounds: Option<(Pixels, Pixels)>,
+    view: gpui::Size<Pixels>,
+    width: Pixels,
+) -> BlockMenuPlacement {
+    let margin = px(8.0);
+    let side_gap = px(16.0);
+    let block_gap = px(6.0);
+    let max_window_h = (view.height - margin * 2.0).max(px(0.0));
+    let preferred_h = px(240.0).min(max_window_h);
+    let min_usable_h = px(140.0).min(max_window_h);
+
+    // Pop out to the left of the handle with comfortable breathing room so it doesn't touch
+    // the handle pill or cover the highlighted block; fall back above/below the block if narrow.
+    if at.x >= width + side_gap + margin {
+        let x = at.x - width - side_gap;
+        let top = at.y.max(margin);
+        let space_below = (view.height - top - margin).max(px(0.0));
+        let (y, max_height) = if space_below >= preferred_h {
+            (BlockMenuY::Top(top), space_below)
+        } else {
+            // Anchor to the bottom edge so shorter menus sit near the handle instead of floating high.
+            (BlockMenuY::Bottom(margin), max_window_h)
+        };
+        return BlockMenuPlacement {
+            x,
+            y,
+            max_height,
+            slide_x: px(12.0),
+            slide_y: px(0.0),
+        };
+    }
+
+    let x =
+        at.x.min((view.width - width - margin).max(margin))
+            .max(margin);
+    let (block_top, block_bottom) = block_bounds.unwrap_or((at.y, at.y + px(28.0)));
+    let below_top = (block_bottom + block_gap).max(margin);
+    let space_below = (view.height - below_top - margin).max(px(0.0));
+    let above_bottom = (block_top - block_gap).min(view.height - margin);
+    let space_above = (above_bottom - margin).max(px(0.0));
+    let bottom_anchor = (view.height - above_bottom).max(margin);
+
+    if space_below >= preferred_h {
+        BlockMenuPlacement {
+            x,
+            y: BlockMenuY::Top(below_top),
+            max_height: space_below,
+            slide_x: px(0.0),
+            slide_y: px(-8.0),
+        }
+    } else if space_above >= preferred_h {
+        // Anchor the menu's bottom edge to `block_top - block_gap` so it sits flush above the
+        // block regardless of the active page's actual height.
+        BlockMenuPlacement {
+            x,
+            y: BlockMenuY::Bottom(bottom_anchor),
+            max_height: space_above,
+            slide_x: px(0.0),
+            slide_y: px(8.0),
+        }
+    } else if space_below.max(space_above) < min_usable_h {
+        let top = at.y.max(margin);
+        let space_from_click = (view.height - top - margin).max(px(0.0));
+        let (y, max_height, slide_y) = if space_from_click >= min_usable_h {
+            (BlockMenuY::Top(top), space_from_click, px(-8.0))
+        } else {
+            (BlockMenuY::Bottom(margin), max_window_h, px(8.0))
+        };
+        BlockMenuPlacement {
+            x,
+            y,
+            max_height,
+            slide_x: px(0.0),
+            slide_y,
+        }
+    } else if space_below >= space_above {
+        BlockMenuPlacement {
+            x,
+            y: BlockMenuY::Top(below_top),
+            max_height: space_below,
+            slide_x: px(0.0),
+            slide_y: px(-8.0),
+        }
+    } else {
+        BlockMenuPlacement {
+            x,
+            y: BlockMenuY::Bottom(bottom_anchor),
+            max_height: space_above,
+            slide_x: px(0.0),
+            slide_y: px(8.0),
+        }
+    }
+}
+
+/// One keyboard-selectable row inside the open block menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BlockMenuItem {
+    CardOpen(String),
+    CardCopy(String),
+    CardEdit(usize),
+    CardRefresh(usize),
+    CardStyleMenu,
+    CardToLink(usize),
+    CalloutSettings,
+    TurnIntoMenu,
+    MoveUp(usize),
+    MoveDown(usize),
+    CopyBlock(usize),
+    DeleteBlock(usize),
+    Back(BlockMenuPage),
+    TurnInto(usize, diana_core::block_edit::TurnInto),
+    SetCardStyle(usize, Option<diana_core::card::CardStyle>),
+}
+
+const CARD_STYLE_CHOICES: [Option<diana_core::card::CardStyle>; 6] = [
+    None,
+    Some(diana_core::card::CardStyle::Classic),
+    Some(diana_core::card::CardStyle::Compact),
+    Some(diana_core::card::CardStyle::Banner),
+    Some(diana_core::card::CardStyle::Media),
+    Some(diana_core::card::CardStyle::Minimal),
+];
+
+const TURN_INTO_TARGETS: [(&str, IconName, &str, diana_core::block_edit::TurnInto); 10] = [
+    (
+        "turn-p",
+        IconName::Pilcrow,
+        "turn_paragraph",
+        diana_core::block_edit::TurnInto::Paragraph,
+    ),
+    (
+        "turn-h1",
+        IconName::Heading1,
+        "slash.h1",
+        diana_core::block_edit::TurnInto::Heading(1),
+    ),
+    (
+        "turn-h2",
+        IconName::Heading2,
+        "slash.h2",
+        diana_core::block_edit::TurnInto::Heading(2),
+    ),
+    (
+        "turn-h3",
+        IconName::Heading3,
+        "slash.h3",
+        diana_core::block_edit::TurnInto::Heading(3),
+    ),
+    (
+        "turn-ul",
+        IconName::List,
+        "slash.bullet",
+        diana_core::block_edit::TurnInto::Bullet,
+    ),
+    (
+        "turn-ol",
+        IconName::ListOrdered,
+        "slash.numbered",
+        diana_core::block_edit::TurnInto::Numbered,
+    ),
+    (
+        "turn-task",
+        IconName::ListChecks,
+        "slash.task",
+        diana_core::block_edit::TurnInto::Task,
+    ),
+    (
+        "turn-quote",
+        IconName::Quote,
+        "slash.quote",
+        diana_core::block_edit::TurnInto::Quote,
+    ),
+    (
+        "turn-callout",
+        IconName::Info,
+        "slash.callout",
+        diana_core::block_edit::TurnInto::Callout,
+    ),
+    (
+        "turn-code",
+        IconName::Code,
+        "slash.code",
+        diana_core::block_edit::TurnInto::CodeBlock,
+    ),
+];
+
+fn block_menu_row(
+    id: impl Into<ElementId>,
+    icon_name: IconName,
+    label: impl Into<SharedString>,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
+    let t = cx.theme();
+    let hover = t.list_hover;
+    h_flex()
+        .id(id)
+        .w_full()
+        .h(px(28.0))
+        .px_2()
+        .gap_2()
+        .items_center()
+        .rounded(t.radius)
+        .cursor_pointer()
+        .text_sm()
+        .hover(move |d| d.bg(hover))
+        .child(icon(icon_name))
+        .child(div().flex_1().min_w(px(0.0)).truncate().child(label.into()))
 }
 
 /// What a chosen emoji is for.
@@ -422,13 +837,15 @@ pub struct Workspace {
     search_panel: Option<OpenSearch>,
     find_bar: Option<OpenFind>,
     slash_menu: Option<OpenSlash>,
+    link_menu: Option<OpenLinkMenu>,
     /// The slash menu's Emoji command ran: open the picker at the next frame (it needs the
     /// window, which the editor's events do not carry).
     pending_emoji: bool,
     pending_properties: bool,
     pending_attachment: bool,
     pending_callout_icon: Option<usize>,
-    callout_menu: Option<(usize, Point<Pixels>)>,
+    /// Last seen `settings::card_cache_rev` so clearing cache in Settings resets the open editor.
+    card_cache_rev: u64,
     git_panel: Option<OpenGit>,
     git_open: bool,
     git_toggled: bool,
@@ -444,6 +861,9 @@ pub struct Workspace {
     /// Where the table menu is open (the caret is in the cell that was right-clicked).
     table_menu: Option<Point<Pixels>>,
     block_menu: Option<(usize, Point<Pixels>)>,
+    block_menu_page: BlockMenuPage,
+    /// Highlighted row index inside the open block menu (for Up / Down / Enter navigation).
+    block_menu_selected: usize,
     /// Bumped each time `block_menu` opens so its pop-out animation replays cleanly.
     block_menu_seq: usize,
     table_handle_menu: Option<(usize, TableHandle, Point<Pixels>)>,
@@ -451,8 +871,10 @@ pub struct Workspace {
     delete_folder: Option<PathBuf>,
     vault: Option<Vault>,
     db: Option<VaultDb>,
-    /// Note icons keyed by full note path, loaded from `<vault>/.diana/diana.db`.
+    /// Note and folder icons keyed by full path, loaded from `<vault>/.diana/diana.db`.
     note_icons: HashMap<PathBuf, String>,
+    /// Current window DPI scale factor, updated each frame for crisp emoji rasterization.
+    display_scale: f32,
     /// `None` until the first scan finishes.
     tree: Option<Folder>,
     /// Folders the user has opened.
@@ -501,7 +923,13 @@ pub struct Workspace {
     /// The last error to show to the user.
     status: Option<SharedString>,
     view: ViewMode,
-    outline_open: bool,
+    /// Bumped each time `view` changes so the Source/Live segmented pill slides smoothly.
+    view_seq: usize,
+    /// Outline expand/collapse transition (1 = expanded, 0 = collapsed).
+    outline_anim: Anim,
+    /// Smoothed vertical offset (in px) of the active-heading indicator bar in the outline.
+    outline_indicator_y: Option<f32>,
+    outline_indicator_target: f32,
     /// The properties block above the note is open (it shows a row of tags when closed).
     props_open: bool,
     /// Active inline edit inside the properties block, if any.
@@ -516,8 +944,25 @@ pub struct Workspace {
     tag_task: Option<Task<()>>,
     /// What the sidebar lists: the notes of the vault, or its tags.
     sidebar_tab: SidebarTab,
+    /// Sliding indicator for the Notes / Tags segmented tab control (0 = Notes, 1 = Tags).
+    sidebar_tab_anim: Anim,
+    /// Scroll handle for the sidebar note tree, used to lock the sliding selection pill on scroll.
+    tree_scroll: UniformListScrollHandle,
+    /// Scroll handle for the Tags overview list so switching tabs preserves scroll position.
+    tag_scroll: UniformListScrollHandle,
+    /// Scroll handle for the selected tag's notes list.
+    tag_notes_scroll: UniformListScrollHandle,
+    /// Smoothed row index of the selected note highlight pill (multiplied by `uniform_list`'s
+    /// actual measured row height at paint time so DPI rounding never causes vertical drift).
+    tree_sel_idx: Option<f32>,
+    tree_sel_target: f32,
+    tree_sel_row_count: usize,
     /// The tag whose notes the Tags tab lists.
     selected_tag: Option<String>,
+    /// Retained during the Pop transition back to the tag list so the outgoing detail view stays visible.
+    last_selected_tag: Option<String>,
+    /// Push/Pop slide inside the Tags tab (0 = tag list, 1 = selected tag's notes).
+    tag_drill_anim: Anim,
     /// A tag was clicked in the text; the sidebar shows it on the next frame (it needs the window).
     pending_tag: Option<String>,
     /// A picture shown large over the note (clicked in the text), and whether it still has to
@@ -541,6 +986,8 @@ pub struct Workspace {
     watcher: Option<VaultWatcher>,
     /// Collects what the watcher saw every `WATCH_TICK` and acts on it.
     watch_task: Option<Task<()>>,
+    /// Desktop pet (Gemini) floating in the bottom-right corner of the note pane.
+    pet: Entity<crate::pet::PetView>,
 }
 
 impl Workspace {
@@ -567,11 +1014,12 @@ impl Workspace {
             search_panel: None,
             find_bar: None,
             slash_menu: None,
+            link_menu: None,
             pending_emoji: false,
             pending_properties: false,
             pending_attachment: false,
             pending_callout_icon: None,
-            callout_menu: None,
+            card_cache_rev: crate::settings::card_cache_rev(cx),
             git_panel: None,
             git_open: false,
             git_toggled: false,
@@ -582,12 +1030,15 @@ impl Workspace {
             folder_menu: None,
             table_menu: None,
             block_menu: None,
+            block_menu_page: BlockMenuPage::Actions,
+            block_menu_selected: 0,
             block_menu_seq: 0,
             table_handle_menu: None,
             delete_folder: None,
             vault: None,
             db: None,
             note_icons: HashMap::new(),
+            display_scale: 1.0,
             tree: None,
             expanded: HashSet::new(),
             outline_cache: RefCell::new(None),
@@ -616,7 +1067,14 @@ impl Workspace {
             root_focus: cx.focus_handle(),
             status: None,
             view: ViewMode::Live,
-            outline_open: true,
+            view_seq: 0,
+            outline_anim: {
+                let mut a = Anim::new(OUTLINE_SECONDS);
+                a.snap(true);
+                a
+            },
+            outline_indicator_y: None,
+            outline_indicator_target: 0.0,
             props_open: false,
             prop_edit: None,
             tag_index: TagIndex::default(),
@@ -625,7 +1083,16 @@ impl Workspace {
             tag_files: Default::default(),
             tag_task: None,
             sidebar_tab: SidebarTab::Notes,
+            sidebar_tab_anim: Anim::new(SIDEBAR_TAB_SECONDS),
+            tree_scroll: UniformListScrollHandle::new(),
+            tag_scroll: UniformListScrollHandle::new(),
+            tag_notes_scroll: UniformListScrollHandle::new(),
+            tree_sel_idx: None,
+            tree_sel_target: 0.0,
+            tree_sel_row_count: 0,
             selected_tag: None,
+            last_selected_tag: None,
+            tag_drill_anim: Anim::new(SIDEBAR_TAB_SECONDS),
             pending_tag: None,
             lightbox: None,
             pending_lightbox_focus: false,
@@ -638,6 +1105,7 @@ impl Workspace {
             watching: false,
             watcher: None,
             watch_task: None,
+            pet: cx.new(crate::pet::PetView::new),
         };
         match vault {
             Some(Ok(vault)) => {
@@ -650,13 +1118,16 @@ impl Workspace {
         // save when the window loses focus; look for outside changes when it gets it back
         window.focus(&this.root_focus, cx);
         this._activation = Some(cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
+            let active = window.is_window_active();
+            this.pet.update(cx, |p, cx| p.set_window_active(active, cx));
+            if active {
                 this.check_external(cx);
             } else {
                 // a menu left open would still be there, floating, when the user comes back
                 if let Some(editor) = this.editor.clone() {
                     editor.update(cx, |e, cx| {
                         e.close_slash(cx);
+                        e.close_link_suggest(cx);
                         e.cancel_block_drag(cx);
                     });
                 }
@@ -671,10 +1142,15 @@ impl Workspace {
     }
 
     /// Turns on remembering the open folder and note in the config file, and reopens `note` once
-    /// the vault has been scanned.
+    /// the vault has been scanned. Also restores minimal mode if it was enabled last run.
     pub fn remember_in_config(&mut self, note: Option<PathBuf>) {
         self.config_path = config::default_path();
         self.restore = note;
+        if let Some(path) = &self.config_path
+            && Config::load_from(path).minimal_mode.unwrap_or(false)
+        {
+            self.minimal.snap(true);
+        }
     }
 
     /// Changes the remembered settings, if remembering is on.
@@ -874,6 +1350,7 @@ impl Workspace {
         self.save_timer = None;
         self.dialog = None;
         self.close_warned = false;
+        self.outline_indicator_y = None;
         cx.notify();
         let Some(vault) = self.vault.clone() else {
             return;
@@ -997,8 +1474,18 @@ impl Workspace {
         self.open_name_dialog(RenameTarget::Folder(folder), name, false, window, cx);
     }
 
-    /// Asks for the name of a new folder inside `parent`.
+    /// Opens an inline name input in the sidebar to create a new folder inside `parent`.
     fn start_new_folder(&mut self, parent: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_tab = SidebarTab::Notes;
+        self.query.clear();
+        if self.vault.as_ref().is_some_and(|v| parent != v.root()) {
+            self.expanded.insert(parent.clone());
+            self.expand_ancestors(&parent);
+        }
+        let scroll_idx = self.tree.as_ref().map(|tree| {
+            let rows = visible_rows(tree, &self.expanded);
+            new_folder_insert_pos(&rows, &parent, self.vault.as_ref().map(Vault::root)).0
+        });
         self.open_name_dialog(
             RenameTarget::NewFolder(parent),
             String::new(),
@@ -1006,6 +1493,10 @@ impl Workspace {
             window,
             cx,
         );
+        if let Some(idx) = scroll_idx {
+            self.tree_scroll
+                .scroll_to_item(idx, gpui::ScrollStrategy::Nearest);
+        }
     }
 
     fn open_name_dialog(
@@ -1018,7 +1509,15 @@ impl Workspace {
     ) {
         self.menu = None;
         self.folder_menu = None;
-        let input = cx.new(|cx| InputState::new(window, cx));
+        let is_new_folder = matches!(target, RenameTarget::NewFolder(_));
+        let input = cx.new(|cx| {
+            let state = InputState::new(window, cx);
+            if is_new_folder {
+                state.placeholder(tr("new_folder"))
+            } else {
+                state
+            }
+        });
         input.update(cx, |input, cx| {
             input.set_value(name, window, cx);
             input.focus(window, cx);
@@ -1043,9 +1542,6 @@ impl Workspace {
         let Some(rename) = self.rename.as_ref() else {
             return;
         };
-        if !rename.target.is_inline() {
-            return;
-        }
         let value = rename.input.read(cx).value().to_string();
         let trimmed = value.trim();
         if trimmed.is_empty() || trimmed == rename.target.original_name() {
@@ -1063,10 +1559,8 @@ impl Workspace {
             || self.table_menu.is_some()
             || self.block_menu.is_some()
             || self.table_handle_menu.is_some()
-            || self.callout_menu.is_some()
             || self.emoji_picker.is_some()
             || self.search_panel.is_some()
-            || self.rename.as_ref().is_some_and(|r| !r.target.is_inline())
             || self.delete.is_some()
             || self.delete_folder.is_some()
             || self.lightbox.is_some()
@@ -1107,11 +1601,7 @@ impl Workspace {
                 Ok(created) => {
                     this.rename = None;
                     // show the new folder: open its parents (it is empty, so not itself)
-                    for dir in created.ancestors().skip(1) {
-                        if dir != vault.root() {
-                            this.expanded.insert(dir.to_path_buf());
-                        }
-                    }
+                    this.expand_ancestors(&created);
                     this.reload(cx);
                     cx.notify();
                 }
@@ -1417,7 +1907,7 @@ impl Workspace {
 
     fn render_search_panel(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let panel = self.search_panel.as_ref()?;
-        Some(
+        Some(crate::popover::backdrop_fade_in(
             div()
                 .absolute()
                 .inset_0()
@@ -1425,7 +1915,6 @@ impl Workspace {
                 .flex()
                 .justify_center()
                 .pt(px(64.0))
-                .bg(gpui::black().opacity(0.25))
                 // a click outside the panel closes it
                 .on_mouse_down(
                     MouseButton::Left,
@@ -1434,12 +1923,17 @@ impl Workspace {
                         cx.notify();
                     }),
                 )
-                .child(
+                .child(crate::popover::pop_in_offset(
                     div()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(panel.view.clone()),
-                ),
-        )
+                    "search-panel-pop",
+                    -10.0,
+                    crate::popover::DIALOG_DURATION,
+                )),
+            "search-backdrop-fade",
+            0.25,
+        ))
     }
 
     // ---- finding in the open note ------------------------------------------------------
@@ -1708,24 +2202,28 @@ impl Workspace {
         let picker = self.emoji_picker.as_ref()?;
         let view = window.viewport_size();
         let (view_w, view_h) = (f32::from(view.width), f32::from(view.height));
-        let (x, y) = if let Some(anchor) = picker.anchor {
+        let (x, y, dy) = if let Some(anchor) = picker.anchor {
             let (top, bottom) = (f32::from(anchor.top()), f32::from(anchor.bottom()));
             let below = bottom + GAP;
-            let y = if below + crate::emoji_picker::HEIGHT + MARGIN > view_h
+            let (y, dy) = if below + crate::emoji_picker::HEIGHT + MARGIN > view_h
                 && top - GAP - crate::emoji_picker::HEIGHT >= MARGIN
             {
-                top - GAP - crate::emoji_picker::HEIGHT
+                (top - GAP - crate::emoji_picker::HEIGHT, 6.0)
             } else {
-                below.min((view_h - crate::emoji_picker::HEIGHT - MARGIN).max(MARGIN))
+                (
+                    below.min((view_h - crate::emoji_picker::HEIGHT - MARGIN).max(MARGIN)),
+                    -6.0,
+                )
             };
             let x = f32::from(anchor.left())
                 .min((view_w - crate::emoji_picker::WIDTH - MARGIN).max(MARGIN))
                 .max(MARGIN);
-            (x, y)
+            (x, y, dy)
         } else {
             (
                 ((view_w - crate::emoji_picker::WIDTH) * 0.5).max(MARGIN),
                 ((view_h - crate::emoji_picker::HEIGHT) * 0.5).max(MARGIN),
+                6.0,
             )
         };
         let close =
@@ -1741,7 +2239,7 @@ impl Workspace {
                 // transparent backdrop consistent with other menus: clicking outside closes it
                 .on_mouse_down(MouseButton::Left, cx.listener(close))
                 .on_mouse_down(MouseButton::Right, cx.listener(close))
-                .child(
+                .child(crate::popover::pop_in_at(
                     div()
                         .absolute()
                         .left(px(x))
@@ -1749,7 +2247,12 @@ impl Workspace {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                         .child(picker.view.clone()),
-                ),
+                    "emoji-picker-pop",
+                    px(x),
+                    px(y),
+                    px(0.0),
+                    px(dy),
+                )),
         )
     }
 
@@ -1829,6 +2332,9 @@ impl Workspace {
         let live = self.view == ViewMode::Live;
         let palette = editor_palette(cx);
         let base_dir = note.path.parent().map(Path::to_path_buf);
+        let vault_root = self.vault.as_ref().map(|v| v.root().to_path_buf());
+        let vault_db = self.db.clone();
+        let card_fetch = crate::settings::card_fetch_enabled(cx);
         let editor = cx.new(|cx| {
             let mut editor = Editor::new(doc, cx);
             editor.set_slash_matcher(crate::slash_menu::has_matches, cx);
@@ -1839,15 +2345,23 @@ impl Workspace {
             editor.set_live(live, cx);
             editor.set_palette(palette, cx);
             editor.set_typography(crate::settings::typography(cx), cx);
+            editor.set_mono_font(crate::settings::editor_code_font(cx), cx);
+            editor.set_card_fetch_enabled(card_fetch, cx);
+            editor.set_card_vault(vault_root, vault_db, cx);
             editor
         });
         self.slash_menu = None;
+        self.link_menu = None;
         self.editor_sub =
             Some(
                 cx.subscribe(&editor, |this, _, event: &EditorEvent, cx| match *event {
-                    EditorEvent::Changed => this.on_editor_changed(cx),
+                    EditorEvent::Changed { callout_settings } => {
+                        this.on_editor_changed(callout_settings, cx)
+                    }
                     EditorEvent::Slash => this.on_slash_changed(cx),
                     EditorEvent::SlashKey(key) => this.on_slash_key(key, cx),
+                    EditorEvent::LinkSuggest => this.on_link_suggest_changed(cx),
+                    EditorEvent::LinkSuggestKey(key) => this.on_link_suggest_key(key, cx),
                     EditorEvent::NoteLink => this.open_note_link(cx),
                     EditorEvent::TagClick => this.on_tag_click(cx),
                     EditorEvent::Images => this.on_images(cx),
@@ -1864,10 +2378,34 @@ impl Workspace {
                             .editor
                             .as_ref()
                             .and_then(|editor| editor.update(cx, |e, _| e.take_block_menu()));
+                        this.block_menu_page = BlockMenuPage::Actions;
+                        this.block_menu_selected = 0;
+                        if let Some(editor) = this.editor.as_ref() {
+                            let highlighted = this.block_menu.map(|(i, _)| i);
+                            editor.update(cx, |e, cx| e.set_highlighted_block(highlighted, cx));
+                        }
                         if this.block_menu.is_some() {
                             this.block_menu_seq = this.block_menu_seq.wrapping_add(1);
                         }
                         cx.notify();
+                    }
+                    EditorEvent::BlockMenuKey(key) => {
+                        let key_str = match key {
+                            BlockMenuKey::Up => "up",
+                            BlockMenuKey::Down => "down",
+                            BlockMenuKey::Left => "left",
+                            BlockMenuKey::Right => "right",
+                            BlockMenuKey::Accept => "enter",
+                            BlockMenuKey::Close => {
+                                this.block_menu = None;
+                                if let Some(editor) = this.editor.as_ref() {
+                                    editor.update(cx, |e, cx| e.set_highlighted_block(None, cx));
+                                }
+                                cx.notify();
+                                return;
+                            }
+                        };
+                        this.handle_block_menu_key(key_str, None, cx);
                     }
                     EditorEvent::CalloutIcon => {
                         this.pending_callout_icon = this
@@ -1876,14 +2414,8 @@ impl Workspace {
                             .and_then(|editor| editor.update(cx, |e, _| e.take_callout_icon()));
                         cx.notify();
                     }
-                    EditorEvent::CalloutMenu => {
-                        this.callout_menu = this
-                            .editor
-                            .as_ref()
-                            .and_then(|editor| editor.update(cx, |e, _| e.take_callout_menu()));
-                        cx.notify();
-                    }
                     EditorEvent::SelectionChanged => cx.notify(),
+                    EditorEvent::TypeSound(kind) => crate::sound::play(cx, kind),
                 }),
             );
         // a search result was chosen: show the match
@@ -1908,6 +2440,221 @@ impl Workspace {
     }
 
     // ---- slash menu --------------------------------------------------------------------
+
+    fn on_link_suggest_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.clone() else {
+            self.link_menu = None;
+            return;
+        };
+        let trigger = editor.read(cx).link_trigger().cloned();
+        let Some(trigger) = trigger else {
+            self.link_menu = None;
+            editor.update(cx, |e, _| e.set_link_suggest_active(false));
+            cx.notify();
+            return;
+        };
+        let query = trigger.query.trim().to_lowercase();
+        let current_path = self.editor_note.as_ref().map(|n| n.path.as_path());
+        let root = self.vault.as_ref().map(|v| v.root());
+        let mut ranked: Vec<(u8, Note)> = Vec::new();
+        let notes = self
+            .tree
+            .as_ref()
+            .map(diana_core::Folder::all_notes)
+            .unwrap_or_default();
+        for note in notes {
+            if current_path.is_some_and(|p| p == note.path) {
+                continue;
+            }
+            let rel = root
+                .and_then(|r| note.path.strip_prefix(r).ok())
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|| note.title.clone());
+            let title_lower = note.title.to_lowercase();
+            let rel_lower = rel.to_lowercase();
+            let rank = if query.is_empty() || title_lower.starts_with(&query) {
+                0
+            } else if title_lower.contains(&query) {
+                1
+            } else if rel_lower.contains(&query) {
+                2
+            } else {
+                continue;
+            };
+            ranked.push((rank, note.clone()));
+        }
+        ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.title.cmp(&b.1.title)));
+        let matches: Vec<Note> = ranked.into_iter().take(10).map(|(_, n)| n).collect();
+        if matches.is_empty() {
+            self.link_menu = None;
+            editor.update(cx, |e, _| e.set_link_suggest_active(false));
+        } else {
+            let selected = self
+                .link_menu
+                .as_ref()
+                .map_or(0, |m| m.selected.min(matches.len() - 1));
+            self.link_menu = Some(OpenLinkMenu { matches, selected });
+            editor.update(cx, |e, _| e.set_link_suggest_active(true));
+        }
+        cx.notify();
+    }
+
+    fn on_link_suggest_key(&mut self, key: SlashKey, cx: &mut Context<Self>) {
+        let Some(menu) = &mut self.link_menu else {
+            return;
+        };
+        if menu.matches.is_empty() {
+            return;
+        }
+        let len = menu.matches.len();
+        match key {
+            SlashKey::Up => {
+                menu.selected = if menu.selected == 0 {
+                    len - 1
+                } else {
+                    menu.selected - 1
+                };
+                cx.notify();
+            }
+            SlashKey::Down => {
+                menu.selected = (menu.selected + 1) % len;
+                cx.notify();
+            }
+            SlashKey::Accept => {
+                let idx = menu.selected;
+                self.accept_link_completion(idx, cx);
+            }
+            SlashKey::Close => {
+                self.link_menu = None;
+                cx.notify();
+            }
+        }
+    }
+
+    fn accept_link_completion(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(target) = self
+            .link_menu
+            .as_ref()
+            .and_then(|m| m.matches.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        let (Some(editor), Some(current)) = (self.editor.clone(), self.editor_note.clone()) else {
+            return;
+        };
+        let Some(from_dir) = current.path.parent() else {
+            return;
+        };
+        let Some(rel_path) = diana_core::link::relative_note_link(from_dir, &target.path) else {
+            return;
+        };
+        self.link_menu = None;
+        editor.update(cx, |e, cx| {
+            e.apply_link_completion(&target.title, &rel_path, cx);
+        });
+        cx.notify();
+    }
+
+    fn render_link_menu(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        const WIDTH: f32 = 280.0;
+        const ROW_H: f32 = 34.0;
+        const GAP: f32 = 4.0;
+        const MARGIN: f32 = 8.0;
+
+        let menu = self.link_menu.as_ref()?;
+        if menu.matches.is_empty() || self.overlay_open() {
+            return None;
+        }
+        let editor = self.editor.as_ref()?;
+        if !editor.read(cx).focus_handle(cx).is_focused(window) {
+            return None;
+        }
+        let anchor = editor.read(cx).link_anchor()?;
+        let height = (menu.matches.len() as f32 * ROW_H + 12.0).min(280.0);
+        let view = window.viewport_size();
+        let (view_w, view_h) = (f32::from(view.width), f32::from(view.height));
+        let below = f32::from(anchor.bottom()) + GAP;
+        let above = f32::from(anchor.top()) - GAP - height;
+        let (y, dy) = if below + height + MARGIN <= view_h || above < MARGIN {
+            (below.min(view_h - height - MARGIN).max(MARGIN), -5.0)
+        } else {
+            (above, 5.0)
+        };
+        let x = f32::from(anchor.left())
+            .min(view_w - WIDTH - MARGIN)
+            .max(MARGIN);
+
+        let t = cx.theme();
+        let (hover, radius, fg, muted) = (t.list_hover, t.radius, t.foreground, t.muted_foreground);
+        let root = self.vault.as_ref().map(|v| v.root().to_path_buf());
+        let selected = menu.selected;
+
+        let rows = menu.matches.iter().enumerate().map(|(ix, note)| {
+            let is_sel = ix == selected;
+            let folder_hint = root
+                .as_ref()
+                .and_then(|r| note.path.parent()?.strip_prefix(r).ok())
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .filter(|s| !s.is_empty());
+            let note_icon = self.note_icons.get(&note.path).cloned();
+            h_flex()
+                .id(("link-suggest-row", ix))
+                .h(px(ROW_H))
+                .px_2()
+                .gap_2()
+                .items_center()
+                .rounded(radius)
+                .cursor_pointer()
+                .when(is_sel, |d| d.bg(hover))
+                .hover(move |d| d.bg(hover))
+                .child(match note_icon {
+                    Some(emoji) => emoji_icon_sized(emoji, 14.0, window.scale_factor(), cx),
+                    None => Icon::new(IconName::FileText)
+                        .size_3p5()
+                        .text_color(muted)
+                        .into_any_element(),
+                })
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_sm()
+                                .text_color(fg)
+                                .child(note.title.clone()),
+                        )
+                        .when_some(folder_hint, |d, folder| {
+                            d.child(div().truncate().text_xs().text_color(muted).child(folder))
+                        }),
+                )
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.accept_link_completion(ix, cx);
+                }))
+        });
+
+        Some(crate::popover::pop_in_at(
+            div()
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .w(px(WIDTH))
+                .max_h(px(280.0))
+                .child(crate::popover::surface(v_flex().p_1p5().children(rows), cx)),
+            "link-menu-pop",
+            px(x),
+            px(y),
+            px(0.0),
+            px(dy),
+        ))
+    }
 
     /// The editor says the menu opened, changed its query or closed.
     fn on_slash_changed(&mut self, cx: &mut Context<Self>) {
@@ -1994,21 +2741,26 @@ impl Workspace {
         let (view_w, view_h) = (f32::from(view.width), f32::from(view.height));
         let (top, bottom) = (f32::from(anchor.top()), f32::from(anchor.bottom()));
         let below = bottom + GAP;
-        let y = if below + height + MARGIN > view_h && top - GAP - height >= MARGIN {
-            top - GAP - height
+        let (y, dy) = if below + height + MARGIN > view_h && top - GAP - height >= MARGIN {
+            (top - GAP - height, 5.0)
         } else {
-            below
+            (below, -5.0)
         };
         let x = f32::from(anchor.left())
             .min(view_w - slash_menu::WIDTH - MARGIN)
             .max(MARGIN);
-        Some(
+        Some(crate::popover::pop_in_at(
             div()
                 .absolute()
                 .left(px(x))
                 .top(px(y))
                 .child(open.view.clone()),
-        )
+            "slash-menu-pop",
+            px(x),
+            px(y),
+            px(0.0),
+            px(dy),
+        ))
     }
 
     /// Notion-style horizontal formatting menu anchored above (or below near the top edge) a
@@ -2036,12 +2788,12 @@ impl Workspace {
         let top_min = HEADER_HEIGHT + MARGIN;
         let above = f32::from(anchor.top()) - GAP - MENU_HEIGHT;
         let below = f32::from(anchor.bottom()) + GAP;
-        let y = if above >= top_min {
-            above
+        let (y, dy) = if above >= top_min {
+            (above, 5.0)
         } else if below + MENU_HEIGHT + MARGIN <= view_h {
-            below
+            (below, -5.0)
         } else {
-            top_min
+            (top_min, -5.0)
         };
         let center_x = f32::from(anchor.left()) + f32::from(anchor.size.width) * 0.5;
         let x = (center_x - MENU_EST_WIDTH * 0.5)
@@ -2102,13 +2854,28 @@ impl Workspace {
         .child(fmt_item("sel-list", IconName::List, Format::List))
         .child(fmt_item("sel-task", IconName::ListChecks, Format::Task));
 
-        Some(div().absolute().left(px(x)).top(px(y)).child(bar))
+        Some(crate::popover::pop_in_at(
+            div().absolute().left(px(x)).top(px(y)).child(bar),
+            "selection-menu-pop",
+            px(x),
+            px(y),
+            px(0.0),
+            px(dy),
+        ))
     }
 
     // ---- saving ------------------------------------------------------------------------
 
-    fn on_editor_changed(&mut self, cx: &mut Context<Self>) {
-        self.block_menu = None;
+    fn on_editor_changed(&mut self, callout_settings: Option<usize>, cx: &mut Context<Self>) {
+        let keep_settings_open = self.block_menu_page == BlockMenuPage::Callout
+            && callout_settings.is_some_and(|start| {
+                self.block_menu
+                    .and_then(|(index, _)| self.editor.as_ref()?.read(cx).callout_for_block(index))
+                    .is_some_and(|(current, _)| current == start)
+            });
+        if !keep_settings_open {
+            self.block_menu = None;
+        }
         self.table_handle_menu = None;
         self.save = self.save.after_change();
         self.close_warned = false;
@@ -2118,6 +2885,7 @@ impl Workspace {
         if self.save != SaveState::Conflict {
             self.schedule_save(cx);
         }
+        self.pet.update(cx, |p, cx| p.on_typing(cx));
         cx.notify();
     }
 
@@ -2186,6 +2954,7 @@ impl Workspace {
                 self.refresh_tags_of(vec![note.path.clone()], cx);
                 editor.update(cx, |e, _| e.doc_mut().mark_saved(text, &bytes, hash));
                 self.close_warned = false;
+                self.pet.update(cx, |p, cx| p.on_celebrate(cx));
                 if current {
                     let modified = editor.read(cx).doc().is_modified();
                     self.save = SaveState::after_write(modified);
@@ -2424,7 +3193,7 @@ impl Workspace {
                 }
                 if !lines.is_empty() {
                     if this.editor.as_ref() == Some(&editor) {
-                        editor.update(cx, |e, cx| e.insert_text(&lines.join("\n"), cx));
+                        editor.update(cx, |e, cx| e.insert_attachments(&lines, cx));
                     } else {
                         problems.push(tr("note_closed_before_insert").to_owned());
                     }
@@ -2494,14 +3263,31 @@ impl Workspace {
         editor.update(cx, |e, cx| e.drop_files(files, window, cx));
     }
 
-    /// A picture was clicked in the open note: it is shown large over the window.
+    /// A picture was clicked in the open note: it is shown large over the window, with all loaded
+    /// pictures of the note available for previous/next navigation.
     fn on_image_click(&mut self, cx: &mut Context<Self>) {
         let Some(editor) = self.editor.clone() else {
             return;
         };
         if let Some(image) = editor.update(cx, |e, _| e.take_enlarged()) {
+            let gallery = editor.read(cx).enlarged_gallery();
+            let (images, index) = match gallery
+                .iter()
+                .position(|item| std::sync::Arc::ptr_eq(&item.data, &image.data))
+            {
+                Some(idx) => (gallery, idx),
+                None => (vec![image], 0),
+            };
             self.lightbox = Some(Lightbox {
-                image,
+                images,
+                index,
+                zoom: 1.0,
+                zoom_visual: 1.0,
+                pan: (0.0, 0.0),
+                pan_visual: (0.0, 0.0),
+                switch_seq: 0,
+                switch_dir: 1.0,
+                drag: None,
                 focus: cx.focus_handle(),
             });
             self.pending_lightbox_focus = true;
@@ -2516,25 +3302,35 @@ impl Workspace {
         }
     }
 
-    /// The picture, as large as fits in the window (never bigger than it really is), over a dimmed
-    /// backdrop. A click anywhere or Escape closes it.
+    /// The picture, as large as fits in the window (scalable via wheel/buttons, pannable by
+    /// dragging, and navigable across all pictures in the note), over a dimmed backdrop.
     fn render_lightbox(&self, window: &Window, cx: &Context<Self>) -> Option<impl IntoElement> {
         let lightbox = self.lightbox.as_ref()?;
+        let current = lightbox.current();
         let view = window.viewport_size();
-        let (w, h) = lightbox.image.size;
-        let room = (f32::from(view.width) * 0.92, f32::from(view.height) * 0.86);
-        let scale = if w > 0.0 && h > 0.0 {
+        let (w, h) = current.size;
+        let room = (f32::from(view.width) * 0.90, f32::from(view.height) * 0.80);
+        let fit_scale = if w > 0.0 && h > 0.0 {
             (room.0 / w).min(room.1 / h).min(1.0)
         } else {
             1.0
         };
-        let alt = lightbox.image.alt.clone();
+        let scale = fit_scale * lightbox.zoom_visual;
+        let alt = current.alt.clone();
+        let total = lightbox.images.len();
+        let idx = lightbox.index;
+        let zoom_pct = (lightbox.zoom * 100.0).round() as i32;
+        let (pan_x, pan_y) = lightbox.pan_visual;
+        let dragging = lightbox.drag.is_some();
+        let switch_seq = lightbox.switch_seq;
+        let switch_dir = lightbox.switch_dir;
         let t = cx.theme();
-        let content = img(lightbox.image.data.clone())
+
+        let content = img(current.data.clone())
             .w(px(w * scale))
             .h(px(h * scale))
             .rounded(px(6.0));
-        let frame = if lightbox.image.surface {
+        let inner = if current.surface {
             div()
                 .p_4()
                 .rounded(px(8.0))
@@ -2546,38 +3342,282 @@ impl Workspace {
         } else {
             content.into_any_element()
         };
-        Some(
+        let inner = if switch_seq > 0 {
+            div()
+                .relative()
+                .child(inner)
+                .with_animation(
+                    ("lightbox-switch", switch_seq),
+                    Animation::new(Duration::from_millis(160))
+                        .with_easing(crate::popover::ease_out_cubic),
+                    move |el, delta| {
+                        el.left(px(18.0 * switch_dir * (1.0 - delta)))
+                            .opacity(0.35 + 0.65 * delta)
+                    },
+                )
+                .into_any_element()
+        } else {
+            inner
+        };
+        let frame = div()
+            .id("lightbox-image-frame")
+            .relative()
+            .left(px(pan_x))
+            .top(px(pan_y))
+            .when(dragging, |d| d.cursor_grabbing())
+            .when(!dragging, |d| d.cursor_grab())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, e: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    let mut animate = false;
+                    if let Some(lb) = &mut this.lightbox {
+                        if e.click_count >= 2 {
+                            lb.reset_view();
+                            animate = true;
+                        } else {
+                            lb.pan = lb.pan_visual;
+                            lb.drag = Some((e.position, lb.pan));
+                        }
+                        cx.notify();
+                    }
+                    if animate {
+                        this.kick_animation(window, cx);
+                    }
+                }),
+            )
+            .child(inner);
+
+        let nav_btn = |id: &'static str, icon: IconName, delta: isize| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(40.0))
+                .rounded_full()
+                .bg(gpui::black().opacity(0.45))
+                .text_color(gpui::white().opacity(0.9))
+                .cursor_pointer()
+                .hover(|d| d.bg(gpui::black().opacity(0.7)))
+                .child(Icon::new(icon).size_5())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(lb) = &mut this.lightbox {
+                        lb.step(delta);
+                        cx.notify();
+                    }
+                }))
+        };
+
+        let controls = h_flex()
+            .id("lightbox-controls")
+            .items_center()
+            .gap_1()
+            .px_2p5()
+            .py_1()
+            .rounded_full()
+            .bg(gpui::black().opacity(0.62))
+            .border_1()
+            .border_color(gpui::white().opacity(0.14))
+            .text_color(gpui::white().opacity(0.9))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                Button::new("lightbox-zoom-out")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Minus)
+                    .text_color(gpui::white().opacity(0.9))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if let Some(lb) = &mut this.lightbox {
+                            lb.zoom_by(1.0 / 1.25);
+                            this.kick_animation(window, cx);
+                        }
+                    })),
+            )
+            .child(
+                Button::new("lightbox-zoom-reset")
+                    .ghost()
+                    .xsmall()
+                    .label(format!("{zoom_pct}%"))
+                    .text_color(gpui::white().opacity(0.9))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if let Some(lb) = &mut this.lightbox {
+                            lb.reset_view();
+                            this.kick_animation(window, cx);
+                        }
+                    })),
+            )
+            .child(
+                Button::new("lightbox-zoom-in")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Plus)
+                    .text_color(gpui::white().opacity(0.9))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if let Some(lb) = &mut this.lightbox {
+                            lb.zoom_by(1.25);
+                            this.kick_animation(window, cx);
+                        }
+                    })),
+            )
+            .when(total > 1, |d| {
+                d.child(
+                    div()
+                        .mx_1()
+                        .h(px(12.0))
+                        .w(px(1.0))
+                        .bg(gpui::white().opacity(0.22)),
+                )
+                .child(
+                    div()
+                        .px_1()
+                        .text_xs()
+                        .text_color(gpui::white().opacity(0.8))
+                        .child(format!("{} / {total}", idx + 1)),
+                )
+            });
+
+        Some(crate::popover::backdrop_fade_in(
             div()
                 .id("lightbox")
                 .absolute()
                 .inset_0()
+                .overflow_hidden()
                 .occlude()
                 .track_focus(&lightbox.focus)
                 .flex()
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap_3()
-                .bg(gpui::black().opacity(0.82))
                 .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
-                    if e.keystroke.key == "escape" {
-                        this.close_lightbox(window, cx);
+                    match e.keystroke.key.as_str() {
+                        "escape" => this.close_lightbox(window, cx),
+                        "left" => {
+                            if let Some(lb) = &mut this.lightbox {
+                                lb.step(-1);
+                                cx.notify();
+                            }
+                        }
+                        "right" => {
+                            if let Some(lb) = &mut this.lightbox {
+                                lb.step(1);
+                                cx.notify();
+                            }
+                        }
+                        "+" | "=" => {
+                            if let Some(lb) = &mut this.lightbox {
+                                lb.zoom_by(1.25);
+                                this.kick_animation(window, cx);
+                            }
+                        }
+                        "-" => {
+                            if let Some(lb) = &mut this.lightbox {
+                                lb.zoom_by(1.0 / 1.25);
+                                this.kick_animation(window, cx);
+                            }
+                        }
+                        "0" => {
+                            if let Some(lb) = &mut this.lightbox {
+                                lb.reset_view();
+                                this.kick_animation(window, cx);
+                            }
+                        }
+                        _ => {}
                     }
                 }))
+                .on_scroll(cx.listener(|this, e: &gpui::ScrollEvent, window, cx| {
+                    cx.stop_propagation();
+                    let dy = match e.delta {
+                        gpui::ScrollDelta::Lines(p) => p.y,
+                        gpui::ScrollDelta::Pixels(p) => f32::from(p.y) / 40.0,
+                    };
+                    if dy.abs() > f32::EPSILON
+                        && let Some(lb) = &mut this.lightbox
+                    {
+                        let factor = if dy > 0.0 { 1.12 } else { 1.0 / 1.12 };
+                        lb.zoom_by(factor);
+                        this.kick_animation(window, cx);
+                    }
+                }))
+                .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, _, cx| {
+                    if let Some(lb) = &mut this.lightbox
+                        && let Some((start, origin)) = lb.drag
+                    {
+                        let dx = f32::from(e.position.x - start.x);
+                        let dy = f32::from(e.position.y - start.y);
+                        let next = (origin.0 + dx, origin.1 + dy);
+                        lb.pan = next;
+                        lb.pan_visual = next;
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        if let Some(lb) = &mut this.lightbox
+                            && lb.drag.take().is_some()
+                        {
+                            cx.notify();
+                        }
+                    }),
+                )
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| this.close_lightbox(window, cx)),
                 )
-                .child(frame)
-                .when(!alt.is_empty(), |d| {
+                .child(crate::popover::pop_in_offset(
+                    div().child(frame),
+                    "lightbox-frame-pop",
+                    8.0,
+                    crate::popover::DIALOG_DURATION,
+                ))
+                .when(total > 1, |d| {
                     d.child(
                         div()
-                            .text_sm()
-                            .text_color(gpui::white().opacity(0.8))
-                            .child(alt),
+                            .absolute()
+                            .left(px(20.0))
+                            .top_0()
+                            .bottom_0()
+                            .flex()
+                            .items_center()
+                            .child(nav_btn("lightbox-prev", IconName::ChevronLeft, -1)),
                     )
-                }),
-        )
+                    .child(
+                        div()
+                            .absolute()
+                            .right(px(20.0))
+                            .top_0()
+                            .bottom_0()
+                            .flex()
+                            .items_center()
+                            .child(nav_btn("lightbox-next", IconName::ChevronRight, 1)),
+                    )
+                })
+                .child(
+                    v_flex()
+                        .absolute()
+                        .bottom(px(20.0))
+                        .left_0()
+                        .right_0()
+                        .items_center()
+                        .gap_2()
+                        .when(!alt.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .max_w(px(640.0))
+                                    .truncate()
+                                    .text_sm()
+                                    .text_color(gpui::white().opacity(0.85))
+                                    .child(alt),
+                            )
+                        })
+                        .child(controls),
+                ),
+            "lightbox-backdrop-fade",
+            0.84,
+        ))
     }
 
     /// A tag was clicked in the open note: the sidebar shows its notes (on the next frame).
@@ -2778,7 +3818,10 @@ impl Workspace {
                 self.tag_index = TagIndex::default();
                 self.backlink_index = diana_core::link::BacklinkIndex::default();
                 self.sidebar_tab = SidebarTab::Notes;
+                self.sidebar_tab_anim.reset();
                 self.selected_tag = None;
+                self.last_selected_tag = None;
+                self.tag_drill_anim.reset();
                 self.tree = None;
                 self.expanded.clear();
                 self.search_collapsed.clear();
@@ -2804,6 +3847,7 @@ impl Workspace {
         self.table_handle_menu = None;
         self.prop_edit = None;
         self.lightbox = None;
+        self.outline_indicator_y = None;
         self.dialog = None;
         self.find_bar = None;
         self.editor = None;
@@ -2868,36 +3912,26 @@ impl Workspace {
                 .on_click(cx.listener(|this, _, _, cx| this.reload_from_disk(cx)))
         };
         let t = cx.theme();
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .occlude()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(gpui::black().opacity(0.4))
-                .child(
-                    crate::popover::dialog_surface(v_flex().w(px(380.0)).gap_3().p_4(), cx)
-                        .child(div().font_medium().child(title))
-                        .child(div().text_sm().text_color(t.muted_foreground).child(body))
-                        .child(
-                            h_flex()
-                                .justify_end()
-                                .gap_2()
-                                .child(
-                                    Button::new("dialog-keep")
-                                        .ghost()
-                                        .label(tr("keep_editing"))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.dialog = None;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(second),
-                        ),
-                ),
-        )
+        let content = v_flex()
+            .gap_3()
+            .child(div().font_medium().child(title))
+            .child(div().text_sm().text_color(t.muted_foreground).child(body))
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("dialog-keep")
+                            .ghost()
+                            .label(tr("keep_editing"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dialog = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(second),
+            );
+        Some(self.modal(cx, content))
     }
 
     /// The right-click menu of a note, over a backdrop that closes it when clicked.
@@ -2932,7 +3966,7 @@ impl Workspace {
                 .occlude()
                 .on_mouse_down(MouseButton::Left, cx.listener(close))
                 .on_mouse_down(MouseButton::Right, cx.listener(close))
-                .child(
+                .child(crate::popover::pop_in_at(
                     crate::popover::surface(
                         v_flex().absolute().left(at.x).top(at.y).w(px(160.0)).p_1(),
                         cx,
@@ -2966,61 +4000,37 @@ impl Workspace {
                             }),
                         ),
                     ),
-                ),
+                    "note-menu-pop",
+                    at.x,
+                    at.y,
+                    px(0.0),
+                    px(-5.0),
+                )),
         )
     }
 
     /// A dialog box centred over a dimmed backdrop.
-    fn modal(&self, cx: &App, content: impl IntoElement) -> gpui::Div {
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(gpui::black().opacity(0.4))
-            .child(
-                crate::popover::dialog_surface(v_flex().w(px(380.0)).gap_3().p_4(), cx)
-                    .child(content),
-            )
+    fn modal(&self, cx: &App, content: impl IntoElement) -> gpui::AnimationElement<gpui::Div> {
+        crate::popover::backdrop_fade_in(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(crate::popover::pop_in_offset(
+                    crate::popover::dialog_surface(v_flex().w(px(380.0)).gap_3().p_4(), cx)
+                        .child(content),
+                    "modal-card-pop",
+                    8.0,
+                    crate::popover::DIALOG_DURATION,
+                )),
+            "modal-backdrop-fade",
+            0.4,
+        )
     }
 
-    fn render_rename(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let rename = self.rename.as_ref().filter(|r| !r.target.is_inline())?;
-        let danger = cx.theme().danger;
-        let (title, ok_label) = (tr("new_folder"), tr("create"));
-        let content = v_flex()
-            .gap_3()
-            .child(div().font_medium().child(title))
-            .child(Input::new(&rename.input))
-            .when_some(rename.error.clone(), |d, e| {
-                d.child(div().text_sm().text_color(danger).child(e))
-            })
-            .child(
-                h_flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("rename-cancel")
-                            .ghost()
-                            .label(tr("cancel"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.rename = None;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("rename-ok")
-                            .primary()
-                            .label(ok_label)
-                            .on_click(cx.listener(|this, _, _, cx| this.commit_rename(cx))),
-                    ),
-            );
-        Some(self.modal(cx, content))
-    }
-
-    /// The right-click menu of a folder, over a backdrop that closes it when clicked.
     /// A table cell was right-clicked in the open note: the table menu opens there.
     fn on_table_menu(&mut self, cx: &mut Context<Self>) {
         let Some(editor) = self.editor.clone() else {
@@ -3032,466 +4042,1055 @@ impl Workspace {
         }
     }
 
-    fn render_callout_menu(
-        &self,
-        window: &Window,
+    fn apply_callout_settings(
+        &mut self,
+        start: usize,
+        update: CalloutUpdate,
         cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement + use<>> {
-        let (start, at) = self.callout_menu?;
-        let header = self.editor.as_ref()?.read(cx).callout_header_at(start)?;
-        let t = cx.theme();
-        let (hover, radius, muted, active_bg, border, fg) = (
-            t.list_hover,
-            t.radius,
-            t.muted_foreground,
-            t.sidebar_accent,
-            t.border,
-            t.popover_foreground,
-        );
-        let dark = t.is_dark();
-
-        let color_swatches = diana_core::callout::CalloutColor::ALL
-            .into_iter()
-            .enumerate()
-            .map(|(idx, c)| {
-                let (accent, _, _) = crate::editor::callout_colors(c, dark);
-                let selected = header.color == Some(c);
-                div()
-                    .id(("callout-color", idx))
-                    .w(px(20.0))
-                    .h(px(20.0))
-                    .rounded_full()
-                    .bg(accent)
-                    .cursor_pointer()
-                    .when(selected, |d| d.border_2().border_color(fg))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.callout_menu = None;
-                        if let Some(editor) = this.editor.clone() {
-                            editor.update(cx, |e, cx| {
-                                e.update_callout(
-                                    start,
-                                    diana_core::callout::CalloutUpdate {
-                                        color: Some(Some(c)),
-                                        ..Default::default()
-                                    },
-                                    cx,
-                                );
-                            });
-                        }
-                        cx.notify();
-                    }))
+    ) {
+        if let (Some((index, _)), Some(editor)) = (self.block_menu, self.editor.clone()) {
+            editor.update(cx, |editor, cx| {
+                if editor
+                    .callout_for_block(index)
+                    .is_some_and(|(current, _)| current == start)
+                {
+                    editor.update_callout(start, update, cx);
+                }
             });
+        }
+        cx.notify();
+    }
 
-        let type_buttons = diana_core::callout::BUILTIN_TYPES.iter().enumerate().map(
-            |(idx, &(kind, _, icon_str))| {
-                let active = header.kind.eq_ignore_ascii_case(kind);
+    fn render_callout_settings(
+        &self,
+        start: usize,
+        header: CalloutHeader,
+        at: Point<Pixels>,
+        page: BlockMenuPage,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let t = cx.theme();
+        let (dark, muted, muted_bg, hover, fg, border, radius) = (
+            t.is_dark(),
+            t.muted_foreground,
+            t.muted,
+            t.list_hover,
+            t.foreground,
+            t.border,
+            t.radius,
+        );
+        let (title, back) = match page {
+            BlockMenuPage::CalloutType => ("callout_type", BlockMenuPage::Callout),
+            BlockMenuPage::CalloutFold => ("callout_fold", BlockMenuPage::Callout),
+            _ => ("block_callout_style", BlockMenuPage::Actions),
+        };
+        let head = h_flex()
+            .w_full()
+            .h(px(26.0))
+            .px_1()
+            .items_center()
+            .justify_between()
+            .child(
                 h_flex()
-                    .id(("callout-type", idx))
-                    .px_2()
-                    .py_1()
-                    .gap_1()
+                    .id("callout-settings-back")
+                    .px_1()
+                    .py_0p5()
+                    .gap_0p5()
                     .items_center()
                     .rounded(radius)
                     .cursor_pointer()
                     .text_xs()
-                    .when(active, |d| d.bg(active_bg))
-                    .hover(move |d| d.bg(hover))
-                    .child(icon_str)
-                    .child(kind)
+                    .text_color(muted)
+                    .hover(move |d| d.bg(hover).text_color(fg))
+                    .child(icon(IconName::ChevronLeft).size(px(13.0)))
+                    .child(tr("block_menu_back"))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.callout_menu = None;
-                        if let Some(editor) = this.editor.clone() {
-                            editor.update(cx, |e, cx| {
-                                e.update_callout(
-                                    start,
-                                    diana_core::callout::CalloutUpdate {
-                                        kind: Some(kind.to_owned()),
-                                        ..Default::default()
-                                    },
-                                    cx,
-                                );
-                            });
-                        }
+                        this.block_menu_page = back;
                         cx.notify();
-                    }))
-            },
-        );
-
-        let fold_buttons = [
-            (
-                diana_core::callout::CalloutFold::None,
-                tr("callout_fold_none"),
-            ),
-            (
-                diana_core::callout::CalloutFold::Expanded,
-                tr("callout_fold_expanded"),
-            ),
-            (
-                diana_core::callout::CalloutFold::Collapsed,
-                tr("callout_fold_collapsed"),
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (fold, label))| {
-            let active = header.fold == fold;
-            div()
-                .id(("callout-fold", idx))
-                .px_2()
-                .py_1()
-                .rounded(radius)
-                .cursor_pointer()
-                .text_xs()
-                .when(active, |d| d.bg(active_bg))
-                .hover(move |d| d.bg(hover))
-                .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.callout_menu = None;
-                    if let Some(editor) = this.editor.clone() {
-                        editor.update(cx, |e, cx| {
-                            e.update_callout(
+                    })),
+            )
+            .child(
+                div()
+                    .px_1()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(fg)
+                    .truncate()
+                    .child(tr(title)),
+            );
+        let content = v_flex()
+            .child(head)
+            .child(div().my_1().h(px(1.0)).bg(border));
+        match page {
+            BlockMenuPage::CalloutType => {
+                content
+                    .children(BUILTIN_TYPES.iter().enumerate().map(
+                        |(idx, &(kind, shade, emoji))| {
+                            let selected = header.kind.eq_ignore_ascii_case(kind);
+                            let accent = crate::editor::callout_colors(shade, dark).0;
+                            h_flex()
+                                .id(("callout-type", idx))
+                                .w_full()
+                                .h(px(28.0))
+                                .px_2()
+                                .gap_2()
+                                .items_center()
+                                .rounded(radius)
+                                .cursor_pointer()
+                                .text_sm()
+                                .hover(move |d| d.bg(hover))
+                                .child(
+                                    div()
+                                        .w(px(18.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_sm()
+                                        .child(emoji),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .child(callout_kind_label(kind)),
+                                )
+                                .when(selected, |row| {
+                                    row.child(
+                                        icon(IconName::Check).size(px(14.0)).text_color(accent),
+                                    )
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.block_menu_page = BlockMenuPage::Callout;
+                                    this.apply_callout_settings(
+                                        start,
+                                        CalloutUpdate {
+                                            kind: Some(kind.to_owned()),
+                                            ..Default::default()
+                                        },
+                                        cx,
+                                    );
+                                }))
+                        },
+                    ))
+                    .into_any_element()
+            }
+            BlockMenuPage::CalloutFold => content
+                .children(
+                    [
+                        CalloutFold::None,
+                        CalloutFold::Expanded,
+                        CalloutFold::Collapsed,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, fold)| {
+                        block_menu_row(
+                            ("callout-fold", idx),
+                            IconName::ChevronsUpDown,
+                            tr(callout_fold_label(fold)),
+                            cx,
+                        )
+                        .when(header.fold == fold, |row| {
+                            row.child(icon(IconName::Check).size(px(14.0)))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.block_menu_page = BlockMenuPage::Callout;
+                            this.apply_callout_settings(
                                 start,
-                                diana_core::callout::CalloutUpdate {
+                                CalloutUpdate {
                                     fold: Some(fold),
                                     ..Default::default()
                                 },
                                 cx,
                             );
-                        });
-                    }
-                    cx.notify();
-                }))
-        });
-
-        let menu_w = px(256.0);
-        let menu_h = px(250.0);
-        let win = window.viewport_size();
-        let left = at.x.min((win.width - menu_w - px(8.0)).max(px(8.0)));
-        let top = at.y.min((win.height - menu_h - px(8.0)).max(px(8.0)));
-
-        Some(
-            div()
-                .id("callout-menu-backdrop")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.callout_menu = None;
-                        cx.notify();
+                        }))
                     }),
                 )
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(|this, _, _, cx| {
-                        this.callout_menu = None;
-                        cx.notify();
-                    }),
+                .into_any_element(),
+            _ => {
+                let default_shade = diana_core::callout::default_color(&header.kind);
+                let default_accent = crate::editor::callout_colors(default_shade, dark).0;
+                let default_selected = header.color.is_none();
+                let default_pill = h_flex()
+                    .id("callout-color-default")
+                    .h(px(20.0))
+                    .px_1p5()
+                    .gap_1()
+                    .items_center()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .text_xs()
+                    .bg(if default_selected {
+                        default_accent.opacity(0.14)
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .text_color(if default_selected {
+                        default_accent
+                    } else {
+                        muted
+                    })
+                    .hover(move |d| {
+                        if default_selected {
+                            d.bg(default_accent.opacity(0.2))
+                        } else {
+                            d.bg(hover).text_color(fg)
+                        }
+                    })
+                    .child(tr("callout_default"))
+                    .when(default_selected, |row| {
+                        row.child(
+                            icon(IconName::Check)
+                                .size(px(11.0))
+                                .text_color(default_accent),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.apply_callout_settings(
+                            start,
+                            CalloutUpdate {
+                                color: Some(None),
+                                ..Default::default()
+                            },
+                            cx,
+                        );
+                    }));
+                let swatches = CalloutColor::ALL
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, color)| {
+                        let accent = crate::editor::callout_colors(color, dark).0;
+                        let selected = header.color == Some(color);
+                        div()
+                            .id(("callout-color", idx))
+                            .p(px(1.5))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(if selected {
+                                accent
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .cursor_pointer()
+                            .hover(move |d| d.border_color(accent.opacity(0.65)))
+                            .child(
+                                h_flex()
+                                    .size(px(18.0))
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_full()
+                                    .bg(accent)
+                                    .when(selected, |dot| {
+                                        dot.child(
+                                            icon(IconName::Check)
+                                                .size(px(11.0))
+                                                .text_color(gpui::white()),
+                                        )
+                                    }),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.apply_callout_settings(
+                                    start,
+                                    CalloutUpdate {
+                                        color: Some(Some(color)),
+                                        ..Default::default()
+                                    },
+                                    cx,
+                                );
+                            }))
+                    })
+                    .collect::<Vec<_>>();
+                let type_row =
+                    block_menu_row("callout-type-menu", IconName::Info, tr("callout_type"), cx)
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .truncate()
+                                .max_w(px(108.0))
+                                .child(callout_kind_label(&header.kind)),
+                        )
+                        .child(
+                            icon(IconName::ChevronRight)
+                                .size(px(14.0))
+                                .text_color(muted),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.block_menu_page = BlockMenuPage::CalloutType;
+                            cx.notify();
+                        }));
+                let fold_row = block_menu_row(
+                    "callout-fold-menu",
+                    IconName::ChevronsUpDown,
+                    tr("callout_fold"),
+                    cx,
                 )
                 .child(
-                    crate::popover::surface(
-                        v_flex()
-                            .id("callout-menu")
-                            .absolute()
-                            .left(left)
-                            .top(top)
-                            .w(menu_w)
-                            .p_2p5()
-                            .gap_2p5(),
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .truncate()
+                        .max_w(px(131.0))
+                        .child(tr(callout_fold_label(header.fold))),
+                )
+                .child(
+                    icon(IconName::ChevronRight)
+                        .size(px(14.0))
+                        .text_color(muted),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.block_menu_page = BlockMenuPage::CalloutFold;
+                    cx.notify();
+                }));
+                let emoji_row = block_menu_row(
+                    "callout-change-icon",
+                    IconName::Sticker,
+                    tr("callout_change_icon"),
+                    cx,
+                )
+                .child(
+                    div()
+                        .size(px(22.0))
+                        .rounded(radius)
+                        .bg(muted_bg)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .child(header.effective_icon().to_owned()),
+                )
+                .child(
+                    icon(IconName::ChevronRight)
+                        .size(px(14.0))
+                        .text_color(muted),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.block_menu = None;
+                    this.open_emoji_picker_at(
+                        PickerTarget::CalloutIcon(start),
+                        Some(at),
+                        window,
                         cx,
-                    )
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(
-                            v_flex()
-                                .gap_1()
-                                .child(
-                                    h_flex()
-                                        .justify_between()
-                                        .items_center()
-                                        .child(div().text_xs().text_color(muted).child(tr("callout_color")))
-                                        .when(header.color.is_some(), |d| {
-                                            d.child(
-                                                div()
-                                                    .id("callout-color-reset")
-                                                    .px_1p5()
-                                                    .py_0p5()
-                                                    .rounded(radius)
-                                                    .cursor_pointer()
-                                                    .text_xs()
-                                                    .text_color(muted)
-                                                    .hover(move |d| d.bg(hover))
-                                                    .child(tr("callout_default"))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.callout_menu = None;
-                                                        if let Some(editor) = this.editor.clone() {
-                                                            editor.update(cx, |e, cx| {
-                                                                e.update_callout(
-                                                                    start,
-                                                                    diana_core::callout::CalloutUpdate {
-                                                                        color: Some(None),
-                                                                        ..Default::default()
-                                                                    },
-                                                                    cx,
-                                                                );
-                                                            });
-                                                        }
-                                                        cx.notify();
-                                                    })),
-                                            )
-                                        }),
-                                )
-                                .child(h_flex().gap_1p5().flex_wrap().children(color_swatches)),
-                        )
-                        .child(
-                            v_flex()
-                                .gap_1()
-                                .child(div().text_xs().text_color(muted).child(tr("callout_type")))
-                                .child(h_flex().gap_1().flex_wrap().children(type_buttons)),
-                        )
-                        .child(
-                            v_flex()
-                                .gap_1()
-                                .child(div().text_xs().text_color(muted).child(tr("callout_fold")))
-                                .child(h_flex().gap_1().flex_wrap().children(fold_buttons)),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_1()
-                                .pt_1()
-                                .border_t_1()
-                                .border_color(border)
-                                .child(
-                                    div()
-                                        .id("callout-change-icon")
-                                        .px_2()
-                                        .py_1()
-                                        .rounded(radius)
-                                        .cursor_pointer()
-                                        .text_xs()
-                                        .hover(move |d| d.bg(hover))
-                                        .child(tr("callout_change_icon"))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.callout_menu = None;
-                                            this.open_emoji_picker_at(
-                                                PickerTarget::CalloutIcon(start),
-                                                Some(at),
-                                                window,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                                .when(header.icon.is_some(), |d| {
-                                    d.child(
+                    );
+                }));
+                content
+                    .child(type_row)
+                    .child(fold_row)
+                    .child(div().my_1().h(px(1.0)).bg(border))
+                    .child(
+                        v_flex()
+                            .px_2()
+                            .py_1()
+                            .gap_1p5()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
                                         div()
-                                            .id("callout-reset-icon")
-                                            .px_2()
-                                            .py_1()
-                                            .rounded(radius)
-                                            .cursor_pointer()
                                             .text_xs()
                                             .text_color(muted)
-                                            .hover(move |d| d.bg(hover))
-                                            .child(tr("callout_reset_icon"))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.callout_menu = None;
-                                                if let Some(editor) = this.editor.clone() {
-                                                    editor.update(cx, |e, cx| {
-                                                        e.update_callout(
-                                                            start,
-                                                            diana_core::callout::CalloutUpdate {
-                                                                icon: Some(None),
-                                                                ..Default::default()
-                                                            },
-                                                            cx,
-                                                        );
-                                                    });
-                                                }
-                                                cx.notify();
-                                            })),
+                                            .child(tr("callout_color")),
                                     )
-                                }),
-                        ),
-                ),
-        )
+                                    .child(default_pill),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .children(swatches),
+                            ),
+                    )
+                    .child(div().my_1().h(px(1.0)).bg(border))
+                    .child(emoji_row)
+                    .when(header.icon.is_some(), |content| {
+                        content.child(
+                            block_menu_row(
+                                "callout-reset-icon",
+                                IconName::RotateCcw,
+                                tr("callout_reset_icon"),
+                                cx,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.apply_callout_settings(
+                                        start,
+                                        CalloutUpdate {
+                                            icon: Some(None),
+                                            ..Default::default()
+                                        },
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
+                    })
+                    .into_any_element()
+            }
+        }
     }
 
-    /// The right-click menu of a table: rows, columns, alignment, the whole table.
+    fn render_card_style_menu(
+        &self,
+        start: usize,
+        active_style: Option<diana_core::card::CardStyle>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let t = cx.theme();
+        let (muted, hover, fg, border, radius) = (
+            t.muted_foreground,
+            t.list_hover,
+            t.foreground,
+            t.border,
+            t.radius,
+        );
+        let head = h_flex()
+            .w_full()
+            .h(px(26.0))
+            .px_1()
+            .items_center()
+            .justify_between()
+            .child(
+                h_flex()
+                    .id("card-style-back")
+                    .px_1()
+                    .py_0p5()
+                    .gap_0p5()
+                    .items_center()
+                    .rounded(radius)
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(muted)
+                    .hover(move |d| d.bg(hover).text_color(fg))
+                    .child(icon(IconName::ChevronLeft).size(px(13.0)))
+                    .child(tr("block_menu_back"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.block_menu_page = BlockMenuPage::Actions;
+                        this.block_menu_selected = 0;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .px_1()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(fg)
+                    .truncate()
+                    .child(tr("card_menu_style")),
+            );
+        let selected_row = self.block_menu_selected;
+        v_flex()
+            .child(head)
+            .child(div().my_1().h(px(1.0)).bg(border))
+            .children(
+                CARD_STYLE_CHOICES
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, choice)| {
+                        let selected = active_style == choice;
+                        let focused = idx == selected_row;
+                        block_menu_row(
+                            ("block-card-style", idx),
+                            IconName::LayoutDashboard,
+                            tr(card_style_label(choice)),
+                            cx,
+                        )
+                        .when(focused, |row| row.bg(hover))
+                        .when(selected, |row| {
+                            row.child(icon(IconName::Check).size(px(14.0)))
+                        })
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.block_menu = None;
+                                if let Some(editor) = this.editor.clone() {
+                                    editor.update(cx, |e, cx| e.set_card_style(start, choice, cx));
+                                }
+                                this.focus_editor_or_root(window, cx);
+                                cx.notify();
+                            },
+                        ))
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// Returns the ordered keyboard-selectable items for the currently open block menu page.
+    fn block_menu_items(&self, cx: &App) -> Vec<BlockMenuItem> {
+        let Some((index, _)) = self.block_menu else {
+            return Vec::new();
+        };
+        let Some(editor) = self.editor.as_ref().map(|e| e.read(cx)) else {
+            return Vec::new();
+        };
+        let (up, down) = editor.block_moves(index);
+        let convertible = editor.block_can_turn_into(index);
+        let callout = editor.callout_for_block(index);
+        let card = editor.card_for_block(index);
+        match self.block_menu_page {
+            BlockMenuPage::Convert if convertible => {
+                let mut items = vec![BlockMenuItem::Back(BlockMenuPage::Actions)];
+                items.extend(
+                    TURN_INTO_TARGETS
+                        .iter()
+                        .map(|(_, _, _, target)| BlockMenuItem::TurnInto(index, *target)),
+                );
+                items
+            }
+            BlockMenuPage::CardStyle => {
+                if let Some(card) = card {
+                    CARD_STYLE_CHOICES
+                        .iter()
+                        .map(|choice| BlockMenuItem::SetCardStyle(card.range.start, *choice))
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            }
+            BlockMenuPage::Callout | BlockMenuPage::CalloutType | BlockMenuPage::CalloutFold
+                if callout.is_some() =>
+            {
+                Vec::new()
+            }
+            _ => {
+                let mut items = Vec::new();
+                if let Some(card) = card {
+                    items.push(BlockMenuItem::CardOpen(card.data.url.clone()));
+                    items.push(BlockMenuItem::CardCopy(card.data.url));
+                    items.push(BlockMenuItem::CardEdit(card.range.start));
+                    items.push(BlockMenuItem::CardRefresh(card.range.start));
+                    items.push(BlockMenuItem::CardStyleMenu);
+                    items.push(BlockMenuItem::CardToLink(card.range.start));
+                }
+                if callout.is_some() {
+                    items.push(BlockMenuItem::CalloutSettings);
+                }
+                if convertible {
+                    items.push(BlockMenuItem::TurnIntoMenu);
+                }
+                if up {
+                    items.push(BlockMenuItem::MoveUp(index));
+                }
+                if down {
+                    items.push(BlockMenuItem::MoveDown(index));
+                }
+                items.push(BlockMenuItem::CopyBlock(index));
+                items.push(BlockMenuItem::DeleteBlock(index));
+                items
+            }
+        }
+    }
+
+    fn run_block_menu_item(
+        &mut self,
+        item: BlockMenuItem,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut closed = false;
+        match item {
+            BlockMenuItem::CardOpen(url) => {
+                self.block_menu = None;
+                closed = true;
+                cx.open_url(&url);
+            }
+            BlockMenuItem::CardCopy(url) => {
+                self.block_menu = None;
+                closed = true;
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(url));
+            }
+            BlockMenuItem::CardEdit(start) => {
+                self.block_menu = None;
+                closed = true;
+                if let Some(editor) = self.editor.clone() {
+                    editor.update(cx, |e, cx| e.edit_card_source(start, cx));
+                }
+                if let Some(window) = window {
+                    self.focus_editor_or_root(window, cx);
+                }
+            }
+            BlockMenuItem::CardRefresh(start) => {
+                self.block_menu = None;
+                closed = true;
+                if let Some(editor) = self.editor.clone() {
+                    editor.update(cx, |e, cx| e.refresh_card(start, cx));
+                }
+            }
+            BlockMenuItem::CardStyleMenu => {
+                self.block_menu_page = BlockMenuPage::CardStyle;
+                self.block_menu_selected = 0;
+            }
+            BlockMenuItem::CardToLink(start) => {
+                self.block_menu = None;
+                closed = true;
+                if let Some(editor) = self.editor.clone() {
+                    editor.update(cx, |e, cx| e.convert_card_to_link(start, cx));
+                }
+                if let Some(window) = window {
+                    self.focus_editor_or_root(window, cx);
+                }
+            }
+            BlockMenuItem::CalloutSettings => {
+                self.block_menu_page = BlockMenuPage::Callout;
+                self.block_menu_selected = 0;
+            }
+            BlockMenuItem::TurnIntoMenu => {
+                self.block_menu_page = BlockMenuPage::Convert;
+                self.block_menu_selected = 1;
+            }
+            BlockMenuItem::MoveUp(index) => {
+                self.block_menu = None;
+                closed = true;
+                if let Some(editor) = self.editor.clone() {
+                    editor.update(cx, |e, cx| e.move_block(index, index.saturating_sub(1), cx));
+                }
+                if let Some(window) = window {
+                    self.focus_editor_or_root(window, cx);
+                }
+            }
+            BlockMenuItem::MoveDown(index) => {
+                self.block_menu = None;
+                closed = true;
+                if let Some(editor) = self.editor.clone() {
+                    editor.update(cx, |e, cx| e.move_block(index, index + 2, cx));
+                }
+                if let Some(window) = window {
+                    self.focus_editor_or_root(window, cx);
+                }
+            }
+            BlockMenuItem::CopyBlock(index) => {
+                self.block_menu = None;
+                closed = true;
+                if let Some(editor) = self.editor.clone() {
+                    editor.update(cx, |e, cx| {
+                        e.copy_block(index, cx);
+                    });
+                }
+                if let Some(window) = window {
+                    self.focus_editor_or_root(window, cx);
+                }
+            }
+            BlockMenuItem::DeleteBlock(index) => {
+                self.block_menu = None;
+                closed = true;
+                if let Some(editor) = self.editor.clone() {
+                    editor.update(cx, |e, cx| e.delete_block(index, cx));
+                }
+                if let Some(window) = window {
+                    self.focus_editor_or_root(window, cx);
+                }
+            }
+            BlockMenuItem::Back(page) => {
+                self.block_menu_page = page;
+                self.block_menu_selected = 0;
+            }
+            BlockMenuItem::TurnInto(index, target) => {
+                self.block_menu = None;
+                closed = true;
+                if let Some(editor) = self.editor.clone() {
+                    editor.update(cx, |e, cx| e.turn_block_into(index, target, cx));
+                }
+                if let Some(window) = window {
+                    self.focus_editor_or_root(window, cx);
+                }
+            }
+            BlockMenuItem::SetCardStyle(start, choice) => {
+                self.block_menu = None;
+                closed = true;
+                if let Some(editor) = self.editor.clone() {
+                    editor.update(cx, |e, cx| e.set_card_style(start, choice, cx));
+                }
+                if let Some(window) = window {
+                    self.focus_editor_or_root(window, cx);
+                }
+            }
+        }
+        if closed && let Some(editor) = self.editor.as_ref() {
+            editor.update(cx, |e, cx| e.set_highlighted_block(None, cx));
+        }
+        cx.notify();
+    }
+
+    fn handle_block_menu_key(
+        &mut self,
+        key: &str,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.block_menu.is_none() {
+            return false;
+        }
+        match key {
+            "up" | "down" => {
+                let items = self.block_menu_items(cx);
+                if items.is_empty() {
+                    return false;
+                }
+                let len = items.len();
+                let cur = self.block_menu_selected.min(len - 1);
+                self.block_menu_selected = if key == "up" {
+                    (cur + len - 1) % len
+                } else {
+                    (cur + 1) % len
+                };
+                cx.notify();
+                true
+            }
+            "enter" => {
+                let items = self.block_menu_items(cx);
+                if let Some(item) = items
+                    .get(self.block_menu_selected.min(items.len().saturating_sub(1)))
+                    .cloned()
+                {
+                    self.run_block_menu_item(item, window, cx);
+                    return true;
+                }
+                false
+            }
+            "right" => {
+                let items = self.block_menu_items(cx);
+                if let Some(
+                    item @ (BlockMenuItem::TurnIntoMenu
+                    | BlockMenuItem::CardStyleMenu
+                    | BlockMenuItem::CalloutSettings),
+                ) = items
+                    .get(self.block_menu_selected.min(items.len().saturating_sub(1)))
+                    .cloned()
+                {
+                    self.run_block_menu_item(item, window, cx);
+                    return true;
+                }
+                false
+            }
+            "left" => {
+                let back = match self.block_menu_page {
+                    BlockMenuPage::Actions => return false,
+                    BlockMenuPage::Convert | BlockMenuPage::CardStyle | BlockMenuPage::Callout => {
+                        BlockMenuPage::Actions
+                    }
+                    BlockMenuPage::CalloutType | BlockMenuPage::CalloutFold => {
+                        BlockMenuPage::Callout
+                    }
+                };
+                self.block_menu_page = back;
+                self.block_menu_selected = 0;
+                cx.notify();
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn render_block_menu(
         &self,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let (index, at) = self.block_menu?;
-        let (up, down) = self.editor.as_ref()?.read(cx).block_moves(index);
-        let convertible = self.editor.as_ref()?.read(cx).block_can_turn_into(index);
+        let editor = self.editor.as_ref()?.read(cx);
+        let (up, down) = editor.block_moves(index);
+        let convertible = editor.block_can_turn_into(index);
+        let callout = editor.callout_for_block(index);
+        let card = editor.card_for_block(index);
         let t = cx.theme();
-        let (hover, radius) = (t.list_hover, t.radius);
-        let entries = [
-            ("block-up", IconName::ArrowUp, tr("move_up"), up),
-            ("block-down", IconName::ArrowDown, tr("move_down"), down),
-            ("block-clip", IconName::Copy, tr("copy_block"), true),
-            ("block-delete", IconName::Trash, tr("delete_block"), true),
-        ];
-        let items = entries
-            .into_iter()
-            .filter(|entry| entry.3)
-            .map(|(id, icon_name, label, _)| {
-                h_flex()
-                    .id(id)
-                    .h(px(28.0))
-                    .px_2()
-                    .gap_2()
-                    .items_center()
-                    .rounded(radius)
-                    .cursor_pointer()
-                    .text_sm()
-                    .hover(move |d| d.bg(hover))
-                    .child(icon(icon_name))
-                    .child(label)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.block_menu = None;
-                        if let Some(editor) = this.editor.clone() {
-                            editor.update(cx, |e, cx| match id {
-                                "block-clip" => {
-                                    e.copy_block(index, cx);
-                                }
-                                "block-up" => e.move_block(index, index.saturating_sub(1), cx),
-                                "block-down" => e.move_block(index, index + 2, cx),
-                                _ => e.delete_block(index, cx),
-                            });
-                        }
-                        this.focus_editor_or_root(window, cx);
-                        cx.notify();
-                    }))
-            });
-        let turn_into_section = convertible.then(|| {
-            use diana_core::block_edit::TurnInto;
-            let targets = [
-                (
-                    "turn-p",
-                    IconName::Pilcrow,
-                    tr("turn_paragraph"),
-                    TurnInto::Paragraph,
-                ),
-                (
-                    "turn-h1",
-                    IconName::Heading1,
-                    tr("slash.h1"),
-                    TurnInto::Heading(1),
-                ),
-                (
-                    "turn-h2",
-                    IconName::Heading2,
-                    tr("slash.h2"),
-                    TurnInto::Heading(2),
-                ),
-                (
-                    "turn-h3",
-                    IconName::Heading3,
-                    tr("slash.h3"),
-                    TurnInto::Heading(3),
-                ),
-                (
-                    "turn-ul",
-                    IconName::List,
-                    tr("slash.bullet"),
-                    TurnInto::Bullet,
-                ),
-                (
-                    "turn-ol",
-                    IconName::ListOrdered,
-                    tr("slash.numbered"),
-                    TurnInto::Numbered,
-                ),
-                (
-                    "turn-task",
-                    IconName::ListChecks,
-                    tr("slash.task"),
-                    TurnInto::Task,
-                ),
-                (
-                    "turn-quote",
-                    IconName::Quote,
-                    tr("slash.quote"),
-                    TurnInto::Quote,
-                ),
-                (
-                    "turn-code",
-                    IconName::Code,
-                    tr("slash.code"),
-                    TurnInto::CodeBlock,
-                ),
-            ];
+        let (border, muted, hover) = (t.border, t.muted_foreground, t.list_hover);
+        let selected_row = self.block_menu_selected;
+        let action_row = |id, icon_name, label, focused: bool, cx: &mut Context<Self>| {
+            block_menu_row(id, icon_name, label, cx)
+                .when(focused, |row| row.bg(hover))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.block_menu = None;
+                    if let Some(editor) = this.editor.clone() {
+                        editor.update(cx, |editor, cx| match id {
+                            "block-clip" => {
+                                editor.copy_block(index, cx);
+                            }
+                            "block-up" => editor.move_block(index, index.saturating_sub(1), cx),
+                            "block-down" => editor.move_block(index, index + 2, cx),
+                            _ => editor.delete_block(index, cx),
+                        });
+                    }
+                    this.focus_editor_or_root(window, cx);
+                    cx.notify();
+                }))
+        };
+        let actions = |cx: &mut Context<Self>| {
+            let mut row_idx = 0usize;
+            let mut next_focused = || {
+                let is_sel = row_idx == selected_row;
+                row_idx += 1;
+                is_sel
+            };
             v_flex()
-                .mt_1()
-                .pt_1()
-                .border_t_1()
-                .border_color(t.border)
-                .child(
-                    div()
-                        .px_2()
-                        .py_0p5()
-                        .text_xs()
-                        .text_color(t.muted_foreground)
-                        .child(tr("turn_into")),
-                )
-                .children(targets.into_iter().map(|(id, icon_name, label, target)| {
-                    h_flex()
-                        .id(id)
-                        .h(px(26.0))
-                        .px_2()
-                        .gap_2()
-                        .items_center()
-                        .rounded(radius)
-                        .cursor_pointer()
-                        .text_sm()
-                        .hover(move |d| d.bg(hover))
-                        .child(icon(icon_name))
-                        .child(label)
-                        .on_click(cx.listener(move |this, _, window, cx| {
+                .when_some(card.clone(), |menu, card| {
+                    let start = card.range.start;
+                    let url_open = card.data.url.clone();
+                    let url_copy = card.data.url.clone();
+                    let style_label = tr(card_style_label(card.data.style));
+                    let f_open = next_focused();
+                    let f_copy = next_focused();
+                    let f_edit = next_focused();
+                    let f_refresh = next_focused();
+                    let f_style = next_focused();
+                    let f_link = next_focused();
+                    menu.child(
+                        block_menu_row(
+                            "block-card-open",
+                            IconName::ExternalLink,
+                            tr("card_menu_open"),
+                            cx,
+                        )
+                        .when(f_open, |row| row.bg(hover))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.block_menu = None;
+                            cx.open_url(&url_open);
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        block_menu_row("block-card-copy", IconName::Copy, tr("card_menu_copy"), cx)
+                            .when(f_copy, |row| row.bg(hover))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.block_menu = None;
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                    url_copy.clone(),
+                                ));
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        block_menu_row("block-card-edit", IconName::Code, tr("card_menu_edit"), cx)
+                            .when(f_edit, |row| row.bg(hover))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.block_menu = None;
+                                if let Some(editor) = this.editor.clone() {
+                                    editor.update(cx, |e, cx| e.edit_card_source(start, cx));
+                                }
+                                this.focus_editor_or_root(window, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        block_menu_row(
+                            "block-card-refresh",
+                            IconName::RefreshCw,
+                            tr("card_menu_refresh"),
+                            cx,
+                        )
+                        .when(f_refresh, |row| row.bg(hover))
+                        .on_click(cx.listener(move |this, _, _, cx| {
                             this.block_menu = None;
                             if let Some(editor) = this.editor.clone() {
-                                editor.update(cx, |e, cx| e.turn_block_into(index, target, cx));
+                                editor.update(cx, |e, cx| e.refresh_card(start, cx));
                             }
-                            this.focus_editor_or_root(window, cx);
                             cx.notify();
-                        }))
-                }))
-        });
-        let width = px(200.0);
-        let height = px(if convertible { 380.0 } else { 122.0 });
-        let view = window.viewport_size();
-        // Pop out to the left of the handle with comfortable breathing room so it doesn't touch
-        // the handle pill or cover the highlighted block; fall back to the right if narrow.
-        let gap = px(16.0);
-        let pop_left = at.x >= width + gap + px(8.0);
-        let target_x = if pop_left {
-            at.x - width - gap
-        } else {
-            (at.x + gap).min((view.width - width - px(8.0)).max(px(8.0)))
+                        })),
+                    )
+                    .child(
+                        block_menu_row(
+                            "block-card-style-menu",
+                            IconName::LayoutDashboard,
+                            tr("card_menu_style"),
+                            cx,
+                        )
+                        .when(f_style, |row| row.bg(hover))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .truncate()
+                                .max_w(px(96.0))
+                                .child(style_label),
+                        )
+                        .child(
+                            icon(IconName::ChevronRight)
+                                .size(px(14.0))
+                                .text_color(muted),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.block_menu_page = BlockMenuPage::CardStyle;
+                            this.block_menu_selected = 0;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        block_menu_row(
+                            "block-card-to-link",
+                            IconName::Link,
+                            tr("card_menu_to_link"),
+                            cx,
+                        )
+                        .when(f_link, |row| row.bg(hover))
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.block_menu = None;
+                                if let Some(editor) = this.editor.clone() {
+                                    editor.update(cx, |e, cx| e.convert_card_to_link(start, cx));
+                                }
+                                this.focus_editor_or_root(window, cx);
+                                cx.notify();
+                            },
+                        )),
+                    )
+                })
+                .when(callout.is_some(), |menu| {
+                    let focused = next_focused();
+                    menu.child(
+                        block_menu_row(
+                            "block-callout-settings",
+                            IconName::Settings,
+                            tr("block_callout_style"),
+                            cx,
+                        )
+                        .when(focused, |row| row.bg(hover))
+                        .child(icon(IconName::ChevronRight))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.block_menu_page = BlockMenuPage::Callout;
+                            this.block_menu_selected = 0;
+                            cx.notify();
+                        })),
+                    )
+                })
+                .when(convertible, |menu| {
+                    let focused = next_focused();
+                    menu.child(
+                        block_menu_row("block-convert", IconName::RefreshCw, tr("turn_into"), cx)
+                            .when(focused, |row| row.bg(hover))
+                            .child(icon(IconName::ChevronRight))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.block_menu_page = BlockMenuPage::Convert;
+                                this.block_menu_selected = 1;
+                                cx.notify();
+                            })),
+                    )
+                })
+                .when(convertible || callout.is_some() || card.is_some(), |menu| {
+                    menu.child(div().my_1().h(px(1.0)).bg(border))
+                })
+                .when(up, |menu| {
+                    let focused = next_focused();
+                    menu.child(action_row(
+                        "block-up",
+                        IconName::ArrowUp,
+                        tr("move_up"),
+                        focused,
+                        cx,
+                    ))
+                })
+                .when(down, |menu| {
+                    let focused = next_focused();
+                    menu.child(action_row(
+                        "block-down",
+                        IconName::ArrowDown,
+                        tr("move_down"),
+                        focused,
+                        cx,
+                    ))
+                })
+                .child({
+                    let focused = next_focused();
+                    action_row("block-clip", IconName::Copy, tr("copy_block"), focused, cx)
+                })
+                .child(div().my_1().h(px(1.0)).bg(border))
+                .child({
+                    let focused = next_focused();
+                    action_row(
+                        "block-delete",
+                        IconName::Trash,
+                        tr("delete_block"),
+                        focused,
+                        cx,
+                    )
+                })
+                .into_any_element()
         };
-        let target_y = at.y.min((view.height - height - px(8.0)).max(px(8.0)));
-        let slide_from = if pop_left { px(12.0) } else { px(-12.0) };
+        let page = self.block_menu_page;
+        let content = if page == BlockMenuPage::Convert && convertible {
+            v_flex()
+                .child(
+                    block_menu_row(
+                        "turn-back",
+                        IconName::ChevronLeft,
+                        tr("block_menu_back"),
+                        cx,
+                    )
+                    .when(selected_row == 0, |row| row.bg(hover))
+                    .child(div().text_sm().child(tr("turn_into")))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.block_menu_page = BlockMenuPage::Actions;
+                        this.block_menu_selected = 0;
+                        cx.notify();
+                    })),
+                )
+                .children(TURN_INTO_TARGETS.into_iter().enumerate().map(
+                    |(idx, (id, icon_name, label_key, target))| {
+                        block_menu_row(id, icon_name, tr(label_key), cx)
+                            .when(selected_row == idx + 1, |row| row.bg(hover))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.block_menu = None;
+                                if let Some(editor) = this.editor.clone() {
+                                    editor.update(cx, |e, cx| e.turn_block_into(index, target, cx));
+                                }
+                                this.focus_editor_or_root(window, cx);
+                                cx.notify();
+                            }))
+                    },
+                ))
+                .into_any_element()
+        } else if matches!(
+            page,
+            BlockMenuPage::Callout | BlockMenuPage::CalloutType | BlockMenuPage::CalloutFold
+        ) && let Some((start, header)) = callout.clone()
+        {
+            self.render_callout_settings(start, header, at, page, cx)
+        } else if page == BlockMenuPage::CardStyle
+            && let Some(card) = card.clone()
+        {
+            self.render_card_style_menu(card.range.start, card.data.style, cx)
+        } else {
+            actions(cx)
+        };
+        let view = window.viewport_size();
+        let width = px(252.0).min((view.width - px(16.0)).max(px(0.0)));
+        let block_bounds = self
+            .editor
+            .as_ref()
+            .and_then(|e| e.read(cx).block_vertical_bounds(index));
+        let placement = place_block_menu(at, block_bounds, view, width);
         let menu = crate::popover::surface(
             v_flex()
+                .id("block-menu-scroll")
                 .absolute()
-                .left(target_x)
-                .top(target_y)
+                .left(placement.x)
+                .map(|el| match placement.y {
+                    BlockMenuY::Top(top) => el.top(top),
+                    BlockMenuY::Bottom(bottom) => el.bottom(bottom),
+                })
                 .w(width)
-                .p_1(),
+                .max_h(placement.max_height)
+                .overflow_y_scroll()
+                .p_1p5(),
             cx,
         )
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .children(items)
-        .children(turn_into_section)
+        .child(content)
         .with_animation(
             ("block-menu-pop", self.block_menu_seq),
-            Animation::new(Duration::from_millis(140)).with_easing(ease_in_out),
+            Animation::new(crate::popover::POP_DURATION)
+                .with_easing(crate::popover::ease_out_cubic),
             move |menu, delta| {
-                menu.left(target_x + slide_from * (1.0 - delta))
-                    .opacity(delta)
+                let menu = menu.left(placement.x + placement.slide_x * (1.0 - delta));
+                let menu = match placement.y {
+                    BlockMenuY::Top(top) => menu.top(top + placement.slide_y * (1.0 - delta)),
+                    BlockMenuY::Bottom(bottom) => {
+                        menu.bottom(bottom - placement.slide_y * (1.0 - delta))
+                    }
+                };
+                menu.opacity(delta)
             },
         );
         let close =
@@ -3673,7 +5272,7 @@ impl Workspace {
                 .occlude()
                 .on_mouse_down(MouseButton::Left, cx.listener(close))
                 .on_mouse_down(MouseButton::Right, cx.listener(close))
-                .child(
+                .child(crate::popover::pop_in_at(
                     crate::popover::surface(
                         v_flex().absolute().left(at.x).top(at.y).w(px(200.0)).p_1(),
                         cx,
@@ -3681,7 +5280,12 @@ impl Workspace {
                     // a click inside the menu must not reach the backdrop
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .children(items),
-                ),
+                    "table-menu-pop",
+                    at.x,
+                    at.y,
+                    px(0.0),
+                    px(-5.0),
+                )),
         )
     }
 
@@ -3722,7 +5326,7 @@ impl Workspace {
                 .occlude()
                 .on_mouse_down(MouseButton::Left, cx.listener(close))
                 .on_mouse_down(MouseButton::Right, cx.listener(close))
-                .child(
+                .child(crate::popover::pop_in_at(
                     crate::popover::surface(
                         v_flex().absolute().left(at.x).top(at.y).w(px(160.0)).p_1(),
                         cx,
@@ -3770,7 +5374,12 @@ impl Workspace {
                             }),
                         ),
                     ),
-                ),
+                    "folder-menu-pop",
+                    at.x,
+                    at.y,
+                    px(0.0),
+                    px(-5.0),
+                )),
         )
     }
 
@@ -3820,6 +5429,17 @@ impl Workspace {
                     ),
             );
         Some(self.modal(cx, content))
+    }
+
+    /// Publishes the active vault root and any unsaved open note text to settings (used by
+    /// Settings > Attachments to scan unused images safely).
+    fn sync_settings_vault(&self, cx: &mut Context<Self>) {
+        let root = self.vault.as_ref().map(|v| v.root().to_path_buf());
+        let mut unsaved = std::collections::HashMap::new();
+        if let (Some(note), Some(editor)) = (&self.editor_note, &self.editor) {
+            unsaved.insert(note.path.clone(), editor.read(cx).doc.text().to_owned());
+        }
+        crate::settings::set_active_vault(root, unsaved, cx);
     }
 
     fn render_delete(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
@@ -3890,13 +5510,52 @@ impl Workspace {
             .unwrap_or(vault_name)
     }
 
+    fn sidebar_row(&self, row: SidebarRow, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        match row {
+            SidebarRow::Tree(row) => self.tree_row(row, cx).into_any_element(),
+            SidebarRow::NewFolder { depth, input } => {
+                self.new_folder_row(depth, input, cx).into_any_element()
+            }
+        }
+    }
+
+    fn new_folder_row(
+        &self,
+        depth: usize,
+        input: Entity<InputState>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let t = cx.theme();
+        let row = h_flex()
+            .id("sidebar-new-folder")
+            .h(px(TREE_ROW_HEIGHT))
+            .w_full()
+            .pl(px(8.0 + depth as f32 * 14.0))
+            .pr_2()
+            .gap_2()
+            .items_center()
+            .rounded(t.radius)
+            .text_sm()
+            .text_color(t.sidebar_foreground)
+            .child(div().w(px(14.0)).flex_shrink_0())
+            .child(icon(IconName::Folder))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(Input::new(&input).xsmall()),
+            );
+        div().w_full().py(px(1.5)).child(row).into_any_element()
+    }
+
     fn tree_row(&self, row: TreeRow, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = cx.theme();
-        let (hover, selected_bg) = (t.list_hover, t.sidebar_accent);
+        let hover = t.list_hover;
         let id = SharedString::from(row.path.to_string_lossy().into_owned());
         let base = h_flex()
             .id(id)
-            .h(px(28.0))
+            .h(px(TREE_ROW_HEIGHT))
             .w_full()
             .pl(px(8.0 + row.depth as f32 * 14.0))
             .pr_2()
@@ -3905,8 +5564,7 @@ impl Workspace {
             .rounded(t.radius)
             .cursor_pointer()
             .text_sm()
-            .text_color(t.sidebar_foreground)
-            .hover(move |d| d.bg(hover));
+            .text_color(t.sidebar_foreground);
         let content = match row.kind {
             TreeRowKind::Folder { expanded } => {
                 let editing = self
@@ -3917,6 +5575,7 @@ impl Workspace {
                 let folder_icon = self.note_icons.get(&row.path).cloned();
                 let (path, menu_path) = (row.path.clone(), row.path);
                 let row_el = base
+                    .hover(move |d| d.bg(hover))
                     .when(editing.is_none(), |d| {
                         d.on_click(cx.listener(move |this, _, _, cx| this.toggle_folder(&path, cx)))
                     })
@@ -3933,7 +5592,7 @@ impl Workspace {
                         IconName::ChevronRight
                     }))
                     .child(match folder_icon {
-                        Some(emoji) => emoji_icon(emoji, cx),
+                        Some(emoji) => emoji_icon(emoji, self.display_scale, cx),
                         None => icon(if expanded {
                             IconName::FolderOpen
                         } else {
@@ -3967,7 +5626,9 @@ impl Workspace {
                 let note_icon = self.note_icons.get(&note.path).cloned();
                 let label = row.label;
                 let row_el = base
-                    .when(selected, |d| d.bg(selected_bg))
+                    // Selected rows are highlighted by the sliding pill behind the list; keep
+                    // their background steady on hover.
+                    .when(!selected, |d| d.hover(move |d| d.bg(hover)))
                     .when(editing.is_none(), |d| {
                         d.on_click(
                             cx.listener(move |this, _, _, cx| this.select_note(note.clone(), cx)),
@@ -3981,7 +5642,7 @@ impl Workspace {
                     )
                     .child(div().w(px(14.0)))
                     .child(match note_icon {
-                        Some(emoji) => emoji_icon(emoji, cx),
+                        Some(emoji) => emoji_icon(emoji, self.display_scale, cx),
                         None => icon(IconName::FileText).into_any_element(),
                     });
                 match editing {
@@ -3996,58 +5657,79 @@ impl Workspace {
                 }
             }
         };
-        div().w_full().py(px(1.5)).child(content)
+        div()
+            .w_full()
+            .h(px(TREE_ROW_STRIDE))
+            .py(px(TREE_ROW_PAD_Y))
+            .child(content)
     }
 
-    /// One of the two tabs above the sidebar's list.
-    fn sidebar_tab_button(
-        &self,
-        id: &'static str,
-        label: &'static str,
-        tab: SidebarTab,
-        cx: &Context<Self>,
-    ) -> impl IntoElement + use<> {
-        Button::new(id)
-            .ghost()
-            .xsmall()
-            .label(label)
-            .selected(self.sidebar_tab == tab)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.sidebar_tab = tab;
-                cx.notify();
-            }))
+    /// Segmented Notes / Tags tab switcher with a sliding pill matching the Source / Live style.
+    fn render_sidebar_tabs(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let t = cx.theme();
+        let fg = t.foreground;
+        let muted = t.muted_foreground;
+        let tab_t = self.sidebar_tab_anim.eased();
+        let tab_item = |id: &'static str, label: &'static str, tab: SidebarTab| {
+            let active = self.sidebar_tab == tab;
+            let weight = if tab == SidebarTab::Tags {
+                tab_t
+            } else {
+                1.0 - tab_t
+            };
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(SIDEBAR_TAB_WIDTH))
+                .h(px(22.0))
+                .rounded(px(4.5))
+                .cursor_pointer()
+                .text_xs()
+                .text_color(muted.blend(fg.opacity(weight)))
+                .when(!active, |d| d.hover(move |d| d.text_color(fg)))
+                .child(label)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if this.sidebar_tab != tab {
+                        this.sidebar_tab = tab;
+                        this.sidebar_tab_anim.set_target(tab == SidebarTab::Tags);
+                        this.kick_animation(window, cx);
+                    }
+                }))
+        };
+        h_flex()
+            .relative()
+            .p(px(2.0))
+            .rounded(t.radius)
+            .border_1()
+            .border_color(t.border)
+            .items_center()
+            .child(
+                div()
+                    .absolute()
+                    .top(px(2.0))
+                    .left(px(2.0 + SIDEBAR_TAB_WIDTH * tab_t))
+                    .w(px(SIDEBAR_TAB_WIDTH))
+                    .h(px(22.0))
+                    .rounded(px(4.5))
+                    .bg(t.secondary_active),
+            )
+            .child(tab_item("tab-notes", tr("notes"), SidebarTab::Notes))
+            .child(tab_item("tab-tags", tr("tags"), SidebarTab::Tags))
     }
 
     /// What the Tags tab lists: the tags (filtered by the sidebar's search box), or, once one is
     /// chosen, a way back and the notes that carry it.
+    #[cfg(test)]
     fn side_rows(&self) -> Vec<SideRow> {
         if let Some(tag) = &self.selected_tag {
-            let notes = self.tag_index.notes_with(tag);
-            let mut rows = vec![SideRow::Back(tag.clone(), notes.len())];
-            for path in notes {
-                let note = self
-                    .tree
-                    .as_ref()
-                    .and_then(|t| t.find_note(&path))
-                    .cloned()
-                    .unwrap_or_else(|| Note {
-                        title: path
-                            .file_stem()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_default(),
-                        path: path.clone(),
-                    });
-                let folder = self
-                    .vault
-                    .as_ref()
-                    .and_then(|v| path.strip_prefix(v.root()).ok())
-                    .and_then(Path::parent)
-                    .map(|p| p.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_default();
-                rows.push(SideRow::Note(note, folder));
-            }
-            return rows;
+            return self.tag_detail_rows(tag);
         }
+        self.tag_overview_rows()
+    }
+
+    fn tag_overview_rows(&self) -> Vec<SideRow> {
         let query = self.query.trim().to_lowercase();
         self.tag_index
             .tags()
@@ -4057,37 +5739,145 @@ impl Workspace {
             .collect()
     }
 
-    fn render_tag_list(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let rows = Rc::new(self.side_rows());
-        let count = rows.len();
+    fn tag_detail_rows(&self, tag: &str) -> Vec<SideRow> {
+        let notes = self.tag_index.notes_with(tag);
+        let mut rows = vec![SideRow::Back(tag.to_owned(), notes.len())];
+        for path in notes {
+            let note = self
+                .tree
+                .as_ref()
+                .and_then(|t| t.find_note(&path))
+                .cloned()
+                .unwrap_or_else(|| Note {
+                    title: path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    path: path.clone(),
+                });
+            let folder = self
+                .vault
+                .as_ref()
+                .and_then(|v| path.strip_prefix(v.root()).ok())
+                .and_then(Path::parent)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            rows.push(SideRow::Note(note, folder));
+        }
+        rows
+    }
+
+    fn render_tag_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let want_detail = self.selected_tag.is_some();
+        if let Some(tag) = self.selected_tag.as_ref() {
+            self.last_selected_tag = Some(tag.clone());
+        }
+        if self.tag_drill_anim.target_on() != want_detail {
+            self.tag_drill_anim.set_target(want_detail);
+            self.schedule_animation(window, cx);
+        }
+        let drill_t = self.tag_drill_anim.eased();
+        let detail_tag = self
+            .selected_tag
+            .as_deref()
+            .or(self.last_selected_tag.as_deref());
+        let moving = drill_t > 0.0 && drill_t < 1.0 && detail_tag.is_some();
         let t = cx.theme();
-        let empty = (self.selected_tag.is_none() && count == 0).then(|| {
-            div()
-                .px_2()
-                .py_2()
-                .text_sm()
-                .text_color(t.muted_foreground)
-                .child(tr("no_tags"))
-        });
-        v_flex()
-            .flex_1()
-            .min_h(px(0.0))
-            .child(
-                uniform_list(
-                    "tag-list",
-                    count,
-                    cx.processor(move |this, range: Range<usize>, _, cx| {
-                        range
-                            .filter_map(|i| rows.get(i).cloned())
-                            .map(|row| this.side_row(row, cx))
-                            .collect::<Vec<_>>()
-                    }),
-                )
+        let muted = t.muted_foreground;
+
+        let build_overview = |this: &Self, cx: &mut Context<Self>| {
+            let rows = Rc::new(this.tag_overview_rows());
+            let count = rows.len();
+            let empty = (count == 0).then(|| {
+                div()
+                    .px_2()
+                    .py_2()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(tr("no_tags"))
+            });
+            v_flex()
                 .flex_1()
-                .min_h(px(0.0)),
-            )
-            .children(empty)
-            .into_any_element()
+                .min_h(px(0.0))
+                .child(
+                    uniform_list(
+                        "tag-list",
+                        count,
+                        cx.processor(move |this, range: Range<usize>, _, cx| {
+                            range
+                                .filter_map(|i| rows.get(i).cloned())
+                                .map(|row| this.side_row(row, cx))
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .track_scroll(&this.tag_scroll)
+                    .flex_1()
+                    .min_h(px(0.0)),
+                )
+                .children(empty)
+                .into_any_element()
+        };
+
+        let build_detail = |this: &Self, tag: &str, cx: &mut Context<Self>| {
+            let rows = Rc::new(this.tag_detail_rows(tag));
+            let count = rows.len();
+            v_flex()
+                .flex_1()
+                .min_h(px(0.0))
+                .child(
+                    uniform_list(
+                        "tag-notes-list",
+                        count,
+                        cx.processor(move |this, range: Range<usize>, _, cx| {
+                            range
+                                .filter_map(|i| rows.get(i).cloned())
+                                .map(|row| this.side_row(row, cx))
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .track_scroll(&this.tag_notes_scroll)
+                    .flex_1()
+                    .min_h(px(0.0)),
+                )
+                .into_any_element()
+        };
+
+        if moving {
+            let overview = build_overview(self, cx);
+            let detail = build_detail(self, detail_tag.unwrap_or_default(), cx);
+            div()
+                .relative()
+                .flex_1()
+                .min_h(px(0.0))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(relative(-drill_t))
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .child(overview),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(relative(1.0 - drill_t))
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .child(detail),
+                )
+                .into_any_element()
+        } else if let Some(tag) = detail_tag.filter(|_| drill_t >= 1.0) {
+            build_detail(self, tag, cx)
+        } else {
+            build_overview(self, cx)
+        }
     }
 
     fn side_row(&self, row: SideRow, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -4105,15 +5895,17 @@ impl Workspace {
                 .cursor_pointer()
                 .text_sm()
                 .text_color(t.sidebar_foreground)
-                .hover(move |d| d.bg(hover))
         };
         let content = match row {
             SideRow::Tag(tag) => {
                 let name = tag.name.clone();
                 base(SharedString::from(format!("tag-{}", tag.name)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .hover(move |d| d.bg(hover))
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.selected_tag = Some(name.clone());
-                        cx.notify();
+                        this.last_selected_tag = Some(name.clone());
+                        this.tag_drill_anim.set_target(true);
+                        this.kick_animation(window, cx);
                     }))
                     .child(
                         div()
@@ -4131,9 +5923,11 @@ impl Workspace {
                     .into_any_element()
             }
             SideRow::Back(tag, count) => base(SharedString::from("tag-back"))
-                .on_click(cx.listener(|this, _, _, cx| {
+                .hover(move |d| d.bg(hover))
+                .on_click(cx.listener(|this, _, window, cx| {
                     this.selected_tag = None;
-                    cx.notify();
+                    this.tag_drill_anim.set_target(false);
+                    this.kick_animation(window, cx);
                 }))
                 .child(icon(IconName::ChevronLeft))
                 .child(
@@ -4155,9 +5949,10 @@ impl Workspace {
                     note.path.to_string_lossy()
                 )))
                 .when(selected, |d| d.bg(selected_bg))
+                .when(!selected, |d| d.hover(move |d| d.bg(hover)))
                 .on_click(cx.listener(move |this, _, _, cx| this.restore_note(&path, cx)))
                 .child(match note_icon {
-                    Some(emoji) => emoji_icon(emoji, cx),
+                    Some(emoji) => emoji_icon(emoji, self.display_scale, cx),
                     None => icon(IconName::FileText).into_any_element(),
                 })
                 .child(div().min_w(px(0.0)).truncate().child(note.title))
@@ -4177,16 +5972,91 @@ impl Workspace {
         div().w_full().py(px(1.5)).child(content).into_any_element()
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_sidebar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let want_tags = self.sidebar_tab == SidebarTab::Tags;
+        if self.sidebar_tab_anim.target_on() != want_tags {
+            self.sidebar_tab_anim.set_target(want_tags);
+            self.schedule_animation(window, cx);
+        }
+        let tab_t = self.sidebar_tab_anim.eased();
+        let show_notes = tab_t < 1.0;
+        let show_tags = tab_t > 0.0;
+        let tags_pane = show_tags.then(|| self.render_tag_list(window, cx));
         let searching = !self.query.trim().is_empty();
-        let rows = match &self.tree {
-            Some(tree) if searching => filter_rows(tree, &self.query, &self.search_collapsed),
-            Some(tree) => visible_rows(tree, &self.expanded),
-            None => Vec::new(),
+        let tree_rows = match &self.tree {
+            Some(tree) if show_notes && searching => {
+                filter_rows(tree, &self.query, &self.search_collapsed)
+            }
+            Some(tree) if show_notes => visible_rows(tree, &self.expanded),
+            _ => Vec::new(),
+        };
+        let mut rows: Vec<SidebarRow> = tree_rows.iter().cloned().map(SidebarRow::Tree).collect();
+        if show_notes
+            && let Some(rename) = self.rename.as_ref()
+            && let RenameTarget::NewFolder(parent) = &rename.target
+        {
+            let (idx, depth) =
+                new_folder_insert_pos(&tree_rows, parent, self.vault.as_ref().map(Vault::root));
+            rows.insert(
+                idx,
+                SidebarRow::NewFolder {
+                    depth,
+                    input: rename.input.clone(),
+                },
+            );
+        }
+        let row_count = rows.len();
+        let folder_tint_range = show_notes
+            .then(|| {
+                let sel = self.selected.as_ref()?;
+                let root = self.vault.as_ref()?.root();
+                active_folder_range(&rows, &sel.path, root)
+            })
+            .flatten();
+        let selected_idx = show_notes
+            .then(|| {
+                let sel = self.selected.as_ref()?;
+                rows.iter().position(|r| {
+                    matches!(
+                        r,
+                        SidebarRow::Tree(tr)
+                            if matches!(tr.kind, TreeRowKind::Note) && tr.path == sel.path
+                    )
+                })
+            })
+            .flatten();
+        let tree_sel_idx = match selected_idx {
+            Some(idx) => {
+                let target = idx as f32;
+                let row_count_changed = row_count != self.tree_sel_row_count;
+                self.tree_sel_row_count = row_count;
+                match self.tree_sel_idx {
+                    Some(cur) if !row_count_changed && (cur - target).abs() <= 12.0 => {
+                        self.tree_sel_target = target;
+                        if (cur - target).abs() > 0.01 {
+                            self.schedule_animation(window, cx);
+                        }
+                        Some(cur)
+                    }
+                    _ => {
+                        self.tree_sel_idx = Some(target);
+                        self.tree_sel_target = target;
+                        Some(target)
+                    }
+                }
+            }
+            None => {
+                self.tree_sel_row_count = row_count;
+                self.tree_sel_idx = None;
+                None
+            }
         };
         let empty = self.tree.is_some() && rows.is_empty();
         let loading = self.tree.is_none() && self.status.is_none();
-        let row_count = rows.len();
         let rows = Rc::new(rows);
         let vault_name = self
             .vault
@@ -4277,24 +6147,9 @@ impl Workspace {
                         h_flex()
                             .items_center()
                             .justify_between()
-                            .pl_2()
+                            .pl_1()
                             .pt_1()
-                            .child(
-                                h_flex()
-                                    .gap_0p5()
-                                    .child(self.sidebar_tab_button(
-                                        "tab-notes",
-                                        tr("notes"),
-                                        SidebarTab::Notes,
-                                        cx,
-                                    ))
-                                    .child(self.sidebar_tab_button(
-                                        "tab-tags",
-                                        tr("tags"),
-                                        SidebarTab::Tags,
-                                        cx,
-                                    )),
-                            )
+                            .child(self.render_sidebar_tabs(cx))
                             .child(
                                 h_flex()
                                     .gap_0p5()
@@ -4328,39 +6183,169 @@ impl Workspace {
                                     ),
                             ),
                     )
-                    .child(if self.sidebar_tab == SidebarTab::Tags {
-                        self.render_tag_list(cx)
-                    } else {
-                        let inline_rename_error = self
-                            .rename
-                            .as_ref()
-                            .filter(|r| r.target.is_inline())
-                            .and_then(|r| r.error.clone());
-                        let danger = t.danger;
-                        v_flex()
-                            .flex_1()
-                            .min_h(px(0.0))
-                            .when_some(inline_rename_error, |d, err| {
-                                d.child(div().px_2().py_1().text_xs().text_color(danger).child(err))
-                            })
-                            // only the rows in view are built, however big the vault is
-                            .child(
-                                uniform_list(
-                                    "tree-list",
-                                    row_count,
-                                    cx.processor(move |this, range: Range<usize>, _, cx| {
-                                        range
-                                            .filter_map(|i| rows.get(i).cloned())
-                                            .map(|row| this.tree_row(row, cx))
-                                            .collect::<Vec<_>>()
-                                    }),
-                                )
+                    .child({
+                        let notes_pane = show_notes.then(|| {
+                            let inline_rename_error =
+                                self.rename.as_ref().and_then(|r| r.error.clone());
+                            let danger = t.danger;
+                            let selected_bg = t.sidebar_accent;
+                            let folder_tint_bg = t.sidebar_accent.opacity(0.45);
+                            let radius = t.radius;
+                            let tree_scroll_paint = self.tree_scroll.clone();
+                            let sel_pill = (folder_tint_range.is_some() || tree_sel_idx.is_some())
+                                .then(|| {
+                                    canvas(
+                                        |bounds, _, _| bounds,
+                                        move |bounds, _, window, _| {
+                                            let state = tree_scroll_paint.0.borrow();
+                                            let offset_y = state.base_handle.offset().y;
+                                            // `ItemSize.contents.height` is `item_height * row_count`
+                                            // (`ItemSize.item` is the viewport size, not a row).
+                                            let stride = state
+                                                .last_item_size
+                                                .filter(|_| row_count > 0)
+                                                .map(|s| s.contents.height / row_count as f32)
+                                                .filter(|h| *h > Pixels::ZERO)
+                                                .unwrap_or(px(TREE_ROW_STRIDE));
+                                            drop(state);
+                                            window.with_content_mask(
+                                                Some(gpui::ContentMask { bounds }),
+                                                |window| {
+                                                    if let Some((start, end)) = folder_tint_range {
+                                                        let top = bounds.origin.y
+                                                            + stride * start as f32
+                                                            + px(TREE_ROW_PAD_Y)
+                                                            + offset_y;
+                                                        let h = (stride * (end - start + 1) as f32
+                                                            - px(TREE_ROW_PAD_Y * 2.0))
+                                                        .max(px(TREE_ROW_HEIGHT));
+                                                        let rect = gpui::Bounds::new(
+                                                            gpui::point(bounds.origin.x, top),
+                                                            gpui::size(bounds.size.width, h),
+                                                        );
+                                                        if rect.bottom() >= bounds.top()
+                                                            && rect.top() <= bounds.bottom()
+                                                        {
+                                                            let mut q =
+                                                                gpui::fill(rect, folder_tint_bg);
+                                                            q.corner_radii =
+                                                                gpui::Corners::all(radius);
+                                                            window.paint_quad(q);
+                                                        }
+                                                    }
+                                                    if let Some(sel_idx) = tree_sel_idx {
+                                                        let pill_top = bounds.origin.y
+                                                            + stride * sel_idx
+                                                            + px(TREE_ROW_PAD_Y)
+                                                            + offset_y;
+                                                        let pill_h = (stride
+                                                            - px(TREE_ROW_PAD_Y * 2.0))
+                                                        .max(px(TREE_ROW_HEIGHT));
+                                                        let pill = gpui::Bounds::new(
+                                                            gpui::point(bounds.origin.x, pill_top),
+                                                            gpui::size(bounds.size.width, pill_h),
+                                                        );
+                                                        if pill.bottom() >= bounds.top()
+                                                            && pill.top() <= bounds.bottom()
+                                                        {
+                                                            let mut q =
+                                                                gpui::fill(pill, selected_bg);
+                                                            q.corner_radii =
+                                                                gpui::Corners::all(radius);
+                                                            window.paint_quad(q);
+                                                        }
+                                                    }
+                                                },
+                                            );
+                                        },
+                                    )
+                                    .absolute()
+                                    .inset_0()
+                                });
+                            v_flex()
                                 .flex_1()
-                                .min_h(px(0.0)),
-                            )
-                            .when(empty, |d| d.child(hint(empty_text)))
-                            .when(loading, |d| d.child(hint("Loading…")))
-                            .into_any_element()
+                                .min_h(px(0.0))
+                                .when_some(inline_rename_error, |d, err| {
+                                    d.child(
+                                        div().px_2().py_1().text_xs().text_color(danger).child(err),
+                                    )
+                                })
+                                // only the rows in view are built, however big the vault is
+                                .child(
+                                    div()
+                                        .relative()
+                                        .flex_1()
+                                        .min_h(px(0.0))
+                                        .flex()
+                                        .flex_col()
+                                        .children(sel_pill)
+                                        .child(
+                                            uniform_list(
+                                                "tree-list",
+                                                row_count,
+                                                cx.processor(
+                                                    move |this, range: Range<usize>, _, cx| {
+                                                        range
+                                                            .filter_map(|i| rows.get(i).cloned())
+                                                            .map(|row| this.sidebar_row(row, cx))
+                                                            .collect::<Vec<_>>()
+                                                    },
+                                                ),
+                                            )
+                                            .track_scroll(&self.tree_scroll)
+                                            .flex_1()
+                                            .min_h(px(0.0)),
+                                        ),
+                                )
+                                .when(empty, |d| d.child(hint(empty_text)))
+                                .when(loading, |d| d.child(hint("Loading…")))
+                                .into_any_element()
+                        });
+                        match (notes_pane, tags_pane) {
+                            (Some(notes), Some(tags)) => div()
+                                .relative()
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .bottom_0()
+                                        .left(relative(-tab_t))
+                                        .w_full()
+                                        .flex()
+                                        .flex_col()
+                                        .child(notes),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .bottom_0()
+                                        .left(relative(1.0 - tab_t))
+                                        .w_full()
+                                        .flex()
+                                        .flex_col()
+                                        .child(tags),
+                                )
+                                .into_any_element(),
+                            (Some(notes), None) => div()
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .child(notes)
+                                .into_any_element(),
+                            (None, Some(tags)) => div()
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .child(tags)
+                                .into_any_element(),
+                            (None, None) => div().flex_1().min_h(px(0.0)).into_any_element(),
+                        }
                     }),
             )
             // the same height as the status bar beside it, so the two line up
@@ -4381,7 +6366,10 @@ impl Workspace {
                                     .child(icon(IconName::Settings))
                                     .child(tr("settings")),
                             )
-                            .on_click(|_, _, cx| crate::settings::open(cx)),
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sync_settings_vault(cx);
+                                crate::settings::open(cx);
+                            })),
                     ),
             )
     }
@@ -4389,6 +6377,9 @@ impl Workspace {
     /// Adds a mouse wheel step to the smooth scroll. The step becomes speed, so several steps in
     /// a row add up, and friction then slows the note down to a stop.
     fn smooth_scroll(&mut self, delta: Pixels, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = &self.editor {
+            editor.read(cx).on_manual_scroll();
+        }
         let speed = crate::settings::scroll_speed(cx);
         self.scroll_velocity = (self.scroll_velocity + f32::from(delta) * speed * SCROLL_FRICTION)
             .clamp(-SCROLL_MAX_SPEED, SCROLL_MAX_SPEED);
@@ -4402,6 +6393,15 @@ impl Workspace {
 
     /// One frame of the smooth scroll, advanced by the real time since the last one.
     fn step_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .editor
+            .as_ref()
+            .is_some_and(|e| e.read(cx).is_caret_scrolling())
+        {
+            self.scroll_velocity = 0.0;
+            self.scroll_animating = false;
+            return;
+        }
         let now = Instant::now();
         let dt = now.duration_since(self.scroll_last).as_secs_f32().min(0.05);
         self.scroll_last = now;
@@ -4449,7 +6449,7 @@ impl Workspace {
                 editor: id,
                 version,
                 headings: Rc::new(headings(text)),
-                words: text.split_whitespace().count(),
+                words: diana_core::word_count(text),
                 front: frontmatter::read(text)
                     .filter(|f| !f.is_empty())
                     .map(Rc::new),
@@ -4889,12 +6889,17 @@ impl Workspace {
                     .child(tr("add_property"))
                     .into_any_element(),
             };
-            v_flex()
-                .pl_6()
-                .pb_1()
-                .gap_1()
-                .children(entries)
-                .child(footer)
+            crate::popover::pop_in_offset(
+                v_flex()
+                    .pl_6()
+                    .pb_1()
+                    .gap_1()
+                    .children(entries)
+                    .child(footer),
+                "props-expand",
+                -5.0,
+                crate::popover::POP_DURATION,
+            )
         });
         v_flex()
             .mt_3()
@@ -4925,6 +6930,7 @@ impl Workspace {
             return;
         }
         self.minimal.set_target(on);
+        self.remember(|c| c.minimal_mode = Some(on));
         // the peek is part of minimal mode only; it starts over each time
         self.peek.reset();
         self.peek_close = None;
@@ -4938,7 +6944,10 @@ impl Workspace {
     }
 
     fn set_view(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
-        self.view = mode;
+        if self.view != mode {
+            self.view = mode;
+            self.view_seq = self.view_seq.wrapping_add(1);
+        }
         let live = mode == ViewMode::Live;
         if let Some(editor) = &self.editor {
             editor.update(cx, |e, cx| e.set_live(live, cx));
@@ -5002,6 +7011,20 @@ impl Workspace {
         }));
     }
 
+    /// Starts the frame loop on the next frame without notifying synchronously (safe to call from
+    /// `render`).
+    fn schedule_animation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.animating {
+            return;
+        }
+        self.animating = true;
+        self.animation_last = Instant::now();
+        let this = cx.entity();
+        window.on_next_frame(move |window, cx| {
+            this.update(cx, |this, cx| this.tick_animation(window, cx));
+        });
+    }
+
     /// Starts the frame loop that moves the transitions along (if it is not running).
     fn kick_animation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.animating {
@@ -5034,18 +7057,62 @@ impl Workspace {
 
     /// Moves the transitions on by `dt` seconds. Returns whether any is still going.
     fn advance_animations(&mut self, dt: f32, cx: &mut Context<Self>) -> bool {
-        let before = self.lead_height(cx);
+        let before = self.note_top_in_window(cx);
         let moving_minimal = self.minimal.step(dt);
         let moving_peek = self.peek.step(dt);
-        // a note scrolled down keeps what it shows while the space above its text changes
-        let shift = self.lead_height(cx) - before;
+        let moving_outline = self.outline_anim.step(dt);
+        let moving_sidebar_tab = self.sidebar_tab_anim.step(dt);
+        let moving_tag_drill = self.tag_drill_anim.step(dt);
+        if !moving_tag_drill && self.selected_tag.is_none() {
+            self.last_selected_tag = None;
+        }
+        let moving_lightbox = self.lightbox.as_mut().is_some_and(|lb| lb.advance(dt));
+        let moving_tree_sel = if let Some(cur) = self.tree_sel_idx.as_mut() {
+            let diff = self.tree_sel_target - *cur;
+            if diff.abs() < 0.01 {
+                *cur = self.tree_sel_target;
+                false
+            } else {
+                let factor = 1.0 - (-22.0 * dt).exp();
+                *cur += diff * factor;
+                true
+            }
+        } else {
+            false
+        };
+        let moving_indicator = if let Some(cur) = self.outline_indicator_y.as_mut() {
+            let diff = self.outline_indicator_target - *cur;
+            if diff.abs() < 0.25 {
+                *cur = self.outline_indicator_target;
+                false
+            } else {
+                let factor = 1.0 - (-18.0 * dt).exp();
+                *cur += diff * factor;
+                true
+            }
+        } else {
+            false
+        };
+        // a note scrolled down keeps its text at the same screen Y while chrome, padding and the
+        // title block above it change height
+        let shift = self.note_top_in_window(cx) - before;
         let mut offset = self.note_scroll.offset();
         if shift != 0.0 && offset.y < Pixels::ZERO {
             offset.y = (offset.y - px(shift)).min(Pixels::ZERO);
             self.note_scroll.set_offset(offset);
+            if let Some(editor) = &self.editor {
+                editor.update(cx, |e, _| e.sync_scroll_y(offset.y));
+            }
         }
         cx.notify();
-        moving_minimal || moving_peek
+        moving_minimal
+            || moving_peek
+            || moving_outline
+            || moving_sidebar_tab
+            || moving_tag_drill
+            || moving_lightbox
+            || moving_tree_sel
+            || moving_indicator
     }
 
     /// The note's name is not shown above its text when its first line is a heading with the
@@ -5066,9 +7133,16 @@ impl Workspace {
         }
     }
 
-    /// The space above the note's text: its top padding and the title block.
+    /// The space above the note's text inside the scroll container: its top padding and the title
+    /// block.
     fn lead_height(&self, cx: &App) -> f32 {
         note_top_padding(self.minimal.eased()) + self.title_block_height(cx)
+    }
+
+    /// Distance from the top of the window to the top of the note's text (ignoring scroll): the
+    /// visible part of the header chrome plus the padding and title block inside the scroll area.
+    fn note_top_in_window(&self, cx: &App) -> f32 {
+        HEADER_HEIGHT * (1.0 - self.minimal.eased()) + self.lead_height(cx)
     }
 
     // ---- the note pane -----------------------------------------------------------------
@@ -5095,13 +7169,55 @@ impl Workspace {
         let view = self.view;
         let t = cx.theme();
 
+        let view_seq = self.view_seq;
+        let seg_w = px(58.0);
+        let seg_h = px(22.0);
+        let seg_pad = px(2.0);
+        let seg_gap = px(2.0);
+        let (fg, hover_bg, pill_bg, pill_radius) =
+            (t.foreground, t.secondary, t.secondary_active, t.radius);
+        let to_x = match view {
+            ViewMode::Source => seg_pad,
+            ViewMode::Live => seg_pad + seg_w + seg_gap,
+        };
+        let from_x = match view {
+            ViewMode::Source => seg_pad + seg_w + seg_gap,
+            ViewMode::Live => seg_pad,
+        };
+        let pill = div()
+            .absolute()
+            .top(seg_pad)
+            .left(to_x)
+            .w(seg_w)
+            .h(seg_h)
+            .rounded(pill_radius)
+            .bg(pill_bg);
+        let pill = if view_seq > 0 {
+            pill.with_animation(
+                ("view-mode-pill", view_seq),
+                Animation::new(Duration::from_millis(160)).with_easing(ease_in_out),
+                move |el, delta| el.left(from_x + (to_x - from_x) * delta),
+            )
+            .into_any_element()
+        } else {
+            pill.into_any_element()
+        };
         let mode_button =
             |id: &'static str, label: &'static str, icon: IconName, mode: ViewMode| {
-                Button::new(id)
-                    .ghost()
-                    .xsmall()
+                let active = view == mode;
+                h_flex()
+                    .id(id)
+                    .relative()
+                    .w(seg_w)
+                    .h(seg_h)
+                    .items_center()
+                    .justify_center()
+                    .rounded(pill_radius)
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(fg)
+                    .when(!active, |el| el.hover(move |d| d.bg(hover_bg)))
                     .child(icon_with_label(icon, label))
-                    .selected(view == mode)
                     .on_click(cx.listener(move |this, _, _, cx| this.set_view(mode, cx)))
             };
         // the button of minimal mode: in the peek it leaves it again
@@ -5141,7 +7257,9 @@ impl Workspace {
                                     )),
                             )
                         })
-                        .when_some(title_icon, |d, emoji| d.child(emoji_icon(emoji, cx)))
+                        .when_some(title_icon, |d, emoji| {
+                            d.child(emoji_icon(emoji, self.display_scale, cx))
+                        })
                         .child(div().text_sm().font_medium().truncate().child(title))
                         .child(
                             div()
@@ -5153,12 +7271,14 @@ impl Workspace {
                 )
                 .child(
                     h_flex()
+                        .relative()
                         .occlude()
-                        .p_0p5()
-                        .gap_0p5()
+                        .p(seg_pad)
+                        .gap(seg_gap)
                         .rounded(t.radius)
                         .border_1()
                         .border_color(t.border)
+                        .child(pill)
                         .child(mode_button(
                             "view-source",
                             tr("source_view"),
@@ -5172,6 +7292,29 @@ impl Workspace {
                             ViewMode::Live,
                         )),
                 )
+                .when(crate::sound::settings(cx).enabled, |d| {
+                    let muted = crate::sound::settings(cx).muted;
+                    let sound_icon = if muted {
+                        IconName::VolumeX
+                    } else {
+                        IconName::Volume2
+                    };
+                    let tip = if muted {
+                        tr("typing_sound_unmute")
+                    } else {
+                        tr("typing_sound_mute")
+                    };
+                    d.child(
+                        div().occlude().child(
+                            icon_button("toggle-typing-sound-mute", sound_icon)
+                                .tooltip(tip)
+                                .selected(!muted)
+                                .on_click(|_, _, cx| {
+                                    crate::sound::toggle_muted(cx);
+                                }),
+                        ),
+                    )
+                })
                 .child(
                     div().occlude().child(
                         icon_button("find-in-note", IconName::Search)
@@ -5190,10 +7333,11 @@ impl Workspace {
                     div().occlude().child(
                         icon_button("toggle-outline", IconName::List)
                             .tooltip(tr("outline"))
-                            .selected(self.outline_open)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.outline_open = !this.outline_open;
-                                cx.notify();
+                            .selected(self.outline_anim.target_on())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let next = !this.outline_anim.target_on();
+                                this.outline_anim.set_target(next);
+                                this.kick_animation(window, cx);
                             })),
                     ),
                 )
@@ -5265,6 +7409,12 @@ impl Workspace {
                     &[("version", &release.version)],
                 ))
                 .on_click(|_, _, cx| crate::settings::open(cx))
+                .with_animation(
+                    "update-notice-pop",
+                    Animation::new(crate::popover::POP_DURATION)
+                        .with_easing(crate::popover::ease_out_cubic),
+                    |el, delta| el.bottom(px(8.0 - 6.0 * (1.0 - delta))).opacity(delta),
+                )
                 .into_any_element(),
         )
     }
@@ -5284,7 +7434,9 @@ impl Workspace {
                     .h(px(48.0))
                     .items_center()
                     .gap_3()
-                    .when_some(icon, |d, emoji| d.child(emoji_icon_sized(emoji, 30.0, cx)))
+                    .when_some(icon, |d, emoji| {
+                        d.child(emoji_icon_sized(emoji, 30.0, self.display_scale, cx))
+                    })
                     .child(
                         div()
                             .min_w(px(0.0))
@@ -5297,13 +7449,36 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn render_note_pane(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_note_pane(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let (heads, words) = self.outline_and_words(cx);
         // the heading the top of the view is under (or the first one before any)
         let active_heading = active_heading(
             &heads,
             self.editor.as_ref().and_then(|e| e.read(cx).top_line()),
         );
+        let indicator_y = if heads.is_empty() {
+            0.0
+        } else {
+            let target_y = active_heading as f32 * OUTLINE_ROW_HEIGHT;
+            match self.outline_indicator_y {
+                None => {
+                    self.outline_indicator_y = Some(target_y);
+                    self.outline_indicator_target = target_y;
+                    target_y
+                }
+                Some(cur) => {
+                    self.outline_indicator_target = target_y;
+                    if (cur - target_y).abs() > 0.25 {
+                        self.schedule_animation(window, cx);
+                    }
+                    cur
+                }
+            }
+        };
         // how far into minimal mode the transition is: 0 normal, 1 minimal
         let m = self.minimal.eased();
         let rest = 1.0 - m;
@@ -5312,11 +7487,8 @@ impl Workspace {
             self.render_outline(
                 &heads,
                 active_heading,
-                if self.outline_open {
-                    OUTLINE_EXPANDED
-                } else {
-                    OUTLINE_COLLAPSED
-                },
+                indicator_y,
+                self.outline_anim.eased(),
                 top_pad,
                 cx,
             )
@@ -5327,6 +7499,21 @@ impl Workspace {
         let wheel = cx.entity();
         let pointer = cx.entity();
         let t = cx.theme();
+
+        let bottom_pad = if self.selected.is_some() {
+            let scroll_h = self.note_scroll.bounds().size.height;
+            let vh = if scroll_h > px(1.0) {
+                scroll_h
+            } else {
+                window.viewport_size().height
+            };
+            let typewriter = cx
+                .try_global::<crate::editor::TypewriterMode>()
+                .is_some_and(|t| t.0);
+            crate::editor::bottom_overscroll(vh, typewriter)
+        } else {
+            px(48.0)
+        };
 
         let body = div()
             .id("note-scroll")
@@ -5340,7 +7527,7 @@ impl Workspace {
             .overflow_y_scroll()
             .px(px(28.0))
             .pt(px(top_pad))
-            .pb(px(48.0))
+            .pb(bottom_pad)
             .child(
                 div()
                     .w_full()
@@ -5375,23 +7562,31 @@ impl Workspace {
                         let lh = crate::settings::line_height(cx);
                         let body_size = crate::settings::font_size(cx);
                         let source_size = (body_size - 2.0).max(11.0);
-                        let body_font = crate::settings::editor_font_family(cx);
+                        let body_font = crate::settings::editor_body_font(cx);
+                        let code_font = crate::settings::editor_code_font(cx);
                         let has_front = front.is_some();
+                        let note_anim_id = ("note-fade", editor.entity_id().as_u64());
                         d.child(
                             div()
                                 .when(has_front, |d| d.mt_3())
                                 .text_color(t.foreground)
                                 .map(|d| match self.view {
                                     ViewMode::Source => d
-                                        .font_family(crate::editor::default_mono_font_family())
+                                        .font(code_font)
                                         .text_size(px(source_size))
                                         .line_height(px((source_size * lh).round())),
                                     ViewMode::Live => d
-                                        .when_some(body_font, |d, family| d.font_family(family))
+                                        .when_some(body_font, |d, font| d.font(font))
                                         .text_size(px(body_size))
                                         .line_height(px((body_size * lh).round())),
                                 })
-                                .child(editor),
+                                .child(editor)
+                                .with_animation(
+                                    note_anim_id,
+                                    Animation::new(Duration::from_millis(90))
+                                        .with_easing(crate::popover::ease_out_cubic),
+                                    |el, delta| el.opacity(delta),
+                                ),
                         )
                     }),
             );
@@ -5426,12 +7621,64 @@ impl Workspace {
                 .child(self.render_header(true, words, cx))
         });
 
+        let scroll_shadow_handle = self.note_scroll.clone();
+        let dark_theme = t.is_dark();
+        let scroll_shadow = (rest > 0.0).then(|| {
+            canvas(
+                |bounds, _, _| bounds,
+                move |bounds, _, window, _| {
+                    let scrolled =
+                        (-f32::from(scroll_shadow_handle.offset().y)).clamp(0.0, 20.0) / 20.0;
+                    if scrolled <= 0.0 {
+                        return;
+                    }
+                    let alpha = scrolled * rest * if dark_theme { 0.34 } else { 0.09 };
+                    window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                        let bar = gpui::Bounds::new(
+                            gpui::point(bounds.origin.x, bounds.origin.y - px(2.0)),
+                            gpui::size(bounds.size.width, px(2.0)),
+                        );
+                        window.paint_drop_shadows(
+                            bar,
+                            gpui::Corners::default(),
+                            &[gpui::BoxShadow {
+                                color: gpui::hsla(0.0, 0.0, 0.0, alpha),
+                                offset: gpui::point(Pixels::ZERO, px(2.0)),
+                                blur_radius: px(8.0),
+                                spread_radius: Pixels::ZERO,
+                                inset: false,
+                            }],
+                        );
+                    });
+                },
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .h(px(12.0))
+        });
+
+        let bg = t.background;
+        let pet_cfg = crate::pet::settings(cx);
+        let show_pet = pet_cfg.enabled && !pet_cfg.species.is_empty() && !self.minimal.target_on();
+        self.pet.update(cx, |p, cx| {
+            p.sync_config(
+                show_pet,
+                &pet_cfg.species,
+                pet_cfg.prop_mode,
+                pet_cfg.style,
+                cx,
+            )
+        });
+        let pet_view = show_pet.then(|| self.pet.clone());
+
         v_flex()
             .relative()
             .flex_1()
             .min_w(px(0.0))
             .h_full()
-            .bg(t.background)
+            .bg(bg)
             .children(chrome)
             .child(
                 h_flex()
@@ -5447,17 +7694,29 @@ impl Workspace {
                             .flex()
                             .flex_col()
                             .child(body)
+                            .children(scroll_shadow)
+                            .children(pet_view)
                             .when_some(self.find_bar.as_ref(), |d, fb| {
+                                let base_top = 8.0 + 36.0 * m;
                                 d.child(
                                     div()
                                         .absolute()
                                         // below the window buttons in minimal mode
-                                        .top(px(8.0 + 36.0 * m))
+                                        .top(px(base_top))
                                         .right_4()
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                             cx.stop_propagation()
                                         })
-                                        .child(fb.view.clone()),
+                                        .child(fb.view.clone())
+                                        .with_animation(
+                                            "find-bar-pop",
+                                            Animation::new(crate::popover::POP_DURATION)
+                                                .with_easing(crate::popover::ease_out_cubic),
+                                            move |el, delta| {
+                                                el.top(px(base_top - 8.0 * (1.0 - delta)))
+                                                    .opacity(delta)
+                                            },
+                                        ),
                                 )
                             }),
                     )
@@ -5472,19 +7731,24 @@ impl Workspace {
                                     move |event: &ScrollEvent, phase, window, cx| {
                                         // a menu or dialog over the note scrolls on its own
                                         if phase == DispatchPhase::Capture
-                                            && !event.delta.precise()
                                             && bounds.contains(&event.position)
                                             && {
                                                 let ws = wheel.read(cx);
                                                 !ws.overlay_open() && ws.slash_menu.is_none()
                                             }
                                         {
-                                            let dy =
-                                                event.delta.pixel_delta(window.line_height()).y;
-                                            cx.stop_propagation();
-                                            wheel.update(cx, |this, cx| {
-                                                this.smooth_scroll(dy, window, cx)
-                                            });
+                                            if event.delta.precise() {
+                                                if let Some(editor) = &wheel.read(cx).editor {
+                                                    editor.read(cx).on_manual_scroll();
+                                                }
+                                            } else {
+                                                let dy =
+                                                    event.delta.pixel_delta(window.line_height()).y;
+                                                cx.stop_propagation();
+                                                wheel.update(cx, |this, cx| {
+                                                    this.smooth_scroll(dy, window, cx)
+                                                });
+                                            }
                                         }
                                     },
                                 );
@@ -5510,105 +7774,143 @@ impl Workspace {
     }
 
     /// The outline column on the right of the note: short ticks when narrow, titles when wide.
+    /// `expand` is the eased transition from 0.0 (collapsed) to 1.0 (expanded).
     fn render_outline(
         &self,
         heads: &[Heading],
         active_heading: usize,
-        width: f32,
+        indicator_y: f32,
+        expand: f32,
         top: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let t = cx.theme();
         let (primary, line, muted) = (t.primary, t.border, t.muted_foreground);
-        let expanded = self.outline_open;
-        let rows = heads.iter().enumerate().map(|(i, h)| {
-            let active = i == active_heading;
-            let level = usize::from(h.level);
-            let heading_line = h.line;
-            let row = div()
-                .id(("outline", i))
+        let width = OUTLINE_COLLAPSED + (OUTLINE_EXPANDED - OUTLINE_COLLAPSED) * expand;
+        let show_expanded = expand > 0.01;
+        let show_ticks = expand < 0.99;
+
+        let make_row = |id_prefix: &'static str, i: usize, heading_line: usize| {
+            div()
+                .id((id_prefix, i))
                 .flex()
                 .items_center()
-                .h(px(26.0))
+                .h(px(OUTLINE_ROW_HEIGHT))
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.scroll_velocity = 0.0;
+                    this.scroll_animating = false;
                     if let Some(editor) = &this.editor {
-                        editor.update(cx, |e, cx| e.go_to_line(heading_line, cx));
+                        editor.update(cx, |e, cx| e.go_to_line_smooth(heading_line, cx));
                         editor.read(cx).focus_handle(cx).focus(window, cx);
                     }
                     cx.notify();
-                }));
-            if expanded {
-                row.pl(px(8.0 + (level - 1) as f32 * 10.0))
+                }))
+        };
+
+        let expanded_view = show_expanded.then(|| {
+            let rows = heads.iter().enumerate().map(|(i, h)| {
+                let active = i == active_heading;
+                let level = usize::from(h.level);
+                make_row("outline", i, h.line)
+                    .pl(px(8.0 + (level - 1) as f32 * 10.0))
                     .border_l(px(1.5))
-                    .border_color(if active { primary } else { line })
+                    .border_color(line)
                     .text_xs()
                     .text_color(if active { primary } else { muted })
                     .child(div().min_w(px(0.0)).truncate().child(h.text.clone()))
-            } else {
+            });
+            let backlinks_section = (|| {
+                let current = self.editor_note.as_ref()?;
+                let linked = self.backlink_index.backlinks_to(&current.path);
+                if linked.is_empty() {
+                    return None;
+                }
+                let tree = self.tree.as_ref()?;
+                let hover = t.list_hover;
+                let radius = t.radius;
+                let entries: Vec<_> = linked
+                    .into_iter()
+                    .filter_map(|path| tree.find_note(&path).cloned())
+                    .collect();
+                if entries.is_empty() {
+                    return None;
+                }
+                Some(
+                    v_flex()
+                        .mt_4()
+                        .pt_3()
+                        .border_t_1()
+                        .border_color(line)
+                        .gap_1()
+                        .child(div().px_1().text_xs().text_color(muted).child(format!(
+                            "{} ({})",
+                            tr("backlinks"),
+                            entries.len()
+                        )))
+                        .children(entries.into_iter().enumerate().map(|(i, note)| {
+                            let path = note.path.clone();
+                            h_flex()
+                                .id(("backlink", i))
+                                .h(px(OUTLINE_ROW_HEIGHT))
+                                .px_1p5()
+                                .gap_1p5()
+                                .items_center()
+                                .rounded(radius)
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(muted)
+                                .hover(move |d| d.bg(hover))
+                                .child(icon(IconName::Link).xsmall())
+                                .child(div().min_w(px(0.0)).truncate().child(note.title))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.restore_note(&path, cx);
+                                }))
+                        })),
+                )
+            })();
+            v_flex()
+                .w(px(OUTLINE_EXPANDED))
+                .opacity(expand)
+                .child(
+                    v_flex().relative().children(rows).child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top(px(indicator_y + 4.0))
+                            .w(px(2.0))
+                            .h(px(OUTLINE_ROW_HEIGHT - 8.0))
+                            .rounded_full()
+                            .bg(primary),
+                    ),
+                )
+                .children(backlinks_section)
+        });
+
+        let ticks_view = show_ticks.then(|| {
+            let rows = heads.iter().enumerate().map(|(i, h)| {
+                let active = i == active_heading;
+                let level = usize::from(h.level);
                 let tick = match level {
                     1 => 18.0,
                     2 => 12.0,
                     _ => 8.0,
                 };
-                row.justify_end()
-                    .child(div().w(px(tick)).h(px(2.5)).rounded_full().bg(if active {
+                make_row("outline-tick", i, h.line).justify_end().child(
+                    div().w(px(tick)).h(px(2.5)).rounded_full().bg(if active {
                         primary
                     } else {
                         line
-                    }))
-            }
+                    }),
+                )
+            });
+            v_flex()
+                .when(show_expanded, |d| d.absolute().top_0().right_0())
+                .w(px(OUTLINE_COLLAPSED))
+                .opacity(1.0 - expand)
+                .children(rows)
         });
-        let backlinks_section = expanded.then(|| {
-            let current = self.editor_note.as_ref()?;
-            let linked = self.backlink_index.backlinks_to(&current.path);
-            if linked.is_empty() {
-                return None;
-            }
-            let tree = self.tree.as_ref()?;
-            let hover = t.list_hover;
-            let radius = t.radius;
-            let entries: Vec<_> = linked
-                .into_iter()
-                .filter_map(|path| tree.find_note(&path).cloned())
-                .collect();
-            if entries.is_empty() {
-                return None;
-            }
-            Some(
-                v_flex()
-                    .mt_4()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(line)
-                    .gap_1()
-                    .child(div().px_1().text_xs().text_color(muted).child(format!(
-                        "{} ({})",
-                        tr("backlinks"),
-                        entries.len()
-                    )))
-                    .children(entries.into_iter().enumerate().map(|(i, note)| {
-                        let path = note.path.clone();
-                        h_flex()
-                            .id(("backlink", i))
-                            .h(px(26.0))
-                            .px_1p5()
-                            .gap_1p5()
-                            .items_center()
-                            .rounded(radius)
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(muted)
-                            .hover(move |d| d.bg(hover))
-                            .child(icon(IconName::Link).xsmall())
-                            .child(div().min_w(px(0.0)).truncate().child(note.title))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.restore_note(&path, cx);
-                            }))
-                    })),
-            )
-        });
+
         div()
             .id("outline")
             .flex_none()
@@ -5616,8 +7918,14 @@ impl Workspace {
             .mr_3()
             .pt(px(top))
             .overflow_y_scroll()
-            .children(rows)
-            .children(backlinks_section.flatten())
+            .overflow_x_hidden()
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .children(expanded_view)
+                    .children(ticks_view),
+            )
     }
 }
 
@@ -5630,10 +7938,22 @@ impl Render for Workspace {
         let highlighted_block = self.block_menu.map(|(index, _)| index);
         if let Some(editor) = &self.editor {
             let typography = crate::settings::typography(cx);
+            let mono_font = crate::settings::editor_code_font(cx);
+            let card_fetch = crate::settings::card_fetch_enabled(cx);
+            let cache_rev = crate::settings::card_cache_rev(cx);
+            let cache_cleared = cache_rev != self.card_cache_rev;
+            if cache_cleared {
+                self.card_cache_rev = cache_rev;
+            }
             editor.update(cx, |e, cx| {
                 e.set_palette(palette, cx);
                 e.set_typography(typography, cx);
+                e.set_mono_font(mono_font, cx);
                 e.set_highlighted_block(highlighted_block, cx);
+                e.set_card_fetch_enabled(card_fetch, cx);
+                if cache_cleared {
+                    e.clear_card_cache(cx);
+                }
             });
         }
         if self.pending_lightbox_focus {
@@ -5644,12 +7964,16 @@ impl Render for Workspace {
         }
         if let Some(tag) = self.pending_tag.take() {
             self.sidebar_tab = SidebarTab::Tags;
+            self.last_selected_tag = Some(tag.clone());
             self.selected_tag = Some(tag);
+            // Jump straight to the tag's notes so only the primary Notes -> Tags slide plays.
+            self.tag_drill_anim.snap(true);
             // the sidebar is folded away in minimal mode: bring it back to show the tag
             if self.minimal.target_on() {
                 self.set_minimal(false, window, cx);
             }
         }
+        self.display_scale = window.scale_factor();
         // the window (and its taskbar entry) is named after the note, whatever is on screen
         let window_title = self
             .selected
@@ -5691,8 +8015,8 @@ impl Render for Workspace {
             .flex_none()
             .overflow_hidden()
             .w(px(SIDEBAR_WIDTH * kept))
-            .child(self.render_sidebar(cx));
-        let note = self.render_note_pane(cx);
+            .child(self.render_sidebar(window, cx));
+        let note = self.render_note_pane(window, cx);
         let git_col = self.git_panel.as_ref().map(|gp| {
             let closing = !self.git_open;
             let slot = div()
@@ -5728,19 +8052,28 @@ impl Render for Workspace {
             .track_focus(&self.root_focus)
             .capture_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, window, cx| {
                 if e.keystroke.key == "escape" {
-                    if let Some(rename) = this.rename.take() {
-                        if rename.focus_editor_after || rename.target.is_inline() {
-                            this.focus_editor_or_root(window, cx);
-                        }
+                    if this.rename.take().is_some() {
+                        this.focus_editor_or_root(window, cx);
                         cx.stop_propagation();
                         cx.notify();
                     } else if this.block_menu.take().is_some()
                         || this.table_handle_menu.take().is_some()
-                        || this.callout_menu.take().is_some()
                     {
                         cx.stop_propagation();
                         cx.notify();
                     }
+                } else if this.rename.is_none()
+                    && !e.keystroke.modifiers.control
+                    && !e.keystroke.modifiers.alt
+                    && !e.keystroke.modifiers.platform
+                    && !e.keystroke.modifiers.shift
+                    && !this
+                        .editor
+                        .as_ref()
+                        .is_some_and(|ed| ed.read(cx).focus_handle(cx).is_focused(window))
+                    && this.handle_block_menu_key(e.keystroke.key.as_str(), Some(window), cx)
+                {
+                    cx.stop_propagation();
                 }
             }))
             .on_action(cx.listener(|this, _: &Save, _, cx| this.flush_save(cx)))
@@ -5788,13 +8121,12 @@ impl Render for Workspace {
             .children(self.render_table_menu(cx))
             .children(self.render_block_menu(window, cx))
             .children(self.render_table_handle_menu(window, cx))
-            .children(self.render_callout_menu(window, cx))
-            .children(self.render_rename(cx))
             .children(self.render_delete_folder(cx))
             .children(self.render_emoji_picker(window, cx))
             .children(self.render_search_panel(cx))
             .children(self.render_delete(cx))
             .children(self.render_slash_menu(window, cx))
+            .children(self.render_link_menu(window, cx))
             .children(self.render_selection_menu(window, cx))
             .into_any_element()
     }
@@ -5921,7 +8253,6 @@ mod tests {
                 .as_ref()
                 .expect("new note should start inline rename");
             assert!(rename.target.is_note_path(&created));
-            assert!(rename.target.is_inline());
             assert!(!w.overlay_open());
             assert_eq!(rename.input.read(cx).value().as_ref(), "Untitled");
         });
@@ -6018,14 +8349,117 @@ mod tests {
             assert!(w.rename.is_none());
             assert_eq!(w.tree.as_ref().unwrap().folders[0].name, "Projects");
         });
-        // a taken name keeps the dialog open with the reason
+        // a taken name keeps the inline input open with the reason
         cx.update(|window, cx| {
             f.ws.update(cx, |w, cx| w.start_new_folder(root.clone(), window, cx))
         });
         confirm_name(&f, "Projects", cx);
         f.ws.read_with(cx, |w, _| {
             assert!(w.rename.as_ref().unwrap().error.is_some());
+            assert!(!w.overlay_open());
         });
+    }
+
+    #[gpui::test]
+    fn creating_nested_folder_expands_parents_inline_and_switches_to_notes_tab(
+        cx: &mut TestAppContext,
+    ) {
+        let (f, cx) = open_vault(&[("Work/a.md", b"a")], cx);
+        let root = f.dir.path().to_path_buf();
+        let work = root.join("Work");
+        f.ws.update(cx, |w, _| {
+            w.sidebar_tab = SidebarTab::Tags;
+            w.expanded.clear();
+        });
+        cx.update(|window, cx| {
+            f.ws.update(cx, |w, cx| w.start_new_folder(work.clone(), window, cx))
+        });
+        f.ws.read_with(cx, |w, _| {
+            assert!(w.sidebar_tab == SidebarTab::Notes);
+            assert!(w.expanded.contains(&work));
+            assert!(!w.overlay_open());
+            let rows = visible_rows(w.tree.as_ref().unwrap(), &w.expanded);
+            assert_eq!(new_folder_insert_pos(&rows, &root, Some(&root)), (0, 0));
+            assert_eq!(new_folder_insert_pos(&rows, &work, Some(&root)), (1, 1));
+        });
+        confirm_name(&f, "2026/Q4", cx);
+        let q4 = work.join("2026").join("Q4");
+        assert!(q4.is_dir());
+        f.ws.read_with(cx, |w, _| {
+            assert!(w.rename.is_none());
+            assert!(w.expanded.contains(&work));
+            assert!(w.expanded.contains(&work.join("2026")));
+            assert!(!w.expanded.contains(&root));
+            assert!(w.expanded.iter().all(|p| p.starts_with(&root)));
+        });
+        // blurring an empty new-folder input cancels it
+        cx.update(|window, cx| {
+            f.ws.update(cx, |w, cx| w.start_new_folder(work.clone(), window, cx))
+        });
+        f.ws.update(cx, |w, cx| w.on_rename_blur(cx));
+        f.ws.read_with(cx, |w, _| {
+            assert!(w.rename.is_none());
+        });
+    }
+
+    #[test]
+    fn active_folder_range_covers_direct_parent_and_collapses_to_visible_ancestor() {
+        let root = PathBuf::from("vault");
+        let work = root.join("Work");
+        let y2026 = work.join("2026");
+        let q4 = y2026.join("Q4.md");
+        let plan = y2026.join("plan.md");
+        let inbox = work.join("inbox.md");
+        let readme = root.join("readme.md");
+
+        let folder = |path: &PathBuf, depth: usize, expanded: bool| {
+            SidebarRow::Tree(TreeRow {
+                path: path.clone(),
+                label: path.file_name().unwrap().to_string_lossy().into_owned(),
+                depth,
+                kind: TreeRowKind::Folder { expanded },
+            })
+        };
+        let note = |path: &PathBuf, depth: usize| {
+            SidebarRow::Tree(TreeRow {
+                path: path.clone(),
+                label: path.file_stem().unwrap().to_string_lossy().into_owned(),
+                depth,
+                kind: TreeRowKind::Note,
+            })
+        };
+
+        // Expanded tree: Work(0), 2026(1), Q4(2), plan(2), inbox(1), readme(0)
+        let rows = vec![
+            folder(&work, 0, true),
+            folder(&y2026, 1, true),
+            note(&q4, 2),
+            note(&plan, 2),
+            note(&inbox, 1),
+            note(&readme, 0),
+        ];
+        assert_eq!(active_folder_range(&rows, &q4, &root), Some((1, 3)));
+        assert_eq!(active_folder_range(&rows, &inbox, &root), Some((0, 4)));
+        assert_eq!(active_folder_range(&rows, &readme, &root), None);
+
+        // Direct parent 2026 collapsed: Work(0), 2026(1), inbox(1), readme(0)
+        let collapsed_direct = vec![
+            folder(&work, 0, true),
+            folder(&y2026, 1, false),
+            note(&inbox, 1),
+            note(&readme, 0),
+        ];
+        assert_eq!(
+            active_folder_range(&collapsed_direct, &q4, &root),
+            Some((1, 1))
+        );
+
+        // Top ancestor Work collapsed: Work(0), readme(0)
+        let collapsed_top = vec![folder(&work, 0, false), note(&readme, 0)];
+        assert_eq!(
+            active_folder_range(&collapsed_top, &q4, &root),
+            Some((0, 0))
+        );
     }
 
     #[gpui::test]
@@ -6401,7 +8835,7 @@ mod tests {
                 w.overlay_open(),
                 "the wheel and the menus see it as an overlay"
             );
-            assert_eq!(w.lightbox.as_ref().unwrap().image.alt, "pic");
+            assert_eq!(w.lightbox.as_ref().unwrap().current().alt, "pic");
         });
         // Escape closes it
         cx.simulate_keystrokes("escape");
@@ -6478,6 +8912,49 @@ mod tests {
     }
 
     #[gpui::test]
+    fn card_settings_follow_the_handle_block_instead_of_the_caret(cx: &mut TestAppContext) {
+        let source = "> [!note] First\n> One\n\n> [!tip] Second\n> Two";
+        let (f, cx) = open_vault(&[("n.md", source.as_bytes())], cx);
+        open_note(&f, "n.md", cx);
+        let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+        let caret = source.find("Second").unwrap() + 3;
+        editor.update(cx, |e, cx| e.select_range(caret..caret, cx));
+        f.ws.update(cx, |w, cx| {
+            w.block_menu = Some((0, gpui::point(px(100.0), px(150.0))));
+            w.block_menu_page = BlockMenuPage::Callout;
+            w.apply_callout_settings(
+                0,
+                CalloutUpdate {
+                    color: Some(Some(CalloutColor::Purple)),
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        editor.read_with(cx, |e, _| {
+            let text = e.doc().text();
+            assert_eq!(
+                text,
+                "> [!note|color=purple] First\n> One\n\n> [!tip] Second\n> Two"
+            );
+            assert_eq!(e.doc().selection().head, text.find("Second").unwrap() + 3);
+        });
+        f.ws.read_with(cx, |w, _| {
+            assert!(w.block_menu_page == BlockMenuPage::Callout && w.block_menu.is_some())
+        });
+        editor.update(cx, |e, cx| {
+            e.edit(cx, |doc, _| {
+                doc.undo();
+            })
+        });
+        assert_eq!(
+            editor.read_with(cx, |e, _| e.doc().text().to_owned()),
+            source
+        );
+    }
+
+    #[gpui::test]
     fn a_right_click_in_a_table_cell_opens_the_table_menu(cx: &mut TestAppContext) {
         let (f, cx) = open_vault(&[("n.md", b"intro\n\n| a | b |\n|---|---|\n| 1 | 2 |")], cx);
         open_note(&f, "n.md", cx);
@@ -6535,20 +9012,58 @@ mod tests {
     fn the_transition_keeps_a_scrolled_note_where_it_is(cx: &mut TestAppContext) {
         // long enough to scroll, or the draw puts the offset back to 0
         let long = "line\n".repeat(300);
-        let (f, cx) = open_vault(&[("a.md", long.as_bytes())], cx);
+        let dup_long = format!("# b\n{long}");
+        let (f, cx) = open_vault(
+            &[("a.md", long.as_bytes()), ("b.md", dup_long.as_bytes())],
+            cx,
+        );
         open_note(&f, "a.md", cx);
-        f.ws.update(cx, |w, _| {
+        let editor_y = |f: &Fixture, cx: &mut VisualTestContext| -> Pixels {
+            cx.run_until_parked();
+            f.ws.read_with(cx, |w, cx| {
+                w.editor
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .last_bounds()
+                    .unwrap()
+                    .origin
+                    .y
+            })
+        };
+        f.ws.update(cx, |w, cx| {
             w.note_scroll.set_offset(gpui::point(px(0.0), px(-200.0)));
+            cx.notify();
         });
-        minimal(&f, true, cx);
+        let y_normal = editor_y(&f, cx);
+        // midway through the transition and once settled, the editor stays at the same screen Y
+        cx.update(|window, cx| f.ws.update(cx, |w, cx| w.set_minimal(true, window, cx)));
+        f.ws.update(cx, |w, cx| w.advance_animations(MINIMAL_SECONDS * 0.5, cx));
+        let y_mid = editor_y(&f, cx);
+        assert!(
+            (y_mid - y_normal).abs() < px(0.5),
+            "midway jump: y_normal={y_normal:?}, y_mid={y_mid:?}"
+        );
+        f.ws.update(cx, |w, cx| w.advance_animations(10.0, cx));
         let offset = f.ws.read_with(cx, |w, _| w.note_scroll.offset().y);
-        // the name block and the wider top padding pushed the text down; the offset made up
-        let grown = TITLE_BLOCK_HEIGHT + NOTE_TOP_MINIMAL - NOTE_TOP;
+        // chrome shrank by HEADER_HEIGHT while top_pad + title_block grew; net screen shift is
+        // TITLE_BLOCK_HEIGHT + (NOTE_TOP_MINIMAL - NOTE_TOP - HEADER_HEIGHT) = TITLE_BLOCK_HEIGHT
+        let grown = TITLE_BLOCK_HEIGHT + NOTE_TOP_MINIMAL - NOTE_TOP - HEADER_HEIGHT;
         assert_eq!(offset, px(-200.0 - grown));
+        let y_minimal = editor_y(&f, cx);
+        assert!(
+            (y_minimal - y_normal).abs() < px(0.5),
+            "minimal jump: y_normal={y_normal:?}, y_minimal={y_minimal:?}"
+        );
         minimal(&f, false, cx);
         assert_eq!(
             f.ws.read_with(cx, |w, _| w.note_scroll.offset().y),
             px(-200.0)
+        );
+        let y_back = editor_y(&f, cx);
+        assert!(
+            (y_back - y_normal).abs() < px(0.5),
+            "return jump: y_normal={y_normal:?}, y_back={y_back:?}"
         );
         // a note at the top stays at the top
         f.ws.update(cx, |w, _| {
@@ -6556,6 +9071,14 @@ mod tests {
         });
         minimal(&f, true, cx);
         assert_eq!(f.ws.read_with(cx, |w, _| w.note_scroll.offset().y), px(0.0));
+        minimal(&f, false, cx);
+        // a note whose first heading duplicates its title does not move vertically even at y = 0
+        open_note(&f, "b.md", cx);
+        let y_dup_normal = editor_y(&f, cx);
+        minimal(&f, true, cx);
+        assert!((editor_y(&f, cx) - y_dup_normal).abs() < px(0.5));
+        minimal(&f, false, cx);
+        assert!((editor_y(&f, cx) - y_dup_normal).abs() < px(0.5));
     }
 
     #[gpui::test]
@@ -7490,5 +10013,254 @@ mod tests {
         f.ws.update(cx, |w, cx| w.select_note(other, cx));
         cx.run_until_parked();
         assert!(!slash_open(&f, cx));
+    }
+
+    #[test]
+    fn block_menu_anchors_bottom_flush_above_block_when_narrow_and_low() {
+        let view = gpui::size(px(900.0), px(700.0));
+        let width = px(252.0);
+        // Narrow left margin (e.g. minimal mode) and block near bottom of viewport.
+        let p = place_block_menu(
+            gpui::point(px(40.0), px(540.0)),
+            Some((px(500.0), px(640.0))),
+            view,
+            width,
+        );
+        // Bottom edge sits 6px above block_top (500 - 6 = 494 => bottom offset 700 - 494 = 206).
+        assert_eq!(p.x, px(40.0));
+        assert_eq!(p.y, BlockMenuY::Bottom(px(206.0)));
+        assert_eq!(p.max_height, px(486.0));
+    }
+
+    #[test]
+    fn block_menu_anchors_top_below_block_when_room_below() {
+        let view = gpui::size(px(900.0), px(700.0));
+        let width = px(252.0);
+        let p = place_block_menu(
+            gpui::point(px(40.0), px(120.0)),
+            Some((px(100.0), px(200.0))),
+            view,
+            width,
+        );
+        assert_eq!(p.x, px(40.0));
+        assert_eq!(p.y, BlockMenuY::Top(px(206.0)));
+        assert_eq!(p.max_height, px(486.0));
+    }
+
+    #[test]
+    fn block_menu_pops_left_and_anchors_bottom_near_viewport_floor() {
+        let view = gpui::size(px(1200.0), px(700.0));
+        let width = px(252.0);
+        let p = place_block_menu(
+            gpui::point(px(360.0), px(620.0)),
+            Some((px(600.0), px(680.0))),
+            view,
+            width,
+        );
+        assert_eq!(p.x, px(360.0 - 252.0 - 16.0));
+        assert_eq!(p.y, BlockMenuY::Bottom(px(8.0)));
+    }
+
+    #[gpui::test]
+    fn newline_at_end_scrolls_into_comfort_zone_with_overscroll(cx: &mut TestAppContext) {
+        let long = "paragraph line\n".repeat(60);
+        let (f, cx) = open_vault(&[("a.md", long.as_bytes())], cx);
+        open_note(&f, "a.md", cx);
+        let editor = f.ws.read_with(cx, |w, _| w.editor.clone().unwrap());
+
+        // Jump to the end of the note and let layout settle.
+        let end = editor.read_with(cx, |e, _| e.doc().text().len());
+        cx.update(|window, cx| {
+            editor.read(cx).focus_handle(cx).focus(window, cx);
+            editor.update(cx, |e, cx| {
+                e.doc.set_selection(diana_core::Selection::caret(end));
+                e.on_manual_scroll();
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+
+        // Scroll so the last line sits right at the bottom edge of the viewport (above the
+        // bottom overscroll padding), then press Enter.
+        let before_y = f.ws.update(cx, |w, _| {
+            let max_y = w.note_scroll.max_offset().y;
+            let view_h = w.note_scroll.bounds().size.height;
+            let overscroll = crate::editor::bottom_overscroll(view_h, false);
+            assert!(
+                max_y > overscroll,
+                "note should be scrollable beyond bottom overscroll"
+            );
+            // Offset where the end of text is ~10px above the viewport's bottom edge.
+            let start_y = -(max_y - overscroll + px(10.0)).max(Pixels::ZERO);
+            w.note_scroll.set_offset(gpui::point(px(0.0), start_y));
+            start_y
+        });
+        cx.run_until_parked();
+
+        cx.dispatch_action(crate::editor::Enter);
+        cx.run_until_parked();
+
+        let after_y = f.ws.read_with(cx, |w, _| w.note_scroll.offset().y);
+        assert!(
+            after_y < before_y,
+            "pressing Enter near the bottom should scroll down into the comfort zone: before={before_y:?}, after={after_y:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn typewriter_mode_scrolls_and_yields_to_manual_scroll(cx: &mut TestAppContext) {
+        let long = "typewriter line\n".repeat(120);
+        let (f, cx) = open_vault(&[("a.md", long.as_bytes())], cx);
+        open_note(&f, "a.md", cx);
+        let editor = f.ws.read_with(cx, |w, _| w.editor.clone().unwrap());
+
+        cx.update(|window, cx| {
+            cx.set_global(crate::editor::TypewriterMode(true));
+            editor.read(cx).focus_handle(cx).focus(window, cx);
+            cx.refresh_windows();
+        });
+        cx.run_until_parked();
+
+        // Move to a middle line and press Enter: typewriter mode should scroll toward the center.
+        let mid = long.len() / 2;
+        cx.update(|_, cx| {
+            editor.update(cx, |e, cx| {
+                e.doc.set_selection(diana_core::Selection::caret(mid));
+                cx.notify();
+            });
+        });
+        cx.dispatch_action(crate::editor::Enter);
+        cx.run_until_parked();
+
+        let scrolled_y = f.ws.read_with(cx, |w, _| w.note_scroll.offset().y);
+        assert!(
+            scrolled_y < px(-100.0),
+            "typewriter mode should scroll to keep the edited middle line centered, got {scrolled_y:?}"
+        );
+
+        // Manual wheel scroll immediately cancels any active caret scroll and yields the
+        // typewriter focus veil; resuming editing wakes the veil back up.
+        cx.update(|window, cx| {
+            f.ws.update(cx, |w, cx| w.smooth_scroll(px(60.0), window, cx));
+        });
+        assert!(!editor.read_with(cx, |e, _| e.is_caret_scrolling()));
+        assert!(editor.read_with(cx, |e, _| e.anim.borrow().focus_dim.is_yielded()));
+
+        cx.dispatch_action(crate::editor::Enter);
+        cx.run_until_parked();
+        assert!(!editor.read_with(cx, |e, _| e.anim.borrow().focus_dim.is_yielded()));
+    }
+
+    #[gpui::test]
+    fn smooth_outline_jump_flashes_target_and_respects_typewriter_mode(cx: &mut TestAppContext) {
+        let mut text = String::from("# One\n\n");
+        for i in 0..80 {
+            text.push_str(&format!("paragraph {i}\n\n"));
+        }
+        text.push_str("# Two\n\n");
+        for i in 0..80 {
+            text.push_str(&format!("tail {i}\n\n"));
+        }
+        let (f, cx) = open_vault(&[("a.md", text.as_bytes())], cx);
+        open_note(&f, "a.md", cx);
+        let editor = f.ws.read_with(cx, |w, _| w.editor.clone().unwrap());
+        let heading_line = 2 + 80 * 2;
+
+        // Smart outline jump scrolls downward and arms the destination flash.
+        cx.update(|_, cx| {
+            cx.set_global(crate::editor::OutlineScroll(
+                crate::editor::OutlineScrollStyle::Smart,
+            ));
+            cx.set_global(crate::editor::TypewriterMode(false));
+        });
+        editor.update(cx, |e, cx| e.go_to_line_smooth(heading_line, cx));
+        assert!(
+            editor.read_with(cx, |e, _| e
+                .anim
+                .borrow()
+                .jump_flash
+                .is_some_and(|fl| fl.line == heading_line)),
+            "outline jump should arm destination heading flash"
+        );
+        cx.run_until_parked();
+        let smart_pre_y = f.ws.read_with(cx, |w, _| w.note_scroll.offset().y);
+        assert!(
+            smart_pre_y < px(-200.0),
+            "smart outline jump should scroll toward heading, got {smart_pre_y:?}"
+        );
+
+        // Compare settled top alignment vs typewriter centered alignment on the same heading.
+        cx.update(|_, cx| {
+            cx.set_global(crate::editor::OutlineScroll(
+                crate::editor::OutlineScrollStyle::Instant,
+            ));
+            cx.set_global(crate::editor::TypewriterMode(false));
+        });
+        editor.update(cx, |e, cx| e.go_to_line_smooth(heading_line, cx));
+        for _ in 0..4 {
+            cx.run_until_parked();
+        }
+        let top_aligned_y = f.ws.read_with(cx, |w, _| w.note_scroll.offset().y);
+
+        // In typewriter mode, jumping to the same heading lands closer to the viewport center
+        // (i.e. less negative scroll offset than aligning the heading to the top edge).
+        cx.update(|_, cx| {
+            cx.set_global(crate::editor::TypewriterMode(true));
+        });
+        editor.update(cx, |e, cx| e.go_to_line_smooth(heading_line, cx));
+        cx.run_until_parked();
+        let centered_y = f.ws.read_with(cx, |w, _| w.note_scroll.offset().y);
+        assert!(
+            centered_y > top_aligned_y + px(80.0),
+            "typewriter mode should center the heading lower in the viewport: top={top_aligned_y:?}, centered={centered_y:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn block_menu_supports_arrow_navigation_and_enter_confirm(cx: &mut TestAppContext) {
+        let (f, cx) = open_vault(&[("Note.md", b"First paragraph\n\nSecond paragraph\n")], cx);
+        open_note(&f, "Note.md", cx);
+        let editor = f.ws.read_with(cx, |w, _| w.editor.clone().unwrap());
+        // Focus the editor (the real state when opening the menu via double-Ctrl) and open the menu.
+        cx.update(|window, cx| {
+            let focus = editor.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        });
+        f.ws.update(cx, |w, cx| {
+            w.block_menu = Some((0, gpui::point(px(40.0), px(80.0))));
+            w.block_menu_page = BlockMenuPage::Actions;
+            w.block_menu_selected = 0;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let caret_before = editor.read_with(cx, |e, _| e.doc().selection().head);
+
+        // Down/Up navigate the menu without moving the editor caret.
+        cx.simulate_keystrokes("down up");
+        assert_eq!(
+            editor.read_with(cx, |e, _| e.doc().selection().head),
+            caret_before,
+            "arrow keys must not move the editor caret while block menu is open"
+        );
+
+        // First row on a convertible block is "Turn into": Right/Enter opens the Convert submenu.
+        cx.simulate_keystrokes("right");
+        assert!(f.ws.read_with(cx, |w, _| {
+            w.block_menu_page == BlockMenuPage::Convert && w.block_menu_selected == 1
+        }));
+
+        // Left returns to Actions.
+        cx.simulate_keystrokes("left");
+        assert!(f.ws.read_with(cx, |w, _| {
+            w.block_menu_page == BlockMenuPage::Actions && w.block_menu_selected == 0
+        }));
+
+        // Enter opens Convert (selected = 1 = Paragraph), Down moves to Heading 1, Enter converts
+        // without also inserting a newline into the editor.
+        cx.simulate_keystrokes("enter down enter");
+        cx.run_until_parked();
+        assert!(f.ws.read_with(cx, |w, _| w.block_menu.is_none()));
+        let text = editor.read_with(cx, |e, _| e.doc().text().to_owned());
+        assert_eq!(text, "# First paragraph\n\nSecond paragraph\n");
     }
 }

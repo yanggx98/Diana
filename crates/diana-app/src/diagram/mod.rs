@@ -2,7 +2,7 @@ mod math;
 mod mermaid;
 mod plantuml;
 
-use std::{collections::HashMap, ops::Range, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
 use diana_core::{
     block_edit::{Block, BlockKind, block_at},
@@ -145,10 +145,6 @@ pub(crate) fn render(kind: DiagramKind, source: &str, dark: bool, svg: &SvgRende
         DiagramKind::PlantUml => plantuml::render(source, dark, svg),
         DiagramKind::Math => math::render(source, dark, svg),
     }
-}
-
-pub(crate) fn intersects(span: &Span, marked: Option<&Range<usize>>) -> bool {
-    marked.is_some_and(|range| diana_core::display::is_revealed(span, range))
 }
 
 pub(super) fn rasterize_svg(

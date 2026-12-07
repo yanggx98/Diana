@@ -6,7 +6,7 @@ use std::{ops::Range, time::Instant};
 use diana_core::{Selection, motion};
 use gpui::{Bounds, Context, EntityInputHandler, Pixels, Point, UTF16Selection, Window, point};
 
-use super::Editor;
+use super::{Editor, EditorEvent, TypeSoundKind};
 
 impl Editor {
     fn range_from_utf16(&self, r: &Range<usize>) -> Range<usize> {
@@ -74,7 +74,7 @@ impl EntityInputHandler for Editor {
         // typing from a picture starts on a new line below it
         self.open_line_below_picture();
         self.ensure_body_line_after_front_matter();
-        let range = self.target_range(range_utf16.as_ref());
+        let mut range = self.target_range(range_utf16.as_ref());
         let composing = self.marked_range.is_some();
         // a `|` typed in a table cell is text, not a new column: it is written escaped
         let new_text = if new_text == "|" && !composing && self.in_table_cell() {
@@ -82,18 +82,27 @@ impl EntityInputHandler for Editor {
         } else {
             new_text
         };
+        let (new_text, _) = self.prepare_callout_input(&mut range, new_text);
         let now = Instant::now();
         if composing {
             // committing a composition belongs to the undo step it opened
-            self.doc.replace_marked(range, new_text, now, false);
+            self.doc.replace_marked(range, &new_text, now, false);
         } else if range == self.doc.selection().range() {
-            self.doc.insert(new_text, now);
+            self.doc.insert(&new_text, now);
         } else {
             self.doc
-                .replace(range, new_text, diana_core::EditKind::Other, now);
+                .replace(range, &new_text, diana_core::EditKind::Other, now);
         }
         self.marked_range = None;
         self.changed(cx);
+        if !new_text.is_empty() {
+            let sound = if composing || new_text == " " {
+                TypeSoundKind::Space
+            } else {
+                TypeSoundKind::Key
+            };
+            cx.emit(EditorEvent::TypeSound(sound));
+        }
     }
 
     fn replace_and_mark_text_in_range(
@@ -104,14 +113,20 @@ impl EntityInputHandler for Editor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let prev_marked = self
+            .marked_range
+            .as_ref()
+            .and_then(|r| self.doc.text().get(r.clone()))
+            .map(str::to_owned);
         // typing from a picture starts on a new line below it
         self.open_line_below_picture();
         self.ensure_body_line_after_front_matter();
-        let range = self.target_range(range_utf16.as_ref());
+        let mut range = self.target_range(range_utf16.as_ref());
+        let (new_text, separator) = self.prepare_callout_input(&mut range, new_text);
         let first = self.marked_range.is_none();
-        let start = range.start;
+        let start = range.start + separator;
         self.doc
-            .replace_marked(range, new_text, Instant::now(), first);
+            .replace_marked(range, &new_text, Instant::now(), first);
         let end = self.doc.selection().head;
         self.marked_range = (end > start).then_some(start..end);
         if let Some(r) = new_selected_range_utf16 {
@@ -122,6 +137,20 @@ impl EntityInputHandler for Editor {
             });
         }
         self.changed(cx);
+        let old_str = prev_marked.as_deref().unwrap_or("");
+        let new_str = self
+            .marked_range
+            .as_ref()
+            .and_then(|r| self.doc.text().get(r.clone()))
+            .unwrap_or("");
+        if new_str != old_str {
+            let sound = if new_str.len() < old_str.len() {
+                TypeSoundKind::Backspace
+            } else {
+                TypeSoundKind::Key
+            };
+            cx.emit(EditorEvent::TypeSound(sound));
+        }
     }
 
     fn bounds_for_range(

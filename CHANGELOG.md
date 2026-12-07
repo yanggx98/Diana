@@ -7,6 +7,87 @@ may change behaviour).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-07
+
+### Added
+
+- Add optional multi-pet pixel-art desktop companions (**Gemini**, **Claude**, **DeepSeek**, and **GPT**, with clickable time-of-day habitat props) in the bottom-right corner of the note pane, supporting two switchable pixel styles (`16 × 12` boxy mascot and `16 × 16` big-head 9px-body chibi), co-presence, 4-high tower stacking (dragging a lower pet tumbles riders above), gentle autonomous strolling and bump/greet encounters, typing/save reactions, poke/pet/feed interactions, drag-and-bounce physics, automatic `0 fps` dormancy when idle or unfocused, automatic hiding in minimal mode, and a dedicated **Settings > Pets** tab with live pixel previews (`show_pet`, `enabled_pets`, `pet_prop`, and `pet_style` in `config.toml`), along with exported sprite sheets in `assets/pet/`.
+- Double-tap `Ctrl` inside the editor to select the block under the caret and toggle its block action menu (with the paper-lift highlight), and navigate or confirm block menu items with arrow keys (`Up` / `Down` / `Right` / `Left`) and `Enter`.
+- Support creating folders inline in the sidebar tree (including multi-level paths like `a/b/c`) and highlight the active note's direct parent folder subtree with a subtle background tint.
+- Add optional mechanical keyboard typing sound effects in Settings > Editor (off by default, with volume control, preview, Chinese IME composition/commit feedback, and a quick mute toggle in the note header when enabled; persisted as `typing_sound`, `typing_sound_profile`, and `typing_sound_volume` in `config.toml`).
+- Animate Callout card folding and unfolding with smooth height transitions, clipped body fading, downstream line sliding, and chevron rotation.
+- Add paint-only block deletion animations (`Clip` and `Spring` styles, respecting the `block_anim` setting) with smooth downstream collapse across block handle deletion, cards, tables, pictures, empty Callouts, empty fenced code blocks, and multi-line selections; pressing Backspace inside an empty fenced code block now removes both opening and closing fences together.
+- Smoothly glide the viewport when typing, wrapping, or pressing Enter with dynamic comfort margins and generous bottom overscroll (~40% viewport height), and add an optional Typewriter scrolling toggle in Settings > Editor (persisted as `typewriter_mode` in `config.toml`) with configurable unfocused-block dimming (`typewriter_dim`, `typewriter_dim_opacity`, `typewriter_dim_shade`, and `typewriter_dim_divider`) featuring crisp midpoint boundaries, tinted surface contrast, optional 1 px divider lines, and automatic fade-out while browsing with the wheel or touchpad.
+- Smoothly scroll to headings when clicking the note outline with a subtle fade-out highlight pulse on the destination heading (centering the heading in Typewriter mode), and add an Outline jump scrolling selector (`Smart` / `Full` / `Instant`, persisted as `outline_scroll` in `config.toml`) in Settings > Editor.
+
+### Changed
+
+- Replace the flat block selection highlight (when opening a block handle menu) with a subtle paper-lift effect that raises the selected block and its handle by 2 px over a soft two-layer drop shadow and crisp 1 px border.
+- Animate switching between the sidebar Notes tree and Tags view (as well as drilling into and back out of a tag's notes) with synchronized full-width horizontal slide transitions, smoothly blended tab labels, and preserved scroll positions.
+
+### Fixed
+
+- Prevent the editor from jumping vertically when toggling between minimal (focus) mode and normal mode by accounting for the collapsing header chrome in scroll compensation and matching minimal-mode top padding to the header plus normal top padding.
+- Fix the dark mode window close button hover and active colors to use deep red with a white `×` icon instead of the component library's low-contrast red-on-pink default.
+- Keep fenced code blocks rendered inside their box with monospace styling and IME underline while composing text with an input method (including on the opening fence line).
+- Keep ATX heading font size, bold weight, and spacing stable while composing text with an input method after `# `.
+- Allow Backspace at an empty Callout title (when the body is also empty) to delete the Callout block cleanly instead of getting stuck.
+- Count CJK characters individually and strip YAML front matter, Markdown syntax markers, Callout headers, images, and `card` blocks in the note word counter.
+
+## [0.7.0] - 2026-12-04
+
+### Added
+
+- Add configurable block creation animations in Settings > Editor (`off`, `clip`, `spring`, `wipe`, `stagger`, `pulse`, persisted as `block_anim` in `config.toml`) when inserting blocks via slash commands or adding images in Live mode.
+
+## [0.6.0] - 2026-12-04
+
+### Added
+
+- Add a "Smooth cursor" setting in Settings > Editor (persisted in `config.toml`) to glide the text cursor smoothly as you type or move.
+
+### Changed
+
+- Add unified cubic ease-out entrance transitions across floating menus, toolbars, find bar, global search panel, modal dialogs, properties panel, note switching, and the image lightbox (including smooth zoom, reset, and prev/next slide transitions).
+- Animate the right outline panel's expand/collapse and active heading indicator, add a scroll-driven hairline shadow under the note header, and add sliding selection indicators for the sidebar Notes/Tags switcher and note tree.
+- Refine editor micro-interactions with smooth breathing caret blink, fade-in/out block drag handles, progressive checkbox checkmark strokes, and subtle breathing loading pulses for link cards and diagrams.
+
+### Fixed
+
+- Keep the background steady when hovering over an already-selected note in the sidebar tree or tag list.
+
+## [0.5.0] - 2026-12-03
+
+### Added
+
+- Customize body (Live mode) and code/Source mode fonts with separate primary and fallback system font families, searchable font pickers, and live previews in Settings > Editor.
+- Remember minimal mode between runs.
+- Enhance the image lightbox with scroll-wheel/button zoom, drag-to-pan, double-click reset, keyboard shortcuts, and previous/next navigation across all images in a note.
+- Add Callout conversion (both to and from Callout blocks) to the block handle's "Turn into" menu.
+- Add note link completion triggered by `[[query` or `[label](query` that inserts standard relative Markdown links.
+- Keep Mermaid, PlantUML and Math blocks rendered on focus and add a per-block segmented switcher (`Code` / `Both` / `View`) to toggle between source, split live preview, and rendered modes.
+- Add an Attachments tab in Settings to scan `assets/` folders for unreferenced images, preview them, and move selected files to the system trash.
+- Add Link Cards (```` ```card ```` fenced blocks) with five coexisting rendering styles (`classic`, `compact`, `banner`, `media`, `minimal`), `/card` slash command, SSRF-safe background webpage metadata/image fetching cached under `.diana/`, hover action bar, right-click menu, and Settings controls.
+
+### Changed
+
+- Move Callout settings and Link Card actions/style picker into the unified block handle menu, and edit Callout titles and blockquotes directly in Live mode without reverting to raw Markdown.
+- Unify block controls for code, callouts, diagrams, math and link cards into matching compact icon buttons with hover, press and active-pill feedback, tooltips and shared click targets.
+- Animate the Source/Live mode pill transition and select rendered Mermaid, PlantUML and Math blocks with an image-style selection ring instead of a blinking caret.
+- Unify Settings sidebar selection styling with the file tree's rounded highlight row.
+- Enforce single-instance startup so launching Diana while it is already running focuses the existing window instead of opening a second one.
+
+### Fixed
+
+- Restore full line height for blank lines in Live mode so the caret between blocks never shrinks.
+- Respect system/environment HTTP(S) proxies and TUN Fake-IP (`198.18.0.0/15`) when fetching Link Card metadata and images, and crop card cover images with `object-fit: cover` instead of stretching them.
+- Anchor the block handle menu cleanly above/below the block or viewport floor instead of floating high when space is tight.
+- Keep fold and copy controls visible while clicking into rendered blocks to edit them.
+- Keep Callout controls steady while editing the header and draw inline code backgrounds only on the wrapped rows that contain code.
+- Keep code, diagram and math controls alongside the opening fence while editing source.
+- Show only emojis actually present in the active emoji pack inside the emoji picker instead of mixing in system-font fallback glyphs.
+- Rasterize SVG emojis and Lanczos3-resize PNG emojis to their exact on-screen physical pixel size (`logical_size * scale_factor`) so sidebar, title bar, picker, and editor emojis stay smooth without GPU downsampling aliasing.
+
 ## [0.4.0] - 2026-12-02
 
 ### Added
@@ -138,7 +219,11 @@ built on gpui and gpui-kit.
 - Two fenced code blocks with nothing between them are drawn as two boxes.
 - The border and shadow of a picture as wide as the editor are no longer clipped at its edges.
 
-[Unreleased]: https://github.com/yanggx98/Diana/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/yanggx98/Diana/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/yanggx98/Diana/compare/v0.7.0...v0.8.0
+[0.7.0]: https://github.com/yanggx98/Diana/compare/v0.6.0...v0.7.0
+[0.6.0]: https://github.com/yanggx98/Diana/compare/v0.5.0...v0.6.0
+[0.5.0]: https://github.com/yanggx98/Diana/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/yanggx98/Diana/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/yanggx98/Diana/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/yanggx98/Diana/compare/v0.2.0...v0.2.1

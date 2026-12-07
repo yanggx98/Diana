@@ -26,8 +26,16 @@ pub struct Config {
     pub scroll_speed: Option<f32>,
     /// Editor line height multiplier (e.g. 1.75); `None` means the default (1.75).
     pub line_height: Option<f32>,
-    /// Editor font style preset (`"sans"`, `"serif"`, or `"mono"`); `None` means default (`"sans"`).
+    /// Editor font style preset (`"sans"`, `"serif"`, `"mono"`, or `"custom"`); `None` means `"sans"`.
     pub font_family: Option<String>,
+    /// Custom body primary font family name used when `font_family` is `"custom"`.
+    pub custom_font_family: Option<String>,
+    /// Custom body fallback font family name (e.g. for CJK glyphs) used when `font_family` is `"custom"`.
+    pub custom_font_fallback: Option<String>,
+    /// Custom monospace primary font family name for code and Source mode; `None` means bundled JetBrains Mono.
+    pub code_font_family: Option<String>,
+    /// Custom monospace fallback font family name for code and Source mode; `None` means system fallback.
+    pub code_font_fallback: Option<String>,
     /// Editor body font size in px (e.g. 16.0); `None` means the default (16.0).
     pub font_size: Option<f32>,
     /// Editor reading width preset (`"narrow"`, `"normal"`, `"wide"`, `"full"`); `None` means `"normal"`.
@@ -44,6 +52,10 @@ pub struct Config {
     pub highlight_style: Option<String>,
     /// Color palette of `==highlight==` spans (e.g. `"mint"`); `None` means default.
     pub highlight_color: Option<String>,
+    /// Default rendering style of ` ```card ` link cards (e.g. `"classic"`); `None` means default.
+    pub card_style: Option<String>,
+    /// Whether link cards may fetch webpage metadata and cover images in the background; `None` means yes.
+    pub card_fetch_enabled: Option<bool>,
     /// Selected emoji pack ID (e.g. `"noto"`), or `None` for the system font.
     pub emoji_pack: Option<String>,
     /// Whether to look for a newer release in the background; `None` means yes.
@@ -52,6 +64,38 @@ pub struct Config {
     pub last_update_check: Option<u64>,
     /// A release the user chose not to be told about again (`0.2.0`).
     pub skipped_update: Option<String>,
+    /// Whether minimal (folded-sidebar) mode was active when last closed; `None` means off.
+    pub minimal_mode: Option<bool>,
+    /// Whether the text cursor glides smoothly between positions; `None` means on.
+    pub smooth_caret: Option<bool>,
+    /// Whether the active line stays centered in the viewport while editing; `None` means off.
+    pub typewriter_mode: Option<bool>,
+    /// Whether unfocused blocks are gently dimmed while typewriter mode is active; `None` means on.
+    pub typewriter_dim: Option<bool>,
+    /// Text dim veil opacity in typewriter mode (`0.15..=0.60`); `None` means default (`0.35`).
+    pub typewriter_dim_opacity: Option<f32>,
+    /// Subtle surface shade opacity over unfocused zones (`0.0..=0.14`); `None` means default (`0.06`).
+    pub typewriter_dim_shade: Option<f32>,
+    /// Whether to draw 1 px divider lines along the typewriter focus boundaries; `None` means on.
+    pub typewriter_dim_divider: Option<bool>,
+    /// How outline heading clicks scroll the note (`"smart"`, `"full"`, or `"instant"`); `None` means `"smart"`.
+    pub outline_scroll: Option<String>,
+    /// Entrance animation style for newly created blocks in Live mode (`"off"`, `"clip"`, `"spring"`, `"wipe"`, `"stagger"`, `"pulse"`); `None` means `"clip"`.
+    pub block_anim: Option<String>,
+    /// Whether typing sound effects are enabled; `None` means off (`false`).
+    pub typing_sound: Option<bool>,
+    /// Selected typing sound profile ID (e.g. `"mechanical"`); `None` means `"mechanical"`.
+    pub typing_sound_profile: Option<String>,
+    /// Typing sound volume in `0.1..=1.0`; `None` means default (`0.5`).
+    pub typing_sound_volume: Option<f32>,
+    /// Whether desktop pets are shown in the note pane; `None` means on (`true`).
+    pub show_pet: Option<bool>,
+    /// Enabled desktop pet species IDs (e.g. `["gemini", "claude", "whale", "gpt"]`); `None` means all.
+    pub enabled_pets: Option<Vec<String>>,
+    /// Habitat prop display mode (`"auto"`, `"off"`, `"coffee"`, `"books"`, `"plant"`, `"lamp"`); `None` means `"auto"`.
+    pub pet_prop: Option<String>,
+    /// Desktop pet visual style (`"mascot"` or `"chibi"`); `None` means `"mascot"`.
+    pub pet_style: Option<String>,
 }
 
 /// How many recent emojis are kept.
@@ -160,7 +204,11 @@ mod tests {
             recent_emoji: vec!["😀".into()],
             scroll_speed: Some(0.75),
             line_height: Some(1.8),
-            font_family: Some("serif".into()),
+            font_family: Some("custom".into()),
+            custom_font_family: Some("Georgia".into()),
+            custom_font_fallback: Some("LXGW WenKai Lite".into()),
+            code_font_family: Some("Cascadia Mono".into()),
+            code_font_fallback: Some("Microsoft YaHei".into()),
             font_size: Some(17.0),
             editor_width: Some("wide".into()),
             paragraph_spacing: Some(12.0),
@@ -169,10 +217,28 @@ mod tests {
             heading_spacing: Some(1.4),
             highlight_style: Some("sketch_brush".into()),
             highlight_color: Some("rose".into()),
+            card_style: Some("banner".into()),
+            card_fetch_enabled: Some(false),
             emoji_pack: Some("noto".into()),
             auto_check_updates: Some(false),
             last_update_check: Some(1_700_000_000),
             skipped_update: Some("0.2.0".into()),
+            minimal_mode: Some(true),
+            smooth_caret: Some(false),
+            typewriter_mode: Some(true),
+            typewriter_dim: Some(false),
+            typewriter_dim_opacity: Some(0.4),
+            typewriter_dim_shade: Some(0.08),
+            typewriter_dim_divider: Some(false),
+            outline_scroll: Some("full".into()),
+            block_anim: Some("spring".into()),
+            typing_sound: Some(true),
+            typing_sound_profile: Some("mechanical".into()),
+            typing_sound_volume: Some(0.7),
+            show_pet: Some(false),
+            enabled_pets: Some(vec!["gemini".into(), "claude".into()]),
+            pet_prop: Some("lamp".into()),
+            pet_style: Some("chibi".into()),
         };
         config.save_to(&path).unwrap();
         assert_eq!(Config::load_from(&path), config);

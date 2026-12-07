@@ -3,10 +3,15 @@
 use std::{
     collections::{HashMap, HashSet},
     fs,
+    ops::Range,
     path::{Component, Path, PathBuf},
 };
 
-use crate::{markdown::frontmatter_len, outline};
+use crate::{
+    FormatEdit, Selection, attachment,
+    markdown::{Span, SpanKind, frontmatter_len},
+    outline,
+};
 
 /// Whether the address starts with a URL scheme (`http:`, `data:`, `mailto:`, ...). A single
 /// letter before the colon is a Windows drive, not a scheme.
@@ -235,6 +240,152 @@ impl BacklinkIndex {
     }
 }
 
+/// How a note-link completion popup was triggered at the caret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkTriggerKind {
+    /// User typed `[[query` (replaced with standard Markdown `[Title](rel_path.md)`).
+    DoubleBracket,
+    /// User is typing inside `[label](query` (replaces `query` with `rel_path.md` and closes `)`).
+    MarkdownDest,
+}
+
+/// Active note-link completion trigger at the caret.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkTrigger {
+    /// Byte range to replace when a note is chosen.
+    pub range: Range<usize>,
+    /// Filter query typed by the user.
+    pub query: String,
+    pub kind: LinkTriggerKind,
+}
+
+/// Maximum query length for link completion.
+const MAX_LINK_QUERY_CHARS: usize = 64;
+
+/// Detects a note-link completion trigger at `caret` (`[[query` or `[label](query`).
+/// Returns `None` inside code blocks, inline code, or front matter.
+pub fn link_trigger(text: &str, spans: &[Span], caret: usize) -> Option<LinkTrigger> {
+    if caret > text.len() || !text.is_char_boundary(caret) {
+        return None;
+    }
+    let blocked = spans.iter().any(|s| {
+        matches!(
+            s.kind,
+            SpanKind::Code | SpanKind::CodeBlock | SpanKind::FrontMatter
+        ) && s.range.start < caret
+            && caret <= s.range.end
+    });
+    if blocked {
+        return None;
+    }
+    let line_start = text[..caret].rfind('\n').map_or(0, |i| i + 1);
+    let before = &text[line_start..caret];
+
+    // 1. Check `[[query`
+    if let Some(rel_open) = before.rfind("[[") {
+        let query = &before[rel_open + 2..];
+        if !query.contains(']')
+            && !query.contains('[')
+            && query.chars().count() <= MAX_LINK_QUERY_CHARS
+        {
+            let start = line_start + rel_open;
+            let end = if text[caret..].starts_with("]]") {
+                caret + 2
+            } else {
+                caret
+            };
+            return Some(LinkTrigger {
+                range: start..end,
+                query: query.to_owned(),
+                kind: LinkTriggerKind::DoubleBracket,
+            });
+        }
+    }
+
+    // 2. Check `[label](query`
+    if let Some(rel_paren) = before.rfind("](") {
+        let query = &before[rel_paren + 2..];
+        let has_open_bracket = before[..rel_paren].contains('[');
+        if has_open_bracket
+            && !query.contains(')')
+            && !query.contains('\n')
+            && !query.chars().any(char::is_whitespace)
+            && !has_scheme(query)
+            && query.chars().count() <= MAX_LINK_QUERY_CHARS
+        {
+            let start = line_start + rel_paren + 2;
+            return Some(LinkTrigger {
+                range: start..caret,
+                query: query.to_owned(),
+                kind: LinkTriggerKind::MarkdownDest,
+            });
+        }
+    }
+
+    None
+}
+
+/// Computes a portable, percent-encoded relative Markdown link from `from_dir` to `target`.
+pub fn relative_note_link(from_dir: &Path, target: &Path) -> Option<String> {
+    let from_parts: Vec<Component<'_>> = from_dir.components().collect();
+    let target_parts: Vec<Component<'_>> = target.components().collect();
+    let common = from_parts
+        .iter()
+        .zip(target_parts.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut segments: Vec<String> = Vec::new();
+    for _ in common..from_parts.len() {
+        segments.push("..".to_owned());
+    }
+    for part in &target_parts[common..] {
+        match part {
+            Component::Normal(s) => segments.push(s.to_string_lossy().into_owned()),
+            _ => return None,
+        }
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    let joined = segments.join("/");
+    Some(attachment::encode_link(&joined))
+}
+
+/// Builds the [`FormatEdit`] that inserts a standard Markdown note link for `trigger`.
+pub fn apply_link_completion(
+    text: &str,
+    trigger: &LinkTrigger,
+    title: &str,
+    rel_path: &str,
+) -> FormatEdit {
+    match trigger.kind {
+        LinkTriggerKind::DoubleBracket => {
+            let escaped_title = title.replace('[', "\\[").replace(']', "\\]");
+            let replacement = format!("[{escaped_title}]({rel_path})");
+            let caret = trigger.range.start + replacement.len();
+            FormatEdit {
+                range: trigger.range.clone(),
+                replacement,
+                selection: Selection::caret(caret),
+            }
+        }
+        LinkTriggerKind::MarkdownDest => {
+            let has_closing_paren = text[trigger.range.end..].starts_with(')');
+            let replacement = if has_closing_paren {
+                rel_path.to_owned()
+            } else {
+                format!("{rel_path})")
+            };
+            let caret = trigger.range.start + replacement.len() + usize::from(has_closing_paren);
+            FormatEdit {
+                range: trigger.range.clone(),
+                replacement,
+                selection: Selection::caret(caret),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,5 +480,41 @@ mod tests {
         assert_eq!(index.backlinks_to(&b), vec![a.clone(), c.clone()]);
         assert_eq!(index.backlinks_to(&a), vec![b.clone()]);
         assert!(index.backlinks_to(&c).is_empty());
+    }
+
+    #[test]
+    fn link_trigger_detects_double_bracket_and_markdown_dest() {
+        let t1 = "See [[arch";
+        let trig1 = link_trigger(t1, &[], t1.len()).expect("trigger");
+        assert_eq!(trig1.kind, LinkTriggerKind::DoubleBracket);
+        assert_eq!(trig1.range, 4..10);
+        assert_eq!(trig1.query, "arch");
+
+        let edit1 = apply_link_completion(t1, &trig1, "Architecture", "docs/Architecture.md");
+        let mut out1 = t1.to_owned();
+        out1.replace_range(edit1.range, &edit1.replacement);
+        assert_eq!(out1, "See [Architecture](docs/Architecture.md)");
+
+        let t2 = "See [Arch](docs/ar)";
+        let trig2 = link_trigger(t2, &[], t2.len() - 1).expect("dest trigger");
+        assert_eq!(trig2.kind, LinkTriggerKind::MarkdownDest);
+        assert_eq!(trig2.query, "docs/ar");
+        let edit2 = apply_link_completion(t2, &trig2, "Arch", "docs/Architecture.md");
+        let mut out2 = t2.to_owned();
+        out2.replace_range(edit2.range, &edit2.replacement);
+        assert_eq!(out2, "See [Arch](docs/Architecture.md)");
+        assert_eq!(edit2.selection.head, out2.len());
+
+        // Relative path calculation with spaces encoded.
+        let rel = relative_note_link(
+            Path::new("/vault/Work"),
+            Path::new("/vault/Notes/My Plan.md"),
+        )
+        .unwrap();
+        assert_eq!(rel, "../Notes/My%20Plan.md");
+        assert_eq!(
+            resolve_note_link(Path::new("/vault"), Path::new("/vault/Work"), &rel),
+            Some(PathBuf::from("/vault/Notes/My Plan.md"))
+        );
     }
 }

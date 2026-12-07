@@ -206,7 +206,7 @@ impl LineDisplay {
             if local <= chunk.source.end {
                 return if !chunk.replaced {
                     chunk.display.start + (local - chunk.source.start)
-                } else if local == chunk.source.end {
+                } else if local == chunk.source.end && !chunk.source.is_empty() {
                     chunk.display.end
                 } else {
                     chunk.display.start
@@ -301,7 +301,9 @@ fn revealed_for(span: &Span, line: &str, line_start: usize, selection: &Range<us
     let line_end = line_start + line.len();
     let touched = selection.start <= line_end && line_start <= selection.end;
     match span.kind {
-        SpanKind::ListItem { .. } | SpanKind::BlockQuote { .. } | SpanKind::Rule => touched,
+        SpanKind::ListItem { .. } | SpanKind::Rule => touched,
+        // blockquotes and callouts stay rendered in place instead of reverting to raw `> `
+        SpanKind::BlockQuote { .. } => false,
         // table rows are always shown as cells and edited in place
         SpanKind::TableRow { .. } | SpanKind::TableDelimiter => false,
         SpanKind::CodeBlock => true,
@@ -428,17 +430,30 @@ pub fn display_line_for(
                     block.callout = Some(CalloutLine {
                         start: s.range.start,
                         header: is_header,
-                        revealed: touched,
+                        revealed: !is_header && touched,
                         color: callout.effective_color(),
                         icon: callout.effective_icon().to_owned(),
                         title: callout.display_title(),
                         fold: callout.fold,
                         has_body,
                     });
-                    if is_header && !touched {
-                        return whole_line(block);
+                    if is_header && let Some(title) = crate::callout::title_range(line) {
+                        let placeholder = line[title.clone()].is_empty();
+                        let shown = if placeholder {
+                            callout.display_title()
+                        } else {
+                            line[title.clone()].to_owned()
+                        };
+                        let mut display = LineDisplay::plain(&shown);
+                        display.block = block;
+                        display.source_len = len;
+                        display.runs[0].style.bold = true;
+                        display.runs[0].style.marker = placeholder;
+                        display.chunks[0].source = title;
+                        display.chunks[0].replaced = placeholder;
+                        return display;
                     }
-                } else if !touched && let Some((r, _)) = l.markers.first() {
+                } else if let Some((r, _)) = l.markers.first() {
                     block.quote = line[r.clone()].matches('>').count() as u8;
                 }
             }
@@ -926,8 +941,8 @@ mod block_tests {
         assert_eq!((l[0].text.as_str(), l[0].block.quote), ("a", 1));
         assert_eq!((l[1].text.as_str(), l[1].block.quote), ("", 1));
         assert_eq!((l[2].text.as_str(), l[2].block.quote), ("b", 2));
-        let on = lines_of(text, 1..1);
-        assert_eq!((on[0].text.as_str(), on[0].block.quote), ("> a", 0));
+        let on = lines_of(text, 2..2);
+        assert_eq!((on[0].text.as_str(), on[0].block.quote), ("a", 1));
     }
 
     #[test]

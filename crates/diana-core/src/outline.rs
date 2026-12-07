@@ -98,6 +98,118 @@ fn atx(body: &str, line: usize) -> Option<Heading> {
     })
 }
 
+/// Counts user-visible words and CJK characters in a Markdown note:
+/// - Skips YAML front matter, Markdown syntax markers (`#`, `>`, `-`, `**`, link URLs, rules),
+///   Callout header markers (`[!tip|...]`), images (`![alt](url)`), and `` ```card `` blocks.
+/// - Counts each CJK ideograph / kana / Hangul character as 1, and each contiguous Latin/numeric
+///   word (including internal apostrophes, hyphens, and decimal/version dots like `don't` or `0.7`)
+///   as 1.
+pub fn word_count(text: &str) -> usize {
+    use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+
+    let fm_len = crate::markdown::frontmatter_len(text).unwrap_or(0);
+    let body = &text[fm_len..];
+    if body.is_empty() {
+        return 0;
+    }
+
+    let mut opts = Options::empty();
+    opts.insert(Options::ENABLE_STRIKETHROUGH);
+    opts.insert(Options::ENABLE_TABLES);
+    opts.insert(Options::ENABLE_TASKLISTS);
+
+    let mut total = 0usize;
+    let mut skip_depth = 0usize;
+    let mut in_blockquote = 0usize;
+
+    for (event, range) in Parser::new_ext(body, opts).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Image { .. }) => skip_depth += 1,
+            Event::End(TagEnd::Image) => skip_depth = skip_depth.saturating_sub(1),
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(ref info)))
+                if info
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|w| w.eq_ignore_ascii_case("card")) =>
+            {
+                skip_depth += 1;
+            }
+            Event::End(TagEnd::CodeBlock) if skip_depth > 0 => {
+                skip_depth = skip_depth.saturating_sub(1);
+            }
+            Event::Start(Tag::BlockQuote(_)) => in_blockquote += 1,
+            Event::End(TagEnd::BlockQuote(_)) => in_blockquote = in_blockquote.saturating_sub(1),
+            Event::Text(ref s) | Event::Code(ref s) if skip_depth == 0 => {
+                if in_blockquote > 0 {
+                    let line = crate::motion::line_range(body, range.start.min(body.len()));
+                    if let Some(title) = crate::callout::title_range(&body[line.clone()]) {
+                        let title_start = line.start + title.start;
+                        if range.start < title_start {
+                            if range.end > title_start
+                                && body.is_char_boundary(title_start)
+                                && body.is_char_boundary(range.end)
+                            {
+                                total += count_segment(&body[title_start..range.end]);
+                            }
+                            continue;
+                        }
+                    }
+                }
+                total += count_segment(s);
+            }
+            _ => {}
+        }
+    }
+    total
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x1100..=0x11FF   // Hangul Jamo
+        | 0x3040..=0x309F // Hiragana
+        | 0x30A0..=0x30FF // Katakana
+        | 0x31F0..=0x31FF // Katakana Phonetic Extensions
+        | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
+        | 0x4E00..=0x9FFF // CJK Unified Ideographs
+        | 0xAC00..=0xD7AF // Hangul Syllables
+        | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+        | 0x20000..=0x323AF // CJK Extensions B-G
+    )
+}
+
+fn count_segment(s: &str) -> usize {
+    let mut count = 0usize;
+    let mut in_word = false;
+    let mut prev_digit = false;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if is_cjk(c) {
+            in_word = false;
+            prev_digit = false;
+            count += 1;
+        } else if c.is_alphanumeric() {
+            if !in_word {
+                in_word = true;
+                count += 1;
+            }
+            prev_digit = c.is_ascii_digit();
+        } else if in_word
+            && (matches!(c, '\'' | '\u{2019}' | '-')
+                && chars
+                    .peek()
+                    .is_some_and(|&n| n.is_alphanumeric() && !is_cjk(n))
+                || (c == '.' && prev_digit && chars.peek().is_some_and(char::is_ascii_digit)))
+        {
+            prev_digit = false;
+        } else {
+            in_word = false;
+            prev_digit = false;
+        }
+    }
+    count
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,5 +310,36 @@ mod tests {
     #[test]
     fn empty_text_has_no_headings() {
         assert!(headings("").is_empty());
+    }
+
+    #[test]
+    fn word_count_handles_cjk_latin_and_strips_markdown_markers() {
+        // Exact reported case: `# 你好` (2) + `这是以篇文章。` (6) + empty callout `> [!tip] ` (0) = 8.
+        assert_eq!(word_count("# 你好\n这是以篇文章。\n> [!tip] "), 8);
+        // Callout with custom title and body counts only title & body text, not `[!tip|c=blue]-`.
+        assert_eq!(word_count("> [!tip|c=blue]- 提示标题\n> 正文内容"), 8);
+        // Mixed CJK + English + version number + punctuation.
+        assert_eq!(word_count("在 Diana 0.7 中写 Markdown 笔记。"), 8);
+        // English contractions & hyphenated words stay single words.
+        assert_eq!(word_count("Don't stop well-known ideas."), 4);
+        // Front matter, links URLs, images, rules, and ```card blocks are excluded.
+        let note = "\
+---
+title: Front Matter
+tags: [a, b]
+---
+[查看文档](https://example.com/path/to/page)
+
+![Pasted image 20261204.png](assets/pic.png)
+
+---
+
+```card
+url: https://example.com
+title: Example
+```
+";
+        assert_eq!(word_count(note), 4);
+        assert_eq!(word_count(""), 0);
     }
 }

@@ -1,0 +1,61 @@
+﻿{
+    "name":  "Gemini (Starlight Cat - C1 Clean)",
+    "grid":  {
+                 "prop":  [
+                              8,
+                              9
+                          ],
+                 "pet":  [
+                             16,
+                             12
+                         ]
+             },
+    "palette":  {
+                    "fur_top_blue":  "#6f84ff",
+                    "fur_mid_violet":  "#9c78f7",
+                    "fur_low_pink":  "#e697ff",
+                    "ear_shade":  "#4f5ac4",
+                    "ear_inner_blush":  "#f9a8d4",
+                    "eye_left_pink":  "#ec297b",
+                    "eye_right_gold":  "#f59e0b",
+                    "white_belly_paws_star":  "#f8fafc",
+                    "star_cyan_glow":  "#8be9fd",
+                    "heart_ruby":  "#f43f5e",
+                    "treat_gold":  "#f7d577",
+                    "zzz_dark":  "#94a3b8",
+                    "zzz_light":  "#64748b",
+                    "shadow_dark":  "#00000066",
+                    "shadow_light":  "#0f172a24"
+                },
+    "frames":  [
+                   "idle_0",
+                   "idle_1",
+                   "blink",
+                   "yawn",
+                   "typing_0",
+                   "typing_1",
+                   "happy_0",
+                   "happy_1",
+                   "pet_0",
+                   "pet_1",
+                   "feed_0",
+                   "feed_1",
+                   "drag_0",
+                   "drag_1",
+                   "sleep_0",
+                   "sleep_1"
+               ],
+    "symbols":  [
+                    "sym_heart",
+                    "sym_star",
+                    "sym_zzz"
+                ],
+    "props":  [
+                  "prop_coffee_0",
+                  "prop_coffee_1",
+                  "prop_books",
+                  "prop_plant",
+                  "prop_lamp_0",
+                  "prop_lamp_1"
+              ]
+}

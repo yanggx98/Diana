@@ -306,6 +306,7 @@ pub fn restart(cx: &mut App) {
             return;
         }
     };
+    crate::single_instance::release(cx);
     match Command::new(exe).spawn() {
         Ok(_) => cx.quit(),
         Err(e) => {

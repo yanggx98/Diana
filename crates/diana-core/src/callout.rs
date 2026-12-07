@@ -194,6 +194,15 @@ fn strip_single_quote(line: &str) -> Option<(&str, &str)> {
 /// Parses a callout header line (`> [!type|color=... icon=...][+-] title`).
 /// Returns `None` when `line` is not a valid callout header.
 pub fn parse_header_line(line: &str) -> Option<CalloutHeader> {
+    parse_header(line).map(|(header, _)| header)
+}
+
+/// Editable title bytes, excluding the first whitespace separator after the marker.
+pub fn title_range(line: &str) -> Option<std::ops::Range<usize>> {
+    parse_header(line).map(|(_, title)| title)
+}
+
+fn parse_header(line: &str) -> Option<(CalloutHeader, std::ops::Range<usize>)> {
     let (_, rest) = strip_single_quote(line)?;
     let rest = rest.trim_start_matches([' ', '\t']);
     let inner_and_after = rest.strip_prefix("[!")?;
@@ -257,14 +266,19 @@ pub fn parse_header_line(line: &str) -> Option<CalloutHeader> {
         return None;
     };
 
-    Some(CalloutHeader {
-        kind: raw_kind.to_owned(),
-        color,
-        icon,
-        extras,
-        fold,
-        title: title_raw.trim().to_owned(),
-    })
+    let separator = title_raw.chars().next().map_or(0, char::len_utf8);
+    let title_range = line.len() - title_raw.len() + separator..line.len();
+    Some((
+        CalloutHeader {
+            kind: raw_kind.to_owned(),
+            color,
+            icon,
+            extras,
+            fold,
+            title: title_raw.trim().to_owned(),
+        },
+        title_range,
+    ))
 }
 
 /// Formats `header` back into a Markdown callout header line using canonical `color=` and `icon=`.
@@ -323,7 +337,16 @@ pub fn update_header(text: &str, line_start: usize, update: CalloutUpdate) -> Op
     let range = motion::line_range(text, line_start);
     let line = &text[range.clone()];
     let (prefix, _) = strip_single_quote(line)?;
-    let mut header = parse_header_line(line)?;
+    let (mut header, title) = parse_header(line)?;
+    let title_suffix = if let Some(separator) = line[..title.start]
+        .chars()
+        .next_back()
+        .filter(|ch| ch.is_whitespace())
+    {
+        &line[title.start - separator.len_utf8()..]
+    } else {
+        &line[title.start..]
+    };
     if let Some(kind) = update.kind {
         header.kind = kind;
     }
@@ -336,7 +359,9 @@ pub fn update_header(text: &str, line_start: usize, update: CalloutUpdate) -> Op
     if let Some(fold) = update.fold {
         header.fold = fold;
     }
-    let replacement = format_header_line(prefix, &header);
+    header.title.clear();
+    let mut replacement = format_header_line(prefix, &header);
+    replacement.push_str(title_suffix);
     let caret = range.start + replacement.len();
     Some(FormatEdit {
         range,

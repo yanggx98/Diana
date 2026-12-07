@@ -1,16 +1,26 @@
 //! The note editor: an `Editor` entity owning a core `Document`, and a custom element that
 //! shapes, paints and hit-tests the text. Editing logic itself lives in `diana-core`.
 
+mod block_anim;
+mod block_controls;
+mod card_paint;
 mod drag;
 mod element;
 mod image;
+pub use block_anim::{BlockAnim, BlockAnimStyle};
 pub use image::Enlarged;
 mod input;
 mod layout;
+mod scroll;
 mod style;
 mod table;
 
 pub use element::HighlightPreview;
+pub use scroll::{
+    FOCUS_DIM_OPACITY_DEFAULT, FOCUS_DIM_OPACITY_STEP, FOCUS_SHADE_OPACITY_DEFAULT,
+    FOCUS_SHADE_OPACITY_STEP, OutlineScroll, OutlineScrollStyle, TypewriterDim, bottom_overscroll,
+    clamp_focus_dim_opacity, clamp_focus_shade_opacity,
+};
 pub use style::{
     HighlightColor, HighlightStyle, Palette, Typography, callout_colors, default_mono_font_family,
 };
@@ -26,7 +36,9 @@ use std::{
 };
 
 use diana_core::{
-    Document, Format, Selection, markdown,
+    Document, Format, Selection, link,
+    link::LinkTrigger,
+    markdown,
     markdown::Span,
     motion, slash,
     slash::{SlashAction, SlashTrigger},
@@ -35,13 +47,14 @@ use diana_core::{
 };
 use gpui::{
     App, ClipboardEntry, ClipboardItem, Context, CursorStyle, EventEmitter, ExternalPaths,
-    FocusHandle, Focusable, Global, IntoElement, KeyBinding, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, Window, actions, div, point,
-    prelude::*, px,
+    FocusHandle, Focusable, Global, IntoElement, KeyBinding, KeyDownEvent, Modifiers,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, ScrollHandle, Window, actions, div, point, prelude::*, px,
 };
 
+use self::block_controls::{Action as BlockAction, Button as BlockButton, HoveredBlocks};
 use self::element::EditorElement;
-use self::layout::{EditorLayout, LayoutCache};
+use self::layout::{CardAction, DiagramView, EditorLayout, LayoutCache};
 use self::style::BlockMetrics;
 use diana_core::block_edit::{self, Block, BlockKind};
 
@@ -119,19 +132,118 @@ pub struct CaretBlink(pub bool);
 
 impl Global for CaretBlink {}
 
+/// Whether the caret glides smoothly between nearby positions. The app sets it (see [`init`] for
+/// the default, on).
+#[derive(Clone, Copy)]
+pub struct SmoothCaret(pub bool);
+
+impl Global for SmoothCaret {}
+
+/// Whether the active line stays gently centered in the viewport while editing (typewriter mode).
+/// The app sets it (see [`init`] for the default, off).
+#[derive(Clone, Copy)]
+pub struct TypewriterMode(pub bool);
+
+impl Global for TypewriterMode {}
+
 /// Paint frames a jump keeps correcting its scroll position for, while lines near the target
 /// are shaped and the estimated heights above it settle.
 const ALIGN_FRAMES: u8 = 12;
 
-/// How long the caret stays on, then off, while blinking.
-const BLINK_PERIOD: Duration = Duration::from_millis(530);
+/// How long the caret stays solid after moving or typing before starting to breathe.
+const BLINK_HOLD_INITIAL: u128 = 420;
+/// Duration of one fade-out or fade-in edge in the breathing cycle (ms).
+const BLINK_FADE_MS: u128 = 180;
+/// Duration of the dark pause in the breathing cycle (ms).
+const BLINK_OFF_MS: u128 = 340;
+/// Duration of the bright pause in the breathing cycle (ms).
+const BLINK_ON_MS: u128 = 380;
+/// Full breathing cycle duration (ms).
+const BLINK_CYCLE_MS: u128 = BLINK_FADE_MS + BLINK_OFF_MS + BLINK_FADE_MS + BLINK_ON_MS;
 /// How long a code block's copy button shows its tick.
 const COPIED_TICK: Duration = Duration::from_millis(1500);
+
+/// Paint-only micro-interaction state for an [`Editor`]. Never triggers text re-shaping.
+#[derive(Default)]
+pub(crate) struct EditorAnim {
+    pub(crate) last_frame: Option<Instant>,
+    pub(crate) frame_scheduled: bool,
+    /// Visual caret rectangle in editor-local coordinates (relative to editor `bounds.origin`).
+    pub(crate) caret_visual: Option<gpui::Bounds<Pixels>>,
+    /// Block drag handle fade: `(block_index, hovered, alpha)`.
+    pub(crate) handle: Option<(usize, bool, f32)>,
+    /// Selected block paper-lift transition: `(block_index, linear progress 0..=1)`.
+    pub(crate) block_lift: Option<(usize, f32)>,
+    /// Active task-checkbox toggle animations: `(zero_based_line, progress 0..=1, target_checked)`.
+    pub(crate) checkboxes: Vec<(usize, f32, bool)>,
+    /// Active entrance animation for a newly created block in Live mode.
+    pub(crate) block_spawn: Option<block_anim::BlockSpawn>,
+    /// Active fold/unfold transition for a Callout card in Live mode.
+    pub(crate) callout_fold: Option<block_anim::CalloutFoldAnim>,
+    /// Active exit animation for a deleted block in Live mode.
+    pub(crate) block_delete: Option<block_anim::BlockDelete>,
+    /// Start time of the current async loading pulse (cards / diagrams), `None` when idle.
+    pub(crate) loading_epoch: Option<Instant>,
+    /// Smooth viewport scroll controller that keeps the caret in view.
+    pub(crate) caret_scroll: scroll::CaretScroll,
+    /// Brief paint-only highlight pulse on the target heading after an outline jump.
+    pub(crate) jump_flash: Option<scroll::JumpFlash>,
+    /// Paint-only spotlight dim state for typewriter mode.
+    pub(crate) focus_dim: scroll::FocusDim,
+}
+
+impl EditorAnim {
+    pub(crate) fn reset(&mut self) {
+        self.last_frame = None;
+        self.caret_visual = None;
+        self.handle = None;
+        self.block_lift = None;
+        self.checkboxes.clear();
+        self.block_spawn = None;
+        self.callout_fold = None;
+        self.block_delete = None;
+        self.loading_epoch = None;
+        self.caret_scroll.cancel();
+        self.jump_flash = None;
+        self.focus_dim.reset();
+    }
+
+    pub(crate) fn trigger_checkbox(&mut self, line: usize, target_checked: bool) {
+        let start = if target_checked { 0.0 } else { 1.0 };
+        if let Some(entry) = self.checkboxes.iter_mut().find(|(l, _, _)| *l == line) {
+            entry.2 = target_checked;
+        } else {
+            self.checkboxes.push((line, start, target_checked));
+        }
+    }
+
+    pub(crate) fn checkbox_progress(&self, line: usize, checked: bool) -> f32 {
+        self.checkboxes
+            .iter()
+            .find(|(l, _, _)| *l == line)
+            .map_or(if checked { 1.0 } else { 0.0 }, |&(_, p, _)| p)
+    }
+}
 
 /// Registers the editor's key bindings and the default preferences.
 pub fn init(cx: &mut App) {
     if !cx.has_global::<CaretBlink>() {
         cx.set_global(CaretBlink(true));
+    }
+    if !cx.has_global::<SmoothCaret>() {
+        cx.set_global(SmoothCaret(true));
+    }
+    if !cx.has_global::<TypewriterMode>() {
+        cx.set_global(TypewriterMode(false));
+    }
+    if !cx.has_global::<TypewriterDim>() {
+        cx.set_global(TypewriterDim::default());
+    }
+    if !cx.has_global::<OutlineScroll>() {
+        cx.set_global(OutlineScroll::default());
+    }
+    if !cx.has_global::<BlockAnim>() {
+        cx.set_global(BlockAnim(BlockAnimStyle::default()));
     }
     let c = Some(CONTEXT);
     cx.bind_keys([
@@ -185,15 +297,33 @@ pub fn init(cx: &mut App) {
     ]);
 }
 
+/// The acoustic category of a typing action in the editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypeSoundKind {
+    /// Regular character keystroke (including IME composition keystrokes).
+    Key,
+    /// Space bar, Tab, or IME candidate commit confirmation.
+    Space,
+    /// Enter / Return key.
+    Enter,
+    /// Backspace / Delete / word deletion.
+    Backspace,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditorEvent {
     /// The text changed (not just the caret).
-    Changed,
+    Changed { callout_settings: Option<usize> },
     /// The slash menu is due, changed its query or is no longer due; read it with
     /// [`Editor::slash`].
     Slash,
     /// A key the open slash menu takes over (the editor does not act on it).
     SlashKey(SlashKey),
+    /// The note-link completion trigger (`[[query` or `[label](query`) changed; read it with
+    /// [`Editor::link_trigger`].
+    LinkSuggest,
+    /// A key the open note-link completion menu takes over.
+    LinkSuggestKey(SlashKey),
     /// A link to a note was Ctrl/Cmd-clicked; read its address with [`Editor::take_note_link`].
     NoteLink,
     /// A `#tag` was Ctrl/Cmd-clicked; read its name with [`Editor::take_tag`].
@@ -208,14 +338,27 @@ pub enum EditorEvent {
     TableMenu,
     /// A block handle requested its menu.
     BlockMenu,
+    /// A navigation key pressed while a block menu is open (`highlighted_block.is_some()`).
+    BlockMenuKey(BlockMenuKey),
     /// A table row or column handle requested its menu.
     TableHandleMenu,
     /// A callout's icon was clicked: open the emoji picker for it (`take_callout_icon`).
     CalloutIcon,
-    /// A callout's style button (or header right-click) requested the style menu (`take_callout_menu`).
-    CalloutMenu,
     /// The selection menu eligibility or range changed; query [`Editor::selection_anchor`].
     SelectionChanged,
+    /// The user performed a typing keystroke that may play a sound effect.
+    TypeSound(TypeSoundKind),
+}
+
+/// A key pressed while a block action menu is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockMenuKey {
+    Up,
+    Down,
+    Left,
+    Right,
+    Accept,
+    Close,
 }
 
 /// A key pressed while the slash menu is open.
@@ -236,6 +379,63 @@ struct Drag {
     click_count: usize,
 }
 
+/// Maximum time between the first and second solo Ctrl tap releases to trigger block selection.
+const DOUBLE_CTRL_WINDOW: Duration = Duration::from_millis(320);
+/// Maximum hold duration for a single Ctrl press to count as a tap.
+const DOUBLE_CTRL_MAX_HOLD: Duration = Duration::from_millis(260);
+
+/// Detects a clean double-tap of the `Ctrl` key without firing on `Ctrl+<key>`, `Ctrl+<mod>`,
+/// `Ctrl+Click`, or long holds.
+#[derive(Default)]
+struct CtrlDoubleTap {
+    down_at: Option<Instant>,
+    first_tap_at: Option<Instant>,
+    tainted: bool,
+}
+
+impl CtrlDoubleTap {
+    fn on_modifiers(&mut self, modifiers: Modifiers, now: Instant) -> bool {
+        let other = modifiers.alt || modifiers.shift || modifiers.platform || modifiers.function;
+        if other {
+            self.down_at = None;
+            self.first_tap_at = None;
+            self.tainted = modifiers.control;
+            return false;
+        }
+        if modifiers.control {
+            if self.down_at.is_none() && !self.tainted {
+                self.down_at = Some(now);
+            }
+            return false;
+        }
+        // Ctrl was just released.
+        let triggered = if let Some(pressed_at) = self.down_at.take()
+            && !self.tainted
+            && now.duration_since(pressed_at) <= DOUBLE_CTRL_MAX_HOLD
+        {
+            if let Some(first) = self.first_tap_at.take()
+                && now.duration_since(first) <= DOUBLE_CTRL_WINDOW
+            {
+                true
+            } else {
+                self.first_tap_at = Some(now);
+                false
+            }
+        } else {
+            self.first_tap_at = None;
+            false
+        };
+        self.tainted = false;
+        triggered
+    }
+
+    fn cancel(&mut self, ctrl_down: bool) {
+        self.down_at = None;
+        self.first_tap_at = None;
+        self.tainted = ctrl_down;
+    }
+}
+
 pub struct Editor {
     pub(crate) doc: Document,
     focus: FocusHandle,
@@ -248,6 +448,8 @@ pub struct Editor {
     palette: Palette,
     /// Vertical rhythm and spacing parameters for Live mode.
     typography: Typography,
+    /// Fixed-width font (with optional fallbacks) for inline code, code blocks and front matter.
+    mono_font: gpui::Font,
     /// The images of the note (loaded from local files, never from the network).
     images: Rc<RefCell<image::ImageStore>>,
     diagrams: diagram::Diagrams,
@@ -257,6 +459,11 @@ pub struct Editor {
     /// The layout and bounds from the last paint, for hit testing.
     layout: Option<Rc<EditorLayout>>,
     last_bounds: Option<gpui::Bounds<Pixels>>,
+    block_controls: Vec<BlockButton>,
+    hovered_control: Option<BlockAction>,
+    hovered_control_blocks: HoveredBlocks,
+    block_control_clip: Option<gpui::Bounds<Pixels>>,
+    pressed_control: Option<BlockAction>,
     /// Input-method composition range (bytes).
     marked_range: Option<Range<usize>>,
     /// The outer scroll container this editor sits in.
@@ -271,31 +478,41 @@ pub struct Editor {
     blink_epoch: Instant,
     /// A repaint for the next blink phase is already scheduled.
     blink_pending: Rc<Cell<bool>>,
+    /// Paint-only micro-interaction state (smooth caret, hover fades, checkbox ticks).
+    pub(crate) anim: Rc<RefCell<EditorAnim>>,
     /// Column kept across consecutive Up / Down presses.
     goal_x: Option<Pixels>,
     drag: Option<Drag>,
     last_mouse: Point<Pixels>,
-    /// The code block the mouse is over, by the index of its first line: its copy button shows.
     hovered_block: Option<(usize, bool)>,
     /// Block currently highlighted because its handle menu is open.
     pub(crate) highlighted_block: Option<usize>,
     hovered_table: Option<(usize, Option<TableHandle>)>,
     table_handle_menu_at: Option<(usize, TableHandle, Point<Pixels>)>,
     block_menu_at: Option<(usize, Point<Pixels>)>,
+    ctrl_tap: CtrlDoubleTap,
     block_drag: Option<BlockDrag>,
     block_drag_focus: Option<gpui::Subscription>,
     block_drag_frame_pending: bool,
     drag_motion: Rc<drag::DragMotion>,
-    pub(crate) hovered_code: Option<usize>,
     /// The block whose code was just copied (first line) and when: its button shows a tick.
     pub(crate) copied_code: Option<(usize, Instant)>,
+    /// The link card whose URL was just copied (block start) and when: its button shows a tick.
+    pub(crate) copied_card: Option<(usize, Instant)>,
     /// User-toggled callout fold state, keyed by the callout header line's start byte offset.
     pub(crate) callout_folds: std::collections::HashMap<usize, bool>,
     pub(crate) callout_fold_rev: u64,
-    /// The callout the mouse is over (header start offset), for its top-right style button.
-    pub(crate) hovered_callout: Option<usize>,
+    /// User-selected display mode (`Source` / `Both` / `Rendered`) per diagram/math block start.
+    pub(crate) diagram_views: std::collections::HashMap<usize, DiagramView>,
+    pub(crate) diagram_view_rev: u64,
+    /// Link card runtime store (metadata fetch state + cached cover/favicon images).
+    pub(crate) cards: Rc<RefCell<crate::link_card::CardStore>>,
+    /// Start offsets of ` ```card ` blocks currently expanded for source editing.
+    pub(crate) card_editing: std::collections::HashSet<usize>,
+    pub(crate) card_edit_rev: u64,
+    /// The rendered link card the mouse is over (fence start offset), for hover highlight & actions.
+    pub(crate) hovered_card: Option<usize>,
     callout_icon_at: Option<usize>,
-    callout_menu_at: Option<(usize, Point<Pixels>)>,
     /// In-note search matches (sorted, non-overlapping byte ranges).
     search_matches: Vec<Range<usize>>,
     /// Index of the active in-note search match in `search_matches`.
@@ -307,6 +524,12 @@ pub struct Editor {
     slash_dismissed: Option<usize>,
     /// Window position when the slash menu was opened by a right-click instead of typing `/`.
     slash_at_mouse: Option<Point<Pixels>>,
+    /// Active note-link completion trigger at the caret (`[[query` or `[label](query`).
+    link_suggest: Option<LinkTrigger>,
+    /// Start offset of a link trigger dismissed with Escape.
+    link_dismissed: Option<usize>,
+    /// Whether the host currently has a visible link-completion popup for `link_suggest`.
+    link_suggest_active: bool,
     /// Last non-empty selection range for which the selection menu was eligible.
     selection_menu_sig: Option<Range<usize>>,
     /// The address of a clicked note link, until the owner has taken it.
@@ -459,12 +682,18 @@ impl Editor {
             live: false,
             palette: Palette::default(),
             typography: Typography::default(),
+            mono_font: gpui::font(default_mono_font_family()),
             images: Rc::default(),
             diagrams: diagram::Diagrams::default(),
             blocks_cache: RefCell::new(None),
             spans_cache: RefCell::new(None),
             layout: None,
             last_bounds: None,
+            block_controls: Vec::new(),
+            hovered_control: None,
+            hovered_control_blocks: HoveredBlocks::default(),
+            block_control_clip: None,
+            pressed_control: None,
             marked_range: None,
             scroll: None,
             reveal_caret: false,
@@ -472,6 +701,7 @@ impl Editor {
             last_scroll_y: Pixels::ZERO,
             blink_epoch: Instant::now(),
             blink_pending: Rc::default(),
+            anim: Rc::default(),
             goal_x: None,
             drag: None,
             last_mouse: point(Pixels::ZERO, Pixels::ZERO),
@@ -480,23 +710,31 @@ impl Editor {
             hovered_table: None,
             table_handle_menu_at: None,
             block_menu_at: None,
+            ctrl_tap: CtrlDoubleTap::default(),
             block_drag: None,
             block_drag_focus: None,
             block_drag_frame_pending: false,
             drag_motion: Rc::default(),
-            hovered_code: None,
             copied_code: None,
+            copied_card: None,
             callout_folds: std::collections::HashMap::new(),
             callout_fold_rev: 0,
-            hovered_callout: None,
+            diagram_views: std::collections::HashMap::new(),
+            diagram_view_rev: 0,
+            cards: Rc::new(RefCell::new(crate::link_card::CardStore::default())),
+            card_editing: std::collections::HashSet::new(),
+            card_edit_rev: 0,
+            hovered_card: None,
             callout_icon_at: None,
-            callout_menu_at: None,
             search_matches: Vec::new(),
             active_match: None,
             slash: None,
             slash_has_matches: |trigger| !slash::filter_for(trigger).is_empty(),
             slash_dismissed: None,
             slash_at_mouse: None,
+            link_suggest: None,
+            link_dismissed: None,
+            link_suggest_active: false,
             selection_menu_sig: None,
             note_link: None,
             tag_click: None,
@@ -650,7 +888,97 @@ impl Editor {
             self.slash_at_mouse = None;
             cx.emit(EditorEvent::Slash);
         }
+        self.refresh_link_suggest(cx);
         self.sync_selection_menu(cx);
+    }
+
+    /// Recomputes whether the caret is inside a `[[query` or `[label](query` link completion.
+    pub fn refresh_link_suggest(&mut self, cx: &mut Context<Self>) {
+        let sel = self.doc.selection();
+        let mut next = if self.slash.is_some() || self.marked_range.is_some() || !sel.is_empty() {
+            None
+        } else {
+            let spans = self.spans();
+            let slice = spans.as_deref().map_or(&[][..], Vec::as_slice);
+            link::link_trigger(self.doc.text(), slice, sel.head)
+        };
+        match (self.link_dismissed, &next) {
+            (Some(at), Some(t)) if t.range.start == at => next = None,
+            (Some(_), _) => self.link_dismissed = None,
+            _ => {}
+        }
+        if next != self.link_suggest {
+            if next.is_none() {
+                self.link_suggest_active = false;
+            }
+            self.link_suggest = next;
+            cx.emit(EditorEvent::LinkSuggest);
+        }
+    }
+
+    /// The current note-link completion trigger, if any.
+    pub fn link_trigger(&self) -> Option<&LinkTrigger> {
+        self.link_suggest.as_ref()
+    }
+
+    /// Tells the editor whether the host currently displays a link completion popup (so navigation
+    /// keys are only intercepted while a popup is actually open).
+    pub fn set_link_suggest_active(&mut self, active: bool) {
+        self.link_suggest_active = active && self.link_suggest.is_some();
+    }
+
+    /// Window coordinates of the active link trigger's start, for anchoring the completion popup.
+    pub fn link_anchor(&self) -> Option<gpui::Bounds<Pixels>> {
+        let trigger = self.link_suggest.as_ref()?;
+        let layout = self.layout.as_ref()?;
+        let bounds = self.last_bounds?;
+        let moved = self
+            .scroll
+            .as_ref()
+            .map_or(Pixels::ZERO, |s| s.offset().y - self.last_scroll_y);
+        let at = layout.position_for_index(trigger.range.start);
+        Some(gpui::Bounds::new(
+            point(bounds.origin.x + at.x, bounds.origin.y + moved + at.y),
+            gpui::size(px(1.0), layout.line_height_at(trigger.range.start)),
+        ))
+    }
+
+    /// Closes the link completion popup for its current trigger (as Escape does).
+    pub fn close_link_suggest(&mut self, cx: &mut Context<Self>) {
+        self.link_suggest_key(SlashKey::Close, cx);
+    }
+
+    fn link_suggest_key(&mut self, key: SlashKey, cx: &mut Context<Self>) -> bool {
+        if !self.link_suggest_active || self.link_suggest.is_none() {
+            return false;
+        }
+        if key == SlashKey::Close {
+            self.link_dismissed = self.link_suggest.as_ref().map(|t| t.range.start);
+            self.link_suggest = None;
+            self.link_suggest_active = false;
+            cx.emit(EditorEvent::LinkSuggest);
+        } else {
+            cx.emit(EditorEvent::LinkSuggestKey(key));
+        }
+        true
+    }
+
+    /// Replaces the active link trigger with a standard Markdown link to `rel_path` as one undo
+    /// step.
+    pub fn apply_link_completion(
+        &mut self,
+        title: &str,
+        rel_path: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(trigger) = self.link_suggest.take() else {
+            return false;
+        };
+        self.link_suggest_active = false;
+        self.link_dismissed = None;
+        let edit = link::apply_link_completion(self.doc.text(), &trigger, title, rel_path);
+        self.edit(cx, |d, now| d.apply_edit(edit, now));
+        true
     }
 
     /// Closes the slash menu for its `/` (as Escape does), e.g. when the window loses the focus.
@@ -707,7 +1035,48 @@ impl Editor {
         let Some(edit) = slash::apply(self.doc.text(), &trigger, caret, action) else {
             return false;
         };
+        let prev_total = self.layout.as_ref().map(|l| l.total_height);
+        let old_line_h = self
+            .layout
+            .as_ref()
+            .and_then(|l| l.line_for_index(trigger.start).map(|i| l.lines[i].height))
+            .unwrap_or(px(28.0));
+        let edit_start = edit.range.start;
+        let edit_len = edit.replacement.len();
+        if action == SlashAction::LinkCard {
+            self.card_editing.insert(edit_start);
+            self.card_edit_rev += 1;
+        }
         self.edit(cx, |d, now| d.apply_edit(edit, now));
+        if self.live && action.is_block() {
+            let style = cx
+                .try_global::<BlockAnim>()
+                .map_or_else(BlockAnimStyle::default, |b| b.0);
+            let text = self.doc.text();
+            let spawn_start = if action == SlashAction::Divider {
+                let end = (edit_start + edit_len).min(text.len());
+                let dash = text
+                    .get(edit_start..end)
+                    .and_then(|s| s.find("---"))
+                    .unwrap_or(0);
+                motion::line_range(text, (edit_start + dash).min(text.len())).start
+            } else {
+                motion::line_range(text, edit_start.min(text.len())).start
+            };
+            let kind = match action {
+                SlashAction::Callout
+                | SlashAction::CodeBlock
+                | SlashAction::Mermaid
+                | SlashAction::PlantUml
+                | SlashAction::Math
+                | SlashAction::LinkCard
+                | SlashAction::Table => block_anim::SpawnKind::Container,
+                SlashAction::Divider => block_anim::SpawnKind::Rule,
+                _ => block_anim::SpawnKind::InlineBlock,
+            };
+            self.anim.borrow_mut().block_spawn =
+                block_anim::BlockSpawn::new(spawn_start, kind, prev_total, old_line_h, style);
+        }
         true
     }
 
@@ -787,9 +1156,23 @@ impl Editor {
             TableHandle::Row(row) => (row, 0),
             TableHandle::Column(column) => (0, column),
         };
+        let pending_delete = (op == TableOp::DeleteTable)
+            .then(|| {
+                let layout = self.layout.as_ref()?;
+                let table = layout.table_starting_at(start)?;
+                let first = layout.line_for_index(table.start)?;
+                let last = first + table.rows.len();
+                let last = last.min(layout.lines.len().saturating_sub(1));
+                self.capture_block_delete(first, last, first, table.top(), table.bottom(), cx)
+            })
+            .flatten();
+        let prev_version = self.version;
         self.edit_block(cx, |text, spans| {
             table_edit::apply_at_cell(text, spans, start, row, column, op)
         });
+        if self.version != prev_version {
+            self.install_block_delete(pending_delete);
+        }
     }
 
     fn block_under_pointer(&self, position: Point<Pixels>) -> Option<(usize, bool)> {
@@ -879,6 +1262,14 @@ impl Editor {
             .unwrap_or(false)
     }
 
+    /// Window-coordinate `(top, bottom)` of top-level block `index`, if currently laid out.
+    pub fn block_vertical_bounds(&self, index: usize) -> Option<(Pixels, Pixels)> {
+        let bounds = self.last_bounds?;
+        let layout = self.layout.as_ref()?;
+        let b = layout.block_boxes.iter().find(|b| b.index == index)?;
+        Some((bounds.origin.y + b.top, bounds.origin.y + b.bottom))
+    }
+
     /// Converts top-level block `index` into `target` as one undo step.
     pub fn turn_block_into(
         &mut self,
@@ -893,9 +1284,130 @@ impl Editor {
 
     /// Deletes a block as one undo step.
     pub fn delete_block(&mut self, index: usize, cx: &mut Context<Self>) {
+        let pending_delete = self.layout.as_ref().and_then(|layout| {
+            let b = layout.block_boxes.iter().find(|b| b.index == index)?;
+            let top = layout.lines.get(b.first).map_or(b.top, |l| l.y.min(b.top));
+            let bottom = layout
+                .lines
+                .get(b.last)
+                .map_or(b.bottom, |l| (l.y + l.height).max(b.bottom));
+            self.capture_block_delete(b.first, b.last, b.first, top, bottom, cx)
+        });
+        let prev_version = self.version;
         self.edit_block(cx, |text, spans| {
             block_edit::delete_block(text, spans, index)
         });
+        if self.version != prev_version {
+            self.install_block_delete(pending_delete);
+        }
+    }
+
+    fn capture_block_delete(
+        &self,
+        first: usize,
+        last: usize,
+        after_line: usize,
+        span_top: Pixels,
+        span_bottom: Pixels,
+        cx: &App,
+    ) -> Option<block_anim::BlockDelete> {
+        if !self.live {
+            return None;
+        }
+        let layout = self.layout.as_ref()?.clone();
+        let style = cx
+            .try_global::<block_anim::BlockAnim>()
+            .map(|b| b.0)
+            .unwrap_or_default();
+        block_anim::BlockDelete::new(
+            layout,
+            first,
+            last,
+            after_line,
+            span_top,
+            span_bottom,
+            style,
+        )
+    }
+
+    fn capture_block_delete_range(
+        &self,
+        start_byte: usize,
+        end_byte: usize,
+        keep_empty_line: bool,
+        cx: &App,
+    ) -> Option<block_anim::BlockDelete> {
+        let layout = self.layout.as_ref()?;
+        let first = layout.line_for_index(start_byte)?;
+        let last_probe = end_byte.saturating_sub(1).max(start_byte);
+        let last = layout
+            .line_for_index(last_probe)
+            .unwrap_or(first)
+            .max(first);
+        let top = layout.lines.get(first)?.y;
+        let last_line = layout.lines.get(last)?;
+        let bottom = last_line.y + last_line.height;
+        let after_line = if keep_empty_line { first + 1 } else { first };
+        self.capture_block_delete(first, last, after_line, top, bottom, cx)
+    }
+
+    fn install_block_delete(&self, delete: Option<block_anim::BlockDelete>) {
+        if let Some(delete) = delete {
+            let mut anim = self.anim.borrow_mut();
+            anim.block_spawn = None;
+            anim.callout_fold = None;
+            anim.block_delete = Some(delete);
+        }
+    }
+
+    /// If a block menu is open (`highlighted_block.is_some()`), hands `key` to the workspace
+    /// instead of moving the editor caret or editing text.
+    fn block_menu_key(&mut self, key: BlockMenuKey, cx: &mut Context<Self>) -> bool {
+        if self.highlighted_block.is_none() {
+            return false;
+        }
+        cx.emit(EditorEvent::BlockMenuKey(key));
+        true
+    }
+
+    /// Selects the top-level block containing the caret (opening its block menu and lift
+    /// highlight), or closes it if a block is already selected.
+    fn select_current_block(&mut self, cx: &mut Context<Self>) {
+        if self.highlighted_block.is_some() {
+            self.block_menu_at = None;
+            cx.emit(EditorEvent::BlockMenu);
+            return;
+        }
+        if !self.handles_visible() || self.marked_range.is_some() {
+            return;
+        }
+        let (Some(bounds), Some(layout)) = (self.last_bounds, self.layout.as_ref()) else {
+            return;
+        };
+        let Some(line) = layout.line_for_index(self.doc.selection().head) else {
+            return;
+        };
+        let Some(block) = layout
+            .block_boxes
+            .iter()
+            .find(|b| b.first <= line && line <= b.last)
+        else {
+            return;
+        };
+        if self
+            .blocks()
+            .and_then(|blocks| blocks.get(block.index).map(|b| b.kind))
+            == Some(BlockKind::FrontMatter)
+        {
+            return;
+        }
+        let (h_top, h_bottom) = layout.handle_band(block);
+        let position = point(
+            bounds.origin.x - px(BlockMetrics::HANDLE_WIDTH * 0.5 + 3.0),
+            bounds.origin.y + (h_top + h_bottom) * 0.5,
+        );
+        self.block_menu_at = Some((block.index, position));
+        cx.emit(EditorEvent::BlockMenu);
     }
 
     fn move_block_by(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -950,13 +1462,25 @@ impl Editor {
         }
     }
 
+    /// Sets the fixed-width font (and its fallbacks) used for inline code, code blocks and front
+    /// matter.
+    pub fn set_mono_font(&mut self, font: gpui::Font, cx: &mut Context<Self>) {
+        if self.mono_font != font {
+            self.mono_font = font;
+            self.version += 1;
+            cx.notify();
+        }
+    }
+
     /// Switches between Live rendering and Source mode. The text is never touched.
     pub fn set_live(&mut self, live: bool, cx: &mut Context<Self>) {
         if self.live != live {
             self.cancel_block_drag(cx);
+            self.anim.borrow_mut().block_spawn = None;
             self.live = live;
             self.clamp_selection_to_visible();
             self.version += 1;
+            self.clamp_callout_selection();
             self.refresh_slash(cx);
             cx.notify();
         }
@@ -1006,15 +1530,72 @@ impl Editor {
     /// and the next few frames keep that line at the top of the view. The position is worked out
     /// from the layout of each frame, so it is right even where line heights were only guessed.
     pub fn go_to_line(&mut self, line: usize, cx: &mut Context<Self>) {
-        let text = self.doc.text();
-        let mut offset = 0;
-        for l in text.split('\n').take(line) {
-            offset += l.len() + 1;
-        }
-        let offset = offset.min(text.len());
+        let (offset, _) = self.line_start_offset(line);
         self.doc.set_selection(Selection::caret(offset));
         self.align_top.set(ALIGN_FRAMES);
+        {
+            let mut anim = self.anim.borrow_mut();
+            anim.caret_visual = None;
+            anim.caret_scroll.cancel();
+            anim.jump_flash = None;
+        }
         self.moved(cx);
+    }
+
+    /// Navigates to `line` inside the current note (e.g. clicking an outline heading), honoring
+    /// [`OutlineScroll`] and [`TypewriterMode`] and flashing a subtle highlight on the destination
+    /// line.
+    pub fn go_to_line_smooth(&mut self, line: usize, cx: &mut Context<Self>) {
+        let (offset, target_line) = self.line_start_offset(line);
+        self.doc.set_selection(Selection::caret(offset));
+        let style = cx
+            .try_global::<OutlineScroll>()
+            .map_or_else(OutlineScrollStyle::default, |s| s.0);
+        let typewriter = cx.try_global::<TypewriterMode>().is_some_and(|t| t.0);
+        {
+            let mut anim = self.anim.borrow_mut();
+            anim.caret_visual = None;
+            anim.jump_flash = Some(scroll::JumpFlash::new(target_line, Instant::now()));
+            if style == OutlineScrollStyle::Instant && !typewriter {
+                anim.caret_scroll.cancel();
+                self.align_top.set(ALIGN_FRAMES);
+            } else {
+                self.align_top.set(0);
+                anim.caret_scroll.start_jump(style);
+            }
+        }
+        self.moved(cx);
+        if self.align_top.get() == 0 {
+            // Let CaretScroll keep its Jump goal rather than reverting to FollowCaret.
+            self.reveal_caret = false;
+        }
+    }
+
+    /// Byte offset of the start of `line` (clamped to `text.len()`) and the resolved line index.
+    fn line_start_offset(&self, line: usize) -> (usize, usize) {
+        let text = self.doc.text();
+        let mut offset = 0;
+        let mut last_line = 0;
+        for (i, l) in text.split('\n').enumerate() {
+            last_line = i;
+            if i < line {
+                offset += l.len() + 1;
+            }
+        }
+        (offset.min(text.len()), line.min(last_line))
+    }
+
+    /// Called when the user scrolls manually (wheel or touchpad): cancels any caret-follow scroll
+    /// and gently fades out the typewriter focus veil so the user can browse freely.
+    pub fn on_manual_scroll(&self) {
+        let mut anim = self.anim.borrow_mut();
+        anim.caret_scroll.cancel();
+        anim.focus_dim.yield_to_browse();
+    }
+
+    /// Whether the editor is currently scrolling to keep the caret in view.
+    pub fn is_caret_scrolling(&self) -> bool {
+        self.reveal_caret || self.anim.borrow().caret_scroll.is_active()
     }
 
     /// The line (zero-based) at the top of the visible part of the note, from the last paint.
@@ -1036,14 +1617,38 @@ impl Editor {
         self.version
     }
 
-    /// Whether the caret is drawn now, and whether it blinks at all.
-    pub(crate) fn caret_phase(&self, cx: &App) -> (bool, bool) {
+    /// Caret opacity (`0.0..=1.0`) for smooth breathing blink, and how long until the next wake:
+    /// - `None`: blinking is off (no wake needed);
+    /// - `Some(Duration::ZERO)`: currently fading (needs the next animation frame);
+    /// - `Some(d)`: holding solid on or off (sleep `d` before waking).
+    pub(crate) fn caret_blink_state(&self, cx: &App) -> (f32, Option<Duration>) {
         let blinking = cx.try_global::<CaretBlink>().is_none_or(|b| b.0);
         if !blinking {
-            return (true, false);
+            return (1.0, None);
         }
-        let phase = self.blink_epoch.elapsed().as_millis() / BLINK_PERIOD.as_millis();
-        (phase.is_multiple_of(2), true)
+        let elapsed = self.blink_epoch.elapsed().as_millis();
+        if elapsed < BLINK_HOLD_INITIAL {
+            let rem = (BLINK_HOLD_INITIAL - elapsed).max(16) as u64;
+            return (1.0, Some(Duration::from_millis(rem)));
+        }
+        let t = (elapsed - BLINK_HOLD_INITIAL) % BLINK_CYCLE_MS;
+        let off_end = BLINK_FADE_MS + BLINK_OFF_MS;
+        let fade_in_end = off_end + BLINK_FADE_MS;
+        if t < BLINK_FADE_MS {
+            let p = t as f32 / BLINK_FADE_MS as f32;
+            let alpha = 0.5 * (1.0 + (std::f32::consts::PI * p).cos());
+            (alpha, Some(Duration::ZERO))
+        } else if t < off_end {
+            let rem = (off_end - t).max(16) as u64;
+            (0.0, Some(Duration::from_millis(rem)))
+        } else if t < fade_in_end {
+            let p = (t - off_end) as f32 / BLINK_FADE_MS as f32;
+            let alpha = 0.5 * (1.0 - (std::f32::consts::PI * p).cos());
+            (alpha, Some(Duration::ZERO))
+        } else {
+            let rem = (BLINK_CYCLE_MS - t).max(16) as u64;
+            (1.0, Some(Duration::from_millis(rem)))
+        }
     }
 
     pub fn doc(&self) -> &Document {
@@ -1059,12 +1664,28 @@ impl Editor {
         self.scroll = Some(handle);
     }
 
+    /// Records a programmatic scroll adjustment made by the workspace (such as compensating for
+    /// minimal-mode chrome transitions) so it is not treated as a manual scrollbar drag.
+    pub fn sync_scroll_y(&mut self, y: Pixels) {
+        self.last_scroll_y = y;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_bounds(&self) -> Option<gpui::Bounds<Pixels>> {
+        self.last_bounds
+    }
+
     /// Replaces the document (for example after the file was reloaded from disk).
     pub fn set_document(&mut self, doc: Document, cx: &mut Context<Self>) {
+        self.block_controls.clear();
+        self.pressed_control = None;
+        self.copied_code = None;
+        self.copied_card = None;
         let caret = self.doc.selection().head;
         self.cancel_block_drag(cx);
         self.hovered_block = None;
         self.hovered_table = None;
+        self.anim.borrow_mut().reset();
         self.doc = doc;
         let len = self.doc.text().len();
         let mut at = caret.min(len);
@@ -1078,6 +1699,7 @@ impl Editor {
         self.version += 1;
         self.reveal_caret = true;
         self.slash_dismissed = None;
+        self.link_dismissed = None;
         self.refresh_slash(cx);
         cx.notify();
     }
@@ -1092,23 +1714,40 @@ impl Editor {
     }
 
     fn changed(&mut self, cx: &mut Context<Self>) {
+        self.changed_with(None, cx);
+    }
+
+    fn changed_with(&mut self, callout_settings: Option<usize>, cx: &mut Context<Self>) {
         self.cancel_block_drag(cx);
+        {
+            let mut anim = self.anim.borrow_mut();
+            anim.callout_fold = None;
+            anim.block_delete = None;
+            anim.focus_dim.wake();
+        }
         self.hovered_block = None;
         self.hovered_table = None;
         self.version += 1;
+        self.clamp_callout_selection();
         self.reveal_caret = true;
         self.blink_epoch = Instant::now();
         self.goal_x = None;
-        cx.emit(EditorEvent::Changed);
+        self.sync_card_editing();
+        cx.emit(EditorEvent::Changed { callout_settings });
         self.refresh_slash(cx);
+        self.queue_card_metadata(cx);
         cx.notify();
     }
 
     fn moved(&mut self, cx: &mut Context<Self>) {
+        self.clamp_callout_selection();
+        self.anim.borrow_mut().focus_dim.wake();
         self.reveal_caret = true;
         self.blink_epoch = Instant::now();
         self.goal_x = None;
+        self.sync_card_editing();
         self.refresh_slash(cx);
+        self.queue_card_metadata(cx);
         cx.notify();
     }
 
@@ -1144,6 +1783,286 @@ impl Editor {
         });
         self.clamp_selection_to_visible();
         self.changed(cx);
+    }
+
+    fn callout_title_at(&self, at: usize) -> Option<(usize, Range<usize>)> {
+        if !self.live {
+            return None;
+        }
+        let line = motion::line_range(self.doc.text(), at);
+        let title = diana_core::callout::title_range(&self.doc.text()[line.clone()])?;
+        self.spans()?
+            .iter()
+            .any(|span| span.range.start == line.start && span.callout.is_some())
+            .then_some((line.start, line.start + title.start..line.end))
+    }
+
+    /// For a blockquote (or callout body) line in Live mode, returns `(line_start, content_range)`
+    /// where `content_range` begins right after the hidden leading `> ` / `>> ` marker(s).
+    fn quote_content_at(&self, index: usize) -> Option<(usize, Range<usize>)> {
+        if !self.live || self.callout_title_at(index).is_some() {
+            return None;
+        }
+        let text = self.doc.text();
+        let line = motion::line_range(text, index);
+        let spans = self.spans()?;
+        let content_start = spans
+            .iter()
+            .filter(|span| {
+                matches!(span.kind, markdown::SpanKind::BlockQuote { .. })
+                    && span.range.start <= line.end
+                    && line.start <= span.range.end
+            })
+            .flat_map(|span| span.markers.iter())
+            .find_map(|marker| {
+                (marker.range.start >= line.start && marker.range.end <= line.end)
+                    .then_some(marker.range.end)
+            })?;
+        Some((line.start, content_start..line.end))
+    }
+
+    /// Backspace inside an empty fenced code block deletes both the opening and closing fences
+    /// together, leaving an empty line at the block's start with a delete animation.
+    fn backspace_empty_code_block(&mut self, cx: &mut Context<Self>) -> bool {
+        let selection = self.doc.selection();
+        if !self.live || !selection.is_empty() {
+            return false;
+        }
+        let head = selection.head;
+        let Some(span_range) = self.spans().and_then(|spans| {
+            spans
+                .iter()
+                .find(|s| {
+                    s.kind == markdown::SpanKind::CodeBlock
+                        && head >= s.range.start
+                        && head <= s.range.end
+                })
+                .map(|s| s.range.clone())
+        }) else {
+            return false;
+        };
+        let text = self.doc.text();
+        let start = span_range.start;
+        let block_end = text[start..span_range.end].trim_end_matches('\n').len() + start;
+        let block = &text[start..block_end];
+        let Some(first_nl) = block.find('\n') else {
+            return false;
+        };
+        let open_end = start + first_nl;
+        let close_rel = block.rfind('\n').map_or(0, |i| i + 1);
+        let close_start = start + close_rel;
+        if close_start <= open_end {
+            return false;
+        }
+        let open_trimmed = block[..first_nl].trim_start();
+        let fence_char = if open_trimmed.starts_with("```") {
+            '`'
+        } else if open_trimmed.starts_with("~~~") {
+            '~'
+        } else {
+            return false;
+        };
+        let close_trimmed = block[close_rel..].trim();
+        if close_trimmed.len() < 3 || !close_trimmed.chars().all(|c| c == fence_char) {
+            return false;
+        }
+        // Only trigger when the caret is in the body (or at the very start of the opening fence)
+        // so Backspace on the language tag still edits the language normally.
+        if !(head == start || (head > open_end && head <= close_start)) {
+            return false;
+        }
+        let body = &text[open_end + 1..close_start];
+        if !body.trim().is_empty() {
+            return false;
+        }
+        let pending_delete = self.capture_block_delete_range(start, block_end, true, cx);
+        self.edit(cx, |d, now| {
+            d.replace(start..block_end, "", diana_core::EditKind::Delete, now);
+            d.set_selection(Selection::caret(start));
+        });
+        self.install_block_delete(pending_delete);
+        true
+    }
+
+    fn backspace_quote_prefix(&mut self, cx: &mut Context<Self>) -> bool {
+        let selection = self.doc.selection();
+        if !selection.is_empty() {
+            return false;
+        }
+        let Some((line, content)) = self.quote_content_at(selection.head) else {
+            return false;
+        };
+        if selection.head != content.start {
+            return false;
+        }
+        let prefix = &self.doc.text()[line..content.start];
+        let Some(gt) = prefix.rfind('>') else {
+            return false;
+        };
+        let remove = if prefix[..gt].contains('>') {
+            // Nested quote: peel one `>` level while keeping a space after the outer `>`.
+            if prefix[..gt].ends_with('>') {
+                (line + gt)..(line + gt + 1)
+            } else {
+                (line + gt)..content.start
+            }
+        } else {
+            line..content.start
+        };
+        self.edit(cx, |d, now| {
+            d.replace(remove, "", diana_core::EditKind::Delete, now)
+        });
+        true
+    }
+
+    fn clamp_callout_selection(&mut self) {
+        let selection = self.doc.selection();
+        if !selection.is_empty() && selection.range() == (0..self.doc.text().len()) {
+            return;
+        }
+        let Some((line, content)) = self
+            .callout_title_at(selection.head)
+            .or_else(|| self.quote_content_at(selection.head))
+        else {
+            return;
+        };
+        if (line..=content.end).contains(&selection.anchor)
+            && selection.range().start < content.start
+        {
+            self.doc.set_selection(Selection {
+                head: selection.head.max(content.start),
+                anchor: selection.anchor.max(content.start),
+            });
+        }
+    }
+
+    fn prepare_callout_input<'a>(
+        &self,
+        range: &mut Range<usize>,
+        text: &'a str,
+    ) -> (std::borrow::Cow<'a, str>, usize) {
+        if range.start < range.end && *range == (0..self.doc.text().len()) {
+            return (text.into(), 0);
+        }
+        let Some((line, title)) = self
+            .callout_title_at(range.start)
+            .filter(|(_, title)| range.end <= title.end)
+        else {
+            return (text.into(), 0);
+        };
+        range.start = range.start.max(title.start);
+        range.end = range.end.max(range.start);
+        let mut text = if text.contains(['\r', '\n']) {
+            text.replace("\r\n", " ").replace(['\r', '\n'], " ").into()
+        } else {
+            std::borrow::Cow::Borrowed(text)
+        };
+        let needs_separator = !text.is_empty()
+            && range.start == title.start
+            && !self.doc.text()[line..title.start].ends_with(char::is_whitespace);
+        if needs_separator {
+            text.to_mut().insert(0, ' ');
+        }
+        (text, usize::from(needs_separator))
+    }
+
+    fn delete_in_callout_title(
+        &mut self,
+        step: fn(&str, usize) -> usize,
+        allow_delete_empty: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let selection = self.doc.selection();
+        let Some((line, title)) = self.callout_title_at(selection.head) else {
+            return false;
+        };
+        let mut range = selection.range();
+        if range.start < line
+            || range.end > title.end
+            || (!range.is_empty() && range == (0..self.doc.text().len()))
+        {
+            return false;
+        }
+        if allow_delete_empty && range.is_empty() && selection.head == title.start {
+            let text = self.doc.text();
+            if text[title.clone()].trim().is_empty()
+                && let Some(span_end) = self.spans().and_then(|spans| {
+                    spans
+                        .iter()
+                        .find(|s| s.range.start == line && s.callout.is_some())
+                        .map(|s| s.range.end)
+                })
+            {
+                let block_end = text[line..span_end].trim_end_matches('\n').len() + line;
+                let body = text.get(title.end..block_end).unwrap_or("");
+                let body_empty = body
+                    .lines()
+                    .all(|l| l.trim().trim_start_matches('>').trim().is_empty());
+                if body_empty {
+                    let pending_delete = self.capture_block_delete_range(line, block_end, true, cx);
+                    self.callout_folds.remove(&line);
+                    self.callout_fold_rev = self.callout_fold_rev.wrapping_add(1);
+                    self.edit(cx, |d, now| {
+                        d.replace(line..block_end, "", diana_core::EditKind::Delete, now);
+                        d.set_selection(Selection::caret(line));
+                    });
+                    self.install_block_delete(pending_delete);
+                    return true;
+                }
+            }
+        }
+        if range.is_empty() {
+            let other = step(self.doc.text(), selection.head).clamp(title.start, title.end);
+            range = other.min(selection.head)..other.max(selection.head);
+        }
+        range.start = range.start.max(title.start);
+        if !range.is_empty() {
+            self.edit(cx, |d, now| {
+                d.replace(range, "", diana_core::EditKind::Delete, now)
+            });
+        }
+        true
+    }
+
+    fn enter_callout_body(&mut self, cx: &mut Context<Self>) -> bool {
+        let selection = self.doc.selection();
+        let Some((line, title)) = self.callout_title_at(selection.head) else {
+            return false;
+        };
+        if selection.range().start < line || selection.range().end > title.end {
+            return false;
+        }
+        let has_body = self.spans().is_some_and(|spans| {
+            spans.iter().any(|span| {
+                span.range.start == line && span.callout.is_some() && span.range.end > title.end + 1
+            })
+        });
+        self.unmark();
+        if has_body {
+            let text = self.doc.text();
+            let start = title.end + 1;
+            let body = &text[motion::line_range(text, start)];
+            let trimmed = body.trim_start_matches([' ', '\t']);
+            let content = trimmed
+                .strip_prefix('>')
+                .map_or(body, |rest| rest.strip_prefix(' ').unwrap_or(rest));
+            self.doc
+                .set_selection(Selection::caret(start + body.len() - content.len()));
+            self.start_callout_fold_anim(line, false);
+            self.callout_folds.insert(line, false);
+            self.callout_fold_rev = self.callout_fold_rev.wrapping_add(1);
+            self.moved(cx);
+        } else {
+            self.edit(cx, |d, now| {
+                d.replace(
+                    title.end..title.end,
+                    "\n> ",
+                    diana_core::EditKind::Other,
+                    now,
+                )
+            });
+        }
+        true
     }
 
     /// Runs an edit on the document.
@@ -1193,7 +2112,14 @@ impl Editor {
         else {
             return false;
         };
+        let pending_delete = (op == TableOp::DeleteTable)
+            .then(|| self.capture_block_delete_range(edit.range.start, edit.range.end, false, cx))
+            .flatten();
+        let prev_version = self.version;
         self.edit(cx, |d, now| d.apply_edit(edit, now));
+        if self.version != prev_version {
+            self.install_block_delete(pending_delete);
+        }
         true
     }
 
@@ -1221,7 +2147,11 @@ impl Editor {
 
     /// Tab: next cell in a table, indents list lines, anywhere else inserts spaces.
     fn tab(&mut self, cx: &mut Context<Self>) {
-        if self.slash_key(SlashKey::Accept, cx) || self.table_tab(false, cx) {
+        if self.slash_key(SlashKey::Accept, cx) || self.link_suggest_key(SlashKey::Accept, cx) {
+            return;
+        }
+        if self.table_tab(false, cx) {
+            cx.emit(EditorEvent::TypeSound(TypeSoundKind::Space));
             return;
         }
         self.unmark();
@@ -1230,16 +2160,19 @@ impl Editor {
         } else {
             self.edit(cx, |d, now| d.insert(TAB, now));
         }
+        cx.emit(EditorEvent::TypeSound(TypeSoundKind::Space));
     }
 
     /// Shift+Tab: previous cell in a table, outdents list lines, does nothing elsewhere.
     fn outdent(&mut self, cx: &mut Context<Self>) {
         if self.table_tab(true, cx) {
+            cx.emit(EditorEvent::TypeSound(TypeSoundKind::Space));
             return;
         }
         self.unmark();
         if self.doc.indent(true, Instant::now()) {
             self.changed(cx);
+            cx.emit(EditorEvent::TypeSound(TypeSoundKind::Space));
         }
     }
 
@@ -1254,6 +2187,22 @@ impl Editor {
                 line.start.saturating_sub(1)
             };
             self.doc.set_selection(Selection::caret(to));
+            self.moved(cx);
+            return;
+        }
+        let selection = self.doc.selection();
+        if !right
+            && (extend || selection.is_empty())
+            && let Some((line, content)) = self
+                .callout_title_at(selection.head)
+                .or_else(|| self.quote_content_at(selection.head))
+            && selection.head == content.start
+        {
+            let to = if line > 0 { line - 1 } else { content.start };
+            self.doc.set_selection(Selection {
+                anchor: if extend { selection.anchor } else { to },
+                head: to,
+            });
             self.moved(cx);
             return;
         }
@@ -1364,7 +2313,11 @@ impl Editor {
         };
         // text wins: a browser copies the picture next to the words it copied
         if let Some(text) = item.text() {
-            self.edit(cx, |d, now| d.insert(&text, now));
+            let mut range = self.doc.selection().range();
+            let (text, _) = self.prepare_callout_input(&mut range, &text);
+            self.edit(cx, |d, now| {
+                d.replace(range, &text, diana_core::EditKind::Other, now)
+            });
             return;
         }
         let images = clipboard_images(&item);
@@ -1374,10 +2327,7 @@ impl Editor {
     }
 
     /// The picture or rendered diagram drawn at `at` (editor coordinates), as it would be shown
-    /// larger.
-    pub(crate) fn picture_at_local(&self, at: Point<Pixels>) -> Option<Enlarged> {
-        let layout = self.layout.as_ref()?;
-        let line = &layout.lines[layout.image_at(at)?];
+    fn enlarged_for_line(&self, line: &layout::LineLayout) -> Option<Enlarged> {
         if line.diagram_start.is_some() {
             let slot = line.image.as_ref()?;
             let natural = slot.data.size(0);
@@ -1400,6 +2350,27 @@ impl Editor {
             alt: image.alt.clone(),
             surface: false,
         })
+    }
+
+    /// The decoded picture or diagram under `at` (editor coordinates), ready to be shown
+    /// larger.
+    pub(crate) fn picture_at_local(&self, at: Point<Pixels>) -> Option<Enlarged> {
+        let layout = self.layout.as_ref()?;
+        let line = &layout.lines[layout.image_at(at)?];
+        self.enlarged_for_line(line)
+    }
+
+    /// All currently laid-out images and diagrams in the open note, in document order, for
+    /// next/previous navigation inside the lightbox.
+    pub fn enlarged_gallery(&self) -> Vec<Enlarged> {
+        let Some(layout) = self.layout.as_ref() else {
+            return Vec::new();
+        };
+        layout
+            .lines
+            .iter()
+            .filter_map(|line| self.enlarged_for_line(line))
+            .collect()
     }
 
     /// A double click at `position` (window coordinates) on a drawn picture: asks the owner to
@@ -1431,13 +2402,17 @@ impl Editor {
     // it stands for "the picture is selected" (drawn with a ring). The keys then act on the
     // picture as a whole, and text typed there starts on a new line below it.
 
-    /// The line of the picture the caret is on (Live mode, no selection).
+    /// The source range of the picture or rendered diagram/math block the caret is on (Live mode,
+    /// no selection).
     fn picture_line(&self) -> Option<Range<usize>> {
         let selection = self.doc.selection();
         if !self.live || !selection.is_empty() {
             return None;
         }
         let layout = self.layout.as_ref()?;
+        if let Some(range) = layout.rendered_diagram_range(selection.head) {
+            return Some(range);
+        }
         let line = &layout.lines[layout.picture_line_index(selection.head)?];
         Some(line.start..line.start + line.len)
     }
@@ -1455,6 +2430,7 @@ impl Editor {
         let Some(line) = self.picture_line() else {
             return false;
         };
+        let pending_delete = self.capture_block_delete_range(line.start, line.end, true, cx);
         self.marked_range = None;
         self.doc.replace(
             line.clone(),
@@ -1464,6 +2440,7 @@ impl Editor {
         );
         self.doc.set_selection(Selection::caret(line.start));
         self.changed(cx);
+        self.install_block_delete(pending_delete);
         true
     }
 
@@ -1558,6 +2535,7 @@ impl Editor {
 
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
         self.marked_range = None;
+        self.anim.borrow_mut().block_spawn = None;
         if self.doc.undo() {
             self.changed(cx);
         }
@@ -1565,6 +2543,7 @@ impl Editor {
 
     fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
         self.marked_range = None;
+        self.anim.borrow_mut().block_spawn = None;
         if self.doc.redo() {
             self.changed(cx);
         }
@@ -1589,13 +2568,32 @@ impl Editor {
     ) {
         if let (Some(bounds), Some(layout)) = (self.last_bounds, self.layout.as_ref()) {
             let local = event.position - bounds.origin;
+            if let Some(cbox) = layout.card_box_at(local) {
+                let start = cbox.start;
+                if let Some(index) = self
+                    .blocks()
+                    .and_then(|blocks| blocks.iter().position(|block| block.range.start == start))
+                {
+                    window.focus(&self.focus, cx);
+                    self.unmark();
+                    self.doc.set_selection(Selection::caret(start));
+                    self.moved(cx);
+                    self.block_menu_at = Some((index, event.position));
+                    cx.emit(EditorEvent::BlockMenu);
+                    return;
+                }
+            }
             if let Some(callout) = layout
                 .callout_box_at(local, bounds.size.width)
                 .filter(|b| local.y >= b.top && local.y <= b.header_bottom)
+                && let Some(index) = self.blocks().and_then(|blocks| {
+                    blocks
+                        .iter()
+                        .position(|block| block.range.start == callout.start)
+                })
             {
-                window.focus(&self.focus, cx);
-                self.callout_menu_at = Some((callout.start, event.position));
-                cx.emit(EditorEvent::CalloutMenu);
+                self.block_menu_at = Some((index, event.position));
+                cx.emit(EditorEvent::BlockMenu);
                 return;
             }
         }
@@ -1643,9 +2641,16 @@ impl Editor {
         self.callout_icon_at.take()
     }
 
-    /// The callout header offset and window position for the style menu (`EditorEvent::CalloutMenu`).
-    pub fn take_callout_menu(&mut self) -> Option<(usize, Point<Pixels>)> {
-        self.callout_menu_at.take()
+    pub fn callout_for_block(
+        &self,
+        index: usize,
+    ) -> Option<(usize, diana_core::callout::CalloutHeader)> {
+        let blocks = self.blocks()?;
+        let block = blocks
+            .get(index)
+            .filter(|block| block.kind == BlockKind::Quote)?;
+        let start = block.range.start;
+        Some((start, self.callout_header_at(start)?))
     }
 
     /// Parsed callout header at `line_start`, if that line is a callout header.
@@ -1668,40 +2673,110 @@ impl Editor {
         update: diana_core::callout::CalloutUpdate,
         cx: &mut Context<Self>,
     ) -> bool {
+        let new_fold = update.fold;
         let Some(edit) = diana_core::callout::update_header(self.doc.text(), line_start, update)
         else {
             return false;
         };
-        let prev_sel = self.doc.selection();
-        self.edit(cx, |d, now| d.apply_edit(edit, now));
-        // Keep the user's caret out of the header if it was elsewhere, so the card stays rendered.
-        if prev_sel.range().start != line_start {
-            let clamped = prev_sel.head.min(self.doc.text().len());
-            let mut at = clamped;
-            while at > 0 && !self.doc.text().is_char_boundary(at) {
-                at -= 1;
-            }
-            self.doc.set_selection(Selection::caret(at));
-            self.moved(cx);
+        let mut edit = edit;
+        let old = &self.doc.text()[edit.range.clone()];
+        if old == edit.replacement {
+            return false;
         }
+        let old_title = diana_core::callout::title_range(old).unwrap_or(0..0);
+        let new_title = diana_core::callout::title_range(&edit.replacement).unwrap_or(0..0);
+        let map = |at: usize| {
+            if at < edit.range.start {
+                at
+            } else if at > edit.range.end {
+                edit.range.start + edit.replacement.len() + (at - edit.range.end)
+            } else {
+                let old_index = (at - edit.range.start).saturating_sub(old_title.start);
+                let new_text = &edit.replacement[new_title.clone()];
+                let mut index = old_index.min(new_text.len());
+                while !new_text.is_char_boundary(index) {
+                    index -= 1;
+                }
+                edit.range.start + new_title.start + index
+            }
+        };
+        let selection = self.doc.selection();
+        edit.selection = Selection {
+            anchor: map(selection.anchor),
+            head: map(selection.head),
+        };
+        self.doc.apply_edit(edit, Instant::now());
+        self.unmark();
+        if new_fold.is_some() && self.callout_folds.remove(&line_start).is_some() {
+            self.callout_fold_rev = self.callout_fold_rev.wrapping_add(1);
+        }
+        self.changed_with(Some(line_start), cx);
         true
     }
 
-    /// Toggles the collapsed/expanded state of the callout starting at `line_start`.
-    pub fn toggle_callout_fold(
-        &mut self,
-        line_start: usize,
-        default_folded: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let current = self
-            .callout_folds
-            .get(&line_start)
-            .copied()
-            .unwrap_or(default_folded);
-        self.callout_folds.insert(line_start, !current);
+    fn start_callout_fold_anim(&self, line_start: usize, folding: bool) {
+        if !self.live {
+            return;
+        }
+        let Some(prev_layout) = self.layout.clone() else {
+            return;
+        };
+        let Some(prev_card) = prev_layout
+            .callout_boxes
+            .iter()
+            .find(|c| c.start == line_start)
+        else {
+            return;
+        };
+        if prev_card.folded == folding || prev_card.last <= prev_card.first {
+            return;
+        }
+        let mut anim = self.anim.borrow_mut();
+        let (from_bottom, prev_total) =
+            match anim.callout_fold.as_ref().filter(|a| a.start == line_start) {
+                Some(active) => {
+                    let e = block_anim::ease_out_cubic(active.progress.clamp(0.0, 1.0));
+                    let cur_b = active.from_bottom + (prev_card.bottom - active.from_bottom) * e;
+                    let cur_t = active.prev_total_height
+                        + (prev_layout.total_height - active.prev_total_height) * e;
+                    (cur_b, cur_t)
+                }
+                None => (prev_card.bottom, prev_layout.total_height),
+            };
+        anim.callout_fold = Some(block_anim::CalloutFoldAnim::new(
+            line_start,
+            folding,
+            prev_layout,
+            from_bottom,
+            prev_total,
+        ));
+    }
+
+    fn toggle_callout_fold(&mut self, line_start: usize, cx: &mut Context<Self>) {
+        let Some((layout, card)) = self.layout.as_ref().and_then(|layout| {
+            layout
+                .callout_boxes
+                .iter()
+                .find(|card| card.start == line_start)
+                .map(|card| (layout, card))
+        }) else {
+            return;
+        };
+        let folded = !card.folded;
+        let header_end = layout.lines[card.first].start + layout.lines[card.first].len;
+        let last = &layout.lines[card.last];
+        let selection = self.doc.selection().range();
+        let selection_inside =
+            selection.end > header_end && selection.start <= last.start + last.len;
+        self.start_callout_fold_anim(line_start, folded);
+        self.callout_folds.insert(line_start, folded);
         self.callout_fold_rev = self.callout_fold_rev.wrapping_add(1);
-        cx.notify();
+        if folded && selection_inside {
+            self.doc.set_selection(Selection::caret(header_end));
+            self.moved(cx);
+        } else {
+            cx.notify();
+        }
     }
 
     fn on_mouse_down(
@@ -1710,6 +2785,13 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.ctrl_tap.cancel(event.modifiers.control);
+        if let Some(action) = BlockButton::hit(&self.block_controls, event.position) {
+            self.pressed_control = Some(action);
+            self.last_diagram_click = None;
+            cx.notify();
+            return;
+        }
         window.focus(&self.focus, cx);
         if let Some(source) = self.handle_under_pointer(event.position)
             && let Some(bounds) = self.last_bounds
@@ -1733,9 +2815,7 @@ impl Editor {
             return;
         }
         self.unmark();
-        if self.press_copy_button(event.position, cx)
-            || self.press_callout_control(event.position, window, cx)
-        {
+        if self.press_card(event.position, event.modifiers.secondary(cx), cx) {
             return;
         }
         // a double click on a picture or diagram shows it larger
@@ -1829,7 +2909,11 @@ impl Editor {
             && let Some(span) = hit_span(&spans, index)
         {
             match span.kind {
-                markdown::SpanKind::Task { .. } => {
+                markdown::SpanKind::Task { checked } => {
+                    let line = self.doc.text()[..span.range.start]
+                        .bytes()
+                        .filter(|&b| b == b'\n')
+                        .count();
                     let (range, replacement) =
                         diana_core::toggle_task(self.doc.text(), span.range.clone());
                     let before = self.doc.selection();
@@ -1839,6 +2923,7 @@ impl Editor {
                     self.doc.set_selection(before);
                     // the caret did not move: do not scroll back to it
                     self.reveal_caret = false;
+                    self.anim.borrow_mut().trigger_checkbox(line, !checked);
                     return Press::Toggled;
                 }
                 markdown::SpanKind::Tag if link_click => {
@@ -1927,18 +3012,66 @@ impl Editor {
         if self.marked_range.is_some() || text.is_empty() {
             return false;
         }
+        let mut range = self.doc.selection().range();
+        let (text, _) = self.prepare_callout_input(&mut range, text);
         self.edit(cx, |d, now| {
-            d.replace(
-                d.selection().range(),
-                text,
-                diana_core::EditKind::Other,
-                now,
-            )
+            d.replace(range, &text, diana_core::EditKind::Other, now)
         });
         true
     }
 
+    /// Inserts stored attachment Markdown lines (`![alt](...)` or `[name](...)`) as one undo step
+    /// and triggers a block creation animation when standalone image line(s) are inserted.
+    pub fn insert_attachments(&mut self, lines: &[String], cx: &mut Context<Self>) -> bool {
+        if self.marked_range.is_some() || lines.is_empty() {
+            return false;
+        }
+        let joined = lines.join("\n");
+        if joined.is_empty() {
+            return false;
+        }
+        let prev_total = self.layout.as_ref().map(|l| l.total_height);
+        let caret_before = self.doc.selection().range().start;
+        let old_line_h = self
+            .layout
+            .as_ref()
+            .and_then(|l| l.line_for_index(caret_before).map(|i| l.lines[i].height))
+            .unwrap_or(px(28.0));
+        if !self.insert_text(&joined, cx) {
+            return false;
+        }
+        if self.live && lines.iter().any(|l| l.trim_start().starts_with("![")) {
+            let doc_text = self.doc.text();
+            let caret_after = self.doc.selection().head;
+            let start_approx = caret_after.saturating_sub(joined.len());
+            let mut safe = start_approx.min(doc_text.len());
+            while !doc_text.is_char_boundary(safe) {
+                safe -= 1;
+            }
+            let line_range = motion::line_range(doc_text, safe);
+            if doc_text[line_range.clone()].trim().starts_with("![") {
+                let style = cx
+                    .try_global::<BlockAnim>()
+                    .map_or_else(BlockAnimStyle::default, |b| b.0);
+                self.anim.borrow_mut().block_spawn = block_anim::BlockSpawn::new(
+                    line_range.start,
+                    block_anim::SpawnKind::Image {
+                        line_count: lines.len(),
+                        decoded_seen: false,
+                    },
+                    prev_total,
+                    old_line_h,
+                    style,
+                );
+            }
+        }
+        true
+    }
+
     fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.release_block_control(event, cx) {
+            return;
+        }
         self.finish_block_drag(event.position, cx);
         self.drag = None;
         self.sync_selection_menu(cx);
@@ -2102,56 +3235,60 @@ impl Editor {
         });
     }
 
-    /// A press at `position` (window coordinates) on a callout's icon, fold chevron or style
-    /// button. Returns whether the press was consumed.
-    fn press_callout_control(
+    fn release_block_control(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) -> bool {
+        let Some(action) = self.pressed_control.take() else {
+            return false;
+        };
+        cx.notify();
+        if BlockButton::hit(&self.block_controls, event.position) != Some(action) {
+            return true;
+        }
+        match action {
+            BlockAction::Copy(_) => {
+                if let Some(bounds) = self.last_bounds {
+                    self.copy_code_at(event.position - bounds.origin, bounds.size.width, cx);
+                }
+            }
+            BlockAction::Diagram(start, mode) => self.set_diagram_view(start, mode, cx),
+            BlockAction::CalloutIcon(start) => {
+                self.callout_icon_at = Some(start);
+                cx.emit(EditorEvent::CalloutIcon);
+            }
+            BlockAction::CalloutFold(start) => self.toggle_callout_fold(start, cx),
+            BlockAction::Card(start, card_action) => match card_action {
+                CardAction::Edit => self.edit_card_source(start, cx),
+                CardAction::Refresh => self.refresh_card(start, cx),
+                CardAction::Copy => self.copy_card_url(start, cx),
+            },
+        }
+        true
+    }
+
+    /// Sets the display mode (`Source` / `Both` / `Rendered`) for the diagram or math block at
+    /// `start`.
+    pub(crate) fn set_diagram_view(
         &mut self,
-        position: Point<Pixels>,
-        window: &Window,
+        start: usize,
+        mode: DiagramView,
         cx: &mut Context<Self>,
-    ) -> bool {
-        let (Some(bounds), Some(layout)) = (self.last_bounds, self.layout.as_ref()) else {
-            return false;
-        };
-        let local = position - bounds.origin;
-        let width = bounds.size.width;
-        let Some(callout) = layout.callout_box_at(local, width) else {
-            return false;
-        };
-        let start = callout.start;
-        let style_btn = callout.style_button(width);
-        let fold_btn = callout.fold_button(width);
-        let metrics = BlockMetrics::new(window.text_style().font_size.to_pixels(window.rem_size()));
-        let icon_btn = (!callout.header_revealed).then(|| callout.icon_button(&metrics));
-        let default_folded = callout.fold == diana_core::callout::CalloutFold::Collapsed;
-        if style_btn.contains(&local) {
-            self.callout_menu_at = Some((start, position));
-            cx.emit(EditorEvent::CalloutMenu);
-            return true;
+    ) {
+        let prev = self
+            .diagram_views
+            .get(&start)
+            .copied()
+            .unwrap_or(DiagramView::Rendered);
+        if prev == mode {
+            return;
         }
-        if fold_btn.is_some_and(|b| b.contains(&local)) {
-            self.toggle_callout_fold(start, default_folded, cx);
-            return true;
+        if mode == DiagramView::Rendered {
+            self.diagram_views.remove(&start);
+        } else {
+            self.diagram_views.insert(start, mode);
         }
-        if icon_btn.is_some_and(|b| b.contains(&local)) {
-            self.callout_icon_at = Some(start);
-            cx.emit(EditorEvent::CalloutIcon);
-            return true;
-        }
-        false
+        self.diagram_view_rev = self.diagram_view_rev.wrapping_add(1);
+        cx.notify();
     }
 
-    /// A press at `position` (window coordinates) on a code block's copy button. Returns whether
-    /// it was one (the press is then used up: no caret is placed).
-    fn press_copy_button(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) -> bool {
-        let Some(bounds) = self.last_bounds else {
-            return false;
-        };
-        self.copy_code_at(position - bounds.origin, bounds.size.width, cx)
-    }
-
-    /// Copies the code of the block whose copy button is at `at` (editor coordinates) in an
-    /// editor `width` wide, and shows a tick on it for a moment.
     pub(crate) fn copy_code_at(
         &mut self,
         at: Point<Pixels>,
@@ -2162,8 +3299,9 @@ impl Editor {
             return false;
         };
         let Some(code_box) = layout
-            .code_box_at(at, width)
-            .filter(|b| b.copy_button(width).contains(&at))
+            .code_boxes
+            .iter()
+            .find(|box_| layout.copy_button_bounds(box_, width).contains(&at))
         else {
             return false;
         };
@@ -2190,36 +3328,60 @@ impl Editor {
         true
     }
 
-    /// Tracks which code block the mouse is over, for its copy button.
+    fn copy_card_url(&mut self, start: usize, cx: &mut Context<Self>) {
+        let Some(card) = self.card_at_offset(start) else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(card.data.url));
+        let stamp = Instant::now();
+        self.copied_card = Some((start, stamp));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPIED_TICK).await;
+            this.update(cx, |editor, cx| {
+                if editor.copied_card.is_some_and(|(_, at)| at == stamp) {
+                    editor.copied_card = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn update_hover(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
-        let hovered = match (self.last_bounds, self.layout.as_ref()) {
-            (Some(bounds), Some(layout)) => layout
-                .code_box_at(position - bounds.origin, bounds.size.width)
-                .map(|b| b.first),
-            _ => None,
+        let hovered_control = BlockButton::hit(&self.block_controls, position);
+        let hovered_control_blocks = match (self.last_bounds, self.layout.as_ref()) {
+            (Some(bounds), Some(layout))
+                if self
+                    .block_control_clip
+                    .is_some_and(|clip| clip.contains(&position)) =>
+            {
+                HoveredBlocks::at(layout, bounds, position)
+            }
+            _ => HoveredBlocks::default(),
         };
         let table = self.table_under_pointer(position);
-        if table != self.hovered_table {
-            self.hovered_table = table;
-            cx.notify();
-        }
         let block = self.block_under_pointer(position);
-        if block != self.hovered_block {
+        if hovered_control != self.hovered_control
+            || hovered_control_blocks != self.hovered_control_blocks
+            || table != self.hovered_table
+            || block != self.hovered_block
+        {
+            self.hovered_control = hovered_control;
+            self.hovered_control_blocks = hovered_control_blocks;
+            self.hovered_table = table;
             self.hovered_block = block;
             cx.notify();
         }
-        let hovered_callout = match (self.last_bounds, self.layout.as_ref()) {
+        let hovered_card = match (self.last_bounds, self.layout.as_ref()) {
             (Some(bounds), Some(layout)) => layout
-                .callout_box_at(position - bounds.origin, bounds.size.width)
+                .card_box_at(position - bounds.origin)
                 .map(|b| b.start),
             _ => None,
         };
-        if hovered != self.hovered_code {
-            self.hovered_code = hovered;
-            cx.notify();
-        }
-        if hovered_callout != self.hovered_callout {
-            self.hovered_callout = hovered_callout;
+        if hovered_card != self.hovered_card {
+            self.hovered_card = hovered_card;
             cx.notify();
         }
     }
@@ -2240,6 +3402,10 @@ impl Editor {
                 cx.notify();
             }
             return;
+        }
+        if self.pressed_control.is_some() && event.pressed_button != Some(MouseButton::Left) {
+            self.pressed_control = None;
+            cx.notify();
         }
         let Some(drag) = self.drag else {
             self.update_hover(event.position, cx);
@@ -2331,6 +3497,340 @@ struct BlockDrag {
 }
 
 impl Editor {
+    /// Configures the vault root and DB used by link card caching.
+    pub fn set_card_vault(
+        &mut self,
+        vault_root: Option<std::path::PathBuf>,
+        db: Option<diana_core::VaultDb>,
+        cx: &mut Context<Self>,
+    ) {
+        self.cards.borrow_mut().set_vault(vault_root, db);
+        self.queue_card_metadata(cx);
+        cx.notify();
+    }
+
+    /// Enables or disables background network fetching for link cards.
+    pub fn set_card_fetch_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.cards.borrow_mut().set_allow_network(enabled);
+        if enabled {
+            self.queue_card_metadata(cx);
+        }
+        cx.notify();
+    }
+
+    /// Clears all cached link card images and metadata rows for the current vault.
+    pub fn clear_card_cache(&mut self, cx: &mut Context<Self>) {
+        let (root, db) = {
+            let store = self.cards.borrow();
+            (store.vault_root.clone(), store.db.clone())
+        };
+        if let Some(root) = root {
+            crate::link_card::clear_cache(&root, db.as_ref());
+        }
+        self.cards.borrow_mut().reset_cache();
+        cx.notify();
+    }
+
+    /// Where and for which card block a right-click context menu was requested.
+    /// Parsed link card for top-level block `index`, if it is a ` ```card ` block.
+    pub fn card_for_block(&self, index: usize) -> Option<diana_core::card::CardBlock> {
+        let blocks = self.blocks()?;
+        let block = blocks.get(index)?;
+        self.card_at_offset(block.range.start)
+    }
+
+    /// Finds the ` ```card ` block starting at `start` in the current note.
+    pub fn card_at_offset(&self, start: usize) -> Option<diana_core::card::CardBlock> {
+        let (spans, blocks) = (self.spans()?, self.blocks()?);
+        let text = self.doc.text();
+        spans.iter().find_map(|s| {
+            let c = diana_core::card::extract(text, s, &blocks)?;
+            (c.range.start == start).then_some(c)
+        })
+    }
+
+    /// Expands the ` ```card ` block at `start` into editable source and places the caret inside.
+    pub fn edit_card_source(&mut self, start: usize, cx: &mut Context<Self>) {
+        let Some(card) = self.card_at_offset(start) else {
+            return;
+        };
+        if self.card_editing.insert(start) {
+            self.card_edit_rev += 1;
+        }
+        self.doc
+            .set_selection(Selection::caret(card.body_range.start));
+        self.moved(cx);
+    }
+
+    /// Re-fetches web metadata for the card at `start` (overwriting existing fields on success).
+    pub fn refresh_card(&mut self, start: usize, cx: &mut Context<Self>) {
+        let Some(card) = self.card_at_offset(start) else {
+            return;
+        };
+        let url = card.data.url.clone();
+        if !self.cards.borrow_mut().start_meta(&url, true) {
+            return;
+        }
+        self.spawn_card_meta_fetch(url, true, cx);
+        cx.notify();
+    }
+
+    /// Sets or clears (`None`) the per-card `style:` override on the card at `start`.
+    pub fn set_card_style(
+        &mut self,
+        start: usize,
+        style: Option<diana_core::card::CardStyle>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(card) = self.card_at_offset(start) else {
+            return;
+        };
+        let edit = diana_core::card::set_style_edit(self.doc.text(), &card, style);
+        self.apply_format_edit(edit, cx);
+    }
+
+    /// Converts the card block at `start` back into a standard `[title](url)` link.
+    pub fn convert_card_to_link(&mut self, start: usize, cx: &mut Context<Self>) {
+        let Some(card) = self.card_at_offset(start) else {
+            return;
+        };
+        let edit = diana_core::card::to_plain_link_edit(&card);
+        self.apply_format_edit(edit, cx);
+    }
+
+    /// Deletes the entire card block at `start` as one undo step.
+    pub fn delete_card(&mut self, start: usize, cx: &mut Context<Self>) {
+        let Some(card) = self.card_at_offset(start) else {
+            return;
+        };
+        let pending_delete =
+            self.capture_block_delete_range(card.range.start, card.range.end, false, cx);
+        let text = self.doc.text();
+        let end = if text.as_bytes().get(card.range.end) == Some(&b'\n') {
+            card.range.end + 1
+        } else {
+            card.range.end
+        };
+        self.doc.replace(
+            card.range.start..end,
+            "",
+            diana_core::EditKind::Other,
+            Instant::now(),
+        );
+        self.doc.set_selection(Selection::caret(card.range.start));
+        self.changed(cx);
+        self.install_block_delete(pending_delete);
+    }
+
+    fn apply_format_edit(&mut self, edit: diana_core::FormatEdit, cx: &mut Context<Self>) {
+        self.unmark();
+        self.doc.apply_edit(edit, Instant::now());
+        self.changed(cx);
+    }
+
+    fn sync_card_editing(&mut self) {
+        if self.card_editing.is_empty() {
+            return;
+        }
+        let sel = self.doc.selection().range();
+        let (Some(spans), Some(blocks)) = (self.spans(), self.blocks()) else {
+            self.card_editing.clear();
+            self.card_edit_rev += 1;
+            return;
+        };
+        let text = self.doc.text();
+        let before = self.card_editing.len();
+        self.card_editing.retain(|&start| {
+            spans.iter().any(|s| {
+                if s.range.start != start {
+                    return false;
+                }
+                let Some(card) = diana_core::card::extract(text, s, &blocks) else {
+                    return false;
+                };
+                // Keep expanded while selection touches the block interior (or non-empty overlap).
+                sel.start <= card.range.end && sel.end >= card.range.start
+            })
+        });
+        if self.card_editing.len() != before {
+            self.card_edit_rev += 1;
+        }
+    }
+
+    fn selected_card_start(&self) -> Option<usize> {
+        if !self.live || !self.doc.selection().is_empty() {
+            return None;
+        }
+        let head = self.doc.selection().head;
+        self.layout.as_ref()?.card_at_start(head).map(|c| c.start)
+    }
+
+    fn delete_selected_card(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(start) = self.selected_card_start() else {
+            return false;
+        };
+        self.delete_card(start, cx);
+        true
+    }
+
+    fn open_line_below_card(&mut self) -> bool {
+        let Some(start) = self.selected_card_start() else {
+            return false;
+        };
+        let Some(card) = self.card_at_offset(start) else {
+            return false;
+        };
+        let at = card.range.end;
+        self.doc
+            .replace(at..at, "\n", diana_core::EditKind::Other, Instant::now());
+        self.doc.set_selection(Selection::caret(at + 1));
+        true
+    }
+
+    fn press_card(
+        &mut self,
+        position: Point<Pixels>,
+        secondary: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (Some(bounds), Some(layout)) = (self.last_bounds, self.layout.as_ref()) else {
+            return false;
+        };
+        let local = position - bounds.origin;
+        let Some(cbox) = layout.card_box_at(local) else {
+            return false;
+        };
+        let start = cbox.start;
+        if secondary {
+            if let Some(card) = self.card_at_offset(start)
+                && card.data.is_http()
+            {
+                cx.open_url(&card.data.url);
+            }
+            return true;
+        }
+        self.doc.set_selection(Selection::caret(start));
+        self.moved(cx);
+        true
+    }
+
+    pub(crate) fn queue_card_images(&mut self, urls: Vec<String>, cx: &mut Context<Self>) {
+        let root = self.cards.borrow().vault_root.clone();
+        let Some(root) = root else {
+            return;
+        };
+        for url in urls {
+            let root = root.clone();
+            let u = url.clone();
+            let task = cx
+                .background_executor()
+                .spawn(async move { crate::link_card::download_image_to_cache(&root, &u) });
+            cx.spawn(async move |this, cx| {
+                let result = task.await;
+                let _ = this.update(cx, |editor, cx| {
+                    editor.cards.borrow_mut().finish_image(url, result);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn queue_card_metadata(&mut self, cx: &mut Context<Self>) {
+        if !self.live {
+            return;
+        }
+        let (Some(spans), Some(blocks)) = (self.spans(), self.blocks()) else {
+            return;
+        };
+        let text = self.doc.text();
+        let mut to_fetch = Vec::new();
+        for span in spans.iter() {
+            let Some(card) = diana_core::card::extract(text, span, &blocks) else {
+                continue;
+            };
+            if self.card_editing.contains(&card.range.start) || !card.data.needs_metadata() {
+                continue;
+            }
+            if self.cards.borrow_mut().start_meta(&card.data.url, false) {
+                to_fetch.push(card.data.url);
+            }
+        }
+        for url in to_fetch {
+            self.spawn_card_meta_fetch(url, false, cx);
+        }
+    }
+
+    fn spawn_card_meta_fetch(&mut self, url: String, overwrite: bool, cx: &mut Context<Self>) {
+        let db = self.cards.borrow().db.clone();
+        let u = url.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { crate::link_card::fetch_metadata(&u, db.as_ref(), overwrite) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |editor, cx| match result {
+                Ok(meta) => {
+                    editor.cards.borrow_mut().finish_meta(&url, true);
+                    editor.apply_fetched_card_meta(&url, &meta, overwrite, cx);
+                }
+                Err(_) => {
+                    editor.cards.borrow_mut().finish_meta(&url, false);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn apply_fetched_card_meta(
+        &mut self,
+        url: &str,
+        meta: &diana_core::card::PageMetadata,
+        overwrite: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(spans), Some(blocks)) = (self.spans(), self.blocks()) else {
+            return;
+        };
+        let text = self.doc.text();
+        let target = spans.iter().find_map(|s| {
+            let card = diana_core::card::extract(text, s, &blocks)?;
+            (card.data.url == url).then_some(card)
+        });
+        let Some(card) = target else {
+            return;
+        };
+        if let Some(edit) =
+            diana_core::card::apply_metadata_edit(self.doc.text(), &card, meta, overwrite)
+        {
+            let prev_sel = self.doc.selection();
+            let delta =
+                edit.replacement.len() as isize - (edit.range.end - edit.range.start) as isize;
+            let shift = |p: usize| -> usize {
+                if p >= edit.range.end {
+                    (p as isize + delta).max(0) as usize
+                } else if p > edit.range.start {
+                    edit.range.start
+                } else {
+                    p
+                }
+            };
+            let new_sel = Selection {
+                anchor: shift(prev_sel.anchor),
+                head: shift(prev_sel.head),
+            };
+            self.doc.replace(
+                edit.range,
+                &edit.replacement,
+                diana_core::EditKind::Other,
+                Instant::now(),
+            );
+            self.doc.set_selection(new_sel);
+            self.changed(cx);
+        }
+    }
+
     fn queue_diagrams(&mut self, cx: &mut Context<Self>) {
         let (Some(spans), Some(blocks)) = (self.spans(), self.blocks()) else {
             return;
@@ -2370,6 +3870,7 @@ impl Editor {
 impl Render for Editor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.queue_diagrams(cx);
+        self.queue_card_metadata(cx);
         div()
             .key_context(CONTEXT)
             .track_focus(&self.focus)
@@ -2383,19 +3884,74 @@ impl Render for Editor {
             }))
             .on_action(cx.listener(|t, _: &MoveBlockUp, _, cx| t.move_block_by(-1, cx)))
             .on_action(cx.listener(|t, _: &MoveBlockDown, _, cx| t.move_block_by(1, cx)))
+            .capture_key_down(cx.listener(|t, e: &KeyDownEvent, _, _| {
+                if e.keystroke.key != "control" {
+                    t.ctrl_tap.cancel(e.keystroke.modifiers.control);
+                }
+            }))
+            .on_modifiers_changed(cx.listener(|t, e: &ModifiersChangedEvent, _, cx| {
+                if t.ctrl_tap.on_modifiers(e.modifiers, Instant::now()) {
+                    t.select_current_block(cx);
+                }
+            }))
             .on_action(cx.listener(|t, _: &Backspace, _, cx| {
                 let min = t.visible_start();
                 let sel = t.doc.selection();
                 if min > 0 && sel.is_empty() && sel.head <= min {
                     return;
                 }
-                if !t.delete_picture(cx) {
+                let before = t.version();
+                if !t.delete_in_callout_title(motion::prev_grapheme, true, cx)
+                    && !t.backspace_empty_code_block(cx)
+                    && !t.backspace_quote_prefix(cx)
+                    && !t.delete_picture(cx)
+                    && !t.delete_selected_card(cx)
+                {
+                    let pending_delete = (!sel.is_empty())
+                        .then(|| {
+                            let r = sel.range();
+                            let selected = &t.doc.text()[r.clone()];
+                            selected.contains('\n').then(|| {
+                                let keep_empty = !selected.ends_with('\n');
+                                t.capture_block_delete_range(r.start, r.end, keep_empty, cx)
+                            })
+                        })
+                        .flatten()
+                        .flatten();
                     t.edit(cx, |d, n| d.backspace(n));
+                    if t.version() != before {
+                        t.install_block_delete(pending_delete);
+                    }
+                }
+                if t.version() != before {
+                    cx.emit(EditorEvent::TypeSound(TypeSoundKind::Backspace));
                 }
             }))
             .on_action(cx.listener(|t, _: &Delete, _, cx| {
-                if !t.delete_picture(cx) {
+                let sel = t.doc.selection();
+                let before = t.version();
+                if !t.delete_in_callout_title(motion::next_grapheme, false, cx)
+                    && !t.delete_picture(cx)
+                    && !t.delete_selected_card(cx)
+                {
+                    let pending_delete = (!sel.is_empty())
+                        .then(|| {
+                            let r = sel.range();
+                            let selected = &t.doc.text()[r.clone()];
+                            selected.contains('\n').then(|| {
+                                let keep_empty = !selected.ends_with('\n');
+                                t.capture_block_delete_range(r.start, r.end, keep_empty, cx)
+                            })
+                        })
+                        .flatten()
+                        .flatten();
                     t.edit(cx, |d, n| d.delete_forward(n));
+                    if t.version() != before {
+                        t.install_block_delete(pending_delete);
+                    }
+                }
+                if t.version() != before {
+                    cx.emit(EditorEvent::TypeSound(TypeSoundKind::Backspace));
                 }
             }))
             .on_action(cx.listener(|t, _: &DeleteWordBackward, _, cx| {
@@ -2404,33 +3960,65 @@ impl Render for Editor {
                 if min > 0 && sel.is_empty() && sel.head <= min {
                     return;
                 }
-                t.edit(cx, |d, n| d.delete_word_backward(n));
-                t.clamp_selection_to_visible();
+                let before = t.version();
+                if !t.delete_in_callout_title(motion::prev_word, false, cx) {
+                    t.edit(cx, |d, n| d.delete_word_backward(n));
+                    t.clamp_selection_to_visible();
+                }
+                if t.version() != before {
+                    cx.emit(EditorEvent::TypeSound(TypeSoundKind::Backspace));
+                }
             }))
             .on_action(cx.listener(|t, _: &DeleteWordForward, _, cx| {
-                t.edit(cx, |d, n| d.delete_word_forward(n))
+                let before = t.version();
+                if !t.delete_in_callout_title(motion::next_word, false, cx) {
+                    t.edit(cx, |d, n| d.delete_word_forward(n));
+                }
+                if t.version() != before {
+                    cx.emit(EditorEvent::TypeSound(TypeSoundKind::Backspace));
+                }
             }))
             .on_action(cx.listener(|t, _: &Enter, _, cx| {
-                if t.slash_key(SlashKey::Accept, cx) {
+                if t.block_menu_key(BlockMenuKey::Accept, cx)
+                    || t.slash_key(SlashKey::Accept, cx)
+                    || t.link_suggest_key(SlashKey::Accept, cx)
+                {
                     return;
                 }
-                // Enter on a picture opens the next line (and that is all)
-                if t.open_line_below_picture() {
+                if t.enter_callout_body(cx) {
+                    cx.emit(EditorEvent::TypeSound(TypeSoundKind::Enter));
+                    return;
+                }
+                // Enter on a picture or selected link card opens the next line
+                if t.open_line_below_picture() || t.open_line_below_card() {
                     t.changed(cx);
                 } else if !t.table_enter(cx) {
                     t.edit(cx, |d, n| d.enter(n));
                 }
+                cx.emit(EditorEvent::TypeSound(TypeSoundKind::Enter));
             }))
             .on_action(cx.listener(|t, _: &Escape, _, cx| {
                 // without a menu Escape is not ours: let the window handle it
-                if !t.cancel_block_drag(cx) && !t.slash_key(SlashKey::Close, cx) {
+                if !t.cancel_block_drag(cx)
+                    && !t.block_menu_key(BlockMenuKey::Close, cx)
+                    && !t.slash_key(SlashKey::Close, cx)
+                    && !t.link_suggest_key(SlashKey::Close, cx)
+                {
                     cx.propagate();
                 }
             }))
             .on_action(cx.listener(|t, _: &Tab, _, cx| t.tab(cx)))
             .on_action(cx.listener(|t, _: &OutdentLine, _, cx| t.outdent(cx)))
-            .on_action(cx.listener(|t, _: &Left, _, cx| t.step(false, false, cx)))
-            .on_action(cx.listener(|t, _: &Right, _, cx| t.step(true, false, cx)))
+            .on_action(cx.listener(|t, _: &Left, _, cx| {
+                if !t.block_menu_key(BlockMenuKey::Left, cx) {
+                    t.step(false, false, cx);
+                }
+            }))
+            .on_action(cx.listener(|t, _: &Right, _, cx| {
+                if !t.block_menu_key(BlockMenuKey::Right, cx) {
+                    t.step(true, false, cx);
+                }
+            }))
             .on_action(cx.listener(|t, _: &SelectLeft, _, cx| t.step(false, true, cx)))
             .on_action(cx.listener(|t, _: &SelectRight, _, cx| t.step(true, true, cx)))
             .on_action(
@@ -2461,12 +4049,18 @@ impl Render for Editor {
             )
             .on_action(cx.listener(|t, _: &SelectAll, _, cx| t.motion(cx, |d| d.select_all())))
             .on_action(cx.listener(|t, _: &Up, _, cx| {
-                if !t.slash_key(SlashKey::Up, cx) {
+                if !t.block_menu_key(BlockMenuKey::Up, cx)
+                    && !t.slash_key(SlashKey::Up, cx)
+                    && !t.link_suggest_key(SlashKey::Up, cx)
+                {
                     t.vertical(false, false, false, cx);
                 }
             }))
             .on_action(cx.listener(|t, _: &Down, _, cx| {
-                if !t.slash_key(SlashKey::Down, cx) {
+                if !t.block_menu_key(BlockMenuKey::Down, cx)
+                    && !t.slash_key(SlashKey::Down, cx)
+                    && !t.link_suggest_key(SlashKey::Down, cx)
+                {
                     t.vertical(true, false, false, cx);
                 }
             }))
@@ -2541,6 +4135,7 @@ mod tests {
         ];
         for (name, source) in [
             ("mod.rs", include_str!("mod.rs")),
+            ("block_anim.rs", include_str!("block_anim.rs")),
             ("element.rs", include_str!("element.rs")),
             ("drag.rs", include_str!("drag.rs")),
             ("input.rs", include_str!("input.rs")),
@@ -2752,6 +4347,63 @@ mod gpui_tests {
     }
 
     #[gpui::test]
+    fn double_ctrl_toggles_block_menu_and_ignores_chords(cx: &mut TestAppContext) {
+        // State machine unit checks: solo double-tap triggers; chords, holds, and timeouts do not.
+        let t0 = Instant::now();
+        let ctrl = Modifiers::control();
+        let none = Modifiers::none();
+        let mut tap = CtrlDoubleTap::default();
+        assert!(!tap.on_modifiers(ctrl, t0));
+        assert!(!tap.on_modifiers(none, t0 + Duration::from_millis(60)));
+        assert!(!tap.on_modifiers(ctrl, t0 + Duration::from_millis(140)));
+        assert!(tap.on_modifiers(none, t0 + Duration::from_millis(200)));
+
+        // Ctrl+C chord taints the press and never triggers double-Ctrl.
+        let mut chord = CtrlDoubleTap::default();
+        assert!(!chord.on_modifiers(ctrl, t0));
+        chord.cancel(true);
+        assert!(!chord.on_modifiers(none, t0 + Duration::from_millis(60)));
+        assert!(!chord.on_modifiers(ctrl, t0 + Duration::from_millis(140)));
+        assert!(!chord.on_modifiers(none, t0 + Duration::from_millis(200)));
+
+        // Too slow between taps does not trigger.
+        let mut slow = CtrlDoubleTap::default();
+        assert!(!slow.on_modifiers(ctrl, t0));
+        assert!(!slow.on_modifiers(none, t0 + Duration::from_millis(50)));
+        assert!(!slow.on_modifiers(ctrl, t0 + Duration::from_millis(500)));
+        assert!(!slow.on_modifiers(none, t0 + Duration::from_millis(560)));
+
+        // End-to-end Editor test: double-tap Ctrl selects the block under the caret and toggles off.
+        let (editor, cx) = setup_live("# First\n\nSecond paragraph\n", cx);
+        cx.simulate_keystrokes("down down");
+        redraw(cx);
+        let events = Rc::new(Cell::new(0usize));
+        let seen = events.clone();
+        let _subscription = cx.update(|_, cx| {
+            cx.subscribe(&editor, move |_, event, _| {
+                if matches!(event, EditorEvent::BlockMenu) {
+                    seen.set(seen.get() + 1);
+                }
+            })
+        });
+        cx.simulate_modifiers_change(ctrl);
+        cx.simulate_modifiers_change(none);
+        cx.simulate_modifiers_change(ctrl);
+        cx.simulate_modifiers_change(none);
+        assert_eq!(events.get(), 1);
+        let opened = editor.update(cx, |e, _| e.take_block_menu());
+        assert_eq!(opened.map(|(index, _)| index), Some(1));
+
+        editor.update(cx, |e, cx| e.set_highlighted_block(Some(1), cx));
+        cx.simulate_modifiers_change(ctrl);
+        cx.simulate_modifiers_change(none);
+        cx.simulate_modifiers_change(ctrl);
+        cx.simulate_modifiers_change(none);
+        assert_eq!(events.get(), 2);
+        assert_eq!(editor.update(cx, |e, _| e.take_block_menu()), None);
+    }
+
+    #[gpui::test]
     fn block_drag_commits_once_and_escape_and_reload_cancel(cx: &mut TestAppContext) {
         let original = "# First\n\n# Second\n\n# Third\n";
         let (editor, cx) = setup_live(original, cx);
@@ -2874,24 +4526,76 @@ mod gpui_tests {
     }
 
     #[gpui::test]
-    fn mermaid_preview_reveals_source_on_click_without_editing(cx: &mut TestAppContext) {
+    fn mermaid_preview_stays_rendered_on_focus_and_switches_modes(cx: &mut TestAppContext) {
         let original = "Before\n\n```mermaid\nflowchart LR\nA --> B\n```\n\nAfter";
         let (editor, cx) = setup_live(original, cx);
         settle(cx);
         redraw(cx);
-        let target = editor.read_with(cx, |editor, _| {
+        let (target, block_start) = editor.read_with(cx, |editor, _| {
             let layout = editor.layout.as_ref().unwrap();
             let line = &layout.lines[2];
             assert!(line.image.is_some());
             assert_eq!(layout.lines[3].height, Pixels::ZERO);
             assert_eq!(layout.lines[5].height, Pixels::ZERO);
-            layout.index_for_position(point(line.x + px(10.0), line.y + px(10.0)))
+            (
+                layout.index_for_position(point(line.x + px(10.0), line.y + px(10.0))),
+                line.start,
+            )
         });
+        // Focusing/placing caret on the diagram selects it as a whole (ring, no caret) instead of
+        // jumping to source.
         caret_to(&editor, target, cx);
+        editor.read_with(cx, |editor, _| {
+            let layout = editor.layout.as_ref().unwrap();
+            assert!(layout.lines[2].image.is_some());
+            assert_eq!(layout.picture_line_index(target), Some(2));
+            assert!(!editor.doc.is_modified());
+        });
+        // Right steps cleanly past the whole rendered diagram block onto the next line.
+        cx.dispatch_action(Right);
+        assert_eq!(
+            selection_of(&editor, cx).head,
+            original.find("\n\nAfter").unwrap() + 1
+        );
+        caret_to(&editor, target, cx);
+        // Switching to Source reveals editable lines with no preview image and normal caret.
+        editor.update(cx, |e, cx| {
+            e.set_diagram_view(block_start, DiagramView::Source, cx)
+        });
+        redraw(cx);
+        editor.read_with(cx, |editor, _| {
+            assert_eq!(
+                editor.layout.as_ref().unwrap().picture_line_index(target),
+                None
+            );
+        });
+        redraw(cx);
         assert_eq!(shown(&editor, cx)[3], "flowchart LR");
         editor.read_with(cx, |editor, _| {
-            assert!(editor.layout.as_ref().unwrap().lines[2].image.is_none());
-            assert!(!editor.doc.is_modified());
+            let layout = editor.layout.as_ref().unwrap();
+            assert!(layout.lines[2].image.is_none());
+            assert!(layout.lines[5].diagram_preview.is_none());
+        });
+        // Switching to Both shows editable source and the rendered preview beneath the closing line.
+        editor.update(cx, |e, cx| {
+            e.set_diagram_view(block_start, DiagramView::Both, cx)
+        });
+        redraw(cx);
+        assert_eq!(shown(&editor, cx)[3], "flowchart LR");
+        editor.read_with(cx, |editor, _| {
+            let layout = editor.layout.as_ref().unwrap();
+            assert!(layout.lines[2].image.is_none());
+            assert!(layout.lines[5].diagram_preview.is_some());
+        });
+        // Switching back to Rendered hides source lines again.
+        editor.update(cx, |e, cx| {
+            e.set_diagram_view(block_start, DiagramView::Rendered, cx)
+        });
+        redraw(cx);
+        editor.read_with(cx, |editor, _| {
+            let layout = editor.layout.as_ref().unwrap();
+            assert!(layout.lines[2].image.is_some());
+            assert_eq!(layout.lines[3].height, Pixels::ZERO);
         });
         caret_to(&editor, 0, cx);
         editor.update(cx, |editor, cx| editor.set_live(false, cx));
@@ -2901,12 +4605,12 @@ mod gpui_tests {
     }
 
     #[gpui::test]
-    fn plantuml_preview_reveals_source_on_click_without_editing(cx: &mut TestAppContext) {
+    fn plantuml_preview_stays_rendered_on_focus_and_enlarges(cx: &mut TestAppContext) {
         let original = "Before\n\n```plantuml\nAlice -> Bob: Hi\n```\n\nAfter";
         let (editor, cx) = setup_live(original, cx);
         settle(cx);
         redraw(cx);
-        let (target, inside) = editor.read_with(cx, |editor, _| {
+        let (target, block_start, inside) = editor.read_with(cx, |editor, _| {
             let layout = editor.layout.as_ref().unwrap();
             let line = &layout.lines[2];
             assert!(line.image.is_some());
@@ -2918,6 +4622,7 @@ mod gpui_tests {
             );
             (
                 layout.index_for_position(point(line.x + px(10.0), line.y + px(10.0))),
+                line.start,
                 inside,
             )
         });
@@ -2925,6 +4630,14 @@ mod gpui_tests {
         let enlarged = editor.update(cx, |e, _| e.take_enlarged()).unwrap();
         assert!(enlarged.surface);
         caret_to(&editor, target, cx);
+        editor.read_with(cx, |editor, _| {
+            assert!(editor.layout.as_ref().unwrap().lines[2].image.is_some());
+            assert!(!editor.doc.is_modified());
+        });
+        editor.update(cx, |e, cx| {
+            e.set_diagram_view(block_start, DiagramView::Source, cx)
+        });
+        redraw(cx);
         assert_eq!(shown(&editor, cx)[3], "Alice -> Bob: Hi");
         editor.read_with(cx, |editor, _| {
             assert!(editor.layout.as_ref().unwrap().lines[2].image.is_none());
@@ -3285,6 +4998,51 @@ body", cx,
     }
 
     #[gpui::test]
+    fn code_and_diagram_source_controls_share_the_opening_row(cx: &mut TestAppContext) {
+        let source = concat!(
+            "Before\n\n",
+            "```rust\nlet x = 1;\n```\n\n",
+            "```math\nE = mc^2\n```\n\n",
+            "```mermaid\nflowchart LR\nA --> B\n```"
+        );
+        let (editor, cx) = setup_live(source, cx);
+        let math = source.find("```math").unwrap();
+        let mermaid = source.find("```mermaid").unwrap();
+        editor.update(cx, |e, cx| {
+            e.set_diagram_view(math, DiagramView::Source, cx);
+            e.set_diagram_view(mermaid, DiagramView::Both, cx);
+        });
+        let rust = source.find("```rust").unwrap();
+        for start in [rust, math, mermaid] {
+            caret_to(&editor, start + 4, cx);
+            editor.read_with(cx, |e, _| {
+                let layout = e.layout.as_ref().unwrap();
+                let width = e.last_bounds.unwrap().size.width;
+                let code = layout
+                    .code_boxes
+                    .iter()
+                    .find(|code| layout.lines[code.first].start == start)
+                    .unwrap();
+                let line = &layout.lines[code.first];
+                let copy = layout.copy_button_bounds(code, width);
+                assert_eq!(line.code, CodeLine::Fence);
+                assert!(line.y + line.pad_top < copy.bottom());
+                assert!(line.x + line.wrap_width <= copy.left());
+                if start != rust {
+                    let diagram = layout
+                        .diagram_boxes
+                        .iter()
+                        .find(|diagram| diagram.start == start)
+                        .unwrap();
+                    let switcher = diagram.switcher_bounds(width);
+                    assert_eq!(switcher.top(), copy.top());
+                    assert!(copy.right() < switcher.left());
+                }
+            });
+        }
+    }
+
+    #[gpui::test]
     fn fences_take_no_room_until_the_caret_enters_the_block(cx: &mut TestAppContext) {
         let (editor, cx) = setup_live("a\n\n```rust\nlet x = 1;\n```\n\nb", cx);
         caret_to(&editor, 0, cx);
@@ -3371,6 +5129,125 @@ body", cx,
     }
 
     #[gpui::test]
+    fn focusing_callout_keeps_rendered_title_and_controls_in_place(cx: &mut TestAppContext) {
+        let source = "intro\n\n> [!tip]+ A tip\n> Body";
+        let (editor, cx) = setup_live(source, cx);
+        caret_to(&editor, 0, cx);
+        let geometry = |e: &Editor| {
+            let bounds = e.last_bounds.unwrap();
+            let layout = e.layout.as_ref().unwrap();
+            let card = &layout.callout_boxes[0];
+            let header = &layout.lines[card.first];
+            let fold = card.fold_button(bounds.size.width).unwrap();
+            assert!(header.x + header.wrap_width <= fold.left());
+            (fold, card.header_top, layout.lines[card.last].y)
+        };
+        let rendered = editor.read_with(cx, |e, _| geometry(e));
+        caret_to(&editor, source.find("A tip").unwrap(), cx);
+        editor.read_with(cx, |e, _| {
+            assert_eq!(
+                e.layout.as_ref().unwrap().lines[2]
+                    .display
+                    .as_ref()
+                    .unwrap()
+                    .text,
+                "A tip"
+            );
+            assert_eq!(geometry(e), rendered);
+        });
+    }
+
+    #[gpui::test]
+    fn callout_title_accepts_ime_and_protects_its_marker(cx: &mut TestAppContext) {
+        let source = "Before\n\n> [!tip|c=blue]-\n> Body";
+        let (editor, cx) = setup_live(source, cx);
+        let line_start = source.find('>').unwrap();
+        let title_start = source.find("\n> Body").unwrap();
+        caret_to(&editor, line_start, cx);
+        assert_eq!(selection_of(&editor, cx).head, title_start);
+        assert_eq!(shown(&editor, cx)[2], "Tip");
+        cx.dispatch_action(Backspace);
+        cx.dispatch_action(DeleteWordBackward);
+        assert_eq!(text(&editor, cx), source);
+
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.replace_and_mark_text_in_range(None, "\u{4e2d}", Some(1..1), window, cx);
+                assert_eq!(editor.marked_range, Some(title_start + 1..title_start + 4));
+                editor.replace_text_in_range(None, "\u{4e2d}\u{6587}", window, cx);
+            });
+        });
+        redraw(cx);
+        assert_eq!(shown(&editor, cx)[2], "\u{4e2d}\u{6587}");
+        assert_eq!(
+            text(&editor, cx),
+            "Before\n\n> [!tip|c=blue]- \u{4e2d}\u{6587}\n> Body"
+        );
+        let text_before_enter = text(&editor, cx);
+        cx.dispatch_action(Enter);
+        redraw(cx);
+        assert_eq!(text(&editor, cx), text_before_enter);
+        assert_eq!(
+            selection_of(&editor, cx).head,
+            text_before_enter.find("Body").unwrap()
+        );
+        editor.read_with(cx, |e, _| {
+            assert!(!e.layout.as_ref().unwrap().callout_boxes[0].folded)
+        });
+        cx.dispatch_action(Undo);
+        redraw(cx);
+        assert_eq!(text(&editor, cx), source);
+        assert_eq!(shown(&editor, cx)[2], "Tip");
+    }
+
+    #[gpui::test]
+    fn callout_title_can_be_selected_in_place_and_enter_adds_a_body(cx: &mut TestAppContext) {
+        let source = "> [!note|unknown=keep] Existing";
+        let (editor, cx) = setup_live(source, cx);
+        let title = source.find("Existing").unwrap();
+        let caret_target = editor.read_with(cx, |e, _| {
+            let bounds = e.last_bounds.unwrap();
+            bounds.origin
+                + e.layout.as_ref().unwrap().position_for_index(title)
+                + point(px(0.0), px(2.0))
+        });
+        cx.simulate_mouse_down(caret_target, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_up(caret_target, MouseButton::Left, gpui::Modifiers::none());
+        assert_eq!(selection_of(&editor, cx).head, title);
+        editor.update(cx, |e, cx| e.select_range(title..source.len(), cx));
+        cx.dispatch_action(Backspace);
+        redraw(cx);
+        assert_eq!(shown(&editor, cx)[0], "Note");
+        editor.update(cx, |e, cx| {
+            e.insert_text("New\r\n title", cx);
+        });
+        assert_eq!(text(&editor, cx), "> [!note|unknown=keep] New  title");
+        cx.dispatch_action(Enter);
+        assert_eq!(text(&editor, cx), "> [!note|unknown=keep] New  title\n> ");
+    }
+
+    #[gpui::test]
+    fn blockquote_stays_rendered_and_backspace_peels_quote_level(cx: &mut TestAppContext) {
+        let source = "top\n> > nested";
+        let (editor, cx) = setup_live(source, cx);
+        let nested = source.find("nested").unwrap();
+        // Moving into the quote clamps past `> > ` and keeps it rendered (no raw `> ` shown).
+        caret_to(&editor, 4, cx);
+        assert_eq!(selection_of(&editor, cx).head, nested);
+        assert_eq!(shown(&editor, cx)[1], "nested");
+        // Left from the start of quote content jumps to the end of the previous line.
+        cx.dispatch_action(Left);
+        assert_eq!(selection_of(&editor, cx).head, 3);
+        // Back to the quote: first Backspace peels one level, second turns it into plain text.
+        caret_to(&editor, nested, cx);
+        cx.dispatch_action(Backspace);
+        assert_eq!(text(&editor, cx), "top\n> nested");
+        assert_eq!(shown(&editor, cx)[1], "nested");
+        cx.dispatch_action(Backspace);
+        assert_eq!(text(&editor, cx), "top\nnested");
+    }
+
+    #[gpui::test]
     fn callout_renders_card_folds_and_updates_color_and_icon(cx: &mut TestAppContext) {
         use diana_core::callout::{CalloutColor, CalloutFold, CalloutUpdate};
         let src = "intro\n\n> [!tip|color=blue icon=🚀]- Title\n> body line\n\nafter";
@@ -3384,14 +5261,13 @@ body", cx,
             assert_eq!(card.icon, "🚀");
             assert_eq!(card.title, "Title");
             assert!(card.folded);
-            assert!(!card.header_revealed);
             // folded body line takes zero height
             assert_eq!(layout.lines[card.first + 1].height, Pixels::ZERO);
         });
 
         // Toggle fold expands the body line
         let callout_start = src.find("> [!tip").unwrap();
-        editor.update(cx, |e, cx| e.toggle_callout_fold(callout_start, true, cx));
+        editor.update(cx, |e, cx| e.toggle_callout_fold(callout_start, cx));
         cx.run_until_parked();
         cx.update(|window, _| window.refresh());
         editor.read_with(cx, |e, _| {
@@ -3407,7 +5283,6 @@ body", cx,
         editor.read_with(cx, |e, _| {
             let layout = e.layout.as_ref().unwrap();
             assert_eq!(layout.callout_boxes.len(), 1);
-            assert!(!layout.callout_boxes[0].header_revealed);
         });
 
         // Updating color and icon rewrites the header with canonical `color=` / `icon=`
@@ -3444,7 +5319,15 @@ body", cx,
             assert_eq!(layout.callout_boxes.len(), 1);
             let card = &layout.callout_boxes[0];
             assert_eq!(card.last, card.first + 1);
-            assert!(card.header_revealed);
+            assert!(
+                layout.lines[card.first]
+                    .display
+                    .as_ref()
+                    .unwrap()
+                    .block
+                    .callout
+                    .is_some()
+            );
             assert!(layout.lines[card.first].x > Pixels::ZERO);
         });
     }
@@ -3472,6 +5355,84 @@ body", cx,
             cx.dispatch_action(Undo);
             assert_eq!(text(&editor, cx), "hello world");
         }
+    }
+
+    #[gpui::test]
+    fn block_control_click_requires_a_visible_target_and_release_over_it(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("Before\n\n```rust\nlet x = 1;\n```\n", cx);
+        caret_to(&editor, 0, cx);
+        redraw(cx);
+        let (button, outside) = editor.read_with(cx, |e, _| {
+            let bounds = e.last_bounds.unwrap();
+            let layout = e.layout.as_ref().unwrap();
+            let copy = layout.copy_button_bounds(&layout.code_boxes[0], bounds.size.width);
+            (
+                bounds.origin + copy.center(),
+                bounds.origin + point(px(8.0), px(5.0)),
+            )
+        });
+        let modifiers = gpui::Modifiers::none();
+
+        cx.simulate_mouse_down(button, MouseButton::Left, modifiers);
+        cx.simulate_mouse_up(button, MouseButton::Left, modifiers);
+        assert!(cx.read_from_clipboard().is_none());
+
+        cx.simulate_mouse_move(button, None, modifiers);
+        redraw(cx);
+        let selection = editor.read_with(cx, |e, _| e.doc.selection());
+        assert!(editor.read_with(cx, |e, _| matches!(
+            e.hovered_control,
+            Some(BlockAction::Copy(_))
+        )));
+
+        cx.simulate_mouse_down(button, MouseButton::Left, modifiers);
+        assert!(cx.read_from_clipboard().is_none());
+        cx.simulate_mouse_move(outside, MouseButton::Left, modifiers);
+        cx.simulate_mouse_up(outside, MouseButton::Left, modifiers);
+        assert!(cx.read_from_clipboard().is_none());
+
+        cx.simulate_mouse_move(button, None, modifiers);
+        redraw(cx);
+        cx.simulate_mouse_down(button, MouseButton::Left, modifiers);
+        cx.simulate_mouse_up(button, MouseButton::Left, modifiers);
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("let x = 1;")
+        );
+        assert_eq!(editor.read_with(cx, |e, _| e.doc.selection()), selection);
+    }
+
+    #[gpui::test]
+    fn copy_control_stays_visible_when_clicking_into_code(cx: &mut TestAppContext) {
+        let source = "Before\n\n```rust\nlet x = 1;\n```";
+        let (editor, cx) = setup_live(source, cx);
+        caret_to(&editor, 0, cx);
+        let mouse = editor.read_with(cx, |e, _| {
+            e.last_bounds.unwrap().origin
+                + e.layout
+                    .as_ref()
+                    .unwrap()
+                    .position_for_index(source.find("let x").unwrap())
+                + point(px(3.0), px(4.0))
+        });
+        let modifiers = gpui::Modifiers::none();
+        cx.simulate_mouse_move(mouse, None, modifiers);
+        redraw(cx);
+        let copy_bounds = |e: &Editor| {
+            e.block_controls
+                .iter()
+                .find(|button| matches!(button.action, BlockAction::Copy(_)))
+                .map(|button| button.bounds)
+        };
+        let before = editor.read_with(cx, |e, _| copy_bounds(e)).unwrap();
+        cx.simulate_mouse_down(mouse, MouseButton::Left, modifiers);
+        redraw(cx);
+        assert_eq!(editor.read_with(cx, |e, _| copy_bounds(e)), Some(before));
+        cx.simulate_mouse_up(mouse, MouseButton::Left, modifiers);
+        redraw(cx);
+        assert_eq!(editor.read_with(cx, |e, _| copy_bounds(e)), Some(before));
     }
 
     #[gpui::test]
@@ -4308,8 +6269,10 @@ body", cx,
         let changes = Rc::new(Cell::new(0));
         let seen = changes.clone();
         cx.update(|_, cx| {
-            cx.subscribe(&editor, move |_, _: &EditorEvent, _| {
-                seen.set(seen.get() + 1)
+            cx.subscribe(&editor, move |_, event: &EditorEvent, _| {
+                if matches!(event, EditorEvent::Changed { .. }) {
+                    seen.set(seen.get() + 1);
+                }
             })
             .detach();
         });
@@ -4648,5 +6611,356 @@ b"
             // below the first line
             assert!(anchor.origin.y > e.last_bounds.unwrap().origin.y);
         });
+    }
+
+    #[gpui::test]
+    fn block_creation_animates_across_all_styles_and_clears_on_undo_or_off(
+        cx: &mut TestAppContext,
+    ) {
+        let (editor, cx) = setup_live("above\n\nbelow", cx);
+        redraw(cx);
+
+        // Plain typing and Enter do not arm block creation animations.
+        caret_to(&editor, 6, cx);
+        cx.simulate_input("plain");
+        cx.dispatch_action(Enter);
+        assert!(editor.read_with(cx, |e, _| e.anim.borrow().block_spawn.is_none()));
+        cx.dispatch_action(Undo);
+        cx.dispatch_action(Undo);
+
+        // Every active style arms and paints cleanly across container, rule, and inline blocks.
+        let actions = [
+            SlashAction::CodeBlock,
+            SlashAction::Table,
+            SlashAction::Callout,
+            SlashAction::Divider,
+            SlashAction::Heading(2),
+        ];
+        for (i, &style) in [
+            BlockAnimStyle::Clip,
+            BlockAnimStyle::Spring,
+            BlockAnimStyle::Wipe,
+            BlockAnimStyle::Stagger,
+            BlockAnimStyle::Pulse,
+        ]
+        .iter()
+        .enumerate()
+        {
+            cx.update(|_, cx| cx.set_global(BlockAnim(style)));
+            caret_to(&editor, 6, cx);
+            cx.simulate_input("/");
+            let action = actions[i % actions.len()];
+            assert!(editor.update(cx, |e, cx| e.run_slash(action, cx)));
+            assert_eq!(
+                editor.read_with(cx, |e, _| e.anim.borrow().block_spawn.map(|s| s.style)),
+                Some(style)
+            );
+            // First paint renders t = 0.0, subsequent paints step smoothly without panicking.
+            redraw(cx);
+            redraw(cx);
+            // Undo immediately cancels any in-flight creation animation.
+            cx.dispatch_action(Undo);
+            assert!(editor.read_with(cx, |e, _| e.anim.borrow().block_spawn.is_none()));
+            cx.dispatch_action(Undo);
+        }
+
+        // `Off` disables block creation animations completely.
+        cx.update(|_, cx| cx.set_global(BlockAnim(BlockAnimStyle::Off)));
+        caret_to(&editor, 6, cx);
+        cx.simulate_input("/");
+        assert!(editor.update(cx, |e, cx| e.run_slash(SlashAction::CodeBlock, cx)));
+        assert!(editor.read_with(cx, |e, _| e.anim.borrow().block_spawn.is_none()));
+        cx.dispatch_action(Undo);
+        cx.dispatch_action(Undo);
+
+        // Standalone image attachments arm an Image spawn, while non-image file links do not.
+        cx.update(|_, cx| cx.set_global(BlockAnim(BlockAnimStyle::Clip)));
+        caret_to(&editor, 6, cx);
+        assert!(editor.update(cx, |e, cx| {
+            e.insert_attachments(&["[spec.pdf](assets/spec.pdf)".to_owned()], cx)
+        }));
+        assert!(editor.read_with(cx, |e, _| e.anim.borrow().block_spawn.is_none()));
+        cx.dispatch_action(Undo);
+
+        caret_to(&editor, 6, cx);
+        assert!(editor.update(cx, |e, cx| {
+            e.insert_attachments(&["![diagram](assets/diagram.png)".to_owned()], cx)
+        }));
+        assert!(editor.read_with(cx, |e, _| {
+            matches!(
+                e.anim.borrow().block_spawn.map(|s| s.kind),
+                Some(block_anim::SpawnKind::Image { line_count: 1, .. })
+            )
+        }));
+        redraw(cx);
+    }
+
+    #[gpui::test]
+    fn block_delete_animates_with_clip_and_spring_and_respects_off(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("# Top\n\nMiddle block\n\nBottom block", cx);
+        redraw(cx);
+
+        // Clip style arms a Clip delete animation and paints cleanly.
+        cx.update(|_, cx| cx.set_global(BlockAnim(BlockAnimStyle::Clip)));
+        editor.update(cx, |e, cx| e.delete_block(1, cx));
+        assert!(editor.read_with(cx, |e, _| {
+            e.anim
+                .borrow()
+                .block_delete
+                .as_ref()
+                .is_some_and(|d| d.style == block_anim::DeleteStyle::Clip)
+        }));
+        redraw(cx);
+        cx.dispatch_action(Undo);
+        assert!(editor.read_with(cx, |e, _| e.anim.borrow().block_delete.is_none()));
+        redraw(cx);
+
+        // Spring style arms a Spring delete animation.
+        cx.update(|_, cx| cx.set_global(BlockAnim(BlockAnimStyle::Spring)));
+        editor.update(cx, |e, cx| e.delete_block(1, cx));
+        assert!(editor.read_with(cx, |e, _| {
+            e.anim
+                .borrow()
+                .block_delete
+                .as_ref()
+                .is_some_and(|d| d.style == block_anim::DeleteStyle::Spring)
+        }));
+        redraw(cx);
+        cx.dispatch_action(Undo);
+        redraw(cx);
+
+        // Off disables block deletion animations.
+        cx.update(|_, cx| cx.set_global(BlockAnim(BlockAnimStyle::Off)));
+        editor.update(cx, |e, cx| e.delete_block(1, cx));
+        assert!(editor.read_with(cx, |e, _| e.anim.borrow().block_delete.is_none()));
+    }
+
+    #[gpui::test]
+    fn backspace_deletes_empty_code_block_fences_with_animation(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("Before\n\n```rust\n\n```\n\nAfter", cx);
+        cx.update(|_, cx| cx.set_global(BlockAnim(BlockAnimStyle::Clip)));
+        redraw(cx);
+
+        // Backspace on the empty body line deletes both opening and closing fences together.
+        let body_pos = "Before\n\n```rust\n".len();
+        caret_to(&editor, body_pos, cx);
+        cx.dispatch_action(Backspace);
+        assert_eq!(text_of(&editor, cx), "Before\n\n\n\nAfter");
+        assert!(editor.read_with(cx, |e, _| e.anim.borrow().block_delete.is_some()));
+        redraw(cx);
+
+        // Undo restores the block; Backspace on the language tag only edits the tag.
+        cx.dispatch_action(Undo);
+        assert_eq!(text_of(&editor, cx), "Before\n\n```rust\n\n```\n\nAfter");
+        let lang_end = "Before\n\n```rust".len();
+        caret_to(&editor, lang_end, cx);
+        cx.dispatch_action(Backspace);
+        assert_eq!(text_of(&editor, cx), "Before\n\n```rus\n\n```\n\nAfter");
+
+        // Non-empty code block keeps its fences on Backspace.
+        let (editor2, cx2) = setup_live("```\nabc\n```", cx);
+        redraw(cx2);
+        caret_to(&editor2, "```\na".len(), cx2);
+        cx2.dispatch_action(Backspace);
+        assert_eq!(text_of(&editor2, cx2), "```\nbc\n```");
+    }
+
+    #[gpui::test]
+    fn code_block_keeps_its_box_during_ime_composition(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("```\nhello\n```", cx);
+        // Composing on the opening fence (```c) keeps all 3 lines inside one CodeBox.
+        caret_to(&editor, 3, cx);
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.replace_and_mark_text_in_range(None, "c", Some(1..1), window, cx);
+            });
+        });
+        redraw(cx);
+        editor.read_with(cx, |e, _| {
+            let layout = e.layout.as_ref().expect("laid out");
+            assert_eq!(layout.code_boxes.len(), 1);
+            assert_eq!(
+                (layout.code_boxes[0].first, layout.code_boxes[0].last),
+                (0, 2)
+            );
+            assert_eq!(layout.lines[0].code, diana_core::display::CodeLine::Fence);
+            assert_eq!(layout.lines[1].code, diana_core::display::CodeLine::Content);
+            assert_eq!(layout.lines[2].code, diana_core::display::CodeLine::Fence);
+        });
+
+        // Composing on a content line inside the code block also keeps one unbroken CodeBox.
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.replace_text_in_range(None, "rust", window, cx);
+            });
+        });
+        let content_end = text(&editor, cx).find("\n```").unwrap();
+        caret_to(&editor, content_end, cx);
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.replace_and_mark_text_in_range(None, "z", Some(1..1), window, cx);
+            });
+        });
+        redraw(cx);
+        editor.read_with(cx, |e, _| {
+            let layout = e.layout.as_ref().expect("laid out");
+            assert_eq!(layout.code_boxes.len(), 1);
+            assert_eq!(
+                (layout.code_boxes[0].first, layout.code_boxes[0].last),
+                (0, 2)
+            );
+            assert_eq!(layout.lines[1].code, diana_core::display::CodeLine::Content);
+        });
+    }
+
+    #[gpui::test]
+    fn heading_keeps_font_size_during_ime_composition(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("# \nbody", cx);
+        caret_to(&editor, 2, cx);
+        redraw(cx);
+        let (heading_lh, body_lh) = editor.read_with(cx, |e, _| {
+            let layout = e.layout.as_ref().expect("laid out");
+            assert_eq!(
+                layout.lines[0].display.as_deref().map(|d| d.heading),
+                Some(1)
+            );
+            (layout.lines[0].line_height, layout.lines[1].line_height)
+        });
+        assert!(heading_lh > body_lh, "heading should be taller than body");
+
+        // Start IME composition right after `# `: heading level and font metrics must stay stable.
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+            });
+        });
+        redraw(cx);
+        editor.read_with(cx, |e, _| {
+            let layout = e.layout.as_ref().expect("laid out");
+            assert_eq!(
+                layout.lines[0].display.as_deref().map(|d| d.heading),
+                Some(1),
+                "heading level must remain 1 during IME composition"
+            );
+            assert_eq!(
+                layout.lines[0].line_height, heading_lh,
+                "heading line height must not shrink to body size during IME composition"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn backspace_deletes_empty_callout_all_the_way(cx: &mut TestAppContext) {
+        // Fresh `/callout` (`> [!tip] \n> `) is removed on a single Backspace at the empty title.
+        let (editor, cx) = setup_live("Before\n\n", cx);
+        cx.dispatch_action(DocEnd);
+        cx.simulate_input("/callout");
+        assert!(editor.update(cx, |e, cx| e.run_slash(SlashAction::Callout, cx)));
+        assert_eq!(text(&editor, cx), "Before\n\n> [!tip] \n> ");
+        cx.dispatch_action(Backspace);
+        assert_eq!(text(&editor, cx), "Before\n\n");
+
+        // Holding Backspace from the end of a populated callout clears body -> title -> callout.
+        let (editor, cx) = setup_live("Top\n> [!tip] Hi\n> A", cx);
+        cx.dispatch_action(DocEnd);
+        for _ in 0..7 {
+            cx.dispatch_action(Backspace);
+        }
+        assert_eq!(text(&editor, cx), "Top");
+    }
+
+    #[gpui::test]
+    fn callout_fold_and_unfold_animate_smoothly(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("> [!tip]+ Title\n> Body line 1\n> Body line 2\n\nAfter", cx);
+        redraw(cx);
+        // Fold
+        editor.update(cx, |e, cx| e.toggle_callout_fold(0, cx));
+        assert!(editor.read_with(cx, |e, _| {
+            e.anim
+                .borrow()
+                .callout_fold
+                .as_ref()
+                .is_some_and(|a| a.folding)
+        }));
+        redraw(cx);
+        redraw(cx);
+        assert!(editor.read_with(cx, |e, _| {
+            e.layout.as_ref().unwrap().callout_boxes[0].folded
+        }));
+
+        // Unfold
+        editor.update(cx, |e, cx| e.toggle_callout_fold(0, cx));
+        assert!(editor.read_with(cx, |e, _| {
+            e.anim
+                .borrow()
+                .callout_fold
+                .as_ref()
+                .is_some_and(|a| !a.folding)
+        }));
+        redraw(cx);
+        redraw(cx);
+        assert!(editor.read_with(cx, |e, _| {
+            !e.layout.as_ref().unwrap().callout_boxes[0].folded
+        }));
+    }
+
+    #[gpui::test]
+    fn typing_sound_events_match_keystrokes_and_stay_silent_on_non_typing(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("", cx);
+        let sounds = Rc::new(RefCell::new(Vec::<TypeSoundKind>::new()));
+        let recorded = Rc::clone(&sounds);
+        let _sub = cx.update(|_, cx| {
+            cx.subscribe(&editor, move |_, event: &EditorEvent, _| {
+                if let EditorEvent::TypeSound(kind) = *event {
+                    recorded.borrow_mut().push(kind);
+                }
+            })
+        });
+
+        cx.simulate_input("a");
+        cx.simulate_input(" ");
+        cx.dispatch_action(Enter);
+        cx.dispatch_action(Tab);
+        cx.dispatch_action(Backspace);
+        assert_eq!(
+            *sounds.borrow(),
+            vec![
+                TypeSoundKind::Key,
+                TypeSoundKind::Space,
+                TypeSoundKind::Enter,
+                TypeSoundKind::Space,
+                TypeSoundKind::Backspace,
+            ]
+        );
+
+        // Non-typing actions stay silent.
+        sounds.borrow_mut().clear();
+        cx.dispatch_action(Left);
+        cx.dispatch_action(Right);
+        cx.dispatch_action(Undo);
+        cx.dispatch_action(Redo);
+        cx.dispatch_action(FormatBold);
+        assert!(sounds.borrow().is_empty());
+
+        // IME composition: growing -> Key, shrinking -> Backspace, committing -> Space.
+        sounds.borrow_mut().clear();
+        cx.update(|window, cx| {
+            editor.update(cx, |e, cx| {
+                use gpui::EntityInputHandler as _;
+                e.replace_and_mark_text_in_range(None, "n", None, window, cx);
+                e.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+                e.replace_and_mark_text_in_range(None, "n", None, window, cx);
+                e.replace_text_in_range(None, "你", window, cx);
+            });
+        });
+        assert_eq!(
+            *sounds.borrow(),
+            vec![
+                TypeSoundKind::Key,
+                TypeSoundKind::Key,
+                TypeSoundKind::Backspace,
+                TypeSoundKind::Space,
+            ]
+        );
     }
 }

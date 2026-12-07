@@ -12,11 +12,15 @@ mod emoji_picker;
 mod find_bar;
 mod git_panel;
 mod i18n;
+mod link_card;
+mod pet;
 mod popover;
 mod save;
 mod search_panel;
 mod settings;
+mod single_instance;
 mod slash_menu;
+mod sound;
 mod update;
 mod workspace;
 
@@ -57,9 +61,14 @@ fn start() -> Start {
 }
 
 fn main() {
+    let instance = match single_instance::acquire() {
+        single_instance::Acquire::Primary(instance) => instance,
+        single_instance::Acquire::Secondary => return,
+    };
+
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
-        .run(|cx: &mut App| {
+        .run(move |cx: &mut App| {
             gpui_kit::init(cx);
             i18n::init(cx);
             editor::init(cx);
@@ -77,7 +86,7 @@ fn main() {
 
             let start = start();
             let bounds = Bounds::centered(None, size(px(1000.0), px(700.0)), cx);
-            gpui_kit::open_window(
+            let (main_window, _) = gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     // the system title bar is hidden; `TitleBar` draws its own
@@ -94,6 +103,7 @@ fn main() {
                 },
             )
             .expect("failed to open window");
+            single_instance::listen(instance, main_window, cx);
             cx.activate(true);
         });
 }

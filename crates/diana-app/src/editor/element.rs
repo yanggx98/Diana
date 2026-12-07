@@ -13,12 +13,12 @@ use gpui::{ImageAssetLoader, Resource};
 
 use super::{
     Editor, Handle, TableHandle,
+    block_anim::{DeletePreview, FoldPreview, SpawnPreview},
+    block_controls::Controls,
     drag::{DragMotion, card_offset},
     image::{self, ImageState, ImageStore},
     layout::{DragGeometry, EditorLayout, LayoutInput, TextSetup, Visible},
-    style::{
-        BlockMetrics, HighlightColor, HighlightStyle, Palette, default_mono_font_family, run_for,
-    },
+    style::{BlockMetrics, HighlightColor, HighlightStyle, Palette, run_for},
 };
 
 pub(crate) struct EditorElement {
@@ -32,11 +32,19 @@ pub(crate) struct Prepaint {
     caret: Option<PaintQuad>,
     /// The line of the picture the caret is on (the picture is shown selected).
     picture: Option<usize>,
+    /// Start byte offset of the rendered link card the caret is on (shown selected with a ring).
+    selected_card: Option<usize>,
+    /// Font and mono font from the current text style, for painting link cards.
+    font: gpui::Font,
+    mono_font: gpui::Font,
     /// The outer scroll offset this frame's bounds were laid out with.
     scroll_y: Pixels,
+    /// Whether smooth caret-follow scrolling needs another animation frame.
+    scroll_animating: bool,
     metrics: BlockMetrics,
     palette: Palette,
     doc_text: SharedString,
+    controls: Controls,
 }
 
 /// A snapshot of the drag's transforms. The layout remains the hit-test geometry.
@@ -129,13 +137,34 @@ impl<'a> DragPreview<'a> {
 struct PaintPass<'a> {
     preview: Option<&'a DragPreview<'a>>,
     floating: bool,
+    spawn: Option<&'a SpawnPreview>,
+    spawn_pass: bool,
+    fold: Option<&'a FoldPreview>,
+    delete: Option<&'a DeletePreview>,
+    delete_pass: bool,
+    /// `(first_line, last_line, dy)` when a block is lifted on selection.
+    lift: Option<(usize, usize, Pixels)>,
+    layout: &'a EditorLayout,
 }
 
 impl PaintPass<'_> {
     fn dy(self, line: usize) -> Option<Pixels> {
-        self.preview.map_or(Some(Pixels::ZERO), |preview| {
+        if let Some(preview) = self.preview {
             preview.line_shift(line, self.floating)
-        })
+        } else if let Some(spawn) = self.spawn {
+            spawn.line_shift(line, self.spawn_pass)
+        } else if let Some(fold) = self.fold {
+            fold.line_shift(line)
+        } else if let Some(delete) = self.delete {
+            delete.line_shift(line, self.delete_pass)
+        } else if let Some((first, last, dy)) = self.lift
+            && line >= first
+            && line <= last
+        {
+            Some(dy)
+        } else {
+            Some(Pixels::ZERO)
+        }
     }
 
     fn dx(self, line: usize, column: usize) -> Option<Pixels> {
@@ -145,13 +174,21 @@ impl PaintPass<'_> {
     }
 
     fn highlight(self, quad: &PaintQuad, origin: Point<Pixels>) -> Option<PaintQuad> {
-        let Some(preview) = self.preview else {
+        if self.preview.is_none()
+            && self.spawn.is_none()
+            && self.fold.is_none()
+            && self.delete.is_none()
+            && self.lift.is_none()
+        {
             return Some(quad.clone());
-        };
+        }
+        if self.delete_pass {
+            return None;
+        }
         let local = quad.bounds.origin - origin;
-        let line = preview.layout.line_for_y(local.y)?;
+        let line = self.layout.line_for_y(local.y)?;
         let y = self.dy(line)?;
-        let x = if let Some(table) = &preview.layout.lines[line].table {
+        let x = if let Some(table) = &self.layout.lines[line].table {
             self.dx(line, super::table::column_at(&table.columns, local.x))?
         } else {
             Pixels::ZERO
@@ -203,48 +240,170 @@ fn paint_handle(
     }
 }
 
-fn paint_copy_button(window: &mut Window, button: Bounds<Pixels>, copied: bool, palette: &Palette) {
-    let mut square = fill(button, palette.code_block_background);
-    square.corner_radii = Corners::all(px(6.0));
-    square.border_widths = Edges::all(px(1.0));
-    square.border_color = palette.code_block_border;
-    window.paint_quad(square);
-    let unit = button.size.width / 24.0;
-    // a point `x`, `y` units from the button's top left (the button is 24 units wide)
-    let at = |x: f32, y: f32| point(button.origin.x + unit * x, button.origin.y + unit * y);
-    if copied {
-        let mut tick = PathBuilder::stroke(px(1.8));
-        tick.move_to(at(6.5, 12.5));
-        tick.line_to(at(10.5, 16.5));
-        tick.line_to(at(17.5, 8.0));
-        if let Ok(path) = tick.build() {
-            window.paint_path(path, palette.checkbox);
-        }
+fn ease_out_cubic(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv
+}
+
+/// Draws a two-segment checkmark `p0 -> p1 -> p2` progressively according to `progress` (`0..=1`).
+fn paint_checkmark_stroke(
+    window: &mut Window,
+    p0: Point<Pixels>,
+    p1: Point<Pixels>,
+    p2: Point<Pixels>,
+    progress: f32,
+    stroke: Pixels,
+    color: gpui::Hsla,
+) {
+    let t = progress.clamp(0.0, 1.0);
+    if t <= 0.01 {
         return;
     }
-    // Two sheets in the style of the Lucide "copy" icon, drawn on its 24-unit grid and centred
-    // in the button at 0.6 scale: a rounded square in front and, behind it, the top left corner
-    // of another one (only the edges the front one does not cover).
-    let stroke = px(1.3);
-    let icon = |x: f32, y: f32| at(4.8 + x * 0.6, 4.8 + y * 0.6);
-    let front = Bounds::new(icon(8.0, 8.0), size(unit * 8.4, unit * 8.4));
-    window.paint_quad(quad(
-        front,
-        px(1.6),
-        hsla(0.0, 0.0, 0.0, 0.0),
-        Edges::all(stroke),
-        palette.marker,
-        BorderStyle::Solid,
-    ));
-    let mut back = PathBuilder::stroke(stroke);
-    back.move_to(icon(4.0, 16.0));
-    back.curve_to(icon(2.0, 14.0), icon(2.0, 16.0));
-    back.line_to(icon(2.0, 4.0));
-    back.curve_to(icon(4.0, 2.0), icon(2.0, 2.0));
-    back.line_to(icon(14.0, 2.0));
-    back.curve_to(icon(16.0, 4.0), icon(16.0, 2.0));
-    if let Ok(path) = back.build() {
-        window.paint_path(path, palette.marker);
+    let lerp_pt = |a: Point<Pixels>, b: Point<Pixels>, f: f32| {
+        point(a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f)
+    };
+    let split = 0.35_f32;
+    let mut tick = PathBuilder::stroke(stroke);
+    tick.move_to(p0);
+    if t <= split {
+        tick.line_to(lerp_pt(p0, p1, t / split));
+    } else {
+        tick.line_to(p1);
+        tick.line_to(lerp_pt(p1, p2, (t - split) / (1.0 - split)));
+    }
+    if let Ok(path) = tick.build() {
+        window.paint_path(path, color);
+    }
+}
+/// Vertical spotlight band `(top, bottom)` in editor-local coordinates covering the active block
+/// (or the blocks spanned by a multi-block selection), with boundaries placed at the exact
+/// midpoint of the whitespace gap between adjacent blocks/lines so no glyphs are ever clipped.
+fn focus_band(layout: &EditorLayout, selection: diana_core::Selection) -> Option<(Pixels, Pixels)> {
+    let range = selection.range();
+    let first_line = layout.line_for_index(range.start)?;
+    let last_line = layout.line_for_index(range.end).unwrap_or(first_line);
+    let (lo, hi) = (first_line.min(last_line), first_line.max(last_line));
+
+    let start_block = layout
+        .block_boxes
+        .iter()
+        .find(|b| b.first <= lo && lo <= b.last);
+    let end_block = layout
+        .block_boxes
+        .iter()
+        .find(|b| b.first <= hi && hi <= b.last);
+
+    let lo_line = start_block.map_or(lo, |b| b.first);
+    let hi_line = end_block.map_or(hi, |b| b.last);
+    let cur_top = start_block.map_or_else(|| layout.lines[lo].y, |b| b.top);
+    let cur_bottom = end_block.map_or_else(
+        || layout.lines[hi].y + layout.lines[hi].height,
+        |b| b.bottom,
+    );
+
+    let band_top = if lo_line > 0 {
+        let prev_line = lo_line - 1;
+        let prev_bottom = layout
+            .block_boxes
+            .iter()
+            .find(|b| b.first <= prev_line && prev_line <= b.last)
+            .map(|b| b.bottom)
+            .unwrap_or_else(|| layout.lines[prev_line].y + layout.lines[prev_line].height);
+        ((prev_bottom + cur_top) * 0.5)
+            .min(cur_top)
+            .max(Pixels::ZERO)
+    } else {
+        (cur_top - px(6.0)).max(Pixels::ZERO)
+    };
+
+    let band_bottom = if hi_line + 1 < layout.lines.len() {
+        let next_line = hi_line + 1;
+        let next_top = layout
+            .block_boxes
+            .iter()
+            .find(|b| b.first <= next_line && next_line <= b.last)
+            .map(|b| b.top)
+            .unwrap_or_else(|| layout.lines[next_line].y);
+        ((cur_bottom + next_top) * 0.5).max(cur_bottom)
+    } else {
+        cur_bottom + px(6.0)
+    };
+
+    Some((band_top, band_bottom))
+}
+
+/// Paints crisp tinted veils and optional 1 px divider lines above and below the focused block
+/// band so unfocused content recedes cleanly without clipping adjacent lines.
+fn paint_focus_dim(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    band_top: Pixels,
+    band_bottom: Pixels,
+    alpha: f32,
+    cfg: super::TypewriterDim,
+    palette: &Palette,
+) {
+    let visible = window.content_mask().bounds;
+    let dim_op = cfg.dim_opacity * alpha;
+    let shade_op = if palette.dark {
+        (cfg.shade_opacity * 3.2).min(0.45) * alpha
+    } else {
+        cfg.shade_opacity * alpha
+    };
+    if dim_op <= 0.005 && shade_op <= 0.002 && !cfg.divider {
+        return;
+    }
+    let shade_color = if palette.dark {
+        gpui::black().opacity(shade_op)
+    } else {
+        gpui::hsla(0.61, 0.25, 0.12, shade_op)
+    };
+    let top_win = bounds.origin.y + band_top;
+    let bot_win = bounds.origin.y + band_bottom;
+    let x = visible.origin.x;
+    let w = visible.size.width;
+
+    if top_win > visible.top() {
+        let h = (top_win - visible.top()).min(visible.size.height);
+        if h > Pixels::ZERO {
+            let rect = Bounds::new(point(x, visible.top()), size(w, h));
+            if dim_op > 0.005 {
+                window.paint_quad(fill(rect, palette.background.opacity(dim_op)));
+            }
+            if shade_op > 0.002 {
+                window.paint_quad(fill(rect, shade_color));
+            }
+        }
+    }
+
+    if bot_win < visible.bottom() {
+        let y0 = bot_win.max(visible.top());
+        let h = visible.bottom() - y0;
+        if h > Pixels::ZERO {
+            let rect = Bounds::new(point(x, y0), size(w, h));
+            if dim_op > 0.005 {
+                window.paint_quad(fill(rect, palette.background.opacity(dim_op)));
+            }
+            if shade_op > 0.002 {
+                window.paint_quad(fill(rect, shade_color));
+            }
+        }
+    }
+
+    if cfg.divider && alpha > 0.01 {
+        let line_color = palette.rule.opacity(0.65 * alpha);
+        if top_win >= visible.top() && top_win <= visible.bottom() {
+            window.paint_quad(fill(
+                Bounds::new(point(x, top_win), size(w, px(1.0))),
+                line_color,
+            ));
+        }
+        if bot_win >= visible.top() && bot_win <= visible.bottom() {
+            window.paint_quad(fill(
+                Bounds::new(point(x, bot_win), size(w, px(1.0))),
+                line_color,
+            ));
+        }
     }
 }
 
@@ -261,6 +420,7 @@ fn paint_line_emojis(
     if text.is_ascii() {
         return;
     }
+    let scale = window.scale_factor();
     let mut pos = 0;
     while pos < text.len() {
         let end = diana_core::motion::next_grapheme(text, pos);
@@ -269,7 +429,6 @@ fn paint_line_emojis(
         }
         let g = &text[pos..end];
         if !g.is_ascii()
-            && let Some(img_data) = crate::emoji_packs::render_image_for(g, cx)
             && let (Some(a), Some(b)) = (
                 shaped.position_for_index(pos, line_height),
                 shaped.position_for_index(end, line_height),
@@ -278,16 +437,20 @@ fn paint_line_emojis(
         {
             let advance = (b.x - a.x).max(px(0.0));
             let side = advance.max(line_height * 0.72).min(line_height * 0.92);
-            let rect = Bounds::new(
-                point(
-                    origin.x + a.x + (advance - side) * 0.5,
-                    origin.y + a.y + (line_height - side) * 0.5,
-                ),
-                size(side, side),
-            );
-            window
-                .paint_image(rect, rect, Corners::default(), img_data, 0, false)
-                .ok();
+            if let Some(img_data) =
+                crate::emoji_packs::render_image_for_size(g, f32::from(side), scale, cx)
+            {
+                let rect = Bounds::new(
+                    point(
+                        origin.x + a.x + (advance - side) * 0.5,
+                        origin.y + a.y + (line_height - side) * 0.5,
+                    ),
+                    size(side, side),
+                );
+                window
+                    .paint_image(rect, rect, Corners::default(), img_data, 0, false)
+                    .ok();
+            }
         }
         pos = end;
     }
@@ -300,7 +463,6 @@ fn paint_line_inline_code(
     shaped: &WrappedLine,
     origin: Point<Pixels>,
     line_height: Pixels,
-    wrap_width: Pixels,
     palette: &Palette,
 ) {
     let mut ranges: Vec<Range<usize>> = Vec::new();
@@ -343,33 +505,50 @@ fn paint_line_inline_code(
             BorderStyle::Solid,
         ));
     };
-    for range in &ranges {
-        let Some(p0) = shaped.position_for_index(range.start, lh) else {
-            continue;
-        };
-        let Some(p1) = shaped.position_for_index(range.end, lh) else {
-            continue;
-        };
-        if (p0.y - p1.y).abs() < px(0.5) {
-            let w = (p1.x - p0.x).max(px(2.0));
-            paint_pill(window, origin.x + p0.x, origin.y + p0.y, w);
-        } else {
-            let rows = ((f32::from(p1.y - p0.y) / lh_f).round() as usize) + 1;
-            let row_right = wrap_width.max(p0.x + px(2.0));
-            for row in 0..rows {
-                let y = origin.y + p0.y + lh * row as f32;
-                let left = if row == 0 { origin.x + p0.x } else { origin.x };
-                let right = if row + 1 == rows {
-                    origin.x + p1.x
-                } else {
-                    origin.x + row_right
-                };
-                if right > left + px(1.0) {
-                    paint_pill(window, left, y, right - left);
-                }
-            }
+    for range in ranges {
+        for (start, width) in inline_code_segments(shaped, range, lh) {
+            paint_pill(window, origin.x + start.x, origin.y + start.y, width);
         }
     }
+}
+
+/// Intersect the code's byte range with each shaped row. At a wrap, the same
+/// byte offset ends the preceding row and begins the next.
+fn inline_code_segments(
+    shaped: &WrappedLine,
+    range: Range<usize>,
+    line_height: Pixels,
+) -> impl Iterator<Item = (Point<Pixels>, Pixels)> + '_ {
+    let layout = &shaped.unwrapped_layout;
+    let boundaries = shaped.wrap_boundaries();
+    let index_at = |boundary: &gpui::WrapBoundary| {
+        layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].index
+    };
+    let first_row = boundaries.partition_point(|boundary| index_at(boundary) <= range.start);
+    let mut row_start = first_row
+        .checked_sub(1)
+        .map_or(0, |row| index_at(&boundaries[row]));
+    boundaries[first_row..]
+        .iter()
+        .map(index_at)
+        .chain([shaped.len()])
+        .enumerate()
+        .map_while(move |(row, row_end)| {
+            if row_start >= range.end {
+                return None;
+            }
+            let start = range.start.max(row_start);
+            let end = range.end.min(row_end);
+            let row_x = layout.x_for_index(row_start);
+            row_start = row_end;
+            let left = layout.x_for_index(start);
+            let right = layout.x_for_index(end);
+            Some((right > left).then_some((
+                point(left - row_x, line_height * (first_row + row)),
+                right - left,
+            )))
+        })
+        .flatten()
 }
 
 /// Paints custom `==highlight==` decorations behind one shaped line (or table cell).
@@ -636,7 +815,7 @@ fn paint_checkbox(
     origin: Point<Pixels>,
     slot: Pixels,
     line_height: Pixels,
-    checked: bool,
+    progress: f32,
     palette: &Palette,
 ) {
     let side = (line_height * 0.62).min(slot.max(px(12.0)));
@@ -646,32 +825,37 @@ fn paint_checkbox(
     );
     let bounds = Bounds::new(top_left, size(side, side));
     let transparent = hsla(0.0, 0.0, 0.0, 0.0);
-    if checked {
-        window.paint_quad(quad(
-            bounds,
-            px(3.0),
-            palette.checkbox,
-            Edges::all(Pixels::ZERO),
-            transparent,
-            BorderStyle::Solid,
-        ));
-        let mut tick = PathBuilder::stroke(px(1.8));
-        let at = |fx: f32, fy: f32| point(top_left.x + side * fx, top_left.y + side * fy);
-        tick.move_to(at(0.24, 0.52));
-        tick.line_to(at(0.43, 0.70));
-        tick.line_to(at(0.76, 0.32));
-        if let Ok(path) = tick.build() {
-            window.paint_path(path, palette.checkbox_check);
-        }
-    } else {
+    let e = ease_out_cubic(progress);
+    if e < 0.99 {
         window.paint_quad(quad(
             bounds,
             px(3.0),
             transparent,
             Edges::all(px(1.5)),
-            palette.marker,
+            palette.marker.opacity(1.0 - e),
             BorderStyle::Solid,
         ));
+    }
+    if e > 0.01 {
+        window.paint_quad(quad(
+            bounds,
+            px(3.0),
+            palette.checkbox.opacity(e),
+            Edges::all(Pixels::ZERO),
+            transparent,
+            BorderStyle::Solid,
+        ));
+        let tick_t = ((e - 0.15) / 0.85).clamp(0.0, 1.0);
+        let at = |fx: f32, fy: f32| point(top_left.x + side * fx, top_left.y + side * fy);
+        paint_checkmark_stroke(
+            window,
+            at(0.24, 0.52),
+            at(0.43, 0.70),
+            at(0.76, 0.32),
+            tick_t,
+            px(1.8),
+            palette.checkbox_check.opacity(e),
+        );
     }
 }
 
@@ -723,7 +907,7 @@ fn text_setup(window: &Window, editor: &Editor, cx: &gpui::App) -> TextSetup {
     let style = window.text_style();
     TextSetup {
         font: style.font(),
-        mono_font: gpui::font(default_mono_font_family()),
+        mono_font: editor.mono_font.clone(),
         font_size: style.font_size.to_pixels(window.rem_size()),
         color: style.color,
         line_height: window.line_height(),
@@ -764,6 +948,11 @@ fn layout_for(
         diagrams: &editor.diagrams,
         callout_folds: &editor.callout_folds,
         callout_fold_rev: editor.callout_fold_rev,
+        diagram_views: &editor.diagram_views,
+        diagram_view_rev: editor.diagram_view_rev,
+        cards: &editor.cards.borrow(),
+        card_editing: &editor.card_editing,
+        card_edit_rev: editor.card_edit_rev,
         visible,
         force,
     };
@@ -873,8 +1062,27 @@ impl Element for EditorElement {
         let head_at = layout.position_for_index(selection.head);
         let caret_height = layout.line_height_at(selection.head);
         let images = editor.images.clone();
+        let cards_store = editor.cards.clone();
         // the images on and near the screen
         let near = (visible.1 - visible.0).max(px(200.0));
+        let mut wanted_card_urls: Vec<String> = Vec::new();
+        for cbox in &layout.card_boxes {
+            if cbox.rect.origin.y + cbox.rect.size.height >= visible.0 - near
+                && cbox.rect.origin.y <= visible.1 + near
+                && let Some(slot) = &layout.lines[cbox.line].card
+            {
+                if let Some(u) = slot.data.image.as_deref()
+                    && !u.trim().is_empty()
+                {
+                    wanted_card_urls.push(u.to_owned());
+                }
+                if let Some(u) = slot.data.favicon.as_deref()
+                    && !u.trim().is_empty()
+                {
+                    wanted_card_urls.push(u.to_owned());
+                }
+            }
+        }
         let wanted: Vec<String> = layout
             .lines
             .iter()
@@ -895,10 +1103,12 @@ impl Element for EditorElement {
             .map(|i| i.source.clone())
             .collect();
 
+        let mut scroll_animating = false;
         // after a jump: bring the caret's line to the top of the view, once the layout agrees
         if editor.align_top.get() > 0
             && let Some(scroll) = &editor.scroll
         {
+            editor.anim.borrow_mut().caret_scroll.cancel();
             let wanted = scroll.bounds().top() + px(12.0);
             let off_by = wanted - (bounds.origin.y + head_at.y);
             let mut offset = scroll.offset();
@@ -911,25 +1121,43 @@ impl Element for EditorElement {
                 scroll.set_offset(offset);
                 window.refresh();
             }
-        // keep the caret inside the outer scroll container after it moved or text changed
-        } else if editor.reveal_caret
-            && let Some(scroll) = &editor.scroll
+        // smoothly glide the outer scroll container to keep the caret in a comfortable band
+        } else if let Some(scroll) = &editor.scroll
+            && (editor.reveal_caret || editor.anim.borrow().caret_scroll.is_active())
         {
             let view = scroll.bounds();
-            let top = bounds.origin.y + head_at.y;
-            let bottom = top + caret_height;
-            let margin = px(24.0);
-            let mut offset = scroll.offset();
-            if top < view.top() + margin {
-                offset.y += view.top() + margin - top;
-            } else if bottom > view.bottom() - margin {
-                offset.y -= bottom - (view.bottom() - margin);
-            }
-            offset.y = offset.y.min(Pixels::ZERO);
-            if offset != scroll.offset() {
+            let typewriter = cx
+                .try_global::<super::TypewriterMode>()
+                .is_some_and(|t| t.0)
+                && editor.drag.is_none();
+            let step = editor.anim.borrow_mut().caret_scroll.advance(
+                editor.reveal_caret,
+                super::scroll::ScrollFrame {
+                    view_top: view.top(),
+                    view_bottom: view.bottom(),
+                    caret_top: bounds.origin.y + head_at.y,
+                    caret_height,
+                    current_y: scroll.offset().y,
+                    max_scroll_y: scroll.max_offset().y,
+                    typewriter,
+                },
+                Instant::now(),
+            );
+            if let Some(next_y) = step.next_y {
+                let mut offset = scroll.offset();
+                offset.y = next_y;
                 scroll.set_offset(offset);
-                window.refresh();
+                if !step.needs_frame {
+                    window.refresh();
+                }
             }
+            scroll_animating = step.needs_frame;
+        } else if !editor.reveal_caret
+            && editor.align_top.get() == 0
+            && (scroll_y - editor.last_scroll_y).abs() > px(1.0)
+        {
+            // Scrollbar drag or other external scroll: gently fade out the typewriter focus veil.
+            editor.anim.borrow_mut().focus_dim.yield_to_browse();
         }
 
         let origin = bounds.origin;
@@ -991,15 +1219,52 @@ impl Element for EditorElement {
             .is_empty()
             .then(|| layout.picture_line_index(selection.head))
             .flatten();
-        let caret = (selection.is_empty() && picture.is_none()).then(|| {
-            fill(
-                Bounds::new(origin + head_at, size(px(2.0), caret_height)),
-                palette.caret,
-            )
-        });
+        let selected_card = selection
+            .is_empty()
+            .then(|| layout.card_at_start(selection.head).map(|c| c.start))
+            .flatten();
+        let caret =
+            (selection.is_empty() && picture.is_none() && selected_card.is_none()).then(|| {
+                fill(
+                    Bounds::new(origin + head_at, size(px(2.0), caret_height)),
+                    palette.caret,
+                )
+            });
         let metrics = setup.block_metrics();
+        let font = setup.font.clone();
+        let mono_font = setup.mono_font.clone();
         // start loading images (the editor is not borrowed any more)
-        if load_images(&images, wanted, window, cx) {
+        let mut needs_refresh = load_images(&images, wanted, window, cx);
+        let mut card_downloads = Vec::new();
+        for url in wanted_card_urls {
+            let need_dl = cards_store.borrow_mut().ensure_image_path(&url);
+            if need_dl {
+                card_downloads.push(url);
+                continue;
+            }
+            if cards_store.borrow().image(&url).is_some() {
+                continue;
+            }
+            let cached_path = cards_store.borrow().image_path(&url).cloned();
+            if let Some(path) = cached_path {
+                let resource = Resource::Path(Arc::from(path.as_path()));
+                match window.use_asset::<ImageAssetLoader>(&resource, cx) {
+                    Some(Ok(data)) => {
+                        let img = crate::link_card::CardImage { data };
+                        needs_refresh |= cards_store.borrow_mut().set_decoded_image(&url, img);
+                    }
+                    Some(Err(_)) => {
+                        cards_store.borrow_mut().mark_image_failed(&url);
+                    }
+                    None => {}
+                }
+            }
+        }
+        if !card_downloads.is_empty() {
+            self.editor
+                .update(cx, |e, cx| e.queue_card_images(card_downloads, cx));
+        }
+        if needs_refresh {
             window.refresh();
         }
         let doc_text = if crate::emoji_packs::active_id(cx).is_some() {
@@ -1007,16 +1272,23 @@ impl Element for EditorElement {
         } else {
             SharedString::default()
         };
+        let mut controls = Controls::new(self.editor.read(cx), &layout, bounds, metrics, window);
+        controls.prepaint(palette, window, cx);
         Prepaint {
             layout,
             search_matches: match_quads,
             selection: selection_quads,
             caret,
             picture,
+            selected_card,
+            font,
+            mono_font,
             scroll_y,
+            scroll_animating,
             metrics,
             palette,
             doc_text,
+            controls,
         }
     }
 
@@ -1055,24 +1327,319 @@ impl Element for EditorElement {
         let palette = prepaint.palette;
         let editor = self.editor.read(cx);
         let preview = DragPreview::new(editor, &prepaint.layout, bounds);
-        let active_handle = editor
-            .highlighted_block
-            .map(|i| (i, true))
-            .or(editor.hovered_block);
-        if preview.is_none()
-            && editor.handles_visible()
-            && let Some((index, hover)) = active_handle
+        let active_handle = if preview.is_none() && editor.handles_visible() {
+            editor
+                .highlighted_block
+                .map(|i| (i, true))
+                .or(editor.hovered_block)
+        } else {
+            None
+        };
+        let smooth_caret_on = cx.try_global::<super::SmoothCaret>().is_none_or(|s| s.0);
+        let focus_dim_cfg = cx
+            .try_global::<super::TypewriterDim>()
+            .copied()
+            .unwrap_or_default();
+        let focus_dim_enabled = preview.is_none()
+            && editor.search_matches.is_empty()
+            && cx
+                .try_global::<super::TypewriterMode>()
+                .is_some_and(|t| t.0)
+            && focus_dim_cfg.enabled;
+        let focus_target_band = focus_dim_enabled
+            .then(|| focus_band(&prepaint.layout, editor.doc.selection()))
+            .flatten();
+        let block_anim_style = cx
+            .try_global::<super::BlockAnim>()
+            .map_or_else(super::BlockAnimStyle::default, |b| b.0);
+        let live_mode = editor.live;
+        let caret_head = editor.doc.selection().head;
+        let dragging_selection = editor.drag.is_some();
+        let (blink_alpha, blink_wake) = if focused && preview.is_none() {
+            editor.caret_blink_state(cx)
+        } else {
+            (0.0, None)
+        };
+        let blink_pending = editor.blink_pending.clone();
+        let diagram_rendering = editor.diagrams.rendering;
+        let has_loading_card = prepaint.layout.card_boxes.iter().any(|cbox| {
+            prepaint.layout.lines[cbox.line]
+                .card
+                .as_ref()
+                .is_some_and(|s| s.fetch_state == crate::link_card::FetchState::Loading)
+        });
+        let has_loading_diagram = diagram_rendering
+            && prepaint
+                .layout
+                .code_boxes
+                .iter()
+                .any(|cb| prepaint.layout.lines[cb.first].diagram_block.is_some());
+        let any_loading = has_loading_card || has_loading_diagram;
+        let highlighted_block = editor.highlighted_block;
+        let anim_rc = editor.anim.clone();
+        let now = std::time::Instant::now();
+        let (
+            handle_draw,
+            block_lift_draw,
+            caret_draw_bounds,
+            loading_pulse,
+            spawn_preview,
+            fold_preview,
+            delete_preview,
+            jump_flash_draw,
+            focus_dim_draw,
+            needs_frame,
+        ) = {
+            let mut anim = anim_rc.borrow_mut();
+            let dt = anim.last_frame.map_or(1.0 / 60.0, |last| {
+                now.duration_since(last).as_secs_f32().clamp(0.001, 0.05)
+            });
+            if preview.is_some() || !live_mode || block_anim_style == super::BlockAnimStyle::Off {
+                anim.block_spawn = None;
+                anim.block_delete = None;
+            }
+            if preview.is_some() || !live_mode {
+                anim.callout_fold = None;
+            }
+            let (spawn_preview, spawn_moving) = if let Some(mut spawn) = anim.block_spawn {
+                if spawn.advance_frame(dt) {
+                    if let Some(resolved) =
+                        SpawnPreview::resolve(&mut spawn, &prepaint.layout, &prepaint.metrics)
+                    {
+                        anim.block_spawn = Some(spawn);
+                        (Some(resolved), true)
+                    } else {
+                        anim.block_spawn = None;
+                        (None, false)
+                    }
+                } else {
+                    anim.block_spawn = None;
+                    (None, false)
+                }
+            } else {
+                (None, false)
+            };
+            let (fold_preview, fold_moving) = if spawn_preview.is_none()
+                && let Some(mut fold) = anim.callout_fold.take()
+            {
+                if fold.advance_frame(dt) {
+                    if let Some(resolved) = FoldPreview::resolve(&fold, &prepaint.layout) {
+                        anim.callout_fold = Some(fold);
+                        (Some(resolved), true)
+                    } else {
+                        (None, false)
+                    }
+                } else {
+                    (None, false)
+                }
+            } else {
+                (None, false)
+            };
+            let (delete_preview, delete_moving) = if spawn_preview.is_none()
+                && fold_preview.is_none()
+                && let Some(mut delete) = anim.block_delete.take()
+            {
+                if delete.advance_frame(dt) {
+                    if let Some(resolved) = DeletePreview::resolve(&mut delete, &prepaint.layout) {
+                        anim.block_delete = Some(delete);
+                        (Some(resolved), true)
+                    } else {
+                        (None, false)
+                    }
+                } else {
+                    (None, false)
+                }
+            } else {
+                (None, false)
+            };
+            // Block drag handle fade (100ms in, 140ms out)
+            let handle_moving = match (active_handle, anim.handle) {
+                (Some((idx, hover)), Some((prev_idx, _, alpha))) if prev_idx == idx => {
+                    let next = (alpha + dt / 0.10).min(1.0);
+                    anim.handle = Some((idx, hover, next));
+                    next < 1.0
+                }
+                (Some((idx, hover)), _) => {
+                    let next = (dt / 0.10).min(1.0);
+                    anim.handle = Some((idx, hover, next));
+                    next < 1.0
+                }
+                (None, Some((prev_idx, hover, alpha))) => {
+                    let next = alpha - dt / 0.14;
+                    if next <= 0.0 {
+                        anim.handle = None;
+                        false
+                    } else {
+                        anim.handle = Some((prev_idx, hover, next));
+                        true
+                    }
+                }
+                (None, None) => false,
+            };
+            // Selected block paper-lift transition (160ms up, 150ms settle back down)
+            let lift_target = if preview.is_none() {
+                highlighted_block
+            } else {
+                None
+            };
+            let block_lift_moving = if preview.is_some() {
+                anim.block_lift = None;
+                false
+            } else {
+                match (lift_target, anim.block_lift) {
+                    (Some(idx), Some((prev_idx, p))) if prev_idx == idx => {
+                        let next = (p + dt / 0.16).min(1.0);
+                        anim.block_lift = Some((idx, next));
+                        next < 1.0
+                    }
+                    (Some(idx), _) => {
+                        let next = (dt / 0.16).min(1.0);
+                        anim.block_lift = Some((idx, next));
+                        next < 1.0
+                    }
+                    (None, Some((prev_idx, p))) => {
+                        let next = p - dt / 0.15;
+                        if next <= 0.0 {
+                            anim.block_lift = None;
+                            false
+                        } else {
+                            anim.block_lift = Some((prev_idx, next));
+                            true
+                        }
+                    }
+                    (None, None) => false,
+                }
+            };
+            // Symmetric smoothstep so both lifting up and settling back down land softly.
+            let block_lift_draw = anim.block_lift.map(|(idx, p)| {
+                let p = p.clamp(0.0, 1.0);
+                (idx, p * p * (3.0 - 2.0 * p))
+            });
+            // Task checkbox toggle progress (140ms check, 110ms uncheck)
+            anim.checkboxes.retain_mut(|(_, p, target)| {
+                if *target {
+                    *p = (*p + dt / 0.14).min(1.0);
+                    *p < 1.0
+                } else {
+                    *p = (*p - dt / 0.11).max(0.0);
+                    *p > 0.0
+                }
+            });
+            let checkbox_moving = !anim.checkboxes.is_empty();
+            // Smooth caret glide in editor-local coordinates
+            let (caret_local, caret_moving) = if let Some(target_quad) = prepaint
+                .caret
+                .as_ref()
+                .filter(|_| focused && preview.is_none())
+            {
+                let mut target = Bounds::new(
+                    target_quad.bounds.origin - bounds.origin,
+                    target_quad.bounds.size,
+                );
+                if let Some(sp) = &spawn_preview
+                    && let Some(caret_line) = prepaint.layout.line_for_index(caret_head)
+                {
+                    target.origin.y += sp.caret_dy(caret_line);
+                } else if let Some(fp) = &fold_preview
+                    && let Some(caret_line) = prepaint.layout.line_for_index(caret_head)
+                {
+                    target.origin.y += fp.caret_dy(caret_line);
+                } else if let Some(dp) = &delete_preview
+                    && let Some(caret_line) = prepaint.layout.line_for_index(caret_head)
+                {
+                    target.origin.y += dp.caret_dy(caret_line);
+                }
+                if !smooth_caret_on || dragging_selection {
+                    anim.caret_visual = Some(target);
+                    (Some(target), false)
+                } else if let Some(cur) = anim.caret_visual {
+                    let dy = f32::from(target.origin.y - cur.origin.y);
+                    let dx = f32::from(target.origin.x - cur.origin.x);
+                    let dh = f32::from(target.size.height - cur.size.height);
+                    if dy.abs() > 120.0 || (dx.abs() < 0.35 && dy.abs() < 0.35 && dh.abs() < 0.35) {
+                        anim.caret_visual = Some(target);
+                        (Some(target), false)
+                    } else {
+                        let f = 1.0 - (-34.0 * dt).exp();
+                        let next = Bounds::new(
+                            point(cur.origin.x + px(dx * f), cur.origin.y + px(dy * f)),
+                            size(target.size.width, cur.size.height + px(dh * f)),
+                        );
+                        anim.caret_visual = Some(next);
+                        (Some(next), true)
+                    }
+                } else {
+                    anim.caret_visual = Some(target);
+                    (Some(target), false)
+                }
+            } else {
+                anim.caret_visual = None;
+                (None, false)
+            };
+            let blink_fading = blink_wake == Some(std::time::Duration::ZERO);
+            let loading_pulse = if any_loading {
+                let epoch = *anim.loading_epoch.get_or_insert(now);
+                let elapsed = now.duration_since(epoch).as_secs_f32();
+                0.5 * (1.0 - (elapsed * std::f32::consts::PI * 1.4).cos())
+            } else {
+                anim.loading_epoch = None;
+                0.0
+            };
+            let (jump_flash_draw, flash_moving) = if let Some(flash) = anim.jump_flash {
+                if let Some(alpha) = flash.alpha(now) {
+                    (Some((flash.line, alpha)), true)
+                } else {
+                    anim.jump_flash = None;
+                    (None, false)
+                }
+            } else {
+                (None, false)
+            };
+            let (focus_dim_draw, focus_dim_moving) =
+                anim.focus_dim
+                    .step(focus_dim_enabled, focus_target_band, dt);
+            let needs_frame = handle_moving
+                || block_lift_moving
+                || checkbox_moving
+                || caret_moving
+                || blink_fading
+                || any_loading
+                || spawn_moving
+                || fold_moving
+                || delete_moving
+                || flash_moving
+                || focus_dim_moving
+                || prepaint.scroll_animating;
+            anim.last_frame = if needs_frame { Some(now) } else { None };
+            (
+                anim.handle,
+                block_lift_draw,
+                caret_local,
+                loading_pulse,
+                spawn_preview,
+                fold_preview,
+                delete_preview,
+                jump_flash_draw,
+                focus_dim_draw,
+                needs_frame,
+            )
+        };
+        if let Some((index, hover, alpha)) = handle_draw
+            && alpha > 0.01
             && let Some(block) = prepaint.layout.block_boxes.get(index)
         {
             let (h_top, h_bottom) = prepaint.layout.handle_band(block);
+            let handle_lift_dy = block_lift_draw
+                .filter(|&(lift_idx, _)| lift_idx == index)
+                .map_or(Pixels::ZERO, |(_, t)| -px(2.0 * t));
             let center = point(
                 bounds.origin.x - px(BlockMetrics::HANDLE_WIDTH * 0.5 + 3.0),
-                bounds.origin.y + (h_top + h_bottom) * 0.5,
+                bounds.origin.y + (h_top + h_bottom) * 0.5 + handle_lift_dy,
             );
             if editor.highlighted_block == Some(index) || hover {
                 let mut pill = fill(
                     Bounds::new(center - point(px(7.0), px(9.0)), size(px(14.0), px(18.0))),
-                    palette.code_block_background,
+                    palette.code_block_background.opacity(alpha),
                 );
                 pill.corner_radii = Corners::all(px(4.0));
                 window.paint_quad(pill);
@@ -1083,9 +1650,9 @@ impl Element for EditorElement {
                 2,
                 3,
                 if hover {
-                    palette.handle_hover
+                    palette.handle_hover.opacity(alpha)
                 } else {
-                    palette.handle
+                    palette.handle.opacity(alpha)
                 },
             );
         }
@@ -1119,68 +1686,251 @@ impl Element for EditorElement {
                 paint_handle(window, at, 3, 1, color);
             }
         }
-        let code_state = (
-            editor.hovered_code,
-            editor.copied_code.map(|(line, _)| line),
-            editor.hovered_callout,
-        );
-        let highlighted_block = editor.highlighted_block;
+        let hovered_card = editor.hovered_card;
+        let block_lift_pass = block_lift_draw.and_then(|(index, t)| {
+            if preview.is_some() || t <= 0.005 {
+                return None;
+            }
+            let block = prepaint.layout.block_boxes.get(index)?;
+            let lift_dy = -px(2.0 * t);
+            let card = Bounds::new(
+                point(
+                    bounds.origin.x - px(6.0),
+                    bounds.origin.y + block.top - px(3.0) + lift_dy,
+                ),
+                size(
+                    bounds.size.width + px(12.0),
+                    (block.bottom - block.top).max(px(1.0)) + px(6.0),
+                ),
+            );
+            let radii = Corners::all(px(8.0));
+            let (near_a, far_a) = if palette.dark {
+                (0.24, 0.36)
+            } else {
+                (0.08, 0.13)
+            };
+            window.paint_drop_shadows(
+                card,
+                radii,
+                &[
+                    BoxShadow {
+                        color: hsla(0.0, 0.0, 0.0, near_a * t),
+                        offset: point(px(0.0), px(1.0 * t)),
+                        blur_radius: px(3.0),
+                        spread_radius: px(0.0),
+                        inset: false,
+                    },
+                    BoxShadow {
+                        color: hsla(0.0, 0.0, 0.0, far_a * t),
+                        offset: point(px(0.0), px(6.0 * t)),
+                        blur_radius: px(16.0),
+                        spread_radius: px(-4.0),
+                        inset: false,
+                    },
+                ],
+            );
+            // Keep the lifted surface opaque (`background` blended toward the lifted tint) so the
+            // drop shadow painted underneath never bleeds through the card interior while fading.
+            let lift_tint = if palette.dark {
+                hsla(0.0, 0.0, 1.0, 0.045 * t)
+            } else {
+                hsla(0.0, 0.0, 1.0, 0.72 * t)
+            };
+            let surface = palette.background.blend(lift_tint);
+            let border = if palette.dark {
+                hsla(0.0, 0.0, 1.0, 0.14 * t)
+            } else {
+                hsla(0.0, 0.0, 0.0, 0.12 * t)
+            };
+            window.paint_quad(quad(
+                card,
+                radii,
+                surface,
+                Edges::all(px(1.0)),
+                border,
+                BorderStyle::Solid,
+            ));
+            Some((block.first, block.last, lift_dy))
+        });
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             prepaint.paint_document(
                 bounds,
                 PaintPass {
                     preview: preview.as_ref(),
                     floating: false,
+                    spawn: spawn_preview.as_ref(),
+                    spawn_pass: false,
+                    fold: fold_preview.as_ref(),
+                    delete: delete_preview.as_ref(),
+                    delete_pass: false,
+                    lift: block_lift_pass,
+                    layout: &prepaint.layout,
                 },
-                code_state,
+                hovered_card,
+                Some(&anim_rc.borrow()),
+                loading_pulse,
+                diagram_rendering,
                 window,
                 cx,
             );
-            if focused && preview.is_none() {
-                let (visible, blinking, pending) = {
-                    let editor = self.editor.read(cx);
-                    let (visible, blinking) = editor.caret_phase(cx);
-                    (visible, blinking, editor.blink_pending.clone())
-                };
-                if let Some(caret) = prepaint.caret.clone()
-                    && visible
-                {
-                    window.paint_quad(caret);
-                }
-                // a blinking caret needs a repaint for its next phase
-                if blinking && !pending.get() {
-                    pending.set(true);
-                    window
-                        .spawn(cx, async move |cx| {
-                            cx.background_executor()
-                                .timer(std::time::Duration::from_millis(250))
-                                .await;
-                            pending.set(false);
-                            cx.update(|window, _| window.refresh()).ok();
-                        })
-                        .detach();
+            if let Some(fp) = &fold_preview {
+                let body_clip = fp.body_clip(bounds).intersect(&bounds);
+                if body_clip.size.width > Pixels::ZERO && body_clip.size.height > Pixels::ZERO {
+                    let (body_layout, range) = if fp.folding {
+                        (fp.prev_layout.as_ref(), fp.prev_body_range)
+                    } else {
+                        (prepaint.layout.as_ref(), Some((fp.first + 1, fp.last)))
+                    };
+                    if let Some((first, last)) = range {
+                        window.with_content_mask(
+                            Some(ContentMask { bounds: body_clip }),
+                            |window| {
+                                prepaint.paint_callout_body_lines(
+                                    body_layout,
+                                    first..=last,
+                                    bounds,
+                                    fp.body_dy,
+                                    Some(&anim_rc.borrow()),
+                                    window,
+                                    cx,
+                                );
+                                fp.paint_body_fade(window, body_clip, &prepaint.metrics, &palette);
+                            },
+                        );
+                    }
                 }
             }
         });
-        if preview.is_none()
-            && let Some(index) = highlighted_block
-            && let Some(block) = prepaint.layout.block_boxes.get(index)
+        if let Some(sp) = &spawn_preview {
+            sp.paint_underlay(window, bounds, &palette);
+            let outer_mask = window.content_mask().bounds;
+            let sub_clip = sp
+                .clip_mask(bounds, prepaint.layout.line_height)
+                .intersect(&outer_mask);
+            if sub_clip.size.width > Pixels::ZERO && sub_clip.size.height > Pixels::ZERO {
+                window.with_content_mask(Some(ContentMask { bounds: sub_clip }), |window| {
+                    prepaint.paint_document(
+                        bounds,
+                        PaintPass {
+                            preview: None,
+                            floating: false,
+                            spawn: Some(sp),
+                            spawn_pass: true,
+                            fold: None,
+                            delete: None,
+                            delete_pass: false,
+                            lift: None,
+                            layout: &prepaint.layout,
+                        },
+                        hovered_card,
+                        Some(&anim_rc.borrow()),
+                        loading_pulse,
+                        diagram_rendering,
+                        window,
+                        cx,
+                    );
+                    sp.paint_overlay(
+                        window,
+                        &prepaint.layout,
+                        bounds,
+                        sub_clip,
+                        &prepaint.metrics,
+                        &palette,
+                    );
+                });
+            }
+        }
+        if let Some(dp) = &delete_preview {
+            let outer_mask = window.content_mask().bounds;
+            let del_clip = dp.clip_mask(bounds).intersect(&outer_mask);
+            if del_clip.size.width > Pixels::ZERO && del_clip.size.height > Pixels::ZERO {
+                window.with_content_mask(Some(ContentMask { bounds: del_clip }), |window| {
+                    prepaint.paint_document(
+                        bounds,
+                        PaintPass {
+                            preview: None,
+                            floating: false,
+                            spawn: None,
+                            spawn_pass: false,
+                            fold: None,
+                            delete: Some(dp),
+                            delete_pass: true,
+                            lift: None,
+                            layout: dp.prev_layout.as_ref(),
+                        },
+                        None,
+                        None,
+                        0.0,
+                        false,
+                        window,
+                        cx,
+                    );
+                    dp.paint_fade(window, del_clip, &palette);
+                });
+            }
+        }
+        if let Some((band_top, band_bottom, alpha)) = focus_dim_draw {
+            paint_focus_dim(
+                window,
+                bounds,
+                band_top,
+                band_bottom,
+                alpha,
+                focus_dim_cfg,
+                &palette,
+            );
+        }
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            if focused
+                && preview.is_none()
+                && let (Some(mut caret), Some(local)) = (prepaint.caret.clone(), caret_draw_bounds)
+                && blink_alpha > 0.01
+            {
+                caret.bounds = Bounds::new(bounds.origin + local.origin, local.size);
+                caret.background = palette.caret.opacity(blink_alpha).into();
+                window.paint_quad(caret);
+            }
+        });
+        if needs_frame {
+            let mut anim = anim_rc.borrow_mut();
+            if !anim.frame_scheduled {
+                anim.frame_scheduled = true;
+                let anim_next = anim_rc.clone();
+                window.on_next_frame(move |window, _| {
+                    anim_next.borrow_mut().frame_scheduled = false;
+                    window.refresh();
+                });
+            }
+        } else if let Some(delay) = blink_wake
+            && !delay.is_zero()
+            && !blink_pending.get()
         {
-            let mut highlight = fill(
+            blink_pending.set(true);
+            window
+                .spawn(cx, async move |cx| {
+                    cx.background_executor().timer(delay).await;
+                    blink_pending.set(false);
+                    cx.update(|window, _| window.refresh()).ok();
+                })
+                .detach();
+        }
+        if preview.is_none()
+            && let Some((flash_line, alpha)) = jump_flash_draw
+            && alpha > 0.01
+            && let Some(line) = prepaint.layout.lines.get(flash_line)
+        {
+            let mut flash = fill(
                 Bounds::new(
                     point(
-                        bounds.origin.x - px(6.0),
-                        bounds.origin.y + block.top - px(2.0),
+                        bounds.origin.x - px(8.0),
+                        bounds.origin.y + line.y - px(2.0),
                     ),
-                    size(
-                        bounds.size.width + px(12.0),
-                        (block.bottom - block.top).max(px(1.0)) + px(4.0),
-                    ),
+                    size(bounds.size.width + px(16.0), line.height + px(4.0)),
                 ),
-                palette.selection,
+                palette.link.opacity(alpha * 0.14),
             );
-            highlight.corner_radii = Corners::all(px(8.0));
-            window.paint_quad(highlight);
+            flash.corner_radii = Corners::all(px(6.0));
+            window.paint_quad(flash);
         }
 
         if let Some(preview) = &preview {
@@ -1259,19 +2009,59 @@ impl Element for EditorElement {
                     PaintPass {
                         preview: Some(preview),
                         floating: true,
+                        spawn: None,
+                        spawn_pass: false,
+                        fold: None,
+                        delete: None,
+                        delete_pass: false,
+                        lift: None,
+                        layout: &prepaint.layout,
                     },
-                    (None, None, None),
+                    None,
+                    None,
+                    0.0,
+                    false,
                     window,
                     cx,
                 );
             });
         }
 
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            let layout_ref = &prepaint.layout;
+            let spawn_ref = spawn_preview.as_ref();
+            let fold_ref = fold_preview.as_ref();
+            let delete_ref = delete_preview.as_ref();
+            let fold_chevron = fold_ref.map(|fp| (fp.start, fp.chevron_open));
+            prepaint.controls.paint(
+                palette,
+                |y_win| {
+                    let y_local = y_win - bounds.origin.y;
+                    if let Some(sp) = spawn_ref {
+                        sp.control_dy(y_local, layout_ref)
+                    } else if let Some(fp) = fold_ref {
+                        fp.control_dy(y_local, layout_ref)
+                    } else if let Some(dp) = delete_ref {
+                        dp.control_dy(y_local, layout_ref)
+                    } else {
+                        Some(Pixels::ZERO)
+                    }
+                },
+                fold_chevron,
+                window,
+                cx,
+            );
+        });
+
         let layout = prepaint.layout.clone();
         let scroll_y = prepaint.scroll_y;
         self.editor.update(cx, |editor, _| {
             editor.layout = Some(layout);
             editor.last_bounds = Some(bounds);
+            editor.block_controls.clone_from(&prepaint.controls.buttons);
+            editor.hovered_control = prepaint.controls.hovered;
+            editor.hovered_control_blocks = prepaint.controls.hovered_blocks;
+            editor.block_control_clip = prepaint.controls.clip;
             editor.reveal_caret = false;
             editor.last_scroll_y = scroll_y;
         });
@@ -1279,28 +2069,37 @@ impl Element for EditorElement {
 }
 
 impl Prepaint {
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn paint_document(
         &self,
         bounds: Bounds<Pixels>,
         pass: PaintPass<'_>,
-        (hovered, copied, hovered_callout): (Option<usize>, Option<usize>, Option<usize>),
+        hovered_card: Option<usize>,
+        anim: Option<&super::EditorAnim>,
+        loading_pulse: f32,
+        diagram_rendering: bool,
         window: &mut Window,
         cx: &mut gpui::App,
     ) {
         let visible = window.content_mask().bounds;
+        let layout = pass.layout;
         let (metrics, palette) = (self.metrics, self.palette);
         let (first, end) = if let Some(preview) = pass.preview.filter(|_| pass.floating) {
             (preview.geometry.first, preview.geometry.last + 1)
+        } else if let Some(spawn) = pass.spawn.filter(|_| pass.spawn_pass) {
+            (spawn.first, spawn.last + 1)
+        } else if let Some(delete) = pass.delete.filter(|_| pass.delete_pass) {
+            (delete.prev_first, delete.prev_last + 1)
         } else {
-            (0, self.layout.lines.len())
+            (0, layout.lines.len())
         };
         let visible_lines = (first..end).filter_map(|index| {
-            let line = &self.layout.lines[index];
+            let line = &layout.lines[index];
             let top = bounds.origin.y + line.y + pass.dy(index)?;
             (top + line.height >= visible.top() && top <= visible.bottom())
                 .then_some((index, line, top))
         });
-        for code_box in &self.layout.code_boxes {
+        for code_box in &layout.code_boxes {
             let Some(dy) = pass.dy(code_box.first) else {
                 continue;
             };
@@ -1322,6 +2121,29 @@ impl Prepaint {
             quad.border_widths = Edges::all(px(1.0));
             quad.border_color = palette.code_block_border;
             window.paint_quad(quad);
+            if diagram_rendering && layout.lines[code_box.first].diagram_block.is_some() {
+                let mut sheen = fill(
+                    Bounds::new(
+                        point(bounds.origin.x, top),
+                        size(bounds.size.width, bottom - top),
+                    ),
+                    palette.caret.opacity(0.02 + 0.04 * loading_pulse),
+                );
+                sheen.corner_radii = Corners::all(metrics.code_radius);
+                window.paint_quad(sheen);
+                let mut bar = fill(
+                    Bounds::new(
+                        point(bounds.origin.x + metrics.code_radius, top + px(0.5)),
+                        size(
+                            (bounds.size.width - metrics.code_radius * 2.0).max(Pixels::ZERO),
+                            px(2.0),
+                        ),
+                    ),
+                    palette.caret.opacity(0.20 + 0.36 * loading_pulse),
+                );
+                bar.corner_radii = Corners::all(px(1.0));
+                window.paint_quad(bar);
+            }
             if let Some(label) = &code_box.label {
                 // the language, small and quiet in the top left corner
                 let style = window.text_style();
@@ -1349,21 +2171,19 @@ impl Prepaint {
                     .paint(at, size * 1.3, TextAlign::Left, None, window, cx)
                     .ok();
             }
-            let shows_check = copied == Some(code_box.first);
-            if pass.preview.is_none() && (hovered == Some(code_box.first) || shows_check) {
-                let button = code_box.copy_button(bounds.size.width);
-                let button = Bounds::new(bounds.origin + button.origin, button.size);
-                paint_copy_button(window, button, shows_check, &palette);
-            }
         }
         // callout cards
-        for callout in &self.layout.callout_boxes {
+        for callout in &layout.callout_boxes {
             let Some(dy) = pass.dy(callout.first) else {
                 continue;
             };
+            let card_bottom = pass
+                .fold
+                .filter(|fp| fp.start == callout.start)
+                .map_or(callout.bottom, |fp| fp.cur_bottom);
             let (top, bottom) = (
                 bounds.origin.y + callout.top + dy,
-                bounds.origin.y + callout.bottom + dy,
+                bounds.origin.y + card_bottom + dy,
             );
             if bottom < visible.top() || top > visible.bottom() {
                 continue;
@@ -1392,14 +2212,19 @@ impl Prepaint {
             bar.corner_radii = Corners::all(metrics.callout_bar_width * 0.5);
             window.paint_quad(bar);
 
-            if !callout.header_revealed {
+            {
                 let style = window.text_style();
                 let font_size = style.font_size.to_pixels(window.rem_size());
-                let header_h = (callout.header_bottom - callout.header_top).max(font_size * 1.4);
+                let header_h = layout.lines[callout.first].line_height.max(px(24.0));
                 let header_y = bounds.origin.y + callout.header_top + dy;
                 // emoji / icon on the left
-                if let Some(pack_img) = crate::emoji_packs::render_image_for(&callout.icon, cx) {
-                    let icon_side = (font_size * 1.15).min(header_h * 0.9);
+                let icon_side = (font_size * 1.15).min(header_h * 0.9);
+                if let Some(pack_img) = crate::emoji_packs::render_image_for_size(
+                    &callout.icon,
+                    f32::from(icon_side),
+                    window.scale_factor(),
+                    cx,
+                ) {
                     let icon_rect = Bounds::new(
                         point(
                             bounds.origin.x + metrics.callout_padding_x,
@@ -1436,81 +2261,6 @@ impl Prepaint {
                         )
                         .ok();
                 }
-                // bold title in the callout's accent color
-                let mut bold_font = style.font();
-                bold_font.weight = gpui::FontWeight::SEMIBOLD;
-                let title_run = TextRun {
-                    len: callout.title.len(),
-                    font: bold_font,
-                    color: accent,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let shaped_title = window.text_system().shape_line(
-                    SharedString::from(callout.title.clone()),
-                    font_size,
-                    &[title_run],
-                    None,
-                );
-                shaped_title
-                    .paint(
-                        point(
-                            bounds.origin.x + metrics.callout_padding_x + px(24.0),
-                            header_y,
-                        ),
-                        header_h,
-                        TextAlign::Left,
-                        None,
-                        window,
-                        cx,
-                    )
-                    .ok();
-            }
-            // fold chevron when foldable
-            if let Some(fold_btn) = callout.fold_button(bounds.size.width) {
-                let btn = Bounds::new(
-                    bounds.origin + fold_btn.origin + point(Pixels::ZERO, dy),
-                    fold_btn.size,
-                );
-                let cx_pt = btn.origin.x + btn.size.width * 0.5;
-                let cy_pt = btn.origin.y + btn.size.height * 0.5;
-                let mut chev = PathBuilder::stroke(px(1.6));
-                if callout.folded {
-                    chev.move_to(point(cx_pt - px(2.5), cy_pt - px(4.5)));
-                    chev.line_to(point(cx_pt + px(2.5), cy_pt));
-                    chev.line_to(point(cx_pt - px(2.5), cy_pt + px(4.5)));
-                } else {
-                    chev.move_to(point(cx_pt - px(4.5), cy_pt - px(2.5)));
-                    chev.line_to(point(cx_pt, cy_pt + px(2.5)));
-                    chev.line_to(point(cx_pt + px(4.5), cy_pt - px(2.5)));
-                }
-                if let Ok(path) = chev.build() {
-                    window.paint_path(path, accent);
-                }
-            }
-            // hover style/color button on top-right
-            if pass.preview.is_none() && hovered_callout == Some(callout.start) {
-                let style_btn = callout.style_button(bounds.size.width);
-                let btn = Bounds::new(
-                    bounds.origin + style_btn.origin + point(Pixels::ZERO, dy),
-                    style_btn.size,
-                );
-                let mut sq = fill(btn, bg);
-                sq.corner_radii = Corners::all(px(6.0));
-                sq.border_widths = Edges::all(px(1.0));
-                sq.border_color = border;
-                window.paint_quad(sq);
-                paint_handle(
-                    window,
-                    point(
-                        btn.origin.x + btn.size.width * 0.5,
-                        btn.origin.y + btn.size.height * 0.5,
-                    ),
-                    3,
-                    1,
-                    accent,
-                );
             }
         }
         // quote bars and rules
@@ -1547,8 +2297,7 @@ impl Prepaint {
             }
             let top = top + line.table_handle_band;
             let row_height = line.height - line.table_handle_band;
-            let first_row =
-                table.header || index == 0 || self.layout.lines[index - 1].table.is_none();
+            let first_row = table.header || index == 0 || layout.lines[index - 1].table.is_none();
             let mut left = bounds.origin.x;
             for (column, &width) in table.columns.iter().enumerate() {
                 let x = left;
@@ -1588,7 +2337,6 @@ impl Prepaint {
                         &cell.shaped,
                         cell_origin,
                         line.line_height,
-                        cell.width,
                         &self.palette,
                     );
                     paint_line_highlights(
@@ -1636,7 +2384,6 @@ impl Prepaint {
                     shaped,
                     text_origin,
                     line.line_height,
-                    line.wrap_width,
                     &self.palette,
                 );
                 paint_line_highlights(
@@ -1718,9 +2465,63 @@ impl Prepaint {
                     ));
                 }
             }
+            // Live diagram/math preview rendered directly below its editable source in `Both` mode.
+            if let Some(slot) = &line.diagram_preview {
+                let preview_top = top + line.height - slot.height - metrics.image_padding;
+                let preview_bounds = Bounds::new(
+                    point(bounds.origin.x + px(super::image::INSET), preview_top),
+                    size(slot.width, slot.height),
+                );
+                window
+                    .paint_image(
+                        preview_bounds,
+                        preview_bounds,
+                        Corners::all(px(0.0)),
+                        slot.data.clone(),
+                        0,
+                        false,
+                    )
+                    .ok();
+            }
+        }
+        // Rendered link cards (` ```card ` fenced blocks).
+        {
+            let text_color = window.text_style().color;
+            for cbox in &layout.card_boxes {
+                let Some(dy) = pass.dy(cbox.line) else {
+                    continue;
+                };
+                let rect = Bounds::new(
+                    point(
+                        bounds.origin.x + cbox.rect.origin.x,
+                        bounds.origin.y + cbox.rect.origin.y + dy,
+                    ),
+                    cbox.rect.size,
+                );
+                if rect.bottom() < visible.top() || rect.top() > visible.bottom() {
+                    continue;
+                }
+                if let Some(slot) = &layout.lines[cbox.line].card {
+                    let selected = self.selected_card == Some(cbox.start);
+                    let is_hovered = pass.preview.is_none() && hovered_card == Some(cbox.start);
+                    super::card_paint::paint_card(
+                        window,
+                        rect,
+                        slot,
+                        selected,
+                        is_hovered,
+                        loading_pulse,
+                        &self.font,
+                        &self.mono_font,
+                        &self.palette,
+                        text_color,
+                        cx,
+                    );
+                }
+            }
         }
         // text and list gutters
-        for (_, line, top) in visible_lines {
+        for (line_index, line, top) in visible_lines {
             if line.callout_folded {
                 continue;
             }
@@ -1768,12 +2569,130 @@ impl Prepaint {
                     ) else {
                         continue;
                     };
+                    let checked = run.style.checkbox == Some(true);
+                    let progress = anim.map_or(if checked { 1.0 } else { 0.0 }, |a| {
+                        a.checkbox_progress(line_index, checked)
+                    });
                     paint_checkbox(
                         window,
                         point(bounds.origin.x + line.x + a.x, top + a.y),
                         b.x - a.x,
                         line.line_height,
-                        run.style.checkbox == Some(true),
+                        progress,
+                        &self.palette,
+                    );
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_callout_body_lines(
+        &self,
+        layout: &EditorLayout,
+        lines: std::ops::RangeInclusive<usize>,
+        bounds: Bounds<Pixels>,
+        dy: Pixels,
+        anim: Option<&super::EditorAnim>,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        let visible = window.content_mask().bounds;
+        let metrics = self.metrics;
+        for index in lines {
+            let Some(line) = layout.lines.get(index) else {
+                break;
+            };
+            if line.callout_folded {
+                continue;
+            }
+            let top = bounds.origin.y + line.y + dy;
+            if top + line.height < visible.top() || top > visible.bottom() {
+                continue;
+            }
+            for depth in 0..line.quote {
+                let x = bounds.origin.x
+                    + metrics.quote_indent * f32::from(depth)
+                    + metrics.quote_indent * 0.25;
+                let bar_height = (line.height - line.pad_top - line.pad_bottom).max(Pixels::ZERO);
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(x, top + line.pad_top),
+                        size(metrics.quote_bar_width, bar_height),
+                    ),
+                    self.palette.quote_bar,
+                ));
+            }
+            let text_top = top + line.pad_top;
+            if let (Some(display), Some(shaped)) = (&line.display, &line.shaped) {
+                let text_origin = point(bounds.origin.x + line.x, text_top);
+                paint_line_inline_code(
+                    window,
+                    display,
+                    shaped,
+                    text_origin,
+                    line.line_height,
+                    &self.palette,
+                );
+                paint_line_highlights(
+                    window,
+                    display,
+                    shaped,
+                    text_origin,
+                    line.line_height,
+                    line.wrap_width,
+                    &self.palette,
+                );
+            }
+            if let Some(shaped) = &line.shaped {
+                let at = point(bounds.origin.x + line.x, text_top);
+                shaped
+                    .paint(at, line.line_height, TextAlign::Left, None, window, cx)
+                    .ok();
+                if crate::emoji_packs::active_id(cx).is_some() {
+                    let line_text = line
+                        .display
+                        .as_ref()
+                        .map(|d| d.text.as_str())
+                        .unwrap_or_else(|| {
+                            self.doc_text
+                                .get(line.start..line.start + line.len)
+                                .unwrap_or("")
+                        });
+                    paint_line_emojis(window, line_text, shaped, at, line.line_height, cx);
+                }
+            }
+            if let Some(gutter) = &line.gutter {
+                let x = bounds.origin.x + line.x - gutter.width() - metrics.gutter_width * 0.2;
+                gutter
+                    .paint(
+                        point(x, text_top),
+                        line.line_height,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    )
+                    .ok();
+            }
+            if let (Some(shaped), Some(display)) = (&line.shaped, &line.display) {
+                for run in display.runs.iter().filter(|r| r.style.checkbox.is_some()) {
+                    let (Some(a), Some(b)) = (
+                        shaped.position_for_index(run.range.start, line.line_height),
+                        shaped.position_for_index(run.range.end, line.line_height),
+                    ) else {
+                        continue;
+                    };
+                    let checked = run.style.checkbox == Some(true);
+                    let progress = anim.map_or(if checked { 1.0 } else { 0.0 }, |a| {
+                        a.checkbox_progress(index, checked)
+                    });
+                    paint_checkbox(
+                        window,
+                        point(bounds.origin.x + line.x + a.x, text_top + a.y),
+                        b.x - a.x,
+                        line.line_height,
+                        progress,
                         &self.palette,
                     );
                 }
@@ -2039,5 +2958,46 @@ mod highlight_preview_tests {
         let (text, ranges) = parse_highlight_sample("Plain ==unclosed");
         assert_eq!(text, "Plain ==unclosed");
         assert!(ranges.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod inline_code_tests {
+    use super::*;
+
+    #[gpui::test]
+    fn inline_code_background_uses_only_rows_containing_code(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| {
+            let text = SharedString::from("aaaa bbbb cccc dddd");
+            let run = TextRun {
+                len: text.len(),
+                font: window.text_style().font(),
+                color: window.text_style().color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let lines = window
+                .text_system()
+                .shape_text(text, px(16.0), &[run], Some(px(55.0)), None)
+                .unwrap();
+            let line = &lines[0];
+            let boundary = line.wrap_boundaries()[0];
+            let start = line.runs()[boundary.run_ix].glyphs[boundary.glyph_ix].index;
+            let height = px(24.0);
+            let starts_at_wrap: Vec<_> =
+                inline_code_segments(line, start..start + 1, height).collect();
+            assert_eq!(starts_at_wrap.len(), 1);
+            assert_eq!(starts_at_wrap[0].0, point(Pixels::ZERO, height));
+            let ends_at_wrap: Vec<_> =
+                inline_code_segments(line, start - 1..start, height).collect();
+            assert_eq!(ends_at_wrap.len(), 1);
+            assert_eq!(ends_at_wrap[0].0.y, Pixels::ZERO);
+            assert_eq!(
+                inline_code_segments(line, start - 1..start + 1, height).count(),
+                2
+            );
+        });
     }
 }

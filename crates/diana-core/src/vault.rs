@@ -275,21 +275,62 @@ impl Vault {
     }
 
     /// Creates the folder `name` inside `parent` (which must be in the vault) and returns its
-    /// path. Never touches an existing file or folder: that is [`VaultError::Exists`]. A name
-    /// that cannot be a folder name (see [`Vault::rename_folder`]) is
-    /// [`VaultError::InvalidName`].
+    /// path. `name` may contain `/` or `\` separators (e.g. `a/b/c`) to create nested folders in
+    /// one step; missing intermediate folders are created along the way, while every segment must
+    /// be a valid folder name (see [`Vault::rename_folder`]). Never touches an existing file or
+    /// final folder: that is [`VaultError::Exists`].
     pub fn create_folder(&self, parent: &Path, name: &str) -> Result<PathBuf, VaultError> {
-        let name = name.trim();
-        check_folder_name(name)?;
+        let raw = name.trim();
+        if raw.is_empty() {
+            return Err(VaultError::InvalidName(raw.to_owned()));
+        }
+        let segments: Vec<&str> = raw.split(['/', '\\']).map(str::trim).collect();
+        for seg in &segments {
+            check_folder_name(seg)?;
+        }
         if !parent.starts_with(&self.root) || !parent.is_dir() {
             return Err(VaultError::Missing(parent.to_path_buf()));
         }
-        let path = parent.join(name);
-        match fs::create_dir(&path) {
-            Ok(()) => Ok(path),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(VaultError::Exists(path)),
-            Err(source) => Err(VaultError::Io { path, source }),
+        let mut current = parent.to_path_buf();
+        let last = segments.len() - 1;
+        for (i, seg) in segments.iter().enumerate() {
+            current.push(seg);
+            if i < last {
+                if current.is_dir() {
+                    continue;
+                }
+                if current.exists() {
+                    return Err(VaultError::Exists(current));
+                }
+                match fs::create_dir(&current) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists && current.is_dir() => {}
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        return Err(VaultError::Exists(current));
+                    }
+                    Err(source) => {
+                        return Err(VaultError::Io {
+                            path: current,
+                            source,
+                        });
+                    }
+                }
+            } else {
+                match fs::create_dir(&current) {
+                    Ok(()) => return Ok(current),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        return Err(VaultError::Exists(current));
+                    }
+                    Err(source) => {
+                        return Err(VaultError::Io {
+                            path: current,
+                            source,
+                        });
+                    }
+                }
+            }
         }
+        unreachable!("segments is non-empty")
     }
 
     /// Renames `folder` to `new_name` in the same parent folder and returns the new path. The
@@ -736,7 +777,22 @@ mod tests {
             vault.create_folder(dir.path(), "Work"),
             Err(VaultError::Exists(_))
         ));
-        for bad in ["", "a/b", ".hidden", "end.", "q?"] {
+        for bad in [
+            "",
+            " ",
+            "/",
+            "/a",
+            "a/",
+            "a//b",
+            "a/ /b",
+            ".hidden",
+            "a/.hidden",
+            "a/../b",
+            "end.",
+            "a/end.",
+            "q?",
+            "a/q?",
+        ] {
             assert!(
                 matches!(
                     vault.create_folder(dir.path(), bad),
@@ -749,6 +805,33 @@ mod tests {
         assert!(matches!(
             vault.create_folder(other.path(), "x"),
             Err(VaultError::Missing(_))
+        ));
+    }
+
+    #[test]
+    fn create_folder_supports_nested_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::open(dir.path()).unwrap();
+        // creates missing intermediate folders in one call
+        let deep = vault.create_folder(dir.path(), "2026 / Q4/Notes").unwrap();
+        assert_eq!(deep, dir.path().join("2026").join("Q4").join("Notes"));
+        assert!(deep.is_dir());
+        // reuses existing intermediate folders when creating a sibling
+        let sibling = vault
+            .create_folder(dir.path(), "2026\\Q4\\Archive")
+            .unwrap();
+        assert_eq!(sibling, dir.path().join("2026").join("Q4").join("Archive"));
+        assert!(sibling.is_dir());
+        // final folder already exists -> Exists
+        assert!(matches!(
+            vault.create_folder(dir.path(), "2026/Q4/Notes"),
+            Err(VaultError::Exists(_))
+        ));
+        // intermediate segment is an existing file -> Exists
+        fs::write(dir.path().join("file"), b"x").unwrap();
+        assert!(matches!(
+            vault.create_folder(dir.path(), "file/child"),
+            Err(VaultError::Exists(_))
         ));
     }
 

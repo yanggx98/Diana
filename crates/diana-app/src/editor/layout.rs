@@ -9,7 +9,7 @@
 //! All coordinates are in *content* space: `(0, 0)` is the top-left of the first line.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
     rc::Rc,
@@ -17,6 +17,7 @@ use std::{
 };
 
 use diana_core::{
+    card::{self, CardData, CardStyle},
     display::{CodeLine, LineBlock, LineDisplay, RunStyle, display_line_for},
     markdown::{Align, Span, SpanKind, table_alignments},
 };
@@ -146,8 +147,16 @@ pub struct LineLayout {
     pub table_handle_band: Pixels,
     /// The picture of a line that is one image, once it is loaded.
     pub image: Option<ImageSlot>,
+    /// Rendered preview shown below the closing line of a diagram/math block in `Both` mode.
+    pub diagram_preview: Option<ImageSlot>,
     pub(super) diagram_start: Option<usize>,
+    /// `(block_start_offset, active_view_mode)` for every line belonging to a diagram/math block.
+    pub(super) diagram_block: Option<(usize, DiagramView)>,
     diagram_hidden: bool,
+    /// Rendered link card on the opening line of a collapsed ` ```card ` block.
+    pub card: Option<CardSlot>,
+    /// True for lines inside a collapsed ` ```card ` block after its opening line.
+    card_hidden: bool,
     pub(super) front_matter_hidden: bool,
     /// True when this line is a body line of a currently collapsed callout (takes no height).
     pub(super) callout_folded: bool,
@@ -174,6 +183,104 @@ pub struct ImageSlot {
     pub data: Arc<RenderImage>,
     pub width: Pixels,
     pub height: Pixels,
+}
+
+/// A rendered link card on the first line of a ` ```card ` fenced block.
+#[derive(Clone)]
+pub struct CardSlot {
+    /// Byte offset where the ` ```card ` block starts in the note.
+    pub start: usize,
+    pub data: CardData,
+    pub style: CardStyle,
+    pub fetch_state: crate::link_card::FetchState,
+    pub cover: Option<crate::link_card::CardImage>,
+    pub favicon: Option<crate::link_card::CardImage>,
+    pub width: Pixels,
+    pub height: Pixels,
+}
+
+/// Hover action buttons on the top-right corner of a rendered link card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardAction {
+    Edit,
+    Refresh,
+    Copy,
+}
+
+const CARD_ACTION_BUTTON: f32 = 20.0;
+const CARD_ACTION_GAP: f32 = 2.0;
+const CARD_ACTION_PAD: f32 = 2.0;
+const CARD_ACTION_BAR_WIDTH: f32 =
+    CARD_ACTION_PAD * 2.0 + CARD_ACTION_BUTTON * 3.0 + CARD_ACTION_GAP * 2.0;
+const CARD_ACTION_BAR_HEIGHT: f32 = BLOCK_CONTROL_SIZE;
+const CARD_ACTION_BAR_INSET: f32 = BLOCK_CONTROL_INSET;
+
+/// Content-space geometry of one rendered link card.
+#[derive(Clone, Debug)]
+pub struct CardBox {
+    pub start: usize,
+    pub line: usize,
+    pub rect: Bounds<Pixels>,
+}
+
+impl CardBox {
+    pub fn action_bar_rect(&self) -> Bounds<Pixels> {
+        let w = px(CARD_ACTION_BAR_WIDTH);
+        let h = px(CARD_ACTION_BAR_HEIGHT);
+        let x = (self.rect.origin.x + self.rect.size.width - w - px(CARD_ACTION_BAR_INSET))
+            .max(self.rect.origin.x);
+        let y = self.rect.origin.y + px(CARD_ACTION_BAR_INSET);
+        Bounds::new(point(x, y), size(w, h))
+    }
+
+    pub fn action_segments(&self) -> [(CardAction, Bounds<Pixels>); 3] {
+        let bar = self.action_bar_rect();
+        let pad = px(CARD_ACTION_PAD);
+        let btn = px(CARD_ACTION_BUTTON);
+        let step = px(CARD_ACTION_BUTTON + CARD_ACTION_GAP);
+        let y = bar.origin.y + pad;
+        [
+            (
+                CardAction::Edit,
+                Bounds::new(point(bar.origin.x + pad, y), size(btn, btn)),
+            ),
+            (
+                CardAction::Refresh,
+                Bounds::new(point(bar.origin.x + pad + step, y), size(btn, btn)),
+            ),
+            (
+                CardAction::Copy,
+                Bounds::new(point(bar.origin.x + pad + step * 2.0, y), size(btn, btn)),
+            ),
+        ]
+    }
+}
+
+/// Computes `(width, height)` for a link card based on its [`CardStyle`] and content.
+pub fn card_dimensions(
+    style: CardStyle,
+    avail_width: Pixels,
+    has_desc: bool,
+    has_cover: bool,
+) -> (Pixels, Pixels) {
+    let w = avail_width.max(px(160.0));
+    match style {
+        CardStyle::Classic => {
+            let h = if has_desc || has_cover { 104.0 } else { 80.0 };
+            (w, px(h))
+        }
+        CardStyle::Compact => (w, px(44.0)),
+        CardStyle::Banner => {
+            let bw = w.min(px(520.0));
+            let h = if has_cover { 224.0 } else { 96.0 };
+            (bw, px(h))
+        }
+        CardStyle::Media => (w, px(88.0)),
+        CardStyle::Minimal => {
+            let h = if has_desc { 66.0 } else { 46.0 };
+            (w, px(h))
+        }
+    }
 }
 
 /// What a table row needs to be drawn: the column widths of its table and its role.
@@ -263,6 +370,71 @@ pub(super) struct DragGeometry {
     pub last: usize,
 }
 
+/// How a Mermaid, PlantUML or Math block is displayed in Live mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DiagramView {
+    Source,
+    Both,
+    #[default]
+    Rendered,
+}
+
+/// Width/height of the floating Source | Both | Rendered switcher pill on diagram/math blocks.
+const DIAGRAM_SWITCHER_BUTTON: f32 = 20.0;
+const DIAGRAM_SWITCHER_GAP: f32 = 2.0;
+const DIAGRAM_SWITCHER_PAD: f32 = 2.0;
+pub const DIAGRAM_SWITCHER_WIDTH: f32 =
+    DIAGRAM_SWITCHER_PAD * 2.0 + DIAGRAM_SWITCHER_BUTTON * 3.0 + DIAGRAM_SWITCHER_GAP * 2.0;
+pub const DIAGRAM_SWITCHER_HEIGHT: f32 = BLOCK_CONTROL_SIZE;
+const DIAGRAM_SWITCHER_INSET: f32 = BLOCK_CONTROL_INSET;
+
+/// Geometry of a Mermaid, PlantUML or Math block in editor coordinates, for hover/switcher hits.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiagramBox {
+    pub start: usize,
+    pub first: usize,
+    pub last: usize,
+    pub top: Pixels,
+    pub bottom: Pixels,
+    pub mode: DiagramView,
+    controls_top: Pixels,
+    has_code: bool,
+}
+
+impl DiagramBox {
+    /// Bounds of the 3-segment switcher pill at the top-right corner of the diagram block.
+    pub fn switcher_bounds(&self, editor_width: Pixels) -> Bounds<Pixels> {
+        let w = diagram_switcher_width(editor_width, self.has_code);
+        let h = px(DIAGRAM_SWITCHER_HEIGHT);
+        let x = (editor_width - w - px(DIAGRAM_SWITCHER_INSET)).max(px(0.0));
+        let y = self.controls_top + px(DIAGRAM_SWITCHER_INSET);
+        Bounds::new(point(x, y), size(w, h))
+    }
+
+    pub fn segments(&self, editor_width: Pixels) -> [(DiagramView, Bounds<Pixels>); 3] {
+        let bar = self.switcher_bounds(editor_width);
+        let pad = px(DIAGRAM_SWITCHER_PAD);
+        let gap = px(DIAGRAM_SWITCHER_GAP);
+        let width = ((bar.size.width - pad * 2.0 - gap * 2.0).max(Pixels::ZERO)) / 3.0;
+        let height = (bar.size.height - pad * 2.0).max(Pixels::ZERO);
+        let modes = [
+            DiagramView::Source,
+            DiagramView::Both,
+            DiagramView::Rendered,
+        ];
+        std::array::from_fn(|index| {
+            let mode = modes[index];
+            (
+                mode,
+                Bounds::new(
+                    bar.origin + point(pad + (width + gap) * index as f32, pad),
+                    size(width, height),
+                ),
+            )
+        })
+    }
+}
+
 pub struct EditorLayout {
     pub lines: Vec<LineLayout>,
     /// Row height of body text.
@@ -272,13 +444,18 @@ pub struct EditorLayout {
     pub code_boxes: Vec<CodeBox>,
     /// The cards behind callout blocks, top to bottom.
     pub callout_boxes: Vec<CalloutBox>,
+    /// The Mermaid / PlantUML / Math blocks, top to bottom.
+    pub diagram_boxes: Vec<DiagramBox>,
+    /// One box per rendered link card block.
+    pub card_boxes: Vec<CardBox>,
     pub block_boxes: Vec<BlockBox>,
     pub table_boxes: Vec<TableBox>,
 }
 
 /// Side of a code block's copy button, and its distance from the box's top and right edges.
-pub const COPY_BUTTON_SIZE: f32 = 24.0;
-const COPY_BUTTON_INSET: f32 = 6.0;
+pub const BLOCK_CONTROL_SIZE: f32 = 24.0;
+pub const BLOCK_CONTROL_INSET: f32 = 6.0;
+const BLOCK_CONTROL_GAP: f32 = 4.0;
 
 /// The rounded card behind one callout block, in content space (outer margin excluded).
 #[derive(Clone, Debug, PartialEq)]
@@ -296,7 +473,6 @@ pub struct CalloutBox {
     pub title: String,
     pub fold: diana_core::callout::CalloutFold,
     pub folded: bool,
-    pub header_revealed: bool,
 }
 
 impl CalloutBox {
@@ -310,29 +486,15 @@ impl CalloutBox {
         )
     }
 
-    /// Style/color menu button at the top-right of the callout card.
-    pub fn style_button(&self, width: Pixels) -> Bounds<Pixels> {
-        let side = px(22.0);
-        let centered = self.header_top + ((self.header_bottom - self.header_top) - side) * 0.5;
-        let y = centered.max(self.top + px(6.0));
-        Bounds::new(
-            point(width - px(COPY_BUTTON_INSET) - side, y),
-            size(side, side),
-        )
-    }
-
-    /// Fold toggle chevron button (left of the style button) when the callout is foldable.
+    /// Fold toggle at the right edge when the card has a foldable body.
     pub fn fold_button(&self, width: Pixels) -> Option<Bounds<Pixels>> {
-        if self.fold == diana_core::callout::CalloutFold::None {
-            return None;
-        }
-        let side = px(22.0);
-        let centered = self.header_top + ((self.header_bottom - self.header_top) - side) * 0.5;
-        let y = centered.max(self.top + px(6.0));
-        Some(Bounds::new(
-            point(width - px(COPY_BUTTON_INSET + 4.0) - side * 2.0, y),
-            size(side, side),
-        ))
+        (self.last > self.first && self.fold != diana_core::callout::CalloutFold::None).then(|| {
+            let side = px(BLOCK_CONTROL_SIZE);
+            Bounds::new(
+                point(width - px(BLOCK_CONTROL_INSET) - side, self.header_top),
+                size(side, side),
+            )
+        })
     }
 }
 
@@ -354,12 +516,23 @@ impl CodeBox {
     pub fn copy_button(&self, width: Pixels) -> Bounds<Pixels> {
         Bounds::new(
             point(
-                width - px(COPY_BUTTON_INSET + COPY_BUTTON_SIZE),
-                self.top + px(COPY_BUTTON_INSET),
+                width - px(BLOCK_CONTROL_INSET + BLOCK_CONTROL_SIZE),
+                self.top + px(BLOCK_CONTROL_INSET),
             ),
-            size(px(COPY_BUTTON_SIZE), px(COPY_BUTTON_SIZE)),
+            size(px(BLOCK_CONTROL_SIZE), px(BLOCK_CONTROL_SIZE)),
         )
     }
+}
+
+fn diagram_switcher_width(width: Pixels, has_code: bool) -> Pixels {
+    let copy_space = if has_code {
+        BLOCK_CONTROL_SIZE + BLOCK_CONTROL_GAP
+    } else {
+        0.0
+    };
+    // Keep room for the opening fence when the editor becomes narrow.
+    px(DIAGRAM_SWITCHER_WIDTH)
+        .min((width - px(DIAGRAM_SWITCHER_INSET * 2.0 + copy_space + 40.0)).max(Pixels::ZERO))
 }
 
 /// A content-space vertical range: the part of the editor that is on screen.
@@ -386,6 +559,14 @@ pub struct LayoutInput<'a> {
     /// User-toggled fold state per callout header start offset, and a revision counter for caching.
     pub callout_folds: &'a HashMap<usize, bool>,
     pub callout_fold_rev: u64,
+    /// User-selected view mode per diagram/math block start offset (`Source` / `Both` / `Rendered`).
+    pub diagram_views: &'a HashMap<usize, DiagramView>,
+    pub diagram_view_rev: u64,
+    /// Link card runtime store (metadata fetch state + decoded cached images).
+    pub cards: &'a crate::link_card::CardStore,
+    /// Start offsets of ` ```card ` blocks currently expanded for source editing.
+    pub card_editing: &'a HashSet<usize>,
+    pub card_edit_rev: u64,
     pub visible: Visible,
     /// Offsets whose lines must be shaped (the caret and the other end of the selection).
     pub force: &'a [usize],
@@ -403,8 +584,16 @@ fn line_box(block: Option<&LineBlock>, width: Pixels, m: &BlockMetrics) -> (Pixe
     };
     let (x, right) = if b.code != CodeLine::None {
         (m.code_padding_x, m.code_padding_x)
-    } else if b.callout.is_some() {
-        (m.callout_padding_x + list, m.callout_padding_x)
+    } else if let Some(callout) = &b.callout {
+        let mut x = m.callout_padding_x + list;
+        let mut right = m.callout_padding_x;
+        if callout.header {
+            x += px(BLOCK_CONTROL_SIZE);
+            if callout.has_body && callout.fold != diana_core::callout::CalloutFold::None {
+                right = px(BLOCK_CONTROL_INSET + BLOCK_CONTROL_SIZE + BLOCK_CONTROL_GAP);
+            }
+        }
+        (x, right)
     } else {
         (m.quote_indent * f32::from(b.quote) + list, Pixels::ZERO)
     };
@@ -445,6 +634,9 @@ impl LayoutCache {
         input.marked.hash(&mut h);
         input.diagrams.revision.hash(&mut h);
         input.callout_fold_rev.hash(&mut h);
+        input.diagram_view_rev.hash(&mut h);
+        input.cards.revision.hash(&mut h);
+        input.card_edit_rev.hash(&mut h);
         input.images.map_or(0, |s| s.revision).hash(&mut h);
         input.setup.key(input.width).hash(&mut h);
         h.finish()
@@ -489,6 +681,7 @@ impl LayoutCache {
         // spans sorted by start: those that may touch the current line
         let (mut next, mut active): (usize, Vec<&Span>) = (0, Vec::new());
         let mut preview_block = None;
+        let mut active_card: Option<card::CardBlock> = None;
         for raw in input.text.split('\n') {
             let len = raw.len();
             let end = start + len;
@@ -499,42 +692,95 @@ impl LayoutCache {
             active.retain(|s| s.range.end >= start);
             let composing = local_marked(input.marked, start, len).is_some();
             let front_matter_hidden = start < hidden_fm;
-            if preview_block.is_some_and(|(end, _, _, _)| end <= start) {
+            if preview_block.is_some_and(|(end, _, _, _, _)| end <= start) {
                 preview_block = None;
             }
+            if active_card.as_ref().is_some_and(|c| c.range.end <= start) {
+                active_card = None;
+            }
+            if !front_matter_hidden && active_card.is_none() {
+                active_card = active.iter().find_map(|span| {
+                    if span.range.start < start || span.range.end <= start {
+                        return None;
+                    }
+                    let c = card::extract(input.text, span, input.blocks)?;
+                    if input.card_editing.contains(&c.range.start) {
+                        return None;
+                    }
+                    Some(c)
+                });
+            }
+            let card_start = active_card
+                .as_ref()
+                .filter(|c| c.range.start >= start)
+                .map(|c| c.range.start);
+            let card_hidden = active_card.as_ref().is_some_and(|c| c.range.start < start);
             if !front_matter_hidden && preview_block.is_none() {
                 preview_block = active.iter().find_map(|span| {
-                    if span.range.start < start
-                        || span.range.end <= start
-                        || diana_core::display::is_revealed(span, &input.selection)
-                        || super::diagram::intersects(span, input.marked)
-                    {
+                    if span.range.start < start || span.range.end <= start {
                         return None;
                     }
                     let diagram = super::diagram::extract(input.text, span, input.blocks)?;
+                    let mode = input
+                        .diagram_views
+                        .get(&span.range.start)
+                        .copied()
+                        .unwrap_or(DiagramView::Rendered);
                     let preview = input.diagrams.get(diagram);
                     let failure = super::diagram::failure(diagram)
                         .or_else(|| preview.and_then(|result| result.as_ref().err().copied()));
                     Some((
                         span.range.end,
                         span.range.start,
+                        mode,
                         preview.and_then(|result| result.as_ref().ok()),
                         failure,
                     ))
                 });
             }
-            let diagram = preview_block.map(|(_, at, image, failure)| (at, image, failure));
+            let diagram = preview_block;
+            let diagram_block = diagram.map(|(_, at, mode, _, _)| (at, mode));
+            let rendered_only = diagram.is_some_and(|(_, _, mode, image, _)| {
+                mode == DiagramView::Rendered && image.is_some()
+            });
             let diagram_start = diagram
-                .filter(|(at, image, _)| *at >= start && image.is_some())
-                .map(|(at, _, _)| at);
+                .filter(|(_, at, _, _, _)| rendered_only && *at >= start)
+                .map(|(_, at, _, _, _)| at);
             let diagram_hidden =
-                diagram.is_some_and(|(at, image, _)| at < start && image.is_some());
+                rendered_only && diagram.is_some_and(|(_, at, _, _, _)| at < start);
+            let diagram_preview = diagram.and_then(|(span_end, _, mode, image_data, _)| {
+                if mode == DiagramView::Both && end >= span_end {
+                    let data = image_data?;
+                    let natural = data.size(0);
+                    let (width, height) = fit(
+                        (natural.width.0 as f32 / 1.5, natural.height.0 as f32 / 1.5),
+                        input.width - px(2.0 * super::image::INSET),
+                        metrics.image_max_height,
+                    );
+                    Some(ImageSlot {
+                        data: data.clone(),
+                        width,
+                        height,
+                    })
+                } else {
+                    None
+                }
+            });
             let display = if !active.is_empty()
                 && !front_matter_hidden
                 && diagram_start.is_none()
                 && !diagram_hidden
+                && card_start.is_none()
+                && !card_hidden
             {
-                if composing {
+                let callout_header = active
+                    .iter()
+                    .any(|span| span.callout.is_some() && span.range.start == start);
+                let in_code_block = active.iter().any(|span| span.kind == SpanKind::CodeBlock);
+                let is_heading = active
+                    .iter()
+                    .any(|span| matches!(span.kind, SpanKind::Heading(_)));
+                if composing && !callout_header && !in_code_block && !is_heading {
                     // Keep callout card membership while composing with IME so the composing line
                     // stays inside the card and indented, while text/offsets stay 1:1 with source.
                     let callout = active.iter().find_map(|s| {
@@ -557,7 +803,7 @@ impl LayoutCache {
                     })
                 } else {
                     let mut display = display_line_for(raw, start, &active, &input.selection);
-                    if let Some((at, _, Some(failure))) = diagram
+                    if let Some((_, at, _, _, Some(failure))) = diagram
                         && at >= start
                         && display.block.code_label.is_some()
                     {
@@ -569,7 +815,23 @@ impl LayoutCache {
                 None
             };
             let block = display.as_ref().map(|d| &d.block);
-            let (x, wrap_width) = line_box(block, input.width, &metrics);
+            let (x, mut wrap_width) = line_box(block, input.width, &metrics);
+            let has_code = block.is_some_and(|block| block.code != CodeLine::None);
+            let opening_diagram_source =
+                diagram.is_some_and(|(_, at, _, _, _)| at >= start) && !rendered_only;
+            if opening_diagram_source {
+                let copy_space = if has_code {
+                    BLOCK_CONTROL_SIZE + BLOCK_CONTROL_GAP
+                } else {
+                    0.0
+                };
+                let controls = diagram_switcher_width(input.width, has_code)
+                    + px(DIAGRAM_SWITCHER_INSET + copy_space + BLOCK_CONTROL_GAP);
+                wrap_width = wrap_width.min((input.width - x - controls).max(px(20.0)));
+            } else if block.is_some_and(|block| block.code_start && block.code != CodeLine::None) {
+                let controls = px(BLOCK_CONTROL_INSET + BLOCK_CONTROL_SIZE + BLOCK_CONTROL_GAP);
+                wrap_width = wrap_width.min((input.width - x - controls).max(px(20.0)));
+            }
             let style_key = *style_keys
                 .entry(f32::from(wrap_width).to_bits())
                 .or_insert_with(|| setup.key(wrap_width));
@@ -599,7 +861,7 @@ impl LayoutCache {
                     }
                 }
             }
-            if let Some((_, Some(data), _)) = diagram.filter(|_| diagram_start.is_some()) {
+            if let Some((_, _, _, Some(data), _)) = diagram.filter(|_| diagram_start.is_some()) {
                 let natural = data.size(0);
                 let (width, height) = fit(
                     (natural.width.0 as f32 / 1.5, natural.height.0 as f32 / 1.5),
@@ -612,9 +874,50 @@ impl LayoutCache {
                     height,
                 });
             }
+            let card_slot = active_card
+                .as_ref()
+                .filter(|_| card_start.is_some())
+                .map(|c| {
+                    let style = c.data.style.unwrap_or(setup.palette.card_style);
+                    let cover = c
+                        .data
+                        .image
+                        .as_deref()
+                        .and_then(|u| input.cards.image(u))
+                        .cloned();
+                    let favicon = c
+                        .data
+                        .favicon
+                        .as_deref()
+                        .and_then(|u| input.cards.image(u))
+                        .cloned();
+                    let has_desc = c
+                        .data
+                        .desc
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty());
+                    let avail = input.width - px(2.0 * super::image::INSET);
+                    let (width, height) = card_dimensions(style, avail, has_desc, cover.is_some());
+                    CardSlot {
+                        start: c.range.start,
+                        data: c.data.clone(),
+                        style,
+                        fetch_state: input.cards.fetch_state(&c.data.url),
+                        cover,
+                        favicon,
+                        width,
+                        height,
+                    }
+                });
             let shaped = if composing {
                 None // shaped with its underline when it is needed
-            } else if image.is_some() || diagram_hidden || front_matter_hidden {
+            } else if image.is_some()
+                || card_slot.is_some()
+                || diagram_hidden
+                || card_hidden
+                || front_matter_hidden
+            {
                 Some(Rc::new(WrappedLine::default()))
             } else if placeholder.is_some() {
                 placeholder
@@ -650,8 +953,12 @@ impl LayoutCache {
                 table: None,
                 table_handle_band: Pixels::ZERO,
                 image,
+                diagram_preview,
                 diagram_start,
+                diagram_block,
                 diagram_hidden,
+                card: card_slot,
+                card_hidden,
                 front_matter_hidden,
                 callout_folded: false,
                 display,
@@ -665,6 +972,8 @@ impl LayoutCache {
             total_height: Pixels::ZERO,
             code_boxes: Vec::new(),
             callout_boxes: Vec::new(),
+            diagram_boxes: Vec::new(),
+            card_boxes: Vec::new(),
             block_boxes: Vec::new(),
             table_boxes: Vec::new(),
         }
@@ -863,7 +1172,15 @@ impl LayoutCache {
             let display = lines[i].display.clone();
             let style_key = setup.key(wrap_width);
             let shaped = match local_marked(input.marked, start, len) {
-                Some(local) => shape(raw, None, Some(local), wrap_width, setup, window, cx),
+                Some(local) => shape(
+                    raw,
+                    display.as_deref(),
+                    Some(local),
+                    wrap_width,
+                    setup,
+                    window,
+                    cx,
+                ),
                 None => self.cached(
                     raw,
                     display.as_deref(),
@@ -888,6 +1205,8 @@ impl LayoutCache {
                 total_height: Pixels::ZERO,
                 code_boxes: Vec::new(),
                 callout_boxes: Vec::new(),
+                diagram_boxes: Vec::new(),
+                card_boxes: Vec::new(),
                 block_boxes: Vec::new(),
                 table_boxes: Vec::new(),
             }
@@ -1098,24 +1417,73 @@ fn shape(
     let completed_task =
         display.is_some_and(|d| d.runs.iter().any(|r| r.style.checkbox == Some(true)));
     let runs: Vec<TextRun> = match (display, marked) {
-        (Some(d), _) => d
-            .runs
-            .iter()
-            .map(|r| {
-                let mut style = r.style;
-                if completed_task && style.checkbox.is_none() && !style.marker {
-                    style.strike = true;
-                }
-                run_for(
-                    style,
-                    r.range.len(),
-                    &setup.font,
-                    &setup.mono_font,
-                    setup.color,
-                    &setup.palette,
-                )
-            })
-            .collect(),
+        (Some(d), marked)
+            if let Some(header) = d.block.callout.as_ref().filter(|callout| callout.header) =>
+        {
+            let accent = super::style::callout_colors(header.color, setup.palette.dark).0;
+            let mut run = plain(d.text.len());
+            run.font.weight = gpui::FontWeight::SEMIBOLD;
+            run.color = if d.runs.first().is_some_and(|run| run.style.marker) {
+                setup.palette.marker
+            } else {
+                accent
+            };
+            if let Some(marked) = marked {
+                let start = d.display_from_source(marked.start);
+                let end = d.display_from_source(marked.end);
+                [
+                    TextRun {
+                        len: start,
+                        ..run.clone()
+                    },
+                    TextRun {
+                        len: end - start,
+                        underline: Some(UnderlineStyle {
+                            color: Some(accent),
+                            thickness: px(1.0),
+                            wavy: false,
+                        }),
+                        ..run.clone()
+                    },
+                    TextRun {
+                        len: d.text.len() - end,
+                        ..run
+                    },
+                ]
+                .into_iter()
+                .filter(|run| run.len > 0)
+                .collect()
+            } else {
+                vec![run]
+            }
+        }
+        (Some(d), marked) => {
+            let runs: Vec<TextRun> = d
+                .runs
+                .iter()
+                .map(|r| {
+                    let mut style = r.style;
+                    if completed_task && style.checkbox.is_none() && !style.marker {
+                        style.strike = true;
+                    }
+                    run_for(
+                        style,
+                        r.range.len(),
+                        &setup.font,
+                        &setup.mono_font,
+                        setup.color,
+                        &setup.palette,
+                    )
+                })
+                .collect();
+            if let Some(m) = marked {
+                let start = d.display_from_source(m.start);
+                let end = d.display_from_source(m.end);
+                apply_marked_underline(runs, start..end)
+            } else {
+                runs
+            }
+        }
         (None, Some(m)) => [
             plain(m.start),
             TextRun {
@@ -1152,6 +1520,50 @@ fn shape(
         .and_then(|lines| lines.into_iter().next())
         .map(Rc::new)
         .unwrap_or_default()
+}
+
+/// Splits `runs` at `marked` boundaries and adds an IME composition underline to the overlapping
+/// segments without altering their fonts or syntax colors.
+fn apply_marked_underline(runs: Vec<TextRun>, marked: Range<usize>) -> Vec<TextRun> {
+    if marked.is_empty() {
+        return runs;
+    }
+    let mut out = Vec::with_capacity(runs.len() + 2);
+    let mut pos = 0usize;
+    for run in runs {
+        let r_start = pos;
+        let r_end = pos + run.len;
+        pos = r_end;
+        if r_end <= marked.start || r_start >= marked.end {
+            out.push(run);
+            continue;
+        }
+        let pre = marked.start.saturating_sub(r_start);
+        if pre > 0 {
+            out.push(TextRun {
+                len: pre,
+                ..run.clone()
+            });
+        }
+        let mid_start = r_start.max(marked.start);
+        let mid_end = r_end.min(marked.end);
+        if mid_end > mid_start {
+            out.push(TextRun {
+                len: mid_end - mid_start,
+                underline: Some(UnderlineStyle {
+                    color: Some(run.color),
+                    thickness: px(1.0),
+                    wavy: false,
+                }),
+                ..run.clone()
+            });
+        }
+        let post = r_end.saturating_sub(marked.end);
+        if post > 0 {
+            out.push(TextRun { len: post, ..run });
+        }
+    }
+    out
 }
 
 /// Splits `runs` so any emoji grapheme covered by the active emoji pack is shaped with a
@@ -1267,6 +1679,8 @@ impl EditorLayout {
                     .is_some_and(|c| c.revealed)
             });
             let folded = last > first
+                && header
+                    .is_some_and(|header| header.fold != diana_core::callout::CalloutFold::None)
                 && !any_body_revealed
                 && callout_folds
                     .get(&c_start)
@@ -1318,6 +1732,7 @@ impl EditorLayout {
             .map(|l| {
                 l.front_matter_hidden
                     || l.diagram_hidden
+                    || l.card_hidden
                     || l.callout_folded
                     || l.code == CodeLine::HiddenFence
                     || l.table.as_ref().is_some_and(|t| t.delimiter)
@@ -1332,6 +1747,7 @@ impl EditorLayout {
                     && !is_hidden[idx]
                     && !l.rule
                     && l.image.is_none()
+                    && l.card.is_none()
                     && l.table.is_none()
                     && !codes[idx]
                     && callout_starts[idx].is_none()
@@ -1352,6 +1768,7 @@ impl EditorLayout {
                     && !is_quote[idx]
                     && l.table.is_none()
                     && l.image.is_none()
+                    && l.card.is_none()
                     && !l.rule
                     && l.display.as_ref().is_none_or(|d| d.heading == 0)
             })
@@ -1361,39 +1778,36 @@ impl EditorLayout {
         let list_gap = px(typography.list_item_spacing.max(0.0));
         let mut y = Pixels::ZERO;
         let mut seen_content = false;
+        let mut previous_diagram = None;
         for (i, line) in self.lines.iter_mut().enumerate() {
+            let diagram = line.diagram_block.map(|(start, _)| start);
+            let diagram_start = diagram.is_some() && diagram != previous_diagram;
+            let code_start = codes[i] && (i == 0 || !codes[i - 1] || starts[i]);
+            previous_diagram = diagram;
             let table = line.table.as_ref().map(|t| t.delimiter);
             let image_height = line.image.as_ref().map(|s| s.height);
-            let callout_rendered_header = line
-                .display
-                .as_ref()
-                .and_then(|d| d.block.callout.as_ref())
-                .is_some_and(|c| c.header && !c.revealed);
-            let rows_height = match (table, image_height) {
+            let card_height = line.card.as_ref().map(|s| s.height);
+            let rows_height = match (table, image_height, card_height) {
                 _ if line.callout_folded => Pixels::ZERO,
-                (_, Some(h)) => h,
+                (_, Some(h), _) => h,
+                (_, _, Some(h)) => h,
                 // the `|---|` row is not drawn: the header's bottom border stands for it
-                (Some(true), _) => Pixels::ZERO,
-                (Some(false), _) => line
+                (Some(true), _, _) => Pixels::ZERO,
+                (Some(false), _, _) => line
                     .cells
                     .iter()
                     .map(|c| c.shaped.size(line.line_height).height)
                     .fold(line.line_height, Pixels::max),
                 // a hidden fence or hidden front matter takes no vertical space
-                (None, None)
+                (None, None, None)
                     if line.front_matter_hidden
                         || line.diagram_hidden
+                        || line.card_hidden
                         || line.code == CodeLine::HiddenFence =>
                 {
                     Pixels::ZERO
                 }
-                (None, None) if callout_rendered_header => line.line_height,
-                // Compact blank lines in Live mode when paragraph spacing is active so manual
-                // blank lines do not create overly wide gaps.
-                (None, None) if live && is_empty[i] && typography.paragraph_spacing > 0.0 => {
-                    (line.line_height * 0.55).round().max(px(10.0))
-                }
-                (None, None) => line
+                (None, None, None) => line
                     .shaped
                     .as_ref()
                     .map_or(line.height - line.pad_top - line.pad_bottom, |s| {
@@ -1414,11 +1828,11 @@ impl EditorLayout {
                 Pixels::ZERO
             } else if callout_is_header[i] {
                 metrics.callout_margin + metrics.callout_padding_y
-            } else if image_height.is_some() {
+            } else if image_height.is_some() || card_height.is_some() {
                 metrics.image_padding
             } else if table.is_some() {
                 table_pad
-            } else if codes[i] && (i == 0 || !codes[i - 1] || starts[i]) {
+            } else if code_start {
                 let label = line
                     .display
                     .as_ref()
@@ -1450,7 +1864,7 @@ impl EditorLayout {
             } else if callout_is_header[i] {
                 // small breathing room between callout title bar and its first body line
                 metrics.callout_padding_y * 0.45
-            } else if image_height.is_some() {
+            } else if image_height.is_some() || card_height.is_some() {
                 metrics.image_padding
             } else if table.is_some() {
                 table_pad
@@ -1494,6 +1908,28 @@ impl EditorLayout {
                 Pixels::ZERO
             };
             line.pad_top += line.table_handle_band;
+            if diagram_start && line.diagram_start.is_some() {
+                // Keep the switcher above a rendered image, where it would cover the diagram.
+                line.pad_top += px(DIAGRAM_SWITCHER_HEIGHT + DIAGRAM_SWITCHER_INSET);
+            } else if code_start && line.code == CodeLine::HiddenFence {
+                // The hidden opening fence carries the language label and copy control.
+                line.pad_top = line
+                    .pad_top
+                    .max(metrics.code_margin + px(BLOCK_CONTROL_INSET + BLOCK_CONTROL_SIZE));
+            }
+            if let Some(slot) = &line.diagram_preview {
+                line.pad_bottom += slot.height + metrics.image_padding * 2.0;
+            }
+            let control_row_height = if callout_is_header[i] {
+                px(BLOCK_CONTROL_SIZE)
+            } else if code_start && line.code != CodeLine::HiddenFence {
+                metrics.code_margin + px(BLOCK_CONTROL_INSET + BLOCK_CONTROL_SIZE) - line.pad_top
+            } else if diagram_start && line.diagram_start.is_none() && !code_start {
+                px(DIAGRAM_SWITCHER_INSET + DIAGRAM_SWITCHER_HEIGHT) - line.pad_top
+            } else {
+                Pixels::ZERO
+            };
+            let rows_height = rows_height.max(control_row_height);
             line.height = rows_height + line.pad_top + line.pad_bottom;
             line.y = y;
             y += line.height;
@@ -1504,6 +1940,8 @@ impl EditorLayout {
         self.total_height = y;
         self.code_boxes = self.find_code_boxes(metrics);
         self.callout_boxes = self.find_callout_boxes(metrics);
+        self.diagram_boxes = self.find_diagram_boxes(metrics);
+        self.card_boxes = self.find_card_boxes();
         self.block_boxes = blocks
             .iter()
             .enumerate()
@@ -1685,7 +2123,11 @@ impl EditorLayout {
                 open = false;
                 continue;
             }
-            let bottom = line.y + line.height - metrics.code_margin;
+            let preview_extra = line
+                .diagram_preview
+                .as_ref()
+                .map_or(Pixels::ZERO, |s| s.height + metrics.image_padding * 2.0);
+            let bottom = line.y + line.height - metrics.code_margin - preview_extra;
             // a block that starts right under another one is a box of its own
             let starts = line.display.as_ref().is_some_and(|d| d.block.code_start);
             match boxes.last_mut().filter(|_| open && !starts) {
@@ -1711,12 +2153,106 @@ impl EditorLayout {
         boxes
     }
 
-    /// The line holding source offset `index` when that line is a picture (shown as one, never
-    /// as Markdown), else `None`.
+    /// One box per Mermaid / PlantUML / Math block (regardless of `Source` / `Both` / `Rendered`).
+    fn find_diagram_boxes(&self, metrics: &BlockMetrics) -> Vec<DiagramBox> {
+        let mut boxes: Vec<DiagramBox> = Vec::new();
+        for (i, line) in self.lines.iter().enumerate() {
+            let Some((start, mode)) = line.diagram_block else {
+                continue;
+            };
+            let top = line.y;
+            let bottom = line.y + line.height;
+            match boxes.last_mut().filter(|b| b.start == start) {
+                Some(b) => {
+                    b.bottom = bottom;
+                    b.last = i;
+                }
+                None => boxes.push(DiagramBox {
+                    start,
+                    first: i,
+                    last: i,
+                    top,
+                    bottom,
+                    mode,
+                    controls_top: top
+                        + if line.code != CodeLine::None {
+                            metrics.code_margin
+                        } else {
+                            Pixels::ZERO
+                        },
+                    has_code: line.code != CodeLine::None,
+                }),
+            }
+        }
+        boxes
+    }
+
+    /// The diagram/math block containing `at` (editor coordinates), if any.
+    pub fn diagram_box_at(&self, at: Point<Pixels>) -> Option<&DiagramBox> {
+        if at.x < Pixels::ZERO {
+            return None;
+        }
+        self.diagram_boxes
+            .iter()
+            .find(|b| b.top <= at.y && at.y <= b.bottom)
+    }
+
+    fn find_card_boxes(&self) -> Vec<CardBox> {
+        self.lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, line)| {
+                let slot = line.card.as_ref()?;
+                let origin = point(line.x + px(super::image::INSET), line.y + line.pad_top);
+                Some(CardBox {
+                    start: slot.start,
+                    line: i,
+                    rect: Bounds::new(origin, size(slot.width, slot.height)),
+                })
+            })
+            .collect()
+    }
+
+    /// The rendered link card containing `at` (editor coordinates), if any.
+    pub fn card_box_at(&self, at: Point<Pixels>) -> Option<&CardBox> {
+        self.card_boxes.iter().find(|b| b.rect.contains(&at))
+    }
+
+    /// The rendered link card slot whose block starts at `offset`, if any.
+    pub fn card_at_start(&self, offset: usize) -> Option<&CardBox> {
+        self.card_boxes.iter().find(|b| b.start == offset)
+    }
+    /// The line holding source offset `index` when that line is a picture (or a rendered
+    /// diagram/math block shown as an image rather than source), else `None`.
     pub fn picture_line_index(&self, index: usize) -> Option<usize> {
         let i = self.line_for_index(index)?;
-        self.lines[i].display.as_ref()?.block.image.as_ref()?;
-        Some(i)
+        if self.lines[i]
+            .display
+            .as_ref()
+            .is_some_and(|d| d.block.image.is_some())
+        {
+            return Some(i);
+        }
+        let (start, DiagramView::Rendered) = self.lines[i].diagram_block? else {
+            return None;
+        };
+        let dbox = self.diagram_boxes.iter().find(|b| b.start == start)?;
+        self.lines[dbox.first].image.as_ref()?;
+        Some(dbox.first)
+    }
+
+    /// Source byte range of the rendered diagram/math block containing `index`, when in
+    /// `DiagramView::Rendered` mode with a drawn image.
+    pub fn rendered_diagram_range(&self, index: usize) -> Option<Range<usize>> {
+        let i = self.line_for_index(index)?;
+        let (start, DiagramView::Rendered) = self.lines[i].diagram_block? else {
+            return None;
+        };
+        let dbox = self.diagram_boxes.iter().find(|b| b.start == start)?;
+        self.lines[dbox.first].image.as_ref()?;
+        let first = &self.lines[dbox.first];
+        let last = &self.lines[dbox.last];
+        Some(first.start..(last.start + last.len))
     }
 
     /// The line whose picture is under `at` (editor coordinates), if it is drawn there.
@@ -1778,9 +2314,6 @@ impl EditorLayout {
                 title: c.title.clone(),
                 fold: c.fold,
                 folded,
-                // If the opening line is composing (IME) its display is None, so `first` is a
-                // body line; never paint a duplicate rendered header onto a body line.
-                header_revealed: !c.header || c.revealed,
             });
             i += 1;
         }
@@ -1805,6 +2338,21 @@ impl EditorLayout {
         self.code_boxes
             .iter()
             .find(|b| b.top <= at.y && at.y <= b.bottom)
+    }
+
+    pub fn copy_button_bounds(&self, code: &CodeBox, width: Pixels) -> Bounds<Pixels> {
+        let mut button = code.copy_button(width);
+        if let Some((start, _)) = self.lines[code.first].diagram_block
+            && let Some(diagram) = self
+                .diagram_boxes
+                .iter()
+                .find(|diagram| diagram.start == start)
+        {
+            let switcher = diagram.switcher_bounds(width);
+            button.origin.x = switcher.left() - button.size.width - px(BLOCK_CONTROL_GAP);
+            button.origin.y = switcher.top();
+        }
+        button
     }
 
     /// The code of a block as it would be copied: its code lines (not the fences) one per line.
@@ -1835,8 +2383,15 @@ impl EditorLayout {
 
     /// Row height of the line holding source offset `index`.
     pub fn line_height_at(&self, index: usize) -> Pixels {
-        self.line_for_index(index)
-            .map_or(self.line_height, |i| self.lines[i].line_height)
+        self.line_for_index(index).map_or(self.line_height, |i| {
+            let line = &self.lines[i];
+            let content = line.height - line.pad_top - line.pad_bottom;
+            if content > Pixels::ZERO {
+                line.line_height.min(content)
+            } else {
+                line.line_height
+            }
+        })
     }
 
     /// Top-left of the caret slot for source offset `index`.
