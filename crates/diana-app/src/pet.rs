@@ -9,9 +9,9 @@
 use std::time::{Duration, Instant};
 
 use diana_core::pet::{
-    BUBBLE_ROWS, HabitatProp, HabitatPropMode, PET_GRID_H, PET_GRID_W, PROP_GRID_H, PROP_GRID_W,
-    PetSpecies, PetState, PixelRun, PropState, TickMode, detach_stack, render_prop_runs,
-    stack_depth, step_roster_ecology, sync_stack_positions, try_snap_stack,
+    BUBBLE_ROWS, HabitatProp, HabitatPropMode, PET_GRID_W, PROP_GRID_H, PROP_GRID_W, PetSpecies,
+    PetState, PetStyle, PixelRun, PropState, TickMode, detach_stack, render_prop_runs, stack_depth,
+    step_roster_ecology, sync_stack_positions_for_style, try_snap_stack_for_style,
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -27,6 +27,7 @@ pub struct PetSettings {
     pub enabled: bool,
     pub species: Vec<PetSpecies>,
     pub prop_mode: HabitatPropMode,
+    pub style: PetStyle,
 }
 
 impl Default for PetSettings {
@@ -35,6 +36,7 @@ impl Default for PetSettings {
             enabled: true,
             species: PetSpecies::ALL.to_vec(),
             prop_mode: HabitatPropMode::Auto,
+            style: PetStyle::Mascot,
         }
     }
 }
@@ -46,10 +48,9 @@ pub fn settings(cx: &App) -> PetSettings {
     cx.try_global::<PetSettings>().cloned().unwrap_or_default()
 }
 
-/// Logical pixel size in CSS px (`16×12` → `48×36` px).
+/// Logical pixel size in CSS px (`16×12` → `48×36` px, `16×16` → `48×48` px).
 const PX: f32 = 3.0;
 const PET_W: f32 = PET_GRID_W as f32 * PX;
-const PET_H: f32 = (PET_GRID_H + BUBBLE_ROWS) as f32 * PX;
 const PROP_W: f32 = PROP_GRID_W as f32 * PX;
 const PROP_H: f32 = PROP_GRID_H as f32 * PX;
 
@@ -86,6 +87,7 @@ struct DragSession {
 pub struct PetView {
     pets: Vec<PetState>,
     started_at: Instant,
+    style: PetStyle,
     prop_mode: HabitatPropMode,
     prop: Option<HabitatProp>,
     prop_state: PropState,
@@ -112,6 +114,7 @@ impl PetView {
         let mut view = Self {
             pets,
             started_at: Instant::now(),
+            style: cfg.style,
             prop_mode: cfg.prop_mode,
             prop: cfg.prop_mode.resolve_now(),
             prop_state: PropState::default(),
@@ -140,12 +143,13 @@ impl PetView {
         }
     }
 
-    /// Synchronizes visibility, active species list, and habitat prop mode with settings.
+    /// Synchronizes visibility, active species list, habitat prop mode, and pixel style.
     pub fn sync_config(
         &mut self,
         visible: bool,
         species: &[PetSpecies],
         prop_mode: HabitatPropMode,
+        style: PetStyle,
         cx: &mut Context<Self>,
     ) {
         let effective_visible = visible && !species.is_empty();
@@ -156,9 +160,16 @@ impl PetView {
                 .zip(species.iter())
                 .any(|(p, &s)| p.species != s);
         let prop_changed = self.prop_mode != prop_mode;
+        let style_changed = self.style != style;
 
-        if self.visible == effective_visible && !species_changed && !prop_changed {
+        if self.visible == effective_visible && !species_changed && !prop_changed && !style_changed
+        {
             return;
+        }
+
+        if style_changed {
+            self.style = style;
+            sync_stack_positions_for_style(&mut self.pets, style);
         }
 
         if prop_changed {
@@ -184,7 +195,7 @@ impl PetView {
                 self.pet_hold_task = None;
             }
             self.pets = next;
-            sync_stack_positions(&mut self.pets);
+            sync_stack_positions_for_style(&mut self.pets, self.style);
         }
 
         self.visible = effective_visible;
@@ -402,7 +413,8 @@ impl PetView {
             } else {
                 (drag.vx * 0.75, drag.vy * 0.75)
             };
-            if try_snap_stack(&mut self.pets, drag.species, vx, vy, now).is_none()
+            if try_snap_stack_for_style(&mut self.pets, drag.species, vx, vy, now, self.style)
+                .is_none()
                 && let Some(pet) = self.pet_mut(drag.species)
             {
                 pet.end_drag(vx, vy, now);
@@ -450,7 +462,7 @@ impl PetView {
                             }
                         }
                         step_roster_ecology(&mut this.pets, dt, now, max_travel);
-                        sync_stack_positions(&mut this.pets);
+                        sync_stack_positions_for_style(&mut this.pets, this.style);
                         if this.prop_tick.is_multiple_of(600) {
                             this.prop = this.prop_mode.resolve_now();
                         }
@@ -471,18 +483,39 @@ impl PetView {
     }
 }
 
-/// Paints a slice of merged `PixelRun`s relative to `origin`.
-fn paint_runs(runs: &[PixelRun], origin: Point<Pixels>, window: &mut Window) {
+/// Paints a slice of merged `PixelRun`s relative to `origin` with pixel size `scale`.
+fn paint_runs_scaled(runs: &[PixelRun], origin: Point<Pixels>, scale: f32, window: &mut Window) {
     for run in runs {
         let rect = Bounds::new(
             point(
-                origin.x + px(run.x as f32 * PX),
-                origin.y + px(run.y as f32 * PX),
+                origin.x + px(run.x as f32 * scale),
+                origin.y + px(run.y as f32 * scale),
             ),
-            size(px(run.len as f32 * PX), px(PX)),
+            size(px(run.len as f32 * scale), px(scale)),
         );
         window.paint_quad(fill(rect, rgba(run.rgba)));
     }
+}
+
+/// Paints a slice of merged `PixelRun`s relative to `origin`.
+fn paint_runs(runs: &[PixelRun], origin: Point<Pixels>, window: &mut Window) {
+    paint_runs_scaled(runs, origin, PX, window);
+}
+
+/// Paints a static idle preview of `species` in `style` (used in Settings > Pets).
+pub fn paint_preview(
+    species: PetSpecies,
+    style: PetStyle,
+    dark_theme: bool,
+    scale: f32,
+    origin: Point<Pixels>,
+    window: &mut Window,
+) {
+    let mut pet = PetState::for_species(species, 0, 0.0);
+    pet.tick = 0;
+    let runs = pet.render_runs_in_style(style, dark_theme);
+    let adjusted = point(origin.x, origin.y - px(BUBBLE_ROWS as f32 * scale));
+    paint_runs_scaled(&runs, adjusted, scale, window);
 }
 
 impl Render for PetView {
@@ -561,12 +594,14 @@ impl Render for PetView {
             stack_depth(&self.pets, sp) + drag_top
         });
 
+        let style = self.style;
+        let pet_h = (style.grid_height() + BUBBLE_ROWS) as f32 * PX;
         let pet_nodes: Vec<_> = draw_order
             .into_iter()
             .map(|idx| {
                 let pet = &self.pets[idx];
                 let species = pet.species;
-                let pet_runs = pet.render_runs(dark_theme);
+                let pet_runs = pet.render_runs_in_style(style, dark_theme);
                 let pet_right = (home_right - pet.offset_x).max(RIGHT_MARGIN);
                 let pet_bottom = (BOTTOM_MARGIN - pet.offset_y).max(BOTTOM_MARGIN);
                 let is_dragging = dragging_species == Some(species);
@@ -577,7 +612,7 @@ impl Render for PetView {
                     .right(px(pet_right))
                     .bottom(px(pet_bottom))
                     .w(px(PET_W))
-                    .h(px(PET_H))
+                    .h(px(pet_h))
                     .when(is_dragging, |d| d.cursor_grabbing())
                     .when(!is_dragging, |d| d.cursor_grab())
                     .on_mouse_down(
@@ -621,7 +656,7 @@ impl Render for PetView {
                                     pet.offset_x = -avail;
                                 }
                             }
-                            sync_stack_positions(&mut this.pets);
+                            sync_stack_positions_for_style(&mut this.pets, this.style);
                         });
                     },
                     move |_, _, window, _| {

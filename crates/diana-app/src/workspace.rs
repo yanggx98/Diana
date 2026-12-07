@@ -7663,7 +7663,13 @@ impl Workspace {
         let pet_cfg = crate::pet::settings(cx);
         let show_pet = pet_cfg.enabled && !pet_cfg.species.is_empty() && !self.minimal.target_on();
         self.pet.update(cx, |p, cx| {
-            p.sync_config(show_pet, &pet_cfg.species, pet_cfg.prop_mode, cx)
+            p.sync_config(
+                show_pet,
+                &pet_cfg.species,
+                pet_cfg.prop_mode,
+                pet_cfg.style,
+                cx,
+            )
         });
         let pet_view = show_pet.then(|| self.pet.clone());
 

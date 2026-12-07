@@ -621,10 +621,16 @@ pub fn init(cx: &mut App) {
         .as_deref()
         .and_then(diana_core::pet::HabitatPropMode::from_id)
         .unwrap_or_default();
+    let pet_style = config
+        .pet_style
+        .as_deref()
+        .and_then(diana_core::pet::PetStyle::from_id)
+        .unwrap_or_default();
     cx.set_global(crate::pet::PetSettings {
         enabled: config.show_pet.unwrap_or(true),
         species: pet_species,
         prop_mode: pet_prop,
+        style: pet_style,
     });
     install_themes(cx);
 }
@@ -772,6 +778,20 @@ fn set_pet_prop_mode(mode: diana_core::pet::HabitatPropMode, cx: &mut App) {
         saved.pet_prop = Some(mode.id().to_owned());
         if let Err(e) = saved.save_to(&path) {
             eprintln!("cannot save pet_prop: {e}");
+        }
+    }
+    cx.refresh_windows();
+}
+
+fn set_pet_style(style: diana_core::pet::PetStyle, cx: &mut App) {
+    let mut current = crate::pet::settings(cx);
+    current.style = style;
+    cx.set_global(current);
+    if let Some(path) = config::default_path() {
+        let mut saved = Config::load_from(&path);
+        saved.pet_style = Some(style.id().to_owned());
+        if let Err(e) = saved.save_to(&path) {
+            eprintln!("cannot save pet_style: {e}");
         }
     }
     cx.refresh_windows();
@@ -1255,6 +1275,7 @@ enum SettingsTab {
     Editor,
     Highlight,
     Emoji,
+    Pets,
     Attachments,
     About,
 }
@@ -1265,6 +1286,7 @@ impl SettingsTab {
         Self::Editor,
         Self::Highlight,
         Self::Emoji,
+        Self::Pets,
         Self::Attachments,
         Self::About,
     ];
@@ -1275,6 +1297,7 @@ impl SettingsTab {
             Self::Editor => "editor",
             Self::Highlight => "highlight",
             Self::Emoji => "emoji",
+            Self::Pets => "pets",
             Self::Attachments => "attachments",
             Self::About => "about",
         }
@@ -1286,6 +1309,7 @@ impl SettingsTab {
             Self::Editor => "editor",
             Self::Highlight => "highlight",
             Self::Emoji => "emoji",
+            Self::Pets => "settings_pets",
             Self::Attachments => "attachments",
             Self::About => "about",
         }
@@ -1297,6 +1321,7 @@ impl SettingsTab {
             Self::Editor => IconName::FileText,
             Self::Highlight => IconName::Highlighter,
             Self::Emoji => IconName::Sticker,
+            Self::Pets => IconName::Sparkles,
             Self::Attachments => IconName::Image,
             Self::About => IconName::Info,
         }
@@ -3005,6 +3030,20 @@ impl Render for SettingsView {
                     .on_click(move |_, _, cx| toggle_pet_species(species, cx))
             }),
         );
+        let pet_style_control = Self::segmented_box(cx).children(
+            diana_core::pet::PetStyle::ALL.into_iter().map(|style| {
+                let label = tr(match style {
+                    diana_core::pet::PetStyle::Mascot => "pet_style_mascot",
+                    diana_core::pet::PetStyle::Chibi => "pet_style_chibi",
+                });
+                Button::new(format!("pet-style-{}", style.id()))
+                    .ghost()
+                    .xsmall()
+                    .label(label)
+                    .selected(pet_settings.style == style)
+                    .on_click(move |_, _, cx| set_pet_style(style, cx))
+            }),
+        );
         let pet_prop_control = Self::segmented_box(cx).children(
             diana_core::pet::HabitatPropMode::ALL
                 .into_iter()
@@ -3526,30 +3565,6 @@ impl Render for SettingsView {
                                     .into_any_element(),
                                 );
                             }
-                            rows.push(
-                                Self::row(tr("show_pet"), tr("show_pet_hint"), show_pet_switch, cx)
-                                    .into_any_element(),
-                            );
-                            if pet_settings.enabled {
-                                rows.push(
-                                    Self::row(
-                                        tr("pet_roster"),
-                                        tr("pet_roster_hint"),
-                                        pet_roster_control,
-                                        cx,
-                                    )
-                                    .into_any_element(),
-                                );
-                                rows.push(
-                                    Self::row(
-                                        tr("pet_prop"),
-                                        tr("pet_prop_hint"),
-                                        pet_prop_control,
-                                        cx,
-                                    )
-                                    .into_any_element(),
-                                );
-                            }
                             rows
                         },
                         cx,
@@ -3605,6 +3620,119 @@ impl Render for SettingsView {
                         vec![fluent, google, twemoji],
                         cx,
                     ));
+            }
+            SettingsTab::Pets => {
+                let t = cx.theme();
+                let preview_style = pet_settings.style;
+                let preview_scale = 3.0_f32;
+                let sprite_w = diana_core::pet::PET_GRID_W as f32 * preview_scale;
+                let sprite_h = preview_style.grid_height() as f32 * preview_scale;
+                let preview_cards =
+                    h_flex()
+                        .gap_2()
+                        .children(diana_core::pet::PetSpecies::ALL.into_iter().map(|species| {
+                            let active =
+                                pet_settings.enabled && pet_settings.species.contains(&species);
+                            let label = tr(match species {
+                                diana_core::pet::PetSpecies::Gemini => "pet_gemini",
+                                diana_core::pet::PetSpecies::Claude => "pet_claude",
+                                diana_core::pet::PetSpecies::Whale => "pet_whale",
+                                diana_core::pet::PetSpecies::Gpt => "pet_gpt",
+                            });
+                            v_flex()
+                                .id(format!("pet-preview-card-{}", species.id()))
+                                .flex_1()
+                                .items_center()
+                                .gap_1p5()
+                                .py_3()
+                                .px_2()
+                                .rounded(t.radius)
+                                .border_1()
+                                .border_color(if active { t.primary } else { t.border })
+                                .bg(if active { t.secondary } else { t.background })
+                                .when(!active, |d| d.opacity(0.45))
+                                .cursor_pointer()
+                                .on_click(move |_, _, cx| toggle_pet_species(species, cx))
+                                .child(
+                                    div()
+                                        .w(px(sprite_w))
+                                        .h(px(48.0))
+                                        .flex()
+                                        .items_end()
+                                        .justify_center()
+                                        .child(
+                                            gpui::canvas(
+                                                |bounds, _, _| bounds,
+                                                move |bounds, _, window, _| {
+                                                    crate::pet::paint_preview(
+                                                        species,
+                                                        preview_style,
+                                                        dark,
+                                                        preview_scale,
+                                                        bounds.origin,
+                                                        window,
+                                                    );
+                                                },
+                                            )
+                                            .w(px(sprite_w))
+                                            .h(px(sprite_h)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(if active {
+                                            t.foreground
+                                        } else {
+                                            t.muted_foreground
+                                        })
+                                        .child(label),
+                                )
+                        }));
+
+                let preview_row = v_flex()
+                    .gap_2()
+                    .px_4()
+                    .py_3()
+                    .child(preview_cards)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(t.muted_foreground)
+                            .child(tr("pet_preview_hint")),
+                    )
+                    .into_any_element();
+
+                let mut main_rows = vec![
+                    preview_row,
+                    Self::row(tr("show_pet"), tr("show_pet_hint"), show_pet_switch, cx)
+                        .into_any_element(),
+                ];
+                if pet_settings.enabled {
+                    main_rows.push(
+                        Self::row(tr("pet_style"), tr("pet_style_hint"), pet_style_control, cx)
+                            .into_any_element(),
+                    );
+                }
+                content = content.child(Self::section(None, main_rows, cx));
+                if pet_settings.enabled {
+                    content = content.child(Self::section(
+                        Some(tr("pet_section_companions")),
+                        vec![
+                            Self::row(
+                                tr("pet_roster"),
+                                tr("pet_roster_hint"),
+                                pet_roster_control,
+                                cx,
+                            )
+                            .into_any_element(),
+                            Self::row(tr("pet_prop"), tr("pet_prop_hint"), pet_prop_control, cx)
+                                .into_any_element(),
+                        ],
+                        cx,
+                    ));
+                }
             }
             SettingsTab::Attachments => {
                 content = content.child(Self::section(

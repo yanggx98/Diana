@@ -94,6 +94,8 @@ pub struct Config {
     pub enabled_pets: Option<Vec<String>>,
     /// Habitat prop display mode (`"auto"`, `"off"`, `"coffee"`, `"books"`, `"plant"`, `"lamp"`); `None` means `"auto"`.
     pub pet_prop: Option<String>,
+    /// Desktop pet visual style (`"mascot"` or `"chibi"`); `None` means `"mascot"`.
+    pub pet_style: Option<String>,
 }
 
 /// How many recent emojis are kept.
@@ -236,6 +238,7 @@ mod tests {
             show_pet: Some(false),
             enabled_pets: Some(vec!["gemini".into(), "claude".into()]),
             pet_prop: Some("lamp".into()),
+            pet_style: Some("chibi".into()),
         };
         config.save_to(&path).unwrap();
         assert_eq!(Config::load_from(&path), config);
