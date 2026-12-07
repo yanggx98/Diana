@@ -338,6 +338,8 @@ pub enum EditorEvent {
     TableMenu,
     /// A block handle requested its menu.
     BlockMenu,
+    /// A navigation key pressed while a block menu is open (`highlighted_block.is_some()`).
+    BlockMenuKey(BlockMenuKey),
     /// A table row or column handle requested its menu.
     TableHandleMenu,
     /// A callout's icon was clicked: open the emoji picker for it (`take_callout_icon`).
@@ -346,6 +348,17 @@ pub enum EditorEvent {
     SelectionChanged,
     /// The user performed a typing keystroke that may play a sound effect.
     TypeSound(TypeSoundKind),
+}
+
+/// A key pressed while a block action menu is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockMenuKey {
+    Up,
+    Down,
+    Left,
+    Right,
+    Accept,
+    Close,
 }
 
 /// A key pressed while the slash menu is open.
@@ -1345,6 +1358,16 @@ impl Editor {
             anim.callout_fold = None;
             anim.block_delete = Some(delete);
         }
+    }
+
+    /// If a block menu is open (`highlighted_block.is_some()`), hands `key` to the workspace
+    /// instead of moving the editor caret or editing text.
+    fn block_menu_key(&mut self, key: BlockMenuKey, cx: &mut Context<Self>) -> bool {
+        if self.highlighted_block.is_none() {
+            return false;
+        }
+        cx.emit(EditorEvent::BlockMenuKey(key));
+        true
     }
 
     /// Selects the top-level block containing the caret (opening its block menu and lift
@@ -3945,7 +3968,10 @@ impl Render for Editor {
                 }
             }))
             .on_action(cx.listener(|t, _: &Enter, _, cx| {
-                if t.slash_key(SlashKey::Accept, cx) || t.link_suggest_key(SlashKey::Accept, cx) {
+                if t.block_menu_key(BlockMenuKey::Accept, cx)
+                    || t.slash_key(SlashKey::Accept, cx)
+                    || t.link_suggest_key(SlashKey::Accept, cx)
+                {
                     return;
                 }
                 if t.enter_callout_body(cx) {
@@ -3963,6 +3989,7 @@ impl Render for Editor {
             .on_action(cx.listener(|t, _: &Escape, _, cx| {
                 // without a menu Escape is not ours: let the window handle it
                 if !t.cancel_block_drag(cx)
+                    && !t.block_menu_key(BlockMenuKey::Close, cx)
                     && !t.slash_key(SlashKey::Close, cx)
                     && !t.link_suggest_key(SlashKey::Close, cx)
                 {
@@ -3971,8 +3998,16 @@ impl Render for Editor {
             }))
             .on_action(cx.listener(|t, _: &Tab, _, cx| t.tab(cx)))
             .on_action(cx.listener(|t, _: &OutdentLine, _, cx| t.outdent(cx)))
-            .on_action(cx.listener(|t, _: &Left, _, cx| t.step(false, false, cx)))
-            .on_action(cx.listener(|t, _: &Right, _, cx| t.step(true, false, cx)))
+            .on_action(cx.listener(|t, _: &Left, _, cx| {
+                if !t.block_menu_key(BlockMenuKey::Left, cx) {
+                    t.step(false, false, cx);
+                }
+            }))
+            .on_action(cx.listener(|t, _: &Right, _, cx| {
+                if !t.block_menu_key(BlockMenuKey::Right, cx) {
+                    t.step(true, false, cx);
+                }
+            }))
             .on_action(cx.listener(|t, _: &SelectLeft, _, cx| t.step(false, true, cx)))
             .on_action(cx.listener(|t, _: &SelectRight, _, cx| t.step(true, true, cx)))
             .on_action(
@@ -4003,12 +4038,18 @@ impl Render for Editor {
             )
             .on_action(cx.listener(|t, _: &SelectAll, _, cx| t.motion(cx, |d| d.select_all())))
             .on_action(cx.listener(|t, _: &Up, _, cx| {
-                if !t.slash_key(SlashKey::Up, cx) && !t.link_suggest_key(SlashKey::Up, cx) {
+                if !t.block_menu_key(BlockMenuKey::Up, cx)
+                    && !t.slash_key(SlashKey::Up, cx)
+                    && !t.link_suggest_key(SlashKey::Up, cx)
+                {
                     t.vertical(false, false, false, cx);
                 }
             }))
             .on_action(cx.listener(|t, _: &Down, _, cx| {
-                if !t.slash_key(SlashKey::Down, cx) && !t.link_suggest_key(SlashKey::Down, cx) {
+                if !t.block_menu_key(BlockMenuKey::Down, cx)
+                    && !t.slash_key(SlashKey::Down, cx)
+                    && !t.link_suggest_key(SlashKey::Down, cx)
+                {
                     t.vertical(true, false, false, cx);
                 }
             }))

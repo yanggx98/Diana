@@ -39,7 +39,7 @@ use gpui_kit::component::{
 
 use crate::anim::Anim;
 use crate::config::{self, Config};
-use crate::editor::{Editor, EditorEvent, Enlarged, Palette, SlashKey, TableHandle};
+use crate::editor::{BlockMenuKey, Editor, EditorEvent, Enlarged, Palette, SlashKey, TableHandle};
 use crate::emoji_picker::{EmojiPicker, PickerEvent};
 use crate::find_bar::{FindBar, FindBarEvent};
 use crate::git_panel::{GitPanel, GitPanelEvent};
@@ -2374,10 +2374,32 @@ impl Workspace {
                             .and_then(|editor| editor.update(cx, |e, _| e.take_block_menu()));
                         this.block_menu_page = BlockMenuPage::Actions;
                         this.block_menu_selected = 0;
+                        if let Some(editor) = this.editor.as_ref() {
+                            let highlighted = this.block_menu.map(|(i, _)| i);
+                            editor.update(cx, |e, cx| e.set_highlighted_block(highlighted, cx));
+                        }
                         if this.block_menu.is_some() {
                             this.block_menu_seq = this.block_menu_seq.wrapping_add(1);
                         }
                         cx.notify();
+                    }
+                    EditorEvent::BlockMenuKey(key) => {
+                        let key_str = match key {
+                            BlockMenuKey::Up => "up",
+                            BlockMenuKey::Down => "down",
+                            BlockMenuKey::Left => "left",
+                            BlockMenuKey::Right => "right",
+                            BlockMenuKey::Accept => "enter",
+                            BlockMenuKey::Close => {
+                                this.block_menu = None;
+                                if let Some(editor) = this.editor.as_ref() {
+                                    editor.update(cx, |e, cx| e.set_highlighted_block(None, cx));
+                                }
+                                cx.notify();
+                                return;
+                            }
+                        };
+                        this.handle_block_menu_key(key_str, None, cx);
                     }
                     EditorEvent::CalloutIcon => {
                         this.pending_callout_icon = this
@@ -4557,27 +4579,34 @@ impl Workspace {
     fn run_block_menu_item(
         &mut self,
         item: BlockMenuItem,
-        window: &mut Window,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        let mut closed = false;
         match item {
             BlockMenuItem::CardOpen(url) => {
                 self.block_menu = None;
+                closed = true;
                 cx.open_url(&url);
             }
             BlockMenuItem::CardCopy(url) => {
                 self.block_menu = None;
+                closed = true;
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(url));
             }
             BlockMenuItem::CardEdit(start) => {
                 self.block_menu = None;
+                closed = true;
                 if let Some(editor) = self.editor.clone() {
                     editor.update(cx, |e, cx| e.edit_card_source(start, cx));
                 }
-                self.focus_editor_or_root(window, cx);
+                if let Some(window) = window {
+                    self.focus_editor_or_root(window, cx);
+                }
             }
             BlockMenuItem::CardRefresh(start) => {
                 self.block_menu = None;
+                closed = true;
                 if let Some(editor) = self.editor.clone() {
                     editor.update(cx, |e, cx| e.refresh_card(start, cx));
                 }
@@ -4588,10 +4617,13 @@ impl Workspace {
             }
             BlockMenuItem::CardToLink(start) => {
                 self.block_menu = None;
+                closed = true;
                 if let Some(editor) = self.editor.clone() {
                     editor.update(cx, |e, cx| e.convert_card_to_link(start, cx));
                 }
-                self.focus_editor_or_root(window, cx);
+                if let Some(window) = window {
+                    self.focus_editor_or_root(window, cx);
+                }
             }
             BlockMenuItem::CalloutSettings => {
                 self.block_menu_page = BlockMenuPage::Callout;
@@ -4603,33 +4635,45 @@ impl Workspace {
             }
             BlockMenuItem::MoveUp(index) => {
                 self.block_menu = None;
+                closed = true;
                 if let Some(editor) = self.editor.clone() {
                     editor.update(cx, |e, cx| e.move_block(index, index.saturating_sub(1), cx));
                 }
-                self.focus_editor_or_root(window, cx);
+                if let Some(window) = window {
+                    self.focus_editor_or_root(window, cx);
+                }
             }
             BlockMenuItem::MoveDown(index) => {
                 self.block_menu = None;
+                closed = true;
                 if let Some(editor) = self.editor.clone() {
                     editor.update(cx, |e, cx| e.move_block(index, index + 2, cx));
                 }
-                self.focus_editor_or_root(window, cx);
+                if let Some(window) = window {
+                    self.focus_editor_or_root(window, cx);
+                }
             }
             BlockMenuItem::CopyBlock(index) => {
                 self.block_menu = None;
+                closed = true;
                 if let Some(editor) = self.editor.clone() {
                     editor.update(cx, |e, cx| {
                         e.copy_block(index, cx);
                     });
                 }
-                self.focus_editor_or_root(window, cx);
+                if let Some(window) = window {
+                    self.focus_editor_or_root(window, cx);
+                }
             }
             BlockMenuItem::DeleteBlock(index) => {
                 self.block_menu = None;
+                closed = true;
                 if let Some(editor) = self.editor.clone() {
                     editor.update(cx, |e, cx| e.delete_block(index, cx));
                 }
-                self.focus_editor_or_root(window, cx);
+                if let Some(window) = window {
+                    self.focus_editor_or_root(window, cx);
+                }
             }
             BlockMenuItem::Back(page) => {
                 self.block_menu_page = page;
@@ -4637,18 +4681,27 @@ impl Workspace {
             }
             BlockMenuItem::TurnInto(index, target) => {
                 self.block_menu = None;
+                closed = true;
                 if let Some(editor) = self.editor.clone() {
                     editor.update(cx, |e, cx| e.turn_block_into(index, target, cx));
                 }
-                self.focus_editor_or_root(window, cx);
+                if let Some(window) = window {
+                    self.focus_editor_or_root(window, cx);
+                }
             }
             BlockMenuItem::SetCardStyle(start, choice) => {
                 self.block_menu = None;
+                closed = true;
                 if let Some(editor) = self.editor.clone() {
                     editor.update(cx, |e, cx| e.set_card_style(start, choice, cx));
                 }
-                self.focus_editor_or_root(window, cx);
+                if let Some(window) = window {
+                    self.focus_editor_or_root(window, cx);
+                }
             }
+        }
+        if closed && let Some(editor) = self.editor.as_ref() {
+            editor.update(cx, |e, cx| e.set_highlighted_block(None, cx));
         }
         cx.notify();
     }
@@ -4656,7 +4709,7 @@ impl Workspace {
     fn handle_block_menu_key(
         &mut self,
         key: &str,
-        window: &mut Window,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> bool {
         if self.block_menu.is_none() {
@@ -7980,7 +8033,11 @@ impl Render for Workspace {
                     && !e.keystroke.modifiers.alt
                     && !e.keystroke.modifiers.platform
                     && !e.keystroke.modifiers.shift
-                    && this.handle_block_menu_key(e.keystroke.key.as_str(), window, cx)
+                    && !this
+                        .editor
+                        .as_ref()
+                        .is_some_and(|ed| ed.read(cx).focus_handle(cx).is_focused(window))
+                    && this.handle_block_menu_key(e.keystroke.key.as_str(), Some(window), cx)
                 {
                     cx.stop_propagation();
                 }
@@ -10083,6 +10140,12 @@ mod tests {
     fn block_menu_supports_arrow_navigation_and_enter_confirm(cx: &mut TestAppContext) {
         let (f, cx) = open_vault(&[("Note.md", b"First paragraph\n\nSecond paragraph\n")], cx);
         open_note(&f, "Note.md", cx);
+        let editor = f.ws.read_with(cx, |w, _| w.editor.clone().unwrap());
+        // Focus the editor (the real state when opening the menu via double-Ctrl) and open the menu.
+        cx.update(|window, cx| {
+            let focus = editor.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        });
         f.ws.update(cx, |w, cx| {
             w.block_menu = Some((0, gpui::point(px(40.0), px(80.0))));
             w.block_menu_page = BlockMenuPage::Actions;
@@ -10090,6 +10153,15 @@ mod tests {
             cx.notify();
         });
         cx.run_until_parked();
+        let caret_before = editor.read_with(cx, |e, _| e.doc().selection().head);
+
+        // Down/Up navigate the menu without moving the editor caret.
+        cx.simulate_keystrokes("down up");
+        assert_eq!(
+            editor.read_with(cx, |e, _| e.doc().selection().head),
+            caret_before,
+            "arrow keys must not move the editor caret while block menu is open"
+        );
 
         // First row on a convertible block is "Turn into": Right/Enter opens the Convert submenu.
         cx.simulate_keystrokes("right");
@@ -10103,13 +10175,12 @@ mod tests {
             w.block_menu_page == BlockMenuPage::Actions && w.block_menu_selected == 0
         }));
 
-        // Enter opens Convert (selected = 1 = Paragraph), Down moves to Heading 1, Enter converts.
+        // Enter opens Convert (selected = 1 = Paragraph), Down moves to Heading 1, Enter converts
+        // without also inserting a newline into the editor.
         cx.simulate_keystrokes("enter down enter");
         cx.run_until_parked();
         assert!(f.ws.read_with(cx, |w, _| w.block_menu.is_none()));
-        let text = f.ws.read_with(cx, |w, cx| {
-            w.editor.as_ref().unwrap().read(cx).doc().text().to_owned()
-        });
+        let text = editor.read_with(cx, |e, _| e.doc().text().to_owned());
         assert_eq!(text, "# First paragraph\n\nSecond paragraph\n");
     }
 }
