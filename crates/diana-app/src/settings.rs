@@ -616,9 +616,15 @@ pub fn init(cx: &mut App) {
                 .collect::<Vec<_>>()
         })
         .unwrap_or_else(|| diana_core::pet::PetSpecies::ALL.to_vec());
+    let pet_prop = config
+        .pet_prop
+        .as_deref()
+        .and_then(diana_core::pet::HabitatPropMode::from_id)
+        .unwrap_or_default();
     cx.set_global(crate::pet::PetSettings {
         enabled: config.show_pet.unwrap_or(true),
         species: pet_species,
+        prop_mode: pet_prop,
     });
     install_themes(cx);
 }
@@ -752,6 +758,20 @@ fn toggle_pet_species(species: diana_core::pet::PetSpecies, cx: &mut App) {
         saved.enabled_pets = Some(saved_ids);
         if let Err(e) = saved.save_to(&path) {
             eprintln!("cannot save enabled_pets: {e}");
+        }
+    }
+    cx.refresh_windows();
+}
+
+fn set_pet_prop_mode(mode: diana_core::pet::HabitatPropMode, cx: &mut App) {
+    let mut current = crate::pet::settings(cx);
+    current.prop_mode = mode;
+    cx.set_global(current);
+    if let Some(path) = config::default_path() {
+        let mut saved = Config::load_from(&path);
+        saved.pet_prop = Some(mode.id().to_owned());
+        if let Err(e) = saved.save_to(&path) {
+            eprintln!("cannot save pet_prop: {e}");
         }
     }
     cx.refresh_windows();
@@ -2985,6 +3005,26 @@ impl Render for SettingsView {
                     .on_click(move |_, _, cx| toggle_pet_species(species, cx))
             }),
         );
+        let pet_prop_control = Self::segmented_box(cx).children(
+            diana_core::pet::HabitatPropMode::ALL
+                .into_iter()
+                .map(|mode| {
+                    let label = tr(match mode {
+                        diana_core::pet::HabitatPropMode::Auto => "pet_prop_auto",
+                        diana_core::pet::HabitatPropMode::Off => "pet_prop_off",
+                        diana_core::pet::HabitatPropMode::Coffee => "pet_prop_coffee",
+                        diana_core::pet::HabitatPropMode::Books => "pet_prop_books",
+                        diana_core::pet::HabitatPropMode::Plant => "pet_prop_plant",
+                        diana_core::pet::HabitatPropMode::Lamp => "pet_prop_lamp",
+                    });
+                    Button::new(format!("pet-prop-{}", mode.id()))
+                        .ghost()
+                        .xsmall()
+                        .label(label)
+                        .selected(pet_settings.prop_mode == mode)
+                        .on_click(move |_, _, cx| set_pet_prop_mode(mode, cx))
+                }),
+        );
         let typing_sound_profile_control =
             Self::segmented_box(cx).children(SoundProfile::ALL.iter().copied().map(|profile| {
                 let label = tr(match profile {
@@ -3496,6 +3536,15 @@ impl Render for SettingsView {
                                         tr("pet_roster"),
                                         tr("pet_roster_hint"),
                                         pet_roster_control,
+                                        cx,
+                                    )
+                                    .into_any_element(),
+                                );
+                                rows.push(
+                                    Self::row(
+                                        tr("pet_prop"),
+                                        tr("pet_prop_hint"),
+                                        pet_prop_control,
                                         cx,
                                     )
                                     .into_any_element(),

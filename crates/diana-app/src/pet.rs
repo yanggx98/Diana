@@ -1,15 +1,17 @@
 //! GPUI overlay view for Diana's desktop pets (**Gemini**, **Claude**, **大肥鱼**, **GPT**).
 //!
 //! Renders merged pixel runs directly with `window.paint_quad` (zero image assets, crisp at any
-//! DPI), supports multiple pets co-existing along the bottom rail of the note pane, independent
-//! poke/pet/feed/drag-bounce interactions, time-of-day habitat props, and drops to `0 fps` when
+//! DPI), supports multiple pets co-existing along the bottom rail of the note pane, tower
+//! stacking (Option B: dragging a lower pet tumbles riders above into gravity), gentle autonomous
+//! strolling & encounters, clickable time-of-day habitat props, and drops to `0 fps` when
 //! dormant, hidden, or unfocused.
 
 use std::time::{Duration, Instant};
 
 use diana_core::pet::{
-    BUBBLE_ROWS, HabitatProp, PET_GRID_H, PET_GRID_W, PROP_GRID_H, PROP_GRID_W, PetSpecies,
-    PetState, PixelRun, TickMode, render_prop_runs,
+    BUBBLE_ROWS, HabitatProp, HabitatPropMode, PET_GRID_H, PET_GRID_W, PROP_GRID_H, PROP_GRID_W,
+    PetSpecies, PetState, PixelRun, PropState, TickMode, detach_stack, render_prop_runs,
+    stack_depth, step_roster_ecology, sync_stack_positions, try_snap_stack,
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -24,6 +26,7 @@ use gpui_kit::component::ActiveTheme as _;
 pub struct PetSettings {
     pub enabled: bool,
     pub species: Vec<PetSpecies>,
+    pub prop_mode: HabitatPropMode,
 }
 
 impl Default for PetSettings {
@@ -31,13 +34,14 @@ impl Default for PetSettings {
         Self {
             enabled: true,
             species: PetSpecies::ALL.to_vec(),
+            prop_mode: HabitatPropMode::Auto,
         }
     }
 }
 
 impl Global for PetSettings {}
 
-/// Current desktop pet settings (defaults to enabled with all 4 pets).
+/// Current desktop pet settings (defaults to enabled with all 4 pets and Auto habitat prop).
 pub fn settings(cx: &App) -> PetSettings {
     cx.try_global::<PetSettings>().cloned().unwrap_or_default()
 }
@@ -56,8 +60,8 @@ const RIGHT_MARGIN: f32 = 16.0;
 const BOTTOM_MARGIN: f32 = 10.0;
 /// Gap between the rightmost pet's home spot and the habitat prop on its right.
 const PROP_GAP: f32 = 6.0;
-/// Distance from the right edge to the rightmost pet's resting right edge.
-const PET_HOME_RIGHT: f32 = RIGHT_MARGIN + PROP_W + PROP_GAP;
+/// Distance from the right edge to the rightmost pet's resting right edge when a prop is shown.
+const PET_HOME_RIGHT_WITH_PROP: f32 = RIGHT_MARGIN + PROP_W + PROP_GAP;
 /// Pointer movement threshold (px) before a press turns into a drag.
 const DRAG_THRESHOLD_PX: f32 = 5.0;
 /// Hold duration before a press turns into gentle petting.
@@ -78,11 +82,13 @@ struct DragSession {
     pet_triggered: bool,
 }
 
-/// Interactive GPUI view hosting all enabled desktop pets and the time-of-day habitat prop.
+/// Interactive GPUI view hosting all enabled desktop pets and the clickable habitat prop.
 pub struct PetView {
     pets: Vec<PetState>,
     started_at: Instant,
-    prop: HabitatProp,
+    prop_mode: HabitatPropMode,
+    prop: Option<HabitatProp>,
+    prop_state: PropState,
     prop_tick: u64,
     visible: bool,
     window_active: bool,
@@ -106,7 +112,9 @@ impl PetView {
         let mut view = Self {
             pets,
             started_at: Instant::now(),
-            prop: HabitatProp::for_now(),
+            prop_mode: cfg.prop_mode,
+            prop: cfg.prop_mode.resolve_now(),
+            prop_state: PropState::default(),
             prop_tick: 0,
             visible,
             window_active: true,
@@ -124,8 +132,22 @@ impl PetView {
         self.started_at.elapsed().as_millis() as u64
     }
 
-    /// Synchronizes visibility and active species list with settings and minimal mode.
-    pub fn sync_config(&mut self, visible: bool, species: &[PetSpecies], cx: &mut Context<Self>) {
+    fn pet_home_right(&self) -> f32 {
+        if self.prop.is_some() {
+            PET_HOME_RIGHT_WITH_PROP
+        } else {
+            RIGHT_MARGIN
+        }
+    }
+
+    /// Synchronizes visibility, active species list, and habitat prop mode with settings.
+    pub fn sync_config(
+        &mut self,
+        visible: bool,
+        species: &[PetSpecies],
+        prop_mode: HabitatPropMode,
+        cx: &mut Context<Self>,
+    ) {
         let effective_visible = visible && !species.is_empty();
         let species_changed = self.pets.len() != species.len()
             || self
@@ -133,9 +155,15 @@ impl PetView {
                 .iter()
                 .zip(species.iter())
                 .any(|(p, &s)| p.species != s);
+        let prop_changed = self.prop_mode != prop_mode;
 
-        if self.visible == effective_visible && !species_changed {
+        if self.visible == effective_visible && !species_changed && !prop_changed {
             return;
+        }
+
+        if prop_changed {
+            self.prop_mode = prop_mode;
+            self.prop = prop_mode.resolve_now();
         }
 
         if species_changed {
@@ -156,13 +184,14 @@ impl PetView {
                 self.pet_hold_task = None;
             }
             self.pets = next;
+            sync_stack_positions(&mut self.pets);
         }
 
         self.visible = effective_visible;
         if !effective_visible {
             self.cancel_drag();
         } else {
-            self.prop = HabitatProp::for_now();
+            self.prop = self.prop_mode.resolve_now();
         }
         self.sync_timer(cx);
         cx.notify();
@@ -177,7 +206,7 @@ impl PetView {
         if !active {
             self.cancel_drag();
         } else {
-            self.prop = HabitatProp::for_now();
+            self.prop = self.prop_mode.resolve_now();
         }
         self.sync_timer(cx);
         cx.notify();
@@ -209,14 +238,28 @@ impl PetView {
         cx.notify();
     }
 
+    fn on_prop_click(&mut self, cx: &mut Context<Self>) {
+        let Some(prop) = self.prop else {
+            return;
+        };
+        let now = self.now_ms();
+        self.prop_state.on_click(prop, now);
+        self.sync_timer(cx);
+        cx.notify();
+    }
+
     fn pet_mut(&mut self, species: PetSpecies) -> Option<&mut PetState> {
         self.pets.iter_mut().find(|p| p.species == species)
     }
 
     fn desired_tick_mode(&self) -> TickMode {
-        self.pets.iter().fold(TickMode::Off, |acc, p| {
+        let mut mode = self.pets.iter().fold(TickMode::Off, |acc, p| {
             acc.combine(p.tick_mode(self.visible, self.window_active))
-        })
+        });
+        if self.visible && self.window_active && self.prop_state.is_reacting(self.now_ms()) {
+            mode = mode.combine(TickMode::Active);
+        }
+        mode
     }
 
     fn cancel_drag(&mut self) {
@@ -245,7 +288,7 @@ impl PetView {
         let start_y = pet.offset_y;
         pet.last_activity_ms = now;
 
-        self.prop = HabitatProp::for_now();
+        self.prop = self.prop_mode.resolve_now();
         self.drag = Some(DragSession {
             species,
             down_pos: event.position,
@@ -284,7 +327,7 @@ impl PetView {
     fn on_right_down(&mut self, species: PetSpecies, cx: &mut Context<Self>) {
         self.pet_hold_task = None;
         let now = self.now_ms();
-        self.prop = HabitatProp::for_now();
+        self.prop = self.prop_mode.resolve_now();
         if let Some(pet) = self.pet_mut(species) {
             pet.on_feed(now);
         }
@@ -333,6 +376,8 @@ impl PetView {
 
         if started_now {
             self.pet_hold_task = None;
+            // Option B: detaching a pet drops any riders stacked above it into gravity.
+            detach_stack(&mut self.pets, species, now);
             if let Some(pet) = self.pet_mut(species) {
                 pet.begin_drag(now);
             }
@@ -357,7 +402,9 @@ impl PetView {
             } else {
                 (drag.vx * 0.75, drag.vy * 0.75)
             };
-            if let Some(pet) = self.pet_mut(drag.species) {
+            if try_snap_stack(&mut self.pets, drag.species, vx, vy, now).is_none()
+                && let Some(pet) = self.pet_mut(drag.species)
+            {
                 pet.end_drag(vx, vy, now);
             }
         } else if !drag.pet_triggered
@@ -402,8 +449,10 @@ impl PetView {
                                 pet.step_tick(now);
                             }
                         }
+                        step_roster_ecology(&mut this.pets, dt, now, max_travel);
+                        sync_stack_positions(&mut this.pets);
                         if this.prop_tick.is_multiple_of(600) {
-                            this.prop = HabitatProp::for_now();
+                            this.prop = this.prop_mode.resolve_now();
                         }
                         let next_mode = this.desired_tick_mode();
                         cx.notify();
@@ -443,21 +492,82 @@ impl Render for PetView {
         }
 
         let dark_theme = cx.theme().is_dark();
-        let prop = self.prop;
-        let prop_runs = render_prop_runs(prop, self.prop_tick, dark_theme);
+        let now = self.now_ms();
+        let home_right = self.pet_home_right();
+        let prop_view = self.prop.map(|prop| {
+            let prop_runs =
+                render_prop_runs(prop, self.prop_state, self.prop_tick, now, dark_theme);
+            let glowing = self.prop_state.is_glowing(prop);
+            div()
+                .id("diana-pet-prop")
+                .absolute()
+                .right(px(RIGHT_MARGIN))
+                .bottom(px(BOTTOM_MARGIN))
+                .w(px(PROP_W))
+                .h(px(PROP_H))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.on_prop_click(cx);
+                    }),
+                )
+                .child(
+                    canvas(
+                        |bounds, _, _| bounds,
+                        move |bounds, _, window, _| {
+                            if glowing {
+                                let (outer_a, inner_a) = if dark_theme {
+                                    (0x1a, 0x30)
+                                } else {
+                                    (0x12, 0x20)
+                                };
+                                let cx_pt = bounds.origin.x + px(PROP_W * 0.5);
+                                let cy_pt = bounds.origin.y + px(PROP_H * 0.30);
+                                let outer = Bounds::new(
+                                    point(cx_pt - px(22.0), cy_pt - px(22.0)),
+                                    size(px(44.0), px(44.0)),
+                                );
+                                window.paint_quad(
+                                    fill(outer, rgba(0xf7d5_7700 | outer_a)).corner_radii(px(22.0)),
+                                );
+                                let inner = Bounds::new(
+                                    point(cx_pt - px(12.0), cy_pt - px(12.0)),
+                                    size(px(24.0), px(24.0)),
+                                );
+                                window.paint_quad(
+                                    fill(inner, rgba(0xfff3_c400 | inner_a)).corner_radii(px(12.0)),
+                                );
+                            }
+                            paint_runs(&prop_runs, bounds.origin, window);
+                        },
+                    )
+                    .size_full(),
+                )
+        });
+
         let dragging_species = self.drag.as_ref().filter(|d| d.moved).map(|d| d.species);
         let has_drag_session = self.drag.is_some();
 
         let entity_for_rail = cx.entity();
         let entity_for_drag = cx.entity();
 
-        let pet_nodes: Vec<_> = self
-            .pets
-            .iter()
-            .map(|pet| {
+        // Draw lower tower members before upper riders (and dragging pet on top).
+        let mut draw_order: Vec<usize> = (0..self.pets.len()).collect();
+        draw_order.sort_by_key(|&i| {
+            let sp = self.pets[i].species;
+            let drag_top = usize::from(dragging_species == Some(sp)) * 10;
+            stack_depth(&self.pets, sp) + drag_top
+        });
+
+        let pet_nodes: Vec<_> = draw_order
+            .into_iter()
+            .map(|idx| {
+                let pet = &self.pets[idx];
                 let species = pet.species;
                 let pet_runs = pet.render_runs(dark_theme);
-                let pet_right = (PET_HOME_RIGHT - pet.offset_x).max(RIGHT_MARGIN);
+                let pet_right = (home_right - pet.offset_x).max(RIGHT_MARGIN);
                 let pet_bottom = (BOTTOM_MARGIN - pet.offset_y).max(BOTTOM_MARGIN);
                 let is_dragging = dragging_species == Some(species);
 
@@ -502,8 +612,8 @@ impl Render for PetView {
             .child(
                 canvas(
                     move |bounds, _, cx| {
-                        let avail = (f32::from(bounds.size.width) - PET_HOME_RIGHT - PET_W - 16.0)
-                            .max(40.0);
+                        let avail =
+                            (f32::from(bounds.size.width) - home_right - PET_W - 16.0).max(40.0);
                         entity_for_rail.update(cx, |this, _| {
                             this.max_travel_x = avail;
                             for pet in &mut this.pets {
@@ -511,6 +621,7 @@ impl Render for PetView {
                                     pet.offset_x = -avail;
                                 }
                             }
+                            sync_stack_positions(&mut this.pets);
                         });
                     },
                     move |_, _, window, _| {
@@ -538,49 +649,7 @@ impl Render for PetView {
                 .absolute()
                 .inset_0(),
             )
-            // Time-of-day habitat prop (fixed beside the rightmost home spot)
-            .child(
-                div()
-                    .absolute()
-                    .right(px(RIGHT_MARGIN))
-                    .bottom(px(BOTTOM_MARGIN))
-                    .w(px(PROP_W))
-                    .h(px(PROP_H))
-                    .child(
-                        canvas(
-                            |bounds, _, _| bounds,
-                            move |bounds, _, window, _| {
-                                if prop.is_glowing() {
-                                    let (outer_a, inner_a) = if dark_theme {
-                                        (0x1a, 0x30)
-                                    } else {
-                                        (0x12, 0x20)
-                                    };
-                                    let cx_pt = bounds.origin.x + px(PROP_W * 0.5);
-                                    let cy_pt = bounds.origin.y + px(PROP_H * 0.30);
-                                    let outer = Bounds::new(
-                                        point(cx_pt - px(22.0), cy_pt - px(22.0)),
-                                        size(px(44.0), px(44.0)),
-                                    );
-                                    window.paint_quad(
-                                        fill(outer, rgba(0xf7d5_7700 | outer_a))
-                                            .corner_radii(px(22.0)),
-                                    );
-                                    let inner = Bounds::new(
-                                        point(cx_pt - px(12.0), cy_pt - px(12.0)),
-                                        size(px(24.0), px(24.0)),
-                                    );
-                                    window.paint_quad(
-                                        fill(inner, rgba(0xfff3_c400 | inner_a))
-                                            .corner_radii(px(12.0)),
-                                    );
-                                }
-                                paint_runs(&prop_runs, bounds.origin, window);
-                            },
-                        )
-                        .size_full(),
-                    ),
-            )
+            .children(prop_view)
             .children(pet_nodes)
             .into_any_element()
     }

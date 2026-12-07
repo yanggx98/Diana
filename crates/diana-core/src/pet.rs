@@ -40,6 +40,16 @@ const MIN_BOUNCE_VY: f32 = 95.0;
 const AIR_FRICTION: f32 = 2.8;
 /// Maximum height (negative Y) a pet can be lifted above its resting rail.
 pub const MAX_LIFT_PX: f32 = 160.0;
+/// Vertical height (px) added per stacked rider in a pet tower (`10 * PX`).
+pub const STACK_STEP_Y: f32 = 30.0;
+/// Maximum number of pets in a single tower.
+pub const MAX_STACK_HEIGHT: usize = 4;
+/// Gentle strolling speed along the bottom rail (px/s).
+const WALK_SPEED_PX_S: f32 = 26.0;
+/// Cooldown between encounter reactions on the same pet (ms).
+const ENCOUNTER_COOLDOWN_MS: u64 = 4_500;
+/// Duration of a click reaction on a habitat prop (ms).
+pub const PROP_REACT_MS: u64 = 700;
 
 /// Supported desktop pet species in Diana.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -118,7 +128,106 @@ pub enum Emotion {
     Sun,
     Spout,
     Frost,
+    Note,
+    Bang,
     Zzz,
+}
+
+/// User preference for the time-of-day habitat prop beside the pets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HabitatPropMode {
+    #[default]
+    Auto,
+    Off,
+    Coffee,
+    Books,
+    Plant,
+    Lamp,
+}
+
+impl HabitatPropMode {
+    pub const ALL: [Self; 6] = [
+        Self::Auto,
+        Self::Off,
+        Self::Coffee,
+        Self::Books,
+        Self::Plant,
+        Self::Lamp,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Off => "off",
+            Self::Coffee => "coffee",
+            Self::Books => "books",
+            Self::Plant => "plant",
+            Self::Lamp => "lamp",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "auto" => Some(Self::Auto),
+            "off" => Some(Self::Off),
+            "coffee" => Some(Self::Coffee),
+            "books" => Some(Self::Books),
+            "plant" => Some(Self::Plant),
+            "lamp" => Some(Self::Lamp),
+            _ => None,
+        }
+    }
+
+    /// Resolves the active prop (or `None` when disabled) for the given 24-hour clock hour.
+    pub fn resolve_for_hour(self, hour: u32) -> Option<HabitatProp> {
+        match self {
+            Self::Auto => Some(HabitatProp::for_hour(hour)),
+            Self::Off => None,
+            Self::Coffee => Some(HabitatProp::Coffee),
+            Self::Books => Some(HabitatProp::Books),
+            Self::Plant => Some(HabitatProp::Plant),
+            Self::Lamp => Some(HabitatProp::Lamp),
+        }
+    }
+
+    /// Resolves the active prop for the current local system time.
+    pub fn resolve_now(self) -> Option<HabitatProp> {
+        self.resolve_for_hour(chrono::Local::now().hour())
+    }
+}
+
+/// Interactive runtime state for the habitat prop (lamp switch & click reaction).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PropState {
+    pub lamp_on: bool,
+    pub react_until_ms: u64,
+}
+
+impl Default for PropState {
+    fn default() -> Self {
+        Self {
+            lamp_on: true,
+            react_until_ms: 0,
+        }
+    }
+}
+
+impl PropState {
+    /// Handles a left-click on the currently displayed habitat prop.
+    pub fn on_click(&mut self, prop: HabitatProp, now_ms: u64) {
+        if matches!(prop, HabitatProp::Lamp) {
+            self.lamp_on = !self.lamp_on;
+        }
+        self.react_until_ms = now_ms.saturating_add(PROP_REACT_MS);
+    }
+
+    pub fn is_reacting(&self, now_ms: u64) -> bool {
+        now_ms < self.react_until_ms
+    }
+
+    pub fn is_glowing(&self, prop: HabitatProp) -> bool {
+        prop.is_glowing() && self.lamp_on
+    }
 }
 
 /// Small pixel prop placed beside the pets, chosen from the local time of day.
@@ -195,6 +304,7 @@ impl TickMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PetMood {
     Idle,
+    Walk { until_ms: u64, dir: i8 },
     Writing { until_ms: u64 },
     Happy { until_ms: u64, emotion: Emotion },
     Petting { until_ms: u64 },
@@ -219,6 +329,12 @@ pub struct PetState {
     pub vx: f32,
     pub vy: f32,
     pub airborne: bool,
+    /// The pet directly underneath this one when stacked in a tower.
+    pub stacked_on: Option<PetSpecies>,
+    /// Earliest timestamp (ms) when this pet may trigger another stroll.
+    pub next_stroll_ms: u64,
+    /// Earliest timestamp (ms) when this pet may trigger another encounter reaction.
+    pub encounter_cooldown_until_ms: u64,
 }
 
 impl Default for PetState {
@@ -233,6 +349,7 @@ impl PetState {
     }
 
     pub fn for_species(species: PetSpecies, now_ms: u64, home_offset_x: f32) -> Self {
+        let stroll_delay = 10_000 + species.initial_tick_offset() * 1_100;
         Self {
             species,
             mood: PetMood::Idle,
@@ -243,6 +360,9 @@ impl PetState {
             vx: 0.0,
             vy: 0.0,
             airborne: false,
+            stacked_on: None,
+            next_stroll_ms: now_ms.saturating_add(stroll_delay),
+            encounter_cooldown_until_ms: 0,
         }
     }
 
@@ -360,7 +480,8 @@ impl PetState {
             PetMood::Writing { until_ms }
             | PetMood::Happy { until_ms, .. }
             | PetMood::Petting { until_ms }
-            | PetMood::Feeding { until_ms } => {
+            | PetMood::Feeding { until_ms }
+            | PetMood::Walk { until_ms, .. } => {
                 if now_ms >= until_ms {
                     self.mood = PetMood::Idle;
                 }
@@ -444,6 +565,13 @@ impl PetState {
                 if t % 36 == 35 {
                     (bank.blink, None)
                 } else if (t / 6).is_multiple_of(2) {
+                    (bank.idle0, None)
+                } else {
+                    (bank.idle1, None)
+                }
+            }
+            PetMood::Walk { .. } => {
+                if (t / 2).is_multiple_of(2) {
                     (bank.idle0, None)
                 } else {
                     (bank.idle1, None)
@@ -542,6 +670,20 @@ impl PetState {
                     |ch| shared_palette_rgba(ch, dark_theme),
                     &mut runs,
                 ),
+                Emotion::Note => emit_sprite_runs(
+                    SYM_NOTE,
+                    6,
+                    dy,
+                    |ch| shared_palette_rgba(ch, dark_theme),
+                    &mut runs,
+                ),
+                Emotion::Bang => emit_sprite_runs(
+                    SYM_BANG,
+                    7,
+                    dy,
+                    |ch| shared_palette_rgba(ch, dark_theme),
+                    &mut runs,
+                ),
                 Emotion::Zzz => emit_sprite_runs(
                     SYM_ZZZ,
                     12,
@@ -555,21 +697,319 @@ impl PetState {
     }
 }
 
+/// Returns how many pets are stacked below `species` (0 = on the floor).
+pub fn stack_depth(pets: &[PetState], species: PetSpecies) -> usize {
+    let mut depth = 0;
+    let mut cur = species;
+    while depth < MAX_STACK_HEIGHT {
+        let Some(host) = pets
+            .iter()
+            .find(|p| p.species == cur)
+            .and_then(|p| p.stacked_on)
+        else {
+            break;
+        };
+        depth += 1;
+        cur = host;
+    }
+    depth
+}
+
+/// Returns whether any pet in `pets` is currently sitting directly on top of `species`.
+pub fn has_rider(pets: &[PetState], species: PetSpecies) -> bool {
+    pets.iter().any(|p| p.stacked_on == Some(species))
+}
+
+/// Detaches `species` from any host below it, and drops any riders stacked above `species`
+/// so they tumble gently to the floor with gravity (Option B).
+pub fn detach_stack(pets: &mut [PetState], species: PetSpecies, now_ms: u64) {
+    if let Some(pet) = pets.iter_mut().find(|p| p.species == species) {
+        pet.stacked_on = None;
+    }
+    // Walk up the chain above `species` and release every rider above it into gravity.
+    let mut released = vec![species];
+    let mut idx = 0;
+    while idx < released.len() {
+        let base = released[idx];
+        idx += 1;
+        for pet in pets.iter_mut() {
+            if pet.stacked_on == Some(base) {
+                pet.stacked_on = None;
+                pet.mood = PetMood::Idle;
+                pet.last_activity_ms = now_ms;
+                pet.airborne = pet.offset_y < -0.5;
+                // Tiny horizontal scatter so a falling tower spreads playfully.
+                let scatter = if (pet.species as usize).is_multiple_of(2) {
+                    28.0
+                } else {
+                    -28.0
+                };
+                pet.vx = scatter;
+                pet.vy = -40.0;
+                released.push(pet.species);
+            }
+        }
+    }
+}
+
+/// Attempts to snap a gently released `rider` onto the head of a nearby pet (up to `MAX_STACK_HEIGHT`).
+/// Returns the host species if snapped.
+pub fn try_snap_stack(
+    pets: &mut [PetState],
+    rider: PetSpecies,
+    vx: f32,
+    vy: f32,
+    now_ms: u64,
+) -> Option<PetSpecies> {
+    if vx.abs() >= 180.0 || vy.abs() >= 180.0 {
+        return None;
+    }
+    let (rx, ry) = pets
+        .iter()
+        .find(|p| p.species == rider)
+        .map(|p| (p.offset_x, p.offset_y))?;
+
+    let mut best: Option<(PetSpecies, f32, f32, f32)> = None;
+    for cand in pets.iter() {
+        if cand.species == rider
+            || cand.airborne
+            || matches!(cand.mood, PetMood::Dragging)
+            || has_rider(pets, cand.species)
+        {
+            continue;
+        }
+        if stack_depth(pets, cand.species) + 1 >= MAX_STACK_HEIGHT {
+            continue;
+        }
+        let dx = (rx - cand.offset_x).abs();
+        let above_head = ry <= cand.offset_y - 8.0 && ry >= cand.offset_y - STACK_STEP_Y - 36.0;
+        if dx <= 30.0 && above_head {
+            let score = dx + (ry - (cand.offset_y - STACK_STEP_Y)).abs() * 0.5;
+            if best.is_none_or(|(_, _, _, best_score)| score < best_score) {
+                best = Some((cand.species, cand.offset_x, cand.offset_y, score));
+            }
+        }
+    }
+
+    let (host, hx, hy, _) = best?;
+    if let Some(p) = pets.iter_mut().find(|p| p.species == rider) {
+        p.stacked_on = Some(host);
+        p.offset_x = hx;
+        p.offset_y = hy - STACK_STEP_Y;
+        p.vx = 0.0;
+        p.vy = 0.0;
+        p.airborne = false;
+        p.mood = PetMood::Happy {
+            until_ms: now_ms.saturating_add(800),
+            emotion: p.species.celebration_emotion(),
+        };
+    }
+    if let Some(h) = pets.iter_mut().find(|p| p.species == host)
+        && !matches!(h.mood, PetMood::Sleep { .. } | PetMood::Dormant)
+    {
+        h.mood = PetMood::Happy {
+            until_ms: now_ms.saturating_add(700),
+            emotion: Emotion::Heart,
+        };
+    }
+    Some(host)
+}
+
+/// Keeps stacked riders aligned directly above their host pet.
+pub fn sync_stack_positions(pets: &mut [PetState]) {
+    for _ in 0..MAX_STACK_HEIGHT {
+        let positions: Vec<(PetSpecies, f32, f32)> = pets
+            .iter()
+            .map(|p| (p.species, p.offset_x, p.offset_y))
+            .collect();
+        for pet in pets.iter_mut() {
+            if let Some(host) = pet.stacked_on {
+                if let Some(&(_, hx, hy)) = positions.iter().find(|&&(sp, _, _)| sp == host) {
+                    pet.offset_x = hx;
+                    pet.offset_y = hy - STACK_STEP_Y;
+                } else {
+                    pet.stacked_on = None;
+                    pet.airborne = pet.offset_y < -0.5;
+                }
+            }
+        }
+    }
+}
+
+/// Steps autonomous gentle strolling and multi-pet bump/greet encounters.
+/// Never resets `last_activity_ms`, so pets still enter `0 fps` `Dormant` cleanly when idle.
+pub fn step_roster_ecology(pets: &mut [PetState], dt_secs: f32, now_ms: u64, max_travel_x: f32) {
+    let dt = dt_secs.clamp(0.001, 0.25);
+    let lo_x = -max_travel_x.max(0.0);
+
+    // 1. Trigger occasional short strolls for free, grounded, awake Idle pets.
+    let locked_hosts: Vec<PetSpecies> = pets.iter().filter_map(|p| p.stacked_on).collect();
+    for pet in pets.iter_mut() {
+        let in_tower = pet.stacked_on.is_some() || locked_hosts.contains(&pet.species);
+        if in_tower || pet.airborne {
+            if matches!(pet.mood, PetMood::Walk { .. }) {
+                pet.mood = PetMood::Idle;
+            }
+            continue;
+        }
+        match pet.mood {
+            PetMood::Idle => {
+                let awake_window = now_ms.saturating_sub(pet.last_activity_ms)
+                    < DOZE_AFTER_MS.saturating_sub(4_000);
+                if awake_window && now_ms >= pet.next_stroll_ms && max_travel_x > 60.0 {
+                    // Deterministic pseudo-random direction and duration (1.6s–2.6s).
+                    let hash = pet
+                        .tick
+                        .wrapping_mul(31)
+                        .wrapping_add(pet.species as u64 * 17);
+                    let mut dir: i8 = if hash.is_multiple_of(2) { -1 } else { 1 };
+                    if pet.offset_x <= lo_x + 24.0 {
+                        dir = 1;
+                    } else if pet.offset_x >= -24.0 {
+                        dir = -1;
+                    }
+                    let dur_ms = 1_600 + (hash % 5) * 250;
+                    let cooldown_ms = 12_000 + (hash % 9) * 1_000;
+                    pet.mood = PetMood::Walk {
+                        until_ms: now_ms.saturating_add(dur_ms),
+                        dir,
+                    };
+                    pet.next_stroll_ms = now_ms.saturating_add(dur_ms + cooldown_ms);
+                }
+            }
+            PetMood::Walk { until_ms, mut dir } => {
+                pet.offset_x += (dir as f32) * WALK_SPEED_PX_S * dt;
+                if pet.offset_x <= lo_x {
+                    pet.offset_x = lo_x;
+                    dir = 1;
+                    pet.mood = PetMood::Walk { until_ms, dir };
+                } else if pet.offset_x >= 0.0 {
+                    pet.offset_x = 0.0;
+                    dir = -1;
+                    pet.mood = PetMood::Walk { until_ms, dir };
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 2. Check close encounters between free grounded pets.
+    let len = pets.len();
+    for i in 0..len {
+        for j in (i + 1)..len {
+            let (left, right) = pets.split_at_mut(j);
+            let a = &mut left[i];
+            let b = &mut right[0];
+
+            let a_free = !a.airborne
+                && a.stacked_on.is_none()
+                && a.offset_y == 0.0
+                && !matches!(
+                    a.mood,
+                    PetMood::Dragging
+                        | PetMood::Sleep { .. }
+                        | PetMood::Dormant
+                        | PetMood::Yawn { .. }
+                );
+            let b_free = !b.airborne
+                && b.stacked_on.is_none()
+                && b.offset_y == 0.0
+                && !matches!(
+                    b.mood,
+                    PetMood::Dragging
+                        | PetMood::Sleep { .. }
+                        | PetMood::Dormant
+                        | PetMood::Yawn { .. }
+                );
+            if !a_free || !b_free {
+                continue;
+            }
+            if now_ms < a.encounter_cooldown_until_ms || now_ms < b.encounter_cooldown_until_ms {
+                continue;
+            }
+            let a_walk = matches!(a.mood, PetMood::Walk { .. });
+            let b_walk = matches!(b.mood, PetMood::Walk { .. });
+            if !a_walk && !b_walk {
+                continue;
+            }
+            if (a.offset_x - b.offset_x).abs() > 42.0 {
+                continue;
+            }
+
+            let sign = if a.offset_x <= b.offset_x { -1.0 } else { 1.0 };
+            a.encounter_cooldown_until_ms = now_ms.saturating_add(ENCOUNTER_COOLDOWN_MS);
+            b.encounter_cooldown_until_ms = now_ms.saturating_add(ENCOUNTER_COOLDOWN_MS);
+
+            if a_walk && b_walk {
+                // Gentle bump! Push slightly apart and show `!` + star.
+                a.offset_x = (a.offset_x + sign * 6.0).clamp(lo_x, 0.0);
+                b.offset_x = (b.offset_x - sign * 6.0).clamp(lo_x, 0.0);
+                a.mood = PetMood::Happy {
+                    until_ms: now_ms.saturating_add(850),
+                    emotion: Emotion::Bang,
+                };
+                b.mood = PetMood::Happy {
+                    until_ms: now_ms.saturating_add(850),
+                    emotion: Emotion::Star,
+                };
+            } else {
+                // Friendly greet as one walks past the other!
+                a.mood = PetMood::Happy {
+                    until_ms: now_ms.saturating_add(800),
+                    emotion: Emotion::Note,
+                };
+                b.mood = PetMood::Happy {
+                    until_ms: now_ms.saturating_add(800),
+                    emotion: Emotion::Heart,
+                };
+            }
+        }
+    }
+}
+
 /// Emits horizontal `PixelRun`s for a habitat prop (`PROP_GRID_W × PROP_GRID_H`).
-pub fn render_prop_runs(prop: HabitatProp, tick: u64, dark_theme: bool) -> Vec<PixelRun> {
+pub fn render_prop_runs(
+    prop: HabitatProp,
+    state: PropState,
+    tick: u64,
+    now_ms: u64,
+    dark_theme: bool,
+) -> Vec<PixelRun> {
     let mut runs = Vec::with_capacity(40);
+    let reacting = state.is_reacting(now_ms);
     let rows = match prop {
         HabitatProp::Coffee => {
-            if (tick / 5).is_multiple_of(2) {
+            let fast_alt = if reacting {
+                (tick / 2).is_multiple_of(2)
+            } else {
+                (tick / 5).is_multiple_of(2)
+            };
+            if reacting && fast_alt {
+                PROP_COFFEE_BURST
+            } else if fast_alt {
                 PROP_COFFEE_0
             } else {
                 PROP_COFFEE_1
             }
         }
-        HabitatProp::Books => PROP_BOOKS,
-        HabitatProp::Plant => PROP_PLANT,
+        HabitatProp::Books => {
+            if reacting && (tick / 2).is_multiple_of(2) {
+                PROP_BOOKS_ACTIVE
+            } else {
+                PROP_BOOKS
+            }
+        }
+        HabitatProp::Plant => {
+            if reacting {
+                PROP_PLANT_ACTIVE
+            } else {
+                PROP_PLANT
+            }
+        }
         HabitatProp::Lamp => {
-            if (tick / 6).is_multiple_of(2) {
+            if !state.lamp_on {
+                PROP_LAMP_OFF
+            } else if (tick / 6).is_multiple_of(2) {
                 PROP_LAMP_0
             } else {
                 PROP_LAMP_1
@@ -622,7 +1062,9 @@ pub fn shared_palette_rgba(ch: u8, dark_theme: bool) -> Option<u32> {
         b't' => 0xcbd5_e1ff,
         b'T' => 0x94a3_b8ff,
         b'B' => 0x5b8f_b9ff,
+        b'b' => 0x3b6a_91ff,
         b'P' => 0xd977_57ff,
+        b'p' => 0xb453_34ff,
         b'V' => 0xfff3_c4ff,
         b'z' => 0x4755_69ff,
         _ => return None,
@@ -1682,6 +2124,10 @@ const SYM_SPOUT_1: &[&str] = &[".c...c.", "c.w.w.c", "..c.c..", "...c..."];
 
 const SYM_FROST: &[&str] = &["..a..", ".awa.", "awwwa", ".awa.", "..a.."];
 
+const SYM_NOTE: &[&str] = &["..yy.", "..y.y", "..y..", "yyy..", "yy..."];
+
+const SYM_BANG: &[&str] = &["r", "r", ".", "r"];
+
 const SYM_ZZZ: &[&str] = &["kkk", ".k.", "kkk"];
 
 // ---------------------------------------------------------------------------
@@ -1698,13 +2144,29 @@ const PROP_COFFEE_1: &[&str] = &[
     ".hhhhhh.",
 ];
 
+const PROP_COFFEE_BURST: &[&str] = &[
+    ".m.m.m..", "..m.m.m.", ".m.m.m..", ".ttnnnt.", ".ttttttt", ".ttttT.t", ".ttttttt", "..TTTT..",
+    ".hhhhhh.",
+];
+
+/// Refined Book Prop (书 1 · 错落精装书堆): left spines, open white pages, gold bookmark.
 const PROP_BOOKS: &[&str] = &[
-    "........", "........", "..PPyP..", ".PPwwPP.", ".BBBBBB.", ".BwwwwB.", "gggggggg", "GwwwwwwG",
-    "hhhhhhhh",
+    "........", "........", ".PPPPPP.", ".pwwwwy.", "..BBBBBB", "..bwwwww", "ggggggg.", "Gwwwwww.",
+    ".hhhhhh.",
+];
+
+const PROP_BOOKS_ACTIVE: &[&str] = &[
+    "........", ".PPPPPP.", ".pwwwwy.", "........", "..BBBBBB", "..bwwwww", "ggggggg.", "Gwwwwww.",
+    ".hhhhhh.",
 ];
 
 const PROP_PLANT: &[&str] = &[
     "........", "...gg...", "..gGgg..", ".ggGgg..", "..gGggg.", "..nnnn..", "..nnnn..", "...nn...",
+    "..hhhh..",
+];
+
+const PROP_PLANT_ACTIVE: &[&str] = &[
+    "...ry...", "...gg...", "..gGgg..", ".ggGgg..", "..gGggg.", "..nnnn..", "..nnnn..", "...nn...",
     "..hhhh..",
 ];
 
@@ -1715,6 +2177,11 @@ const PROP_LAMP_0: &[&str] = &[
 
 const PROP_LAMP_1: &[&str] = &[
     "..yVVy..", ".yVVVVy.", ".yVVVVy.", "..yyyy..", "...TT...", "...TT...", "..zzzz..", ".zzzzzz.",
+    ".hhhhhh.",
+];
+
+const PROP_LAMP_OFF: &[&str] = &[
+    "..TTTT..", ".TTttTT.", ".TttttT.", "..TTTT..", "...TT...", "...TT...", "..zzzz..", ".zzzzzz.",
     ".hhhhhh.",
 ];
 
@@ -1766,10 +2233,14 @@ mod tests {
         for prop in [
             PROP_COFFEE_0,
             PROP_COFFEE_1,
+            PROP_COFFEE_BURST,
             PROP_BOOKS,
+            PROP_BOOKS_ACTIVE,
             PROP_PLANT,
+            PROP_PLANT_ACTIVE,
             PROP_LAMP_0,
             PROP_LAMP_1,
+            PROP_LAMP_OFF,
         ] {
             assert_eq!(prop.len(), PROP_GRID_H);
             for row in prop {
@@ -1861,5 +2332,106 @@ mod tests {
             assert!(!runs.is_empty());
             assert!(runs.iter().any(|r| r.len > 1));
         }
+    }
+
+    #[test]
+    fn stacking_snaps_tower_and_option_b_detach_drops_riders() {
+        let mut pets = vec![
+            PetState::for_species(PetSpecies::Gemini, 0, 0.0),
+            PetState::for_species(PetSpecies::Claude, 0, -60.0),
+            PetState::for_species(PetSpecies::Whale, 0, -120.0),
+        ];
+
+        // Lift Claude over Gemini and release gently -> snaps onto Gemini.
+        pets[1].drag_to(-5.0, -35.0, 200.0);
+        let host = try_snap_stack(&mut pets, PetSpecies::Claude, 10.0, 10.0, 100);
+        assert_eq!(host, Some(PetSpecies::Gemini));
+        assert_eq!(pets[1].stacked_on, Some(PetSpecies::Gemini));
+        assert_eq!(pets[1].offset_y, -STACK_STEP_Y);
+
+        // Stack Whale on top of Claude (3 high).
+        pets[2].drag_to(0.0, -STACK_STEP_Y * 2.0 - 5.0, 200.0);
+        let host2 = try_snap_stack(&mut pets, PetSpecies::Whale, 0.0, 0.0, 200);
+        assert_eq!(host2, Some(PetSpecies::Claude));
+        assert_eq!(stack_depth(&pets, PetSpecies::Whale), 2);
+
+        // Detach Gemini (bottom) -> Claude and Whale both detach and become airborne (Option B).
+        detach_stack(&mut pets, PetSpecies::Gemini, 300);
+        assert_eq!(pets[1].stacked_on, None);
+        assert_eq!(pets[2].stacked_on, None);
+        assert!(pets[1].airborne);
+        assert!(pets[2].airborne);
+    }
+
+    #[test]
+    fn strolling_and_encounters_trigger_bump_and_greet() {
+        let mut pets = vec![
+            PetState::for_species(PetSpecies::Gemini, 0, -40.0),
+            PetState::for_species(PetSpecies::Claude, 0, -60.0),
+        ];
+        // Both walking close together -> gentle bump (`Bang` + `Star`).
+        pets[0].mood = PetMood::Walk {
+            until_ms: 5_000,
+            dir: -1,
+        };
+        pets[1].mood = PetMood::Walk {
+            until_ms: 5_000,
+            dir: 1,
+        };
+        step_roster_ecology(&mut pets, 0.1, 1_000, 300.0);
+        assert!(matches!(
+            pets[0].mood,
+            PetMood::Happy {
+                emotion: Emotion::Bang,
+                ..
+            }
+        ));
+        assert!(matches!(
+            pets[1].mood,
+            PetMood::Happy {
+                emotion: Emotion::Star,
+                ..
+            }
+        ));
+
+        // After cooldown, one walking past an idle pet -> friendly greet (`Note` + `Heart`).
+        pets[0].mood = PetMood::Walk {
+            until_ms: 12_000,
+            dir: -1,
+        };
+        pets[1].mood = PetMood::Idle;
+        step_roster_ecology(&mut pets, 0.1, 6_000, 300.0);
+        assert!(matches!(
+            pets[0].mood,
+            PetMood::Happy {
+                emotion: Emotion::Note,
+                ..
+            }
+        ));
+        assert!(matches!(
+            pets[1].mood,
+            PetMood::Happy {
+                emotion: Emotion::Heart,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn habitat_prop_mode_and_lamp_toggle_work() {
+        for mode in HabitatPropMode::ALL {
+            assert_eq!(HabitatPropMode::from_id(mode.id()), Some(mode));
+        }
+        assert_eq!(HabitatPropMode::Off.resolve_for_hour(14), None);
+        assert_eq!(
+            HabitatPropMode::Lamp.resolve_for_hour(14),
+            Some(HabitatProp::Lamp)
+        );
+        let mut state = PropState::default();
+        assert!(state.is_glowing(HabitatProp::Lamp));
+        state.on_click(HabitatProp::Lamp, 500);
+        assert!(!state.is_glowing(HabitatProp::Lamp));
+        assert!(state.is_reacting(600));
+        assert!(!state.is_reacting(500 + PROP_REACT_MS));
     }
 }
