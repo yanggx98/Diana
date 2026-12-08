@@ -16,6 +16,8 @@ may change behaviour).
 - Add an interactive Local (1-hop / 2-hop) and Global **Link Graph** (`Ctrl/Cmd+Shift+G` or title-bar button) with pan, zoom, node dragging, neighbor highlighting, orphan/broken-link filters, and click/double-click navigation.
 - Support dragging and dropping notes and folders in the sidebar file tree to reorganize directory structure (into any folder, onto a sibling note's folder, or onto the root tree area), with automatic Markdown link rewriting, icon preservation, and cycle/overwrite protection.
 - Support dragging blocks into, within, and out of callouts (automatically adding/removing `> ` prefixes while keeping callout headers moving the whole card and blocking callout-in-callout nesting) and dragging top-level blocks into list items.
+- Automatically insert spaces between CJK characters and inline code spans (`` `code` ``) during both Live auto-spacing and `Alt+Shift+F` spacing formatting without modifying code contents.
+- Indent and outdent selected lines on `Tab` / `Shift+Tab` in Source mode instead of replacing the selection with spaces.
 
 ## [0.9.0] - 2026-12-07
 

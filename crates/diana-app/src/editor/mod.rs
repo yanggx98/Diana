@@ -2225,7 +2225,8 @@ impl Editor {
         true
     }
 
-    /// Tab: next cell in a table, indents list lines, anywhere else inserts spaces.
+    /// Tab: next cell in a table, indents list lines (or selected lines in Source mode), anywhere
+    /// else inserts spaces.
     fn tab(&mut self, cx: &mut Context<Self>) {
         if self.slash_key(SlashKey::Accept, cx) || self.link_suggest_key(SlashKey::Accept, cx) {
             return;
@@ -2235,7 +2236,11 @@ impl Editor {
             return;
         }
         self.unmark();
-        if self.doc.indent(false, Instant::now()) {
+        if self.doc.indent(false, Instant::now())
+            || (!self.live
+                && !self.doc.selection().is_empty()
+                && self.doc.indent_lines(false, Instant::now()))
+        {
             self.changed(cx);
         } else {
             self.edit(cx, |d, now| d.insert(TAB, now));
@@ -2243,14 +2248,19 @@ impl Editor {
         cx.emit(EditorEvent::TypeSound(TypeSoundKind::Space));
     }
 
-    /// Shift+Tab: previous cell in a table, outdents list lines, does nothing elsewhere.
+    /// Shift+Tab: previous cell in a table, outdents list lines (or arbitrary lines in Source
+    /// mode), does nothing elsewhere.
     fn outdent(&mut self, cx: &mut Context<Self>) {
         if self.table_tab(true, cx) {
             cx.emit(EditorEvent::TypeSound(TypeSoundKind::Space));
             return;
         }
         self.unmark();
-        if self.doc.indent(true, Instant::now()) {
+        if self.doc.indent(true, Instant::now())
+            || (!self.live
+                && !self.doc.selection().is_empty()
+                && self.doc.indent_lines(true, Instant::now()))
+        {
             self.changed(cx);
             cx.emit(EditorEvent::TypeSound(TypeSoundKind::Space));
         }
@@ -4985,7 +4995,7 @@ body", cx,
         cx.dispatch_action(FormatSpacing);
         assert_eq!(
             text(&editor, cx),
-            "用 Rust 写第 1 个程序，跳过`msvc-build-tools`。"
+            "用 Rust 写第 1 个程序，跳过 `msvc-build-tools`。"
         );
         cx.dispatch_action(Undo);
         assert_eq!(
@@ -5742,6 +5752,16 @@ body", cx,
         cx.dispatch_action(SelectAll);
         cx.dispatch_action(Tab);
         assert_eq!(text(&editor, cx), "    - a\n    - b\n    - c");
+    }
+
+    #[gpui::test]
+    fn source_mode_selection_tab_and_shift_tab_indent_lines(cx: &mut TestAppContext) {
+        let (editor, cx) = setup("alpha\nbeta", cx);
+        cx.dispatch_action(SelectAll);
+        cx.dispatch_action(Tab);
+        assert_eq!(text(&editor, cx), "    alpha\n    beta");
+        cx.dispatch_action(OutdentLine);
+        assert_eq!(text(&editor, cx), "alpha\nbeta");
     }
 
     #[gpui::test]

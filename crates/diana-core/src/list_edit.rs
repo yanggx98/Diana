@@ -607,6 +607,57 @@ pub fn indent_edit(text: &str, selection: Selection, outdent: bool) -> Option<Fo
     Some(apply_prefixes(text, &all_lines, &edits, selection))
 }
 
+/// Indents (`outdent` false) or outdents every line touched by `selection`, regardless of whether
+/// the lines are list items (used for Source-mode selection Tab / Shift+Tab). Blank lines inside a
+/// multi-line selection are left untouched when indenting.
+pub fn indent_lines_edit(text: &str, selection: Selection, outdent: bool) -> Option<FormatEdit> {
+    let lines = selected_lines(text, &selection.range());
+    if lines.is_empty() {
+        return None;
+    }
+    let unit = markdown::indent_unit(text);
+    let pad = " ".repeat(unit);
+    let multi = lines.len() > 1;
+    let mut edits: Vec<PrefixEdit> = Vec::with_capacity(lines.len());
+    let mut changed = false;
+
+    for l in &lines {
+        let line = &text[l.clone()];
+        if outdent {
+            let n = if line.starts_with('\t') {
+                1
+            } else {
+                line.chars().take_while(|&c| c == ' ').count().min(unit)
+            };
+            if n > 0 {
+                changed = true;
+            }
+            edits.push(PrefixEdit {
+                line_start: l.start,
+                old_len: n,
+                new: String::new(),
+            });
+        } else if multi && line.is_empty() {
+            edits.push(PrefixEdit {
+                line_start: l.start,
+                old_len: 0,
+                new: String::new(),
+            });
+        } else {
+            changed = true;
+            edits.push(PrefixEdit {
+                line_start: l.start,
+                old_len: 0,
+                new: pad.clone(),
+            });
+        }
+    }
+    if !changed {
+        return None;
+    }
+    Some(apply_prefixes(text, &lines, &edits, selection))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -850,5 +901,25 @@ mod tests {
             enter("> [!tip] T\n> ```rust\n> let a = 1;‸\n> ```").as_deref(),
             Some("> [!tip] T\n> ```rust\n> let a = 1;\n> ‸\n> ```")
         );
+    }
+
+    #[test]
+    fn indent_lines_indents_and_outdents_arbitrary_selected_lines() {
+        let text = "alpha\n\nbeta";
+        let sel = Selection {
+            anchor: 0,
+            head: text.len(),
+        };
+        let edit = indent_lines_edit(text, sel, false).unwrap();
+        let mut out = text.to_owned();
+        out.replace_range(edit.range, &edit.replacement);
+        assert_eq!(out, "    alpha\n\n    beta");
+        assert!(!edit.selection.is_empty());
+
+        let outdent = indent_lines_edit(&out, edit.selection, true).unwrap();
+        let mut back = out.clone();
+        back.replace_range(outdent.range, &outdent.replacement);
+        assert_eq!(back, "alpha\n\nbeta");
+        assert_eq!(indent_lines_edit(&back, outdent.selection, true), None);
     }
 }
