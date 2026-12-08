@@ -364,6 +364,7 @@ impl TableBox {
 /// Geometry shared by the gesture and its paint-only preview.
 pub(super) struct DragGeometry {
     pub from: usize,
+    pub group_len: usize,
     pub count: usize,
     pub extent: Pixels,
     pub bounds: Bounds<Pixels>,
@@ -1967,6 +1968,11 @@ impl EditorLayout {
                 Pixels::ZERO
             };
             line.table_handle_band = if line.table.as_ref().is_some_and(|table| table.header)
+                && line
+                    .display
+                    .as_ref()
+                    .and_then(|d| d.block.callout.as_ref())
+                    .is_none()
                 && blocks
                     .binary_search_by_key(&line.start, |block| block.range.start)
                     .is_ok_and(|index| {
@@ -2099,21 +2105,38 @@ impl EditorLayout {
         match source {
             Handle::Block(from) => {
                 let block = self.block_boxes.get(from)?;
-                let height = block.bottom - block.top;
-                let gap = self.block_boxes.get(from + 1).map_or_else(
+                // Dragging a callout's header lifts the entire callout card (header + all body
+                // blocks) as one unit.
+                let callout = self.callout_boxes.iter().find(|c| c.first == block.first);
+                let (group_len, top, bottom, first, last) = match callout {
+                    Some(c) => {
+                        let mut end = from + 1;
+                        while end < self.block_boxes.len() && self.block_boxes[end].last <= c.last {
+                            end += 1;
+                        }
+                        let last_line = &self.lines[c.last];
+                        let bottom =
+                            (last_line.y + last_line.height).max(self.block_boxes[end - 1].bottom);
+                        (end - from, block.top, bottom, c.first, c.last)
+                    }
+                    None => (1, block.top, block.bottom, block.first, block.last),
+                };
+                let height = bottom - top;
+                let gap = self.block_boxes.get(from + group_len).map_or_else(
                     || {
                         from.checked_sub(1)
-                            .map_or(Pixels::ZERO, |i| block.top - self.block_boxes[i].bottom)
+                            .map_or(Pixels::ZERO, |i| top - self.block_boxes[i].bottom)
                     },
-                    |next| next.top - block.bottom,
+                    |next| next.top - bottom,
                 );
                 Some(DragGeometry {
                     from,
+                    group_len,
                     count: self.block_boxes.len(),
                     extent: height + gap.max(Pixels::ZERO),
-                    bounds: Bounds::new(point(Pixels::ZERO, block.top), size(width, height)),
-                    first: block.first,
-                    last: block.last,
+                    bounds: Bounds::new(point(Pixels::ZERO, top), size(width, height)),
+                    first,
+                    last,
                 })
             }
             Handle::Table(start, handle) => {
@@ -2151,6 +2174,7 @@ impl EditorLayout {
                 };
                 Some(DragGeometry {
                     from,
+                    group_len: 1,
                     count,
                     extent,
                     bounds,

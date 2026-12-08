@@ -15,6 +15,7 @@ may change behaviour).
 - Automatically rewrite affected relative/root Markdown links across the vault (and in the open editor) when renaming a note or folder, preserving link text, `#anchor`, titles, `./`, `%20`, and `<...>` formatting while skipping code blocks, inline code, HTML comments, and front matter.
 - Add an interactive Local (1-hop / 2-hop) and Global **Link Graph** (`Ctrl/Cmd+Shift+G` or title-bar button) with pan, zoom, node dragging, neighbor highlighting, orphan/broken-link filters, and click/double-click navigation.
 - Support dragging and dropping notes and folders in the sidebar file tree to reorganize directory structure (into any folder, onto a sibling note's folder, or onto the root tree area), with automatic Markdown link rewriting, icon preservation, and cycle/overwrite protection.
+- Support dragging blocks into, within, and out of callouts (automatically adding/removing `> ` prefixes while keeping callout headers moving the whole card and blocking callout-in-callout nesting) and dragging top-level blocks into list items.
 
 ## [0.9.0] - 2026-12-07
 

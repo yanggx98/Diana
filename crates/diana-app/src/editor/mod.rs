@@ -3280,6 +3280,7 @@ impl Editor {
             Rc::make_mut(&mut self.drag_motion).retarget(
                 geometry.count,
                 geometry.from,
+                geometry.group_len,
                 drag.slot,
                 geometry.extent,
                 Instant::now(),

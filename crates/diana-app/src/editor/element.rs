@@ -2101,17 +2101,26 @@ impl Prepaint {
         });
         // callout cards (painted before code boxes so nested code blocks sit inside the card)
         for callout in &layout.callout_boxes {
-            let Some(dy) = pass.dy(callout.first) else {
+            let Some(dy_top) = pass.dy(callout.first) else {
                 continue;
+            };
+            let dy_bottom = if callout.folded {
+                dy_top
+            } else {
+                (callout.first..=callout.last)
+                    .rev()
+                    .find_map(|line_idx| pass.dy(line_idx))
+                    .unwrap_or(dy_top)
             };
             let card_bottom = pass
                 .fold
                 .filter(|fp| fp.start == callout.start)
                 .map_or(callout.bottom, |fp| fp.cur_bottom);
             let (top, bottom) = (
-                bounds.origin.y + callout.top + dy,
-                bounds.origin.y + card_bottom + dy,
+                bounds.origin.y + callout.top + dy_top,
+                bounds.origin.y + card_bottom + dy_bottom,
             );
+            let dy = dy_top;
             if bottom < visible.top() || top > visible.bottom() {
                 continue;
             }
