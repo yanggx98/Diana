@@ -22,8 +22,7 @@ pub use scroll::{
     clamp_focus_dim_opacity, clamp_focus_shade_opacity,
 };
 pub use style::{
-    GhostLabels, HighlightColor, HighlightStyle, Palette, Typography, callout_colors,
-    default_mono_font_family,
+    HighlightColor, HighlightStyle, Palette, Typography, callout_colors, default_mono_font_family,
 };
 
 use crate::diagram;
@@ -466,8 +465,6 @@ pub struct Editor {
     palette: Palette,
     /// Vertical rhythm and spacing parameters for Live mode.
     typography: Typography,
-    /// Localized ghost placeholder hints for empty documents and empty Markdown blocks.
-    pub(crate) ghost_labels: GhostLabels,
     /// Fixed-width font (with optional fallbacks) for inline code, code blocks and front matter.
     mono_font: gpui::Font,
     /// The images of the note (loaded from local files, never from the network).
@@ -692,6 +689,16 @@ pub(crate) fn drag_selection(
     }
 }
 
+/// A horizontal block edge in window coordinates (horizontal rule, code block, callout, image,
+/// diagram, or link card top) that external overlays can align to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EditorPerch {
+    pub id: u64,
+    pub left_x: Pixels,
+    pub right_x: Pixels,
+    pub y: Pixels,
+}
+
 impl Editor {
     pub fn new(doc: Document, cx: &mut Context<Self>) -> Self {
         Self {
@@ -702,7 +709,6 @@ impl Editor {
             live: false,
             palette: Palette::default(),
             typography: Typography::default(),
-            ghost_labels: GhostLabels::default(),
             mono_font: gpui::font(default_mono_font_family()),
             images: Rc::default(),
             diagrams: diagram::Diagrams::default(),
@@ -806,6 +812,116 @@ impl Editor {
             point(bounds.origin.x + at.x, bounds.origin.y + moved + at.y),
             gpui::size(px(1.0), layout.line_height_at(head)),
         ))
+    }
+
+    /// Current vertical scroll offset of the editor's outer scroll container (`<= 0`).
+    pub fn scroll_offset_y(&self) -> Pixels {
+        self.scroll.as_ref().map_or(Pixels::ZERO, |s| s.offset().y)
+    }
+
+    /// Returns horizontal block top edges currently laid out in window coordinates (horizontal
+    /// rules, code blocks, callouts, link cards, diagrams, and standalone images), excluding the
+    /// block containing the caret so overlays never obscure active editing.
+    pub fn visible_perches(&self) -> Vec<EditorPerch> {
+        if !self.live {
+            return Vec::new();
+        }
+        let (Some(layout), Some(bounds)) = (self.layout.as_ref(), self.last_bounds) else {
+            return Vec::new();
+        };
+        let moved = self
+            .scroll
+            .as_ref()
+            .map_or(Pixels::ZERO, |s| s.offset().y - self.last_scroll_y);
+        let head = self.doc.selection().head;
+        let caret_line = layout
+            .lines
+            .partition_point(|l| l.start + l.len < head)
+            .min(layout.lines.len().saturating_sub(1));
+        let mut out = Vec::new();
+        let mut push = |id: u64, left_x: Pixels, right_x: Pixels, y: Pixels| {
+            if right_x - left_x >= px(52.0) {
+                out.push(EditorPerch {
+                    id,
+                    left_x,
+                    right_x,
+                    y,
+                });
+            }
+        };
+
+        for cb in &layout.code_boxes {
+            if caret_line >= cb.first && caret_line <= cb.last {
+                continue;
+            }
+            push(
+                (1u64 << 56) | (cb.first as u64),
+                bounds.origin.x + cb.left + px(8.0),
+                bounds.origin.x + bounds.size.width - cb.right_inset - px(44.0),
+                bounds.origin.y + moved + cb.top,
+            );
+        }
+
+        for cb in &layout.callout_boxes {
+            if caret_line >= cb.first && caret_line <= cb.last {
+                continue;
+            }
+            push(
+                (2u64 << 56) | (cb.start as u64),
+                bounds.origin.x + px(8.0),
+                bounds.origin.x + bounds.size.width - px(44.0),
+                bounds.origin.y + moved + cb.top,
+            );
+        }
+
+        for card in &layout.card_boxes {
+            if caret_line == card.line {
+                continue;
+            }
+            push(
+                (3u64 << 56) | (card.start as u64),
+                bounds.origin.x + card.rect.origin.x + px(8.0),
+                bounds.origin.x + card.rect.right() - px(44.0),
+                bounds.origin.y + moved + card.rect.origin.y,
+            );
+        }
+
+        for db in &layout.diagram_boxes {
+            if caret_line >= db.first && caret_line <= db.last {
+                continue;
+            }
+            push(
+                (4u64 << 56) | (db.start as u64),
+                bounds.origin.x + px(8.0),
+                bounds.origin.x + bounds.size.width - px(92.0),
+                bounds.origin.y + moved + db.top,
+            );
+        }
+
+        for (idx, line) in layout.lines.iter().enumerate() {
+            if idx == caret_line || line.callout_folded {
+                continue;
+            }
+            if line.display.as_ref().is_some_and(|d| d.block.rule) {
+                push(
+                    (5u64 << 56) | (idx as u64),
+                    bounds.origin.x + px(8.0),
+                    bounds.origin.x + bounds.size.width - px(8.0),
+                    bounds.origin.y + moved + line.y + line.height * 0.5,
+                );
+            } else if let Some(img) = &line.image
+                && line.diagram_start.is_none()
+            {
+                push(
+                    (6u64 << 56) | (idx as u64),
+                    bounds.origin.x + line.x + px(4.0),
+                    bounds.origin.x + line.x + img.width - px(4.0),
+                    bounds.origin.y + moved + line.y + line.pad_top,
+                );
+            }
+        }
+
+        out
     }
 
     /// Window coordinates of the current non-empty selection's first line in Live mode, for
@@ -2659,14 +2775,6 @@ impl Editor {
         self.doc.set_selection(Selection::caret(index));
         self.moved(cx);
         self.request_images(sources, cx);
-    }
-
-    /// Updates the localized ghost placeholder hints shown on empty blocks.
-    pub fn set_ghost_labels(&mut self, labels: GhostLabels, cx: &mut Context<Self>) {
-        if self.ghost_labels != labels {
-            self.ghost_labels = labels;
-            cx.notify();
-        }
     }
 
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {

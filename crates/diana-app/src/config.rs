@@ -98,6 +98,8 @@ pub struct Config {
     pub pet_prop: Option<String>,
     /// Desktop pet visual style (`"mascot"` or `"chibi"`); `None` means `"mascot"`.
     pub pet_style: Option<String>,
+    /// Whether desktop pets may jump onto and perch on visible document blocks; `None` means on (`true`).
+    pub pet_roam_blocks: Option<bool>,
 }
 
 /// How many recent emojis are kept.
@@ -242,6 +244,7 @@ mod tests {
             enabled_pets: Some(vec!["gemini".into(), "claude".into()]),
             pet_prop: Some("lamp".into()),
             pet_style: Some("chibi".into()),
+            pet_roam_blocks: Some(false),
         };
         config.save_to(&path).unwrap();
         assert_eq!(Config::load_from(&path), config);

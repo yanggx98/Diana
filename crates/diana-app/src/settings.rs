@@ -633,6 +633,7 @@ pub fn init(cx: &mut App) {
         species: pet_species,
         prop_mode: pet_prop,
         style: pet_style,
+        roam_blocks: config.pet_roam_blocks.unwrap_or(true),
     });
     install_themes(cx);
 }
@@ -806,6 +807,20 @@ fn set_pet_style(style: diana_core::pet::PetStyle, cx: &mut App) {
         saved.pet_style = Some(style.id().to_owned());
         if let Err(e) = saved.save_to(&path) {
             eprintln!("cannot save pet_style: {e}");
+        }
+    }
+    cx.refresh_windows();
+}
+
+fn set_pet_roam_blocks(enabled: bool, cx: &mut App) {
+    let mut current = crate::pet::settings(cx);
+    current.roam_blocks = enabled;
+    cx.set_global(current);
+    if let Some(path) = config::default_path() {
+        let mut saved = Config::load_from(&path);
+        saved.pet_roam_blocks = Some(enabled);
+        if let Err(e) = saved.save_to(&path) {
+            eprintln!("cannot save pet_roam_blocks: {e}");
         }
     }
     cx.refresh_windows();
@@ -3035,6 +3050,12 @@ impl Render for SettingsView {
             .on_click(|checked, _, cx| {
                 set_show_pet(*checked, cx);
             });
+        let pet_roam_switch = Switch::new("pet-roam-blocks")
+            .checked(pet_settings.roam_blocks)
+            .accessibility_label(tr("pet_roam_blocks"))
+            .on_click(|checked, _, cx| {
+                set_pet_roam_blocks(*checked, cx);
+            });
         let pet_roster_control = Self::segmented_box(cx).children(
             diana_core::pet::PetSpecies::ALL.into_iter().map(|species| {
                 let label = tr(match species {
@@ -3748,6 +3769,15 @@ impl Render for SettingsView {
                     main_rows.push(
                         Self::row(tr("pet_style"), tr("pet_style_hint"), pet_style_control, cx)
                             .into_any_element(),
+                    );
+                    main_rows.push(
+                        Self::row(
+                            tr("pet_roam_blocks"),
+                            tr("pet_roam_blocks_hint"),
+                            pet_roam_switch,
+                            cx,
+                        )
+                        .into_any_element(),
                     );
                 }
                 content = content.child(Self::section(None, main_rows, cx));

@@ -1,6 +1,5 @@
 //! Smart typing micro-interactions: selection wrapping, URL paste-to-link, Tab-out over closing
-//! delimiters, CJK punctuation triggers, context-aware multi-line paste, and ghost placeholder
-//! detection.
+//! delimiters, CJK punctuation triggers, and context-aware multi-line paste.
 //!
 //! Pure text logic with no UI dependencies.
 
@@ -402,80 +401,6 @@ pub fn cjk_trigger(
     None
 }
 
-/// Kind of ghost placeholder hint to draw at the caret on an empty block or empty document.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GhostKind {
-    /// Completely empty document.
-    EmptyDoc,
-    /// Empty ATX heading (`# ` .. `###### `), with level `1..=6`.
-    Heading(u8),
-    /// Empty blockquote line (`> `).
-    Quote,
-    /// Empty task list item (`- [ ] ` / `- [x] `).
-    Task,
-    /// Empty unordered or ordered list item (`- `, `* `, `1. `).
-    List,
-}
-
-/// Detects whether the caret sits on an empty document or an empty Markdown block marker that
-/// should show a subtle ghost placeholder hint.
-pub fn ghost_placeholder(text: &str, spans: &[Span], caret: usize) -> Option<GhostKind> {
-    if text.is_empty() {
-        return Some(GhostKind::EmptyDoc);
-    }
-    if in_code_block_or_front_matter(spans, caret) {
-        return None;
-    }
-    let line = motion::line_range(text, caret);
-    if caret != line.end {
-        return None;
-    }
-    let content = text.get(line.clone())?;
-    if content.is_empty() {
-        return None;
-    }
-
-    // Empty heading: 1..=6 `#` followed by a single space
-    let hashes = content.bytes().take_while(|&b| b == b'#').count();
-    if (1..=6).contains(&hashes) && content.as_bytes().get(hashes..) == Some(b" ") {
-        return Some(GhostKind::Heading(hashes as u8));
-    }
-
-    // Empty blockquote: one or more `> ` prefixes and nothing else
-    if let Some(prefix) = quote_prefix(content)
-        && prefix.len() == content.len()
-        && prefix.ends_with(' ')
-    {
-        return Some(GhostKind::Quote);
-    }
-
-    // Empty task item or list item
-    let trimmed = content.trim_start_matches([' ', '\t']);
-    if matches!(
-        trimmed,
-        "- [ ] "
-            | "* [ ] "
-            | "+ [ ] "
-            | "- [x] "
-            | "* [x] "
-            | "+ [x] "
-            | "- [X] "
-            | "* [X] "
-            | "+ [X] "
-    ) {
-        return Some(GhostKind::Task);
-    }
-    if matches!(trimmed, "- " | "* " | "+ ") {
-        return Some(GhostKind::List);
-    }
-    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
-    if digits > 0 && matches!(trimmed.get(digits..), Some(". " | ") ")) {
-        return Some(GhostKind::List);
-    }
-
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -607,19 +532,5 @@ mod tests {
         let edit = cjk_trigger(q, &spans, q.len()..q.len(), " ").expect("quote");
         assert_eq!(edit.range, 0..q.len());
         assert_eq!(edit.replacement, "> ");
-    }
-
-    #[test]
-    fn ghost_placeholder_detects_empty_doc_and_blocks() {
-        assert_eq!(ghost_placeholder("", &[], 0), Some(GhostKind::EmptyDoc));
-        assert_eq!(
-            ghost_placeholder("## ", &[], 3),
-            Some(GhostKind::Heading(2))
-        );
-        assert_eq!(ghost_placeholder("## hi", &[], 5), None);
-        assert_eq!(ghost_placeholder("> ", &[], 2), Some(GhostKind::Quote));
-        assert_eq!(ghost_placeholder("- [ ] ", &[], 6), Some(GhostKind::Task));
-        assert_eq!(ghost_placeholder("1. ", &[], 3), Some(GhostKind::List));
-        assert_eq!(ghost_placeholder("- ", &[], 2), Some(GhostKind::List));
     }
 }

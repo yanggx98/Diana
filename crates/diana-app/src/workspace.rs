@@ -307,23 +307,6 @@ enum ViewMode {
 
 /// The editor's colors from the app theme. This is the only place the editor meets the UI
 /// component library's theme.
-fn editor_ghost_labels() -> crate::editor::GhostLabels {
-    crate::editor::GhostLabels {
-        empty_doc: tr("ghost_empty_doc").to_string(),
-        headings: [
-            tr("ghost_heading_1").to_string(),
-            tr("ghost_heading_2").to_string(),
-            tr("ghost_heading_3").to_string(),
-            tr("ghost_heading_4").to_string(),
-            tr("ghost_heading_5").to_string(),
-            tr("ghost_heading_6").to_string(),
-        ],
-        quote: tr("ghost_quote").to_string(),
-        task: tr("ghost_task").to_string(),
-        list: tr("ghost_list").to_string(),
-    }
-}
-
 fn editor_palette(cx: &App) -> Palette {
     let t = cx.theme();
     // a code block is a faint veil of the text color over the page, so it shows on any theme
@@ -2830,12 +2813,8 @@ impl Workspace {
         let editor = cx.new(|cx| {
             let mut editor = Editor::new(doc, cx);
             editor.set_slash_matcher(crate::slash_menu::has_matches, cx);
-            editor.set_ghost_labels(editor_ghost_labels(), cx);
-            cx.observe_global::<i18n::Language>(|editor, cx| {
-                editor.refresh_slash(cx);
-                editor.set_ghost_labels(editor_ghost_labels(), cx);
-            })
-            .detach();
+            cx.observe_global::<i18n::Language>(|editor, cx| editor.refresh_slash(cx))
+                .detach();
             editor.set_base_dir(base_dir, cx);
             editor.set_scroll_handle(handle);
             editor.set_live(live, cx);
@@ -8436,14 +8415,27 @@ impl Workspace {
         let bg = t.background;
         let pet_cfg = crate::pet::settings(cx);
         let show_pet = pet_cfg.enabled && !pet_cfg.species.is_empty();
+        let (perches, scroll_y) = if show_pet && pet_cfg.roam_blocks {
+            self.editor.as_ref().map_or_else(
+                || (Vec::new(), Pixels::ZERO),
+                |ed| {
+                    let e = ed.read(cx);
+                    (e.visible_perches(), e.scroll_offset_y())
+                },
+            )
+        } else {
+            (Vec::new(), Pixels::ZERO)
+        };
         self.pet.update(cx, |p, cx| {
             p.sync_config(
                 show_pet,
                 &pet_cfg.species,
                 pet_cfg.prop_mode,
                 pet_cfg.style,
+                pet_cfg.roam_blocks,
                 cx,
-            )
+            );
+            p.sync_world(perches, scroll_y, cx);
         });
         let pet_view = show_pet.then(|| self.pet.clone());
 

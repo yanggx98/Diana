@@ -1376,20 +1376,6 @@ impl Element for EditorElement {
                 .any(|cb| prepaint.layout.lines[cb.first].diagram_block.is_some());
         let any_loading = has_loading_card || has_loading_diagram;
         let highlighted_block = editor.highlighted_block;
-        let ghost_hint = (focused
-            && preview.is_none()
-            && live_mode
-            && editor.marked_range.is_none()
-            && editor.slash.is_none()
-            && editor.link_suggest.is_none()
-            && editor.doc.selection().is_empty())
-        .then(|| {
-            let head = editor.doc.selection().head;
-            let spans = editor.spans().unwrap_or_default();
-            let kind = diana_core::typing::ghost_placeholder(editor.doc.text(), &spans, head)?;
-            Some((kind, editor.ghost_labels.text(kind).to_owned(), head))
-        })
-        .flatten();
         let anim_rc = editor.anim.clone();
         let now = std::time::Instant::now();
         let (
@@ -1909,43 +1895,6 @@ impl Element for EditorElement {
             );
         }
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            if let Some((kind, hint, head)) = &ghost_hint {
-                let style = window.text_style();
-                let base_size = style.font_size.to_pixels(window.rem_size());
-                let (font_size, mut font) = match kind {
-                    diana_core::typing::GhostKind::Heading(level) => (
-                        base_size * super::style::heading_scale(*level),
-                        prepaint.font.clone(),
-                    ),
-                    _ => (base_size, prepaint.font.clone()),
-                };
-                if matches!(kind, diana_core::typing::GhostKind::Heading(_)) {
-                    font.weight = gpui::FontWeight::SEMIBOLD;
-                }
-                let run = TextRun {
-                    len: hint.len(),
-                    font,
-                    color: palette.marker.opacity(0.55),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let shaped = window.text_system().shape_line(
-                    SharedString::from(hint.clone()),
-                    font_size,
-                    &[run],
-                    None,
-                );
-                let head_at = prepaint.layout.position_for_index(*head);
-                let line_h = prepaint.layout.line_height_at(*head);
-                let at = point(
-                    bounds.origin.x + head_at.x + px(3.0),
-                    bounds.origin.y + head_at.y,
-                );
-                shaped
-                    .paint(at, line_h, TextAlign::Left, None, window, cx)
-                    .ok();
-            }
             if focused
                 && preview.is_none()
                 && let (Some(mut caret), Some(local)) = (prepaint.caret.clone(), caret_draw_bounds)
