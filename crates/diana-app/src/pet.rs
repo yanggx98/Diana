@@ -580,6 +580,7 @@ impl PetView {
                             dt,
                             now,
                             max_travel,
+                            max_lift,
                             &ledges,
                             roam_blocks,
                         );

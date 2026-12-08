@@ -437,6 +437,9 @@ pub struct PetState {
     pub perch_until_ms: u64,
     /// Ledge ID to ignore briefly right after hopping off it so gravity doesn't immediately re-catch it.
     pub ignore_perch_id: Option<u64>,
+    /// True while airborne on an autonomous jump toward a document block ledge (skips horizontal
+    /// air drag so long jumps across wide/fullscreen viewports reach their target accurately).
+    pub perch_jump: bool,
 }
 
 impl Default for PetState {
@@ -470,6 +473,7 @@ impl PetState {
             next_perch_ms: now_ms.saturating_add(perch_delay),
             perch_until_ms: 0,
             ignore_perch_id: None,
+            perch_jump: false,
         }
     }
 
@@ -560,6 +564,7 @@ impl PetState {
         self.perch_id = None;
         self.perch_until_ms = 0;
         self.ignore_perch_id = None;
+        self.perch_jump = false;
     }
 
     /// Updates position while being dragged (clamped to [`MAX_LIFT_PX`]).
@@ -586,6 +591,7 @@ impl PetState {
         self.mood = PetMood::Idle;
         self.vx = vx.clamp(-650.0, 650.0);
         self.vy = vy.clamp(-650.0, 400.0);
+        self.perch_jump = false;
         self.airborne = self.offset_y < -0.5 || self.vx.abs() > 20.0 || self.vy < -20.0;
         if !self.airborne {
             self.offset_y = 0.0;
@@ -654,9 +660,11 @@ impl PetState {
         self.offset_x += self.vx * dt;
         self.offset_y += self.vy * dt;
 
-        // Horizontal air drag and rail walls
-        let drag = (1.0 - AIR_FRICTION * dt).max(0.0);
-        self.vx *= drag;
+        // Horizontal air drag and rail walls (autonomous perch jumps fly a clean drag-free arc)
+        if !self.perch_jump {
+            let drag = (1.0 - AIR_FRICTION * dt).max(0.0);
+            self.vx *= drag;
+        }
         if self.offset_x < lo_x {
             self.offset_x = lo_x;
             self.vx = -self.vx * 0.45;
@@ -688,9 +696,15 @@ impl PetState {
         {
             self.offset_y = ledge.y;
             self.offset_x = self.offset_x.clamp(ledge.left_x, ledge.right_x);
+            let was_perch_jump = self.perch_jump;
+            self.perch_jump = false;
             if self.vy > MIN_BOUNCE_VY * 1.15 {
                 self.vy = -self.vy * (BOUNCE_DAMPING * 0.85);
-                self.vx *= 0.65;
+                if was_perch_jump {
+                    self.vx = 0.0;
+                } else {
+                    self.vx *= 0.65;
+                }
             } else {
                 self.vy = 0.0;
                 self.vx = 0.0;
@@ -706,6 +720,7 @@ impl PetState {
             self.offset_y = 0.0;
             self.perch_id = None;
             self.ignore_perch_id = None;
+            self.perch_jump = false;
             if self.vy > MIN_BOUNCE_VY {
                 self.vy = -self.vy * BOUNCE_DAMPING;
                 self.vx *= 0.72;
@@ -1110,11 +1125,13 @@ pub fn step_roster_ecology_with_ledges(
     dt_secs: f32,
     now_ms: u64,
     max_travel_x: f32,
+    max_lift_y: f32,
     ledges: &[PerchLedge],
     roam_enabled: bool,
 ) {
     let dt = dt_secs.clamp(0.001, 0.25);
     let lo_x = -max_travel_x.max(0.0);
+    let ceiling = max_lift_y.max(MAX_LIFT_PX);
 
     let ledge_occupancy = |pets: &[PetState], id: u64| -> usize {
         pets.iter().filter(|p| p.perch_id == Some(id)).count()
@@ -1182,24 +1199,34 @@ pub fn step_roster_ecology_with_ledges(
             let candidates: Vec<PerchLedge> = ledges
                 .iter()
                 .copied()
-                .filter(|l| l.y < -28.0 && ledge_occupancy(pets, l.id) < MAX_PETS_PER_LEDGE)
+                .filter(|l| {
+                    l.y < -28.0
+                        && -l.y <= ceiling - 8.0
+                        && ledge_occupancy(pets, l.id) < MAX_PETS_PER_LEDGE
+                })
                 .collect();
             if !candidates.is_empty() {
                 let target = candidates[(hash as usize) % candidates.len()];
-                let frac = 0.2 + ((hash % 7) as f32 / 10.0);
+                let frac = 0.25 + ((hash % 6) as f32 / 10.0);
                 let target_x = target.left_x + (target.right_x - target.left_x) * frac;
+                let dx = target_x - pets[idx].offset_x;
                 let height = (-target.y).max(24.0);
-                let apex_extra = 32.0;
-                let vy = -(2.0 * GRAVITY * (height + apex_extra)).sqrt();
-                let t_up = -vy / GRAVITY;
+                let desired_apex = (32.0 + (dx.abs() - 220.0).max(0.0) * 0.22).min(180.0);
+                let apex_extra = desired_apex.min((ceiling - height - 2.0).max(6.0));
+                let vy_cont = -(2.0 * GRAVITY * (height + apex_extra)).sqrt();
+                let t_up = -vy_cont / GRAVITY;
                 let t_down = (2.0 * apex_extra / GRAVITY).sqrt();
                 let t_total = (t_up + t_down).max(0.15);
-                let vx = ((target_x - pets[idx].offset_x) / t_total * 1.18).clamp(-520.0, 520.0);
+                // Shift initial vy by half a 60fps gravity step so symplectic Euler hits the exact
+                // continuous apex and flight time.
+                let vy = vy_cont - 0.5 * GRAVITY * (1.0 / 60.0);
+                let vx = dx / t_total;
 
                 let stay_ms = 22_000 + (hash % 14) * 1_000;
                 pets[idx].vx = vx;
                 pets[idx].vy = vy;
                 pets[idx].airborne = true;
+                pets[idx].perch_jump = true;
                 pets[idx].ignore_perch_id = None;
                 pets[idx].perch_until_ms = now_ms.saturating_add(stay_ms);
                 pets[idx].next_perch_ms = now_ms.saturating_add(stay_ms + 18_000);
@@ -5816,7 +5843,7 @@ mod tests {
             dir: 1,
         };
 
-        step_roster_ecology_with_ledges(&mut pets, 0.25, 1_000, 500.0, &[ledge], true);
+        step_roster_ecology_with_ledges(&mut pets, 0.25, 1_000, 500.0, 600.0, &[ledge], true);
         assert!(pets[0].offset_x <= ledge.right_x);
         assert!(matches!(pets[0].mood, PetMood::Walk { dir: -1, .. }));
     }
@@ -5833,7 +5860,7 @@ mod tests {
         pets[0].next_perch_ms = 1_000;
         pets[0].next_stroll_ms = 99_000;
 
-        step_roster_ecology_with_ledges(&mut pets, 0.016, 1_500, 500.0, &[ledge], true);
+        step_roster_ecology_with_ledges(&mut pets, 0.016, 1_500, 500.0, 600.0, &[ledge], true);
         assert!(pets[0].airborne);
         assert!(pets[0].vy < -200.0);
 
@@ -5845,5 +5872,111 @@ mod tests {
         assert!(!pets[0].airborne);
         assert_eq!(pets[0].perch_id, Some(55));
         assert!((pets[0].offset_y - ledge.y).abs() < 0.01);
+    }
+
+    #[test]
+    fn autonomous_jump_from_far_left_and_right_in_fullscreen_lands_on_centered_block() {
+        let max_travel_x = 1_600.0;
+        let max_lift_y = 760.0;
+        let cases = [
+            // Low block, pet at far left
+            (
+                -1_600.0,
+                PerchLedge {
+                    id: 1,
+                    left_x: -980.0,
+                    right_x: -360.0,
+                    y: -60.0,
+                },
+            ),
+            // Mid-height block, pet at far left
+            (
+                -1_600.0,
+                PerchLedge {
+                    id: 2,
+                    left_x: -980.0,
+                    right_x: -360.0,
+                    y: -340.0,
+                },
+            ),
+            // High block close to viewport ceiling, pet at far left
+            (
+                -1_600.0,
+                PerchLedge {
+                    id: 3,
+                    left_x: -980.0,
+                    right_x: -360.0,
+                    y: -740.0,
+                },
+            ),
+            // Narrow block, pet at far left
+            (
+                -1_600.0,
+                PerchLedge {
+                    id: 4,
+                    left_x: -720.0,
+                    right_x: -708.0,
+                    y: -260.0,
+                },
+            ),
+            // Centered block, pet at far right
+            (
+                0.0,
+                PerchLedge {
+                    id: 5,
+                    left_x: -980.0,
+                    right_x: -360.0,
+                    y: -280.0,
+                },
+            ),
+        ];
+
+        for (start_x, ledge) in cases {
+            let mut pets = vec![PetState::for_species(PetSpecies::Roxy, 0, start_x)];
+            pets[0].next_perch_ms = 1_000;
+            pets[0].next_stroll_ms = 99_000;
+
+            step_roster_ecology_with_ledges(
+                &mut pets,
+                0.016,
+                1_500,
+                max_travel_x,
+                max_lift_y,
+                &[ledge],
+                true,
+            );
+            assert!(pets[0].airborne, "case {} should launch", ledge.id);
+            assert!(
+                pets[0].perch_jump,
+                "case {} should mark perch_jump",
+                ledge.id
+            );
+
+            for _ in 0..240 {
+                if !pets[0].step_physics_with_ledges(1.0 / 60.0, max_travel_x, max_lift_y, &[ledge])
+                {
+                    break;
+                }
+            }
+            assert!(
+                !pets[0].airborne,
+                "case {} should settle after jumping",
+                ledge.id
+            );
+            assert!(
+                !pets[0].perch_jump,
+                "case {} should clear perch_jump",
+                ledge.id
+            );
+            assert_eq!(
+                pets[0].perch_id,
+                Some(ledge.id),
+                "case {} from x={start_x} failed to land on ledge {:?}",
+                ledge.id,
+                ledge
+            );
+            assert!((pets[0].offset_y - ledge.y).abs() < 0.01);
+            assert!(pets[0].offset_x >= ledge.left_x && pets[0].offset_x <= ledge.right_x);
+        }
     }
 }

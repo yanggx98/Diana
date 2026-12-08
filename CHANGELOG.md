@@ -21,6 +21,10 @@ may change behaviour).
 - Add writing flow micro-interactions: single-line selection wrapping on delimiter keystrokes (keeping inner text selected for double-tap `**bold**` / `==highlight==`), smart paste (URL over selection turns into `[text](url)`, multi-line paste inherits blockquote prefixes and list indentation, plus `Ctrl/Cmd+Shift+V` for plain paste), `Tab` jump-out over closing inline delimiters, CJK punctuation shortcuts (`···` for fenced code blocks, `＝＝` for `==`, `》 ` for `> `), and subtle undo/redo range flash highlights.
 - Allow desktop pets to perch and stroll on visible document blocks (horizontal rules, code blocks, callouts, images, diagrams, and link cards) via drag-and-drop or autonomous parabolic jumps, with gentle scroll-inertia hops, automatic dismount before scrolling out of view, cursor-block avoidance, and a toggle in **Settings > Pets** (`pet_roam_blocks`).
 
+### Fixed
+
+- Fix desktop pets failing to jump onto centered document blocks from the far left or right edges in wide/fullscreen windows by flying a drag-free parabolic arc with adaptive apex height and symplectic Euler velocity compensation.
+
 ## [0.9.0] - 2026-12-07
 
 ### Added
