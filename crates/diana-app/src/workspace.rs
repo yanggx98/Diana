@@ -72,6 +72,11 @@ const SIDEBAR_TAB_WIDTH: f32 = 48.0;
 /// bar only.
 const HEADER_HEIGHT: f32 = 34.0;
 const PEEK_HEIGHT: f32 = HEADER_HEIGHT;
+/// Default horizontal padding of the sidebar and note pane top bars.
+const HEADER_PAD_X: f32 = 12.0;
+/// Left clearance reserved for macOS traffic light window buttons (matches `gpui-component`'s
+/// `TitleBar`).
+const MACOS_TRAFFIC_LIGHTS_WIDTH: f32 = 80.0;
 /// How far below the peek the mouse may go before it starts to close.
 const PEEK_SLACK: f32 = 8.0;
 /// The strip at the top edge that brings the peek in when the mouse is over it.
@@ -109,6 +114,16 @@ actions!(
 /// The space above the note's text when the minimal transition is `m` of the way (0 to 1).
 fn note_top_padding(m: f32) -> f32 {
     NOTE_TOP + (NOTE_TOP_MINIMAL - NOTE_TOP) * m
+}
+
+/// Left padding for a top bar whose left edge sits at `offset_x` from the window's left edge.
+/// On macOS outside native fullscreen, keeps controls clear of the traffic light buttons.
+fn top_bar_left_pad(macos: bool, fullscreen: bool, offset_x: f32) -> f32 {
+    if macos && !fullscreen {
+        (MACOS_TRAFFIC_LIGHTS_WIDTH - offset_x).max(HEADER_PAD_X)
+    } else {
+        HEADER_PAD_X
+    }
 }
 
 /// Whether the first line of `text` that has anything on it is a level 1 heading with exactly the
@@ -6079,6 +6094,8 @@ impl Workspace {
                 .child(text)
         };
 
+        let header_pl = top_bar_left_pad(cfg!(target_os = "macos"), window.is_fullscreen(), 0.0);
+
         v_flex()
             .flex_none()
             .w(px(SIDEBAR_WIDTH))
@@ -6092,7 +6109,8 @@ impl Workspace {
                     .items_center()
                     .h(px(34.0))
                     .flex_none()
-                    .px_3()
+                    .pl(px(header_pl))
+                    .pr(px(HEADER_PAD_X))
                     .gap_2()
                     .window_control_area(WindowControlArea::Drag)
                     .child(
@@ -6100,6 +6118,7 @@ impl Workspace {
                             Button::new("open-folder")
                                 .ghost()
                                 .small()
+                                .max_w_full()
                                 .tooltip(tr("open_folder"))
                                 .on_click(
                                     cx.listener(|this, _, window, cx| {
@@ -6108,6 +6127,7 @@ impl Workspace {
                                 )
                                 .child(
                                     h_flex()
+                                        .min_w(px(0.0))
                                         .gap_2()
                                         .items_center()
                                         .child(icon(IconName::Folder))
@@ -7153,6 +7173,7 @@ impl Workspace {
     fn render_header(
         &self,
         peek: bool,
+        left_pad: f32,
         words: Option<usize>,
         cx: &Context<Self>,
     ) -> gpui::AnyElement {
@@ -7357,7 +7378,7 @@ impl Workspace {
         let header = h_flex()
             .h(px(HEADER_HEIGHT))
             .flex_none()
-            .pl_3()
+            .pl(px(left_pad))
             .bg(t.background)
             .when(!peek, |d| d.border_b_1().border_color(t.border))
             .items_center()
@@ -7592,13 +7613,16 @@ impl Workspace {
             );
 
         // the title bar, folded away as minimal mode comes in
+        let fullscreen = window.is_fullscreen();
         let chrome = (m < 1.0).then(|| {
+            let left_pad =
+                top_bar_left_pad(cfg!(target_os = "macos"), fullscreen, SIDEBAR_WIDTH * rest);
             v_flex()
                 .flex_none()
                 .overflow_hidden()
                 .h(px(HEADER_HEIGHT * rest))
                 .opacity(rest)
-                .child(self.render_header(false, words, cx))
+                .child(self.render_header(false, left_pad, words, cx))
         });
         // the peek: the title bar and toolbar over the note, from the top edge (it is shown and
         // hidden by `on_pointer_move`, from where the mouse is, not from hover: a hover is lost
@@ -7606,6 +7630,7 @@ impl Workspace {
         let minimal_on = self.minimal.target_on() && m >= 1.0;
         let shown = self.peek.eased();
         let peek = (minimal_on && shown > 0.0).then(|| {
+            let left_pad = top_bar_left_pad(cfg!(target_os = "macos"), fullscreen, 0.0);
             div()
                 .id("peek")
                 .occlude()
@@ -7618,7 +7643,7 @@ impl Workspace {
                 .bg(t.background)
                 .border_b_1()
                 .border_color(t.border)
-                .child(self.render_header(true, words, cx))
+                .child(self.render_header(true, left_pad, words, cx))
         });
 
         let scroll_shadow_handle = self.note_scroll.clone();
@@ -7661,7 +7686,7 @@ impl Workspace {
 
         let bg = t.background;
         let pet_cfg = crate::pet::settings(cx);
-        let show_pet = pet_cfg.enabled && !pet_cfg.species.is_empty() && !self.minimal.target_on();
+        let show_pet = pet_cfg.enabled && !pet_cfg.species.is_empty();
         self.pet.update(cx, |p, cx| {
             p.sync_config(
                 show_pet,
@@ -10262,5 +10287,25 @@ mod tests {
         assert!(f.ws.read_with(cx, |w, _| w.block_menu.is_none()));
         let text = editor.read_with(cx, |e, _| e.doc().text().to_owned());
         assert_eq!(text, "# First paragraph\n\nSecond paragraph\n");
+    }
+
+    #[test]
+    fn top_bar_left_pad_clears_macos_traffic_lights() {
+        // macOS windowed: sidebar and minimal peek sit at x = 0 and reserve space for traffic lights.
+        assert_eq!(
+            top_bar_left_pad(true, false, 0.0),
+            MACOS_TRAFFIC_LIGHTS_WIDTH
+        );
+        // Note header in normal mode starts after the sidebar, already clear of the traffic lights.
+        assert_eq!(top_bar_left_pad(true, false, SIDEBAR_WIDTH), HEADER_PAD_X);
+        // During minimal transition, pad keeps the header content at MACOS_TRAFFIC_LIGHTS_WIDTH.
+        assert_eq!(
+            top_bar_left_pad(true, false, 40.0),
+            MACOS_TRAFFIC_LIGHTS_WIDTH - 40.0
+        );
+        // macOS native fullscreen hides the traffic lights.
+        assert_eq!(top_bar_left_pad(true, true, 0.0), HEADER_PAD_X);
+        // Windows and Linux put window buttons on the right.
+        assert_eq!(top_bar_left_pad(false, false, 0.0), HEADER_PAD_X);
     }
 }

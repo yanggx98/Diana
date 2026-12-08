@@ -295,6 +295,19 @@ fn alone_on_line(span: &Span, line: &str, line_start: usize) -> bool {
     !r.is_empty() && line[..r.start].trim().is_empty() && line[r.end..].trim().is_empty()
 }
 
+/// Whether a fenced code block span has both opening and closing fences with at least one
+/// content line between them.
+fn code_block_has_code(span: &Span) -> bool {
+    if span.markers.len() < 2 {
+        return false;
+    }
+    let open = &span.markers[0];
+    let Some(close) = span.markers.last() else {
+        return false;
+    };
+    close.range.end == span.range.end && close.range.start > open.range.end + 1
+}
+
 /// Whether the markers of `span` are shown on this line. Block elements are decided per line
 /// (the line the selection touches shows its source); inline elements by their own range.
 fn revealed_for(span: &Span, line: &str, line_start: usize, selection: &Range<usize>) -> bool {
@@ -306,7 +319,7 @@ fn revealed_for(span: &Span, line: &str, line_start: usize, selection: &Range<us
         SpanKind::BlockQuote { .. } => false,
         // table rows are always shown as cells and edited in place
         SpanKind::TableRow { .. } | SpanKind::TableDelimiter => false,
-        SpanKind::CodeBlock => true,
+        SpanKind::CodeBlock => !code_block_has_code(span) || is_revealed(span, selection),
         SpanKind::Image if alone_on_line(span, line, line_start) => touched,
         _ => is_revealed(span, selection),
     }
@@ -394,7 +407,7 @@ pub fn display_line_for(
             cuts.extend([r.start, r.end]);
         }
     }
-    let cuts: Vec<usize> = cuts.into_iter().collect();
+    let mut cuts: Vec<usize> = cuts.into_iter().collect();
 
     // the block the line belongs to; a few kinds replace the whole line
     let touched = selection.start <= line_end && line_start <= selection.end;
@@ -407,11 +420,16 @@ pub fn display_line_for(
         chunks: Vec::new(),
         source_len: len,
     };
+    let in_code_block = locals.iter().any(|l| {
+        l.span.kind == SpanKind::CodeBlock
+            && l.span.range.start <= line_start
+            && line_end <= l.span.range.end
+    });
     for l in &locals {
         let s = l.span;
         let covers = s.range.start <= line_start && line_end <= s.range.end;
         match s.kind {
-            SpanKind::ListItem { ordered, depth } if covers && !touched => {
+            SpanKind::ListItem { ordered, depth } if covers && (!touched || in_code_block) => {
                 block.indent = block.indent.max(depth + 1);
                 if s.range.start == line_start
                     && let Some((r, _)) = l.markers.first()
@@ -458,9 +476,18 @@ pub fn display_line_for(
                 }
             }
             SpanKind::CodeBlock if covers => {
-                let fence = l.markers.iter().any(|(r, _)| {
-                    line[..r.start].trim().is_empty() && line[r.end..].trim().is_empty()
-                });
+                let has_code = code_block_has_code(s);
+                let open_fence = s
+                    .markers
+                    .first()
+                    .is_some_and(|m| m.range.start >= line_start && m.range.end <= line_end);
+                let close_fence = s.markers.len() >= 2
+                    && s.markers.last().is_some_and(|m| {
+                        m.range.end == s.range.end
+                            && m.range.start >= line_start
+                            && m.range.end <= line_end
+                    });
+                let fence = open_fence || close_fence;
                 block.code = if fence {
                     CodeLine::Fence
                 } else {
@@ -469,17 +496,9 @@ pub fn display_line_for(
                 block.code_start = s.range.start >= line_start && s.range.start <= line_end;
                 // a block the selection is not in shows its code only; the fences come back
                 // while it is edited. An empty block keeps them, or nothing would be left.
-                let has_code = match s.markers.as_slice() {
-                    [open, close] => close.range.start > open.range.end + 1,
-                    _ => false,
-                };
                 if fence && has_code && !is_revealed(s, selection) {
                     block.code = CodeLine::HiddenFence;
-                    let opening = s
-                        .markers
-                        .first()
-                        .is_some_and(|m| m.range.start < line_end && m.range.end > line_start);
-                    if opening {
+                    if open_fence {
                         block.code_label = fence_language(line);
                     }
                     return whole_line(block);
@@ -551,6 +570,51 @@ pub fn display_line_for(
         }
     }
 
+    // When a code block is nested inside a list item (`block.indent > 0`), the code box itself
+    // is indented to align with the list item, so hide the list-prefix whitespace on every line
+    // of the block (including while revealed) to avoid double-indenting inside the box.
+    let code_indent_hide: usize = if block.code != CodeLine::None && block.indent > 0 {
+        locals
+            .iter()
+            .find(|l| l.span.kind == SpanKind::CodeBlock)
+            .map_or(0, |l| {
+                let s = l.span;
+                let is_fence_marker = |r: &Range<usize>| {
+                    let abs_start = line_start + r.start;
+                    let abs_end = line_start + r.end;
+                    s.markers
+                        .first()
+                        .is_some_and(|m| m.range.start == abs_start && m.range.end == abs_end)
+                        || (s.markers.len() >= 2
+                            && s.markers.last().is_some_and(|m| {
+                                m.range.end == s.range.end
+                                    && m.range.start == abs_start
+                                    && m.range.end == abs_end
+                            }))
+                };
+                if let Some((r, _)) = l
+                    .markers
+                    .iter()
+                    .find(|(r, _)| r.start == 0 && !is_fence_marker(r))
+                {
+                    r.end
+                } else if block.code == CodeLine::Fence {
+                    line.bytes()
+                        .take_while(|b| matches!(b, b' ' | b'\t'))
+                        .count()
+                } else {
+                    0
+                }
+            })
+    } else {
+        0
+    };
+    if code_indent_hide > 0 && code_indent_hide < len {
+        cuts.push(code_indent_hide);
+        cuts.sort_unstable();
+        cuts.dedup();
+    }
+
     let mut text = String::new();
     let mut runs: Vec<StyledRun> = Vec::new();
     let mut chunks: Vec<Chunk> = Vec::new();
@@ -560,6 +624,9 @@ pub fn display_line_for(
     for pair in cuts.windows(2) {
         let (a, b) = (pair[0], pair[1]);
         if a < skip_until {
+            continue;
+        }
+        if code_indent_hide > 0 && b <= code_indent_hide {
             continue;
         }
         let mut style = RunStyle::default();
@@ -922,8 +989,46 @@ mod block_tests {
     #[test]
     fn continuation_lines_are_indented_without_a_gutter() {
         let l = lines_of("- a\n  more", 100..100);
-        assert_eq!(l[1].text, "  more");
+        // Leading spaces of the continuation line are hidden because `block.indent` already
+        // indents the line to align with the item's text.
+        assert_eq!(l[1].text, "more");
         assert_eq!((l[1].block.indent, l[1].block.gutter.clone()), (1, None));
+        assert_eq!(l[1].source_from_display(0), 2);
+        assert_eq!(l[1].display_from_source(2), 0);
+    }
+
+    #[test]
+    fn fenced_code_block_inside_list_item_hides_fences_and_list_indent() {
+        let doc = "1. Macos\n    ```bash\n    xcode-select --install\n    ```";
+        let l = lines_of(doc, 0..0);
+        assert_eq!(l[1].block.indent, 1);
+        assert_eq!(l[1].block.code, CodeLine::HiddenFence);
+        assert_eq!(l[1].block.code_label.as_deref(), Some("bash"));
+        assert_eq!(l[2].block.indent, 1);
+        assert_eq!(l[2].block.code, CodeLine::Content);
+        assert_eq!(l[2].text, "xcode-select --install");
+        assert_eq!(l[3].block.indent, 1);
+        assert_eq!(l[3].block.code, CodeLine::HiddenFence);
+
+        // Even while revealed (editing inside the code block), the box keeps its list indent
+        // and hides the list-prefix whitespace so code does not double-indent inside the box.
+        let inside = doc.find("xcode").unwrap();
+        let rev = lines_of(doc, inside..inside);
+        assert_eq!(rev[1].block.indent, 1);
+        assert_eq!(rev[1].text, "```bash");
+        assert_eq!(rev[2].block.indent, 1);
+        assert_eq!(rev[2].text, "xcode-select --install");
+        assert_eq!(rev[3].block.indent, 1);
+        assert_eq!(rev[3].text, "```");
+
+        // Starting a fenced code block right after a list marker hides the opening fence too.
+        let inline_start = "1. ```\n   xcode-select --install\n   ```";
+        let l2 = lines_of(inline_start, 200..200);
+        assert_eq!(l2[0].block.gutter.as_deref(), Some("1."));
+        assert_eq!(l2[0].text, "");
+        assert_eq!(l2[1].block.code, CodeLine::Content);
+        assert_eq!(l2[1].text, "xcode-select --install");
+        assert_eq!(l2[2].block.code, CodeLine::HiddenFence);
     }
 
     #[test]

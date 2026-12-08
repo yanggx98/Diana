@@ -123,17 +123,19 @@ pub struct PageMetadata {
     pub favicon: Option<String>,
 }
 
-/// Extracts a [`CardBlock`] from a parsed `CodeBlock` span when it is a top-level, closed
-/// ` ```card ` or ` ```bookmark ` fence containing a valid `url:` field.
+/// Extracts a [`CardBlock`] from a parsed `CodeBlock` span when it is a closed ` ```card ` or
+/// ` ```bookmark ` fence (top-level or nested inside a list item) containing a valid `url:` field.
 pub fn extract(text: &str, span: &Span, blocks: &[Block]) -> Option<CardBlock> {
-    if span.kind != SpanKind::CodeBlock {
+    if span.kind != SpanKind::CodeBlock || span.markers.len() < 2 {
         return None;
     }
-    let [open, close] = span.markers.as_slice() else {
+    let open = span.markers.first()?;
+    let close = span.markers.last()?;
+    if close.range.end != span.range.end {
         return None;
-    };
+    }
     let block = &blocks[block_at(blocks, span.range.start)?];
-    if block.kind != BlockKind::CodeBlock {
+    if !matches!(block.kind, BlockKind::CodeBlock | BlockKind::List) {
         return None;
     }
     let opening = text.get(open.range.clone())?.trim_start();
@@ -288,9 +290,19 @@ fn sanitize_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn block_indent<'a>(text: &'a str, block: &CardBlock) -> &'a str {
+    let open = &text[block.range.clone()];
+    let ws_len = open
+        .bytes()
+        .take_while(|b| matches!(b, b' ' | b'\t'))
+        .count();
+    &open[..ws_len]
+}
+
 /// Builds a [`FormatEdit`] that sets or clears (`None`) the `style:` line inside `block`,
 /// preserving every other line (including unknown keys and comments) verbatim.
 pub fn set_style_edit(text: &str, block: &CardBlock, style: Option<CardStyle>) -> FormatEdit {
+    let indent = block_indent(text, block);
     let body = &text[block.body_range.clone()];
     let mut lines: Vec<String> = body.lines().map(ToOwned::to_owned).collect();
     let mut found = false;
@@ -300,7 +312,7 @@ pub fn set_style_edit(text: &str, block: &CardBlock, style: Option<CardStyle>) -
         {
             found = true;
             if let Some(st) = style {
-                *line = format!("style: {}", st.id());
+                *line = format!("{indent}style: {}", st.id());
                 true
             } else {
                 false
@@ -310,7 +322,7 @@ pub fn set_style_edit(text: &str, block: &CardBlock, style: Option<CardStyle>) -
         }
     });
     if !found && let Some(st) = style {
-        lines.push(format!("style: {}", st.id()));
+        lines.push(format!("{indent}style: {}", st.id()));
     }
     let mut replacement = lines.join("\n");
     if !replacement.is_empty() {
@@ -333,6 +345,7 @@ pub fn apply_metadata_edit(
     meta: &PageMetadata,
     overwrite: bool,
 ) -> Option<FormatEdit> {
+    let indent = block_indent(text, block);
     let body = &text[block.body_range.clone()];
     let mut lines: Vec<String> = body.lines().map(ToOwned::to_owned).collect();
     let mut changed = false;
@@ -355,7 +368,7 @@ pub fn apply_metadata_edit(
                 .map(|(_, v)| unquote(v))
                 .unwrap_or_default();
             if overwrite || cur_val.is_empty() {
-                let updated = format!("{canonical}: {clean}");
+                let updated = format!("{indent}{canonical}: {clean}");
                 if *existing != updated {
                     *existing = updated;
                     changed = true;
@@ -371,7 +384,7 @@ pub fn apply_metadata_edit(
                         .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("style"))
                 })
                 .unwrap_or(lines.len());
-            lines.insert(pos, format!("{canonical}: {clean}"));
+            lines.insert(pos, format!("{indent}{canonical}: {clean}"));
             changed = true;
         }
     };

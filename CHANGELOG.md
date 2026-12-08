@@ -7,6 +7,29 @@ may change behaviour).
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-07
+
+### Added
+
+- Add **Sylphy** (**希露菲**) as a desktop pet companion with a `16 × 12` Mascot mini white-haired elf dumpling style and a `16 × 16` Chibi long-elf-ear & braided-belt style, with exported sprite sheets in `assets/pet/sylphy/` and `assets/pet/chibi/sylphy/`.
+- Add **Eris** (**艾莉丝**) as a desktop pet companion with a dual-form `16 × 12` Mascot style (mini boxy dumpling when calm, transforming into a fiery "Mad Dog" crimson wildcat while typing, jumping happily, or being dragged) and a `16 × 16` Chibi swordswoman style, with exported sprite sheets in `assets/pet/eris/` and `assets/pet/chibi/eris/`.
+- Automatically insert spaces between CJK characters and ASCII letters/digits while typing in Live mode (enabled by default, configurable as `auto_space` in Settings > Editor), and add a one-step formatting command via `Alt+Shift+F` or the editor right-click menu that skips code, URLs, images, tags, front matter, and math.
+- Add syntax highlighting for `powershell` (`pwsh`, `ps`, `ps1`, `psm1`, `psd1`) fenced code blocks and case-insensitive syntax name fallback.
+
+### Changed
+
+- Default Tab and list indentation to 4 spaces (instead of 2) so a single Tab reliably nests ordered and unordered list items in CommonMark.
+- Automatically renumber ordered list items (and affected siblings) on `Tab`, `Shift+Tab`, and `Enter` outdent.
+- Split lists into individual list-item and nested-block handles (`block_edit`) so nested code blocks, link cards, diagrams, and individual list items can be deleted, copied, converted, or dragged across nesting levels with automatic re-indentation.
+- Keep desktop pets visible in minimal (focus) mode when enabled.
+
+### Fixed
+
+- Hide leading indentation on list continuation lines and avoid applying list-item spacing between an item and its own continuation lines.
+- Properly indent, highlight, and align fenced code blocks, link cards (`card`), and diagram blocks (`mermaid`, `plantuml`, `math`) nested inside list items, and preserve list indentation on `Enter` and single-press `Backspace` inside indented code blocks.
+- Allow pressing `Backspace` right after a list marker or task box to remove the empty list row (or strip the marker) in one press.
+- Reserve left padding for macOS traffic light window buttons in the sidebar header and minimal-mode note header so they no longer overlap UI controls.
+
 ## [0.8.0] - 2026-12-07
 
 ### Added
@@ -219,7 +242,8 @@ built on gpui and gpui-kit.
 - Two fenced code blocks with nothing between them are drawn as two boxes.
 - The border and shadow of a picture as wide as the editor are no longer clipped at its edges.
 
-[Unreleased]: https://github.com/yanggx98/Diana/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/yanggx98/Diana/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/yanggx98/Diana/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/yanggx98/Diana/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/yanggx98/Diana/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/yanggx98/Diana/compare/v0.5.0...v0.6.0

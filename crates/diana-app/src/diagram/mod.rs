@@ -86,14 +86,16 @@ impl Diagrams {
 }
 
 pub(crate) fn extract<'a>(text: &'a str, span: &Span, blocks: &[Block]) -> Option<DiagramRef<'a>> {
-    if span.kind != SpanKind::CodeBlock {
+    if span.kind != SpanKind::CodeBlock || span.markers.len() < 2 {
         return None;
     }
-    let [open, close] = span.markers.as_slice() else {
+    let open = span.markers.first()?;
+    let close = span.markers.last()?;
+    if close.range.end != span.range.end {
         return None;
-    };
+    }
     let block = &blocks[block_at(blocks, span.range.start)?];
-    if block.kind != BlockKind::CodeBlock {
+    if !matches!(block.kind, BlockKind::CodeBlock | BlockKind::List) {
         return None;
     }
     let opening = text.get(open.range.clone())?.trim_start();
@@ -263,8 +265,20 @@ mod tests {
             ("```plantuml\nAlice -> Bob\n~~~", None),
             ("> ```mermaid\n> flowchart LR\n> ```", None),
             ("> ```plantuml\n> Alice -> Bob\n> ```", None),
-            ("- list\n\n  ```mermaid\n  flowchart LR\n  ```", None),
-            ("- list\n\n  ```plantuml\n  Alice -> Bob\n  ```", None),
+            (
+                "- list\n\n  ```mermaid\n  flowchart LR\n  ```",
+                Some(DiagramRef {
+                    kind: DiagramKind::Mermaid,
+                    source: "  flowchart LR\n",
+                }),
+            ),
+            (
+                "- list\n\n  ```plantuml\n  Alice -> Bob\n  ```",
+                Some(DiagramRef {
+                    kind: DiagramKind::PlantUml,
+                    source: "  Alice -> Bob\n",
+                }),
+            ),
         ] {
             let spans = diana_core::markdown::parse(text);
             let blocks = diana_core::block_edit::blocks(text, &spans);

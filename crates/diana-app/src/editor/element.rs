@@ -2110,11 +2110,10 @@ impl Prepaint {
             if bottom < visible.top() || top > visible.bottom() {
                 continue;
             }
+            let box_x = bounds.origin.x + code_box.left;
+            let box_w = (bounds.size.width - code_box.left).max(Pixels::ZERO);
             let mut quad = fill(
-                Bounds::new(
-                    point(bounds.origin.x, top),
-                    size(bounds.size.width, bottom - top),
-                ),
+                Bounds::new(point(box_x, top), size(box_w, bottom - top)),
                 palette.code_block_background,
             );
             quad.corner_radii = Corners::all(metrics.code_radius);
@@ -2123,19 +2122,16 @@ impl Prepaint {
             window.paint_quad(quad);
             if diagram_rendering && layout.lines[code_box.first].diagram_block.is_some() {
                 let mut sheen = fill(
-                    Bounds::new(
-                        point(bounds.origin.x, top),
-                        size(bounds.size.width, bottom - top),
-                    ),
+                    Bounds::new(point(box_x, top), size(box_w, bottom - top)),
                     palette.caret.opacity(0.02 + 0.04 * loading_pulse),
                 );
                 sheen.corner_radii = Corners::all(metrics.code_radius);
                 window.paint_quad(sheen);
                 let mut bar = fill(
                     Bounds::new(
-                        point(bounds.origin.x + metrics.code_radius, top + px(0.5)),
+                        point(box_x + metrics.code_radius, top + px(0.5)),
                         size(
-                            (bounds.size.width - metrics.code_radius * 2.0).max(Pixels::ZERO),
+                            (box_w - metrics.code_radius * 2.0).max(Pixels::ZERO),
                             px(2.0),
                         ),
                     ),
@@ -2164,7 +2160,7 @@ impl Prepaint {
                 );
                 // in line with the code's left edge; balanced top inset matching the bottom padding
                 let at = point(
-                    bounds.origin.x + metrics.code_padding_x,
+                    box_x + metrics.code_padding_x,
                     top + metrics.code_padding_y * 0.7,
                 );
                 shaped
