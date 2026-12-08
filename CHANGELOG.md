@@ -7,6 +7,8 @@ may change behaviour).
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-08
+
 ### Added
 
 - Support nesting other blocks inside callouts (headings, bullet/numbered/task lists with `Enter`/`Tab`/`Shift+Tab`/`Backspace` editing, fenced code blocks with syntax highlighting and clean copying, tables with in-place editing, standalone images, horizontal rules, and nested blockquotes); nested callouts inside callouts remain unsupported.
@@ -260,7 +262,8 @@ built on gpui and gpui-kit.
 - Two fenced code blocks with nothing between them are drawn as two boxes.
 - The border and shadow of a picture as wide as the editor are no longer clipped at its edges.
 
-[Unreleased]: https://github.com/yanggx98/Diana/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/yanggx98/Diana/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/yanggx98/Diana/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/yanggx98/Diana/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/yanggx98/Diana/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/yanggx98/Diana/compare/v0.6.0...v0.7.0
