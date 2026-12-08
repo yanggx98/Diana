@@ -14,6 +14,7 @@ may change behaviour).
 - Enhance note-link completion with full-width `【【` trigger support, in-note (`[[#heading`) and cross-note (`[[note#heading`) heading anchor completion, custom display labels (`[[note|label`), and one-step "Create note" for missing targets.
 - Automatically rewrite affected relative/root Markdown links across the vault (and in the open editor) when renaming a note or folder, preserving link text, `#anchor`, titles, `./`, `%20`, and `<...>` formatting while skipping code blocks, inline code, HTML comments, and front matter.
 - Add an interactive Local (1-hop / 2-hop) and Global **Link Graph** (`Ctrl/Cmd+Shift+G` or title-bar button) with pan, zoom, node dragging, neighbor highlighting, orphan/broken-link filters, and click/double-click navigation.
+- Support dragging and dropping notes and folders in the sidebar file tree to reorganize directory structure (into any folder, onto a sibling note's folder, or onto the root tree area), with automatic Markdown link rewriting, icon preservation, and cycle/overwrite protection.
 
 ## [0.9.0] - 2026-12-07
 

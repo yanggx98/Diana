@@ -355,6 +355,67 @@ impl Vault {
         Ok(path)
     }
 
+    /// Moves `note` into `dest_folder` (which must be a directory inside the vault) while keeping
+    /// its filename, and returns the moved note. Never overwrites: an existing file with the same
+    /// name in `dest_folder` is [`VaultError::Exists`].
+    pub fn move_note(&self, note: &Note, dest_folder: &Path) -> Result<Note, VaultError> {
+        if !note.path.starts_with(&self.root) || !note.path.is_file() {
+            return Err(VaultError::Missing(note.path.clone()));
+        }
+        if !dest_folder.starts_with(&self.root) || !dest_folder.is_dir() {
+            return Err(VaultError::Missing(dest_folder.to_path_buf()));
+        }
+        let file_name = note
+            .path
+            .file_name()
+            .ok_or_else(|| VaultError::Missing(note.path.clone()))?;
+        let dest = dest_folder.join(file_name);
+        if dest == note.path || (dest.exists() && same_file(&dest, &note.path)) {
+            return Ok(note.clone());
+        }
+        if dest.exists() {
+            return Err(VaultError::Exists(dest));
+        }
+        fs::rename(&note.path, &dest).map_err(|source| VaultError::Io {
+            path: note.path.clone(),
+            source,
+        })?;
+        Ok(Note {
+            path: dest,
+            title: note.title.clone(),
+        })
+    }
+
+    /// Moves `folder` into `dest_parent` (which must be a directory inside the vault) while
+    /// keeping its name, and returns its new path. Refuses moving the vault root, moving a folder
+    /// into itself or any of its descendants, or overwriting an existing entry.
+    pub fn move_folder(&self, folder: &Path, dest_parent: &Path) -> Result<PathBuf, VaultError> {
+        self.inner_folder_parent(folder)?;
+        if !dest_parent.starts_with(&self.root) || !dest_parent.is_dir() {
+            return Err(VaultError::Missing(dest_parent.to_path_buf()));
+        }
+        if dest_parent == folder || dest_parent.starts_with(folder) {
+            return Err(VaultError::InvalidName(
+                dest_parent.to_string_lossy().into_owned(),
+            ));
+        }
+        let name = folder
+            .file_name()
+            .ok_or_else(|| VaultError::Missing(folder.to_path_buf()))?;
+        let dest = dest_parent.join(name);
+        if dest == folder || (dest.exists() && same_file(&dest, folder)) {
+            return Ok(folder.to_path_buf());
+        }
+        if dest.exists() {
+            return Err(VaultError::Exists(dest));
+        }
+        fs::rename(folder, &dest).map_err(|source| VaultError::Io {
+            path: folder.to_path_buf(),
+            source,
+        })?;
+        Ok(dest)
+    }
+
     /// Moves `folder` and everything in it to the system trash (it can be restored from there).
     /// The vault root cannot be trashed.
     pub fn trash_folder(&self, folder: &Path) -> Result<(), VaultError> {
@@ -907,5 +968,67 @@ mod tests {
             vault.create_note(other.path()),
             Err(VaultError::Missing(_))
         ));
+    }
+
+    #[test]
+    fn move_note_moves_across_folders_and_never_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::open(dir.path()).unwrap();
+        let sub = vault.create_folder(dir.path(), "sub").unwrap();
+        let a_path = dir.path().join("a.md");
+        fs::write(&a_path, "hello").unwrap();
+        let a = Note {
+            path: a_path.clone(),
+            title: "a".into(),
+        };
+        let moved = vault.move_note(&a, &sub).unwrap();
+        assert_eq!(moved.path, sub.join("a.md"));
+        assert!(!a_path.exists());
+        assert_eq!(fs::read_to_string(&moved.path).unwrap(), "hello");
+
+        // Moving to the same folder is a no-op
+        assert_eq!(vault.move_note(&moved, &sub).unwrap().path, moved.path);
+
+        // Moving onto an existing note with the same name fails without overwriting
+        fs::write(&a_path, "other").unwrap();
+        assert!(matches!(
+            vault.move_note(&moved, dir.path()),
+            Err(VaultError::Exists(_))
+        ));
+        assert_eq!(fs::read_to_string(&a_path).unwrap(), "other");
+    }
+
+    #[test]
+    fn move_folder_moves_subtree_and_rejects_self_or_descendant() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::open(dir.path()).unwrap();
+        let a = vault.create_folder(dir.path(), "a").unwrap();
+        let a_sub = vault.create_folder(&a, "sub").unwrap();
+        let b = vault.create_folder(dir.path(), "b").unwrap();
+        fs::write(a_sub.join("n.md"), "inside").unwrap();
+
+        // Reject moving into itself or its own descendant
+        assert!(matches!(
+            vault.move_folder(&a, &a),
+            Err(VaultError::InvalidName(_))
+        ));
+        assert!(matches!(
+            vault.move_folder(&a, &a_sub),
+            Err(VaultError::InvalidName(_))
+        ));
+
+        // Move `a` into `b`
+        let moved = vault.move_folder(&a, &b).unwrap();
+        assert_eq!(moved, b.join("a"));
+        assert!(!a.exists());
+        assert_eq!(
+            fs::read_to_string(moved.join("sub").join("n.md")).unwrap(),
+            "inside"
+        );
+
+        // Move back to vault root
+        let back = vault.move_folder(&moved, dir.path()).unwrap();
+        assert_eq!(back, dir.path().join("a"));
+        assert!(back.join("sub").join("n.md").exists());
     }
 }
