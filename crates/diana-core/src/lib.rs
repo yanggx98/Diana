@@ -13,6 +13,7 @@ pub mod emoji_pack;
 mod format;
 pub mod frontmatter;
 pub mod git;
+pub mod graph;
 pub mod highlight;
 mod history;
 pub mod link;

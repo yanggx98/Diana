@@ -288,6 +288,7 @@ pub fn card_dimensions(
 pub struct TableGeom {
     pub header: bool,
     pub delimiter: bool,
+    pub left: Pixels,
     pub columns: Rc<Vec<Pixels>>,
 }
 
@@ -503,6 +504,7 @@ impl CalloutBox {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CodeBox {
     pub left: Pixels,
+    pub right_inset: Pixels,
     pub top: Pixels,
     pub bottom: Pixels,
     /// The block's first and last line (indexes into [`EditorLayout::lines`]).
@@ -510,6 +512,8 @@ pub struct CodeBox {
     pub last: usize,
     /// The language written on the opening fence, when its line is hidden.
     pub label: Option<String>,
+    /// Start byte offset of the enclosing callout, if this code block is nested inside one.
+    pub callout_start: Option<usize>,
 }
 
 impl CodeBox {
@@ -517,7 +521,7 @@ impl CodeBox {
     pub fn copy_button(&self, width: Pixels) -> Bounds<Pixels> {
         Bounds::new(
             point(
-                width - px(BLOCK_CONTROL_INSET + BLOCK_CONTROL_SIZE),
+                width - self.right_inset - px(BLOCK_CONTROL_INSET + BLOCK_CONTROL_SIZE),
                 self.top + px(BLOCK_CONTROL_INSET),
             ),
             size(px(BLOCK_CONTROL_SIZE), px(BLOCK_CONTROL_SIZE)),
@@ -583,10 +587,8 @@ fn line_box(block: Option<&LineBlock>, width: Pixels, m: &BlockMetrics) -> (Pixe
     } else {
         Pixels::ZERO
     };
-    let (x, right) = if b.code != CodeLine::None {
-        (list + m.code_padding_x, m.code_padding_x)
-    } else if let Some(callout) = &b.callout {
-        let mut x = m.callout_padding_x + list;
+    let (mut x, mut right) = if let Some(callout) = &b.callout {
+        let mut x = m.callout_padding_x;
         let mut right = m.callout_padding_x;
         if callout.header {
             x += px(BLOCK_CONTROL_SIZE);
@@ -596,8 +598,13 @@ fn line_box(block: Option<&LineBlock>, width: Pixels, m: &BlockMetrics) -> (Pixe
         }
         (x, right)
     } else {
-        (m.quote_indent * f32::from(b.quote) + list, Pixels::ZERO)
+        (Pixels::ZERO, Pixels::ZERO)
     };
+    x += m.quote_indent * f32::from(b.quote) + list;
+    if b.code != CodeLine::None {
+        x += m.code_padding_x;
+        right += m.code_padding_x;
+    }
     (x, (width - x - right).max(px(20.0)))
 }
 
@@ -1099,14 +1106,31 @@ impl LayoutCache {
             }
             shaped_rows.push(cells);
         }
+        let first_block = rows
+            .first()
+            .and_then(|l| l.display.as_deref())
+            .map(|d| &d.block);
+        let in_callout = first_block.is_some_and(|b| b.callout.is_some());
+        let table_left = if in_callout {
+            metrics.callout_padding_x
+                + metrics.quote_indent * f32::from(first_block.map_or(0, |b| b.quote))
+        } else {
+            Pixels::ZERO
+        };
+        let table_right = if in_callout {
+            metrics.callout_padding_x
+        } else {
+            Pixels::ZERO
+        };
+        let available_width = (input.width - table_left - table_right).max(px(40.0));
         let widths: Vec<Vec<Pixels>> = shaped_rows
             .iter()
             .map(|r| r.iter().map(|c| c.width).collect())
             .collect();
         let natural_columns = column_widths(&widths, metrics.table_cell_padding);
         let natural: Pixels = natural_columns.iter().fold(Pixels::ZERO, |a, w| a + *w);
-        let columns = fit_columns(natural_columns, input.width, metrics.table_cell_padding);
-        if natural > input.width && input.width > Pixels::ZERO {
+        let columns = fit_columns(natural_columns, available_width, metrics.table_cell_padding);
+        if natural > available_width && available_width > Pixels::ZERO {
             for cells in &mut shaped_rows {
                 for (c, cell) in cells.iter_mut().enumerate() {
                     let wrap = (columns[c] - metrics.table_cell_padding * 2.0).max(px(1.0));
@@ -1128,7 +1152,7 @@ impl LayoutCache {
         }
         let columns = Rc::new(columns);
         let mut starts = Vec::with_capacity(columns.len());
-        let mut at = Pixels::ZERO;
+        let mut at = table_left;
         for w in columns.iter() {
             starts.push(at);
             at += *w;
@@ -1148,6 +1172,7 @@ impl LayoutCache {
             line.table = table.map(|t| TableGeom {
                 header: t.header,
                 delimiter: t.delimiter,
+                left: table_left,
                 columns: columns.clone(),
             });
             line.cells = cells;
@@ -1740,7 +1765,7 @@ impl EditorLayout {
             .enumerate()
             .map(|(idx, l)| {
                 !codes[idx]
-                    && callout_starts[idx].is_none()
+                    && !callout_is_header[idx]
                     && l.display.as_ref().is_some_and(|d| d.block.indent > 0)
             })
             .collect();
@@ -1756,7 +1781,7 @@ impl EditorLayout {
             .lines
             .iter()
             .enumerate()
-            .map(|(idx, l)| l.quote > 0 && !codes[idx] && callout_starts[idx].is_none())
+            .map(|(idx, l)| l.quote > 0 && !codes[idx] && !callout_is_header[idx])
             .collect();
         let is_hidden: Vec<bool> = self
             .lines
@@ -1889,10 +1914,20 @@ impl EditorLayout {
             } else {
                 Pixels::ZERO
             };
+            let is_code_end = codes[i] && (i + 1 == codes.len() || !codes[i + 1] || starts[i + 1]);
             line.pad_bottom = if line.callout_folded {
                 Pixels::ZERO
             } else if callout_last_visible[i] {
-                metrics.callout_margin + metrics.callout_padding_y
+                let inner_bottom = if is_code_end {
+                    metrics.code_padding_y
+                } else if image_height.is_some() || card_height.is_some() {
+                    metrics.image_padding
+                } else if table.is_some() {
+                    table_pad
+                } else {
+                    Pixels::ZERO
+                };
+                inner_bottom + metrics.callout_margin + metrics.callout_padding_y
             } else if callout_is_header[i] {
                 // small breathing room between callout title bar and its first body line
                 metrics.callout_padding_y * 0.45
@@ -1900,7 +1935,7 @@ impl EditorLayout {
                 metrics.image_padding
             } else if table.is_some() {
                 table_pad
-            } else if codes[i] && (i + 1 == codes.len() || !codes[i + 1] || starts[i + 1]) {
+            } else if is_code_end {
                 metrics.code_margin + metrics.code_padding_y
             } else if heading_level > 0 {
                 heading_bottom
@@ -2153,15 +2188,35 @@ impl EditorLayout {
         let mut boxes: Vec<CodeBox> = Vec::new();
         let mut open = false;
         for (i, line) in self.lines.iter().enumerate() {
-            if line.code == CodeLine::None {
+            if line.code == CodeLine::None || line.callout_folded {
                 open = false;
                 continue;
             }
+            let callout_start = line
+                .display
+                .as_ref()
+                .and_then(|d| d.block.callout.as_ref())
+                .map(|c| c.start);
+            let is_callout_last = callout_start.is_some_and(|cs| {
+                self.lines.get(i + 1).is_none_or(|next| {
+                    next.callout_folded
+                        || next
+                            .display
+                            .as_ref()
+                            .and_then(|d| d.block.callout.as_ref())
+                            .is_none_or(|nc| nc.start != cs)
+                })
+            });
             let preview_extra = line
                 .diagram_preview
                 .as_ref()
                 .map_or(Pixels::ZERO, |s| s.height + metrics.image_padding * 2.0);
-            let bottom = line.y + line.height - metrics.code_margin - preview_extra;
+            let trailing_margin = if is_callout_last {
+                metrics.callout_margin + metrics.callout_padding_y
+            } else {
+                metrics.code_margin
+            };
+            let bottom = line.y + line.height - trailing_margin - preview_extra;
             // a block that starts right under another one is a box of its own
             let starts = line.display.as_ref().is_some_and(|d| d.block.code_start);
             match boxes.last_mut().filter(|_| open && !starts) {
@@ -2173,6 +2228,11 @@ impl EditorLayout {
                     open = true;
                     boxes.push(CodeBox {
                         left: (line.x - metrics.code_padding_x).max(Pixels::ZERO),
+                        right_inset: if callout_start.is_some() {
+                            metrics.callout_padding_x
+                        } else {
+                            Pixels::ZERO
+                        },
                         top: line.y + metrics.code_margin,
                         bottom,
                         first: i,
@@ -2181,6 +2241,7 @@ impl EditorLayout {
                             .display
                             .as_ref()
                             .and_then(|d| d.block.code_label.clone()),
+                        callout_start,
                     });
                 }
             }
@@ -2298,13 +2359,14 @@ impl EditorLayout {
     /// The line whose picture is under `at` (editor coordinates), if it is drawn there.
     pub fn image_at(&self, at: Point<Pixels>) -> Option<usize> {
         self.lines.iter().position(|line| {
-            line.image.as_ref().is_some_and(|slot| {
-                let (left, top) = (line.x + px(super::image::INSET), line.y + line.pad_top);
-                at.x >= left
-                    && at.x <= left + slot.width
-                    && at.y >= top
-                    && at.y <= top + slot.height
-            })
+            !line.callout_folded
+                && line.image.as_ref().is_some_and(|slot| {
+                    let (left, top) = (line.x + px(super::image::INSET), line.y + line.pad_top);
+                    at.x >= left
+                        && at.x <= left + slot.width
+                        && at.y >= top
+                        && at.y <= top + slot.height
+                })
         })
     }
 
@@ -2375,9 +2437,9 @@ impl EditorLayout {
         if at.x < Pixels::ZERO || at.x > width {
             return None;
         }
-        self.code_boxes
-            .iter()
-            .find(|b| b.left <= at.x && b.top <= at.y && at.y <= b.bottom)
+        self.code_boxes.iter().find(|b| {
+            b.left <= at.x && at.x <= width - b.right_inset && b.top <= at.y && at.y <= b.bottom
+        })
     }
 
     pub fn copy_button_bounds(&self, code: &CodeBox, width: Pixels) -> Bounds<Pixels> {
@@ -2396,8 +2458,16 @@ impl EditorLayout {
     }
 
     /// The code of a block as it would be copied: its code lines (not the fences) one per line.
+    /// For code blocks nested inside a callout or quote, the enclosing quote prefix is stripped.
     /// `None` for a block without any (an empty one).
     pub fn code_text(&self, text: &str, code_box: &CodeBox) -> Option<String> {
+        let open_line = &self.lines[code_box.first];
+        let open_src = &text[open_line.start..open_line.start + open_line.len];
+        let quote_depth = open_src
+            .bytes()
+            .take_while(|b| matches!(b, b' ' | b'>'))
+            .filter(|&b| b == b'>')
+            .count();
         let lines: Vec<&str> = self.lines[code_box.first..=code_box.last]
             .iter()
             .filter(|l| {
@@ -2405,7 +2475,30 @@ impl EditorLayout {
                     .as_ref()
                     .is_some_and(|d| d.block.code == CodeLine::Content)
             })
-            .map(|l| &text[l.start..l.start + l.len])
+            .map(|l| {
+                let raw = &text[l.start..l.start + l.len];
+                if quote_depth == 0 {
+                    return raw;
+                }
+                let bytes = raw.as_bytes();
+                let (mut i, mut d) = (0, 0);
+                while d < quote_depth {
+                    let mut j = i;
+                    while j < i + 3 && bytes.get(j) == Some(&b' ') {
+                        j += 1;
+                    }
+                    if bytes.get(j) != Some(&b'>') {
+                        break;
+                    }
+                    j += 1;
+                    d += 1;
+                    if bytes.get(j) == Some(&b' ') {
+                        j += 1;
+                    }
+                    i = j;
+                }
+                &raw[i..]
+            })
             .collect();
         (!lines.is_empty()).then(|| lines.join("\n"))
     }
@@ -2494,7 +2587,8 @@ impl EditorLayout {
             if line.cells.is_empty() {
                 return line.start;
             }
-            let column = column_at(&table.columns, pt.x).min(line.cells.len() - 1);
+            let column = column_at(&table.columns, (pt.x - table.left).max(Pixels::ZERO))
+                .min(line.cells.len() - 1);
             let cell = &line.cells[column];
             let rows = (line.height - line.pad_top - line.pad_bottom).max(px(1.0));
             let local_y = (y - line.y - line.pad_top)
@@ -2728,7 +2822,7 @@ impl EditorLayout {
                     let lh = line.line_height;
                     let col_right = table_geom.columns[..=c]
                         .iter()
-                        .fold(Pixels::ZERO, |acc, w| acc + *w);
+                        .fold(table_geom.left, |acc, w| acc + *w);
                     if (p0.y - p1.y).abs() < px(0.5) {
                         rects.push(Bounds::new(
                             point(cell.x + p0.x, line.y + line.pad_top + p0.y),

@@ -2099,76 +2099,7 @@ impl Prepaint {
             (top + line.height >= visible.top() && top <= visible.bottom())
                 .then_some((index, line, top))
         });
-        for code_box in &layout.code_boxes {
-            let Some(dy) = pass.dy(code_box.first) else {
-                continue;
-            };
-            let (top, bottom) = (
-                bounds.origin.y + code_box.top + dy,
-                bounds.origin.y + code_box.bottom + dy,
-            );
-            if bottom < visible.top() || top > visible.bottom() {
-                continue;
-            }
-            let box_x = bounds.origin.x + code_box.left;
-            let box_w = (bounds.size.width - code_box.left).max(Pixels::ZERO);
-            let mut quad = fill(
-                Bounds::new(point(box_x, top), size(box_w, bottom - top)),
-                palette.code_block_background,
-            );
-            quad.corner_radii = Corners::all(metrics.code_radius);
-            quad.border_widths = Edges::all(px(1.0));
-            quad.border_color = palette.code_block_border;
-            window.paint_quad(quad);
-            if diagram_rendering && layout.lines[code_box.first].diagram_block.is_some() {
-                let mut sheen = fill(
-                    Bounds::new(point(box_x, top), size(box_w, bottom - top)),
-                    palette.caret.opacity(0.02 + 0.04 * loading_pulse),
-                );
-                sheen.corner_radii = Corners::all(metrics.code_radius);
-                window.paint_quad(sheen);
-                let mut bar = fill(
-                    Bounds::new(
-                        point(box_x + metrics.code_radius, top + px(0.5)),
-                        size(
-                            (box_w - metrics.code_radius * 2.0).max(Pixels::ZERO),
-                            px(2.0),
-                        ),
-                    ),
-                    palette.caret.opacity(0.20 + 0.36 * loading_pulse),
-                );
-                bar.corner_radii = Corners::all(px(1.0));
-                window.paint_quad(bar);
-            }
-            if let Some(label) = &code_box.label {
-                // the language, small and quiet in the top left corner
-                let style = window.text_style();
-                let size = style.font_size.to_pixels(window.rem_size()) * 0.75;
-                let run = TextRun {
-                    len: label.len(),
-                    font: style.font(),
-                    color: palette.marker,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let shaped = window.text_system().shape_line(
-                    SharedString::from(label.clone()),
-                    size,
-                    &[run],
-                    None,
-                );
-                // in line with the code's left edge; balanced top inset matching the bottom padding
-                let at = point(
-                    box_x + metrics.code_padding_x,
-                    top + metrics.code_padding_y * 0.7,
-                );
-                shaped
-                    .paint(at, size * 1.3, TextAlign::Left, None, window, cx)
-                    .ok();
-            }
-        }
-        // callout cards
+        // callout cards (painted before code boxes so nested code blocks sit inside the card)
         for callout in &layout.callout_boxes {
             let Some(dy) = pass.dy(callout.first) else {
                 continue;
@@ -2259,10 +2190,100 @@ impl Prepaint {
                 }
             }
         }
+        for code_box in &layout.code_boxes {
+            if pass
+                .fold
+                .is_some_and(|fp| code_box.callout_start == Some(fp.start))
+            {
+                continue;
+            }
+            let Some(dy) = pass.dy(code_box.first) else {
+                continue;
+            };
+            let (top, bottom) = (
+                bounds.origin.y + code_box.top + dy,
+                bounds.origin.y + code_box.bottom + dy,
+            );
+            if bottom < visible.top() || top > visible.bottom() {
+                continue;
+            }
+            let box_x = bounds.origin.x + code_box.left;
+            let box_w =
+                (bounds.size.width - code_box.left - code_box.right_inset).max(Pixels::ZERO);
+            let mut quad = fill(
+                Bounds::new(point(box_x, top), size(box_w, bottom - top)),
+                palette.code_block_background,
+            );
+            quad.corner_radii = Corners::all(metrics.code_radius);
+            quad.border_widths = Edges::all(px(1.0));
+            quad.border_color = palette.code_block_border;
+            window.paint_quad(quad);
+            if diagram_rendering && layout.lines[code_box.first].diagram_block.is_some() {
+                let mut sheen = fill(
+                    Bounds::new(point(box_x, top), size(box_w, bottom - top)),
+                    palette.caret.opacity(0.02 + 0.04 * loading_pulse),
+                );
+                sheen.corner_radii = Corners::all(metrics.code_radius);
+                window.paint_quad(sheen);
+                let mut bar = fill(
+                    Bounds::new(
+                        point(box_x + metrics.code_radius, top + px(0.5)),
+                        size(
+                            (box_w - metrics.code_radius * 2.0).max(Pixels::ZERO),
+                            px(2.0),
+                        ),
+                    ),
+                    palette.caret.opacity(0.20 + 0.36 * loading_pulse),
+                );
+                bar.corner_radii = Corners::all(px(1.0));
+                window.paint_quad(bar);
+            }
+            if let Some(label) = &code_box.label {
+                // the language, small and quiet in the top left corner
+                let style = window.text_style();
+                let size = style.font_size.to_pixels(window.rem_size()) * 0.75;
+                let run = TextRun {
+                    len: label.len(),
+                    font: style.font(),
+                    color: palette.marker,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped = window.text_system().shape_line(
+                    SharedString::from(label.clone()),
+                    size,
+                    &[run],
+                    None,
+                );
+                // in line with the code's left edge; balanced top inset matching the bottom padding
+                let at = point(
+                    box_x + metrics.code_padding_x,
+                    top + metrics.code_padding_y * 0.7,
+                );
+                shaped
+                    .paint(at, size * 1.3, TextAlign::Left, None, window, cx)
+                    .ok();
+            }
+        }
         // quote bars and rules
         for (line, top) in visible_lines.clone().map(|(_, line, top)| (line, top)) {
+            if line.callout_folded {
+                continue;
+            }
+            let quote_base = if line
+                .display
+                .as_ref()
+                .and_then(|d| d.block.callout.as_ref())
+                .is_some()
+            {
+                metrics.callout_padding_x
+            } else {
+                Pixels::ZERO
+            };
             for depth in 0..line.quote {
                 let x = bounds.origin.x
+                    + quote_base
                     + metrics.quote_indent * f32::from(depth)
                     + metrics.quote_indent * 0.25;
                 let bar_height = (line.height - line.pad_top - line.pad_bottom).max(Pixels::ZERO);
@@ -2278,8 +2299,8 @@ impl Prepaint {
                 let y = top + (line.height - metrics.rule_thickness) * 0.5;
                 window.paint_quad(fill(
                     Bounds::new(
-                        point(bounds.origin.x, y),
-                        size(bounds.size.width, metrics.rule_thickness),
+                        point(bounds.origin.x + line.x, y),
+                        size(line.wrap_width, metrics.rule_thickness),
                     ),
                     palette.rule,
                 ));
@@ -2287,6 +2308,9 @@ impl Prepaint {
         }
         // Paint each visible cell at its column's translated position.
         for (index, line, top) in visible_lines.clone() {
+            if line.callout_folded {
+                continue;
+            }
             let Some(table) = &line.table else { continue };
             if table.delimiter {
                 continue;
@@ -2294,7 +2318,7 @@ impl Prepaint {
             let top = top + line.table_handle_band;
             let row_height = line.height - line.table_handle_band;
             let first_row = table.header || index == 0 || layout.lines[index - 1].table.is_none();
-            let mut left = bounds.origin.x;
+            let mut left = bounds.origin.x + table.left;
             for (column, &width) in table.columns.iter().enumerate() {
                 let x = left;
                 left += width;
@@ -2403,6 +2427,9 @@ impl Prepaint {
         }
         // Pictures and inline diagrams.
         for (index, line, top) in visible_lines.clone() {
+            if line.callout_folded {
+                continue;
+            }
             if let Some(slot) = &line.image {
                 let top = top + line.pad_top;
                 let image_bounds = Bounds::new(
@@ -2595,6 +2622,31 @@ impl Prepaint {
     ) {
         let visible = window.content_mask().bounds;
         let metrics = self.metrics;
+        let first_idx = *lines.start();
+        let last_idx = *lines.end();
+        for code_box in &layout.code_boxes {
+            if code_box.last < first_idx || code_box.first > last_idx {
+                continue;
+            }
+            let (top, bottom) = (
+                bounds.origin.y + code_box.top + dy,
+                bounds.origin.y + code_box.bottom + dy,
+            );
+            if bottom < visible.top() || top > visible.bottom() {
+                continue;
+            }
+            let box_x = bounds.origin.x + code_box.left;
+            let box_w =
+                (bounds.size.width - code_box.left - code_box.right_inset).max(Pixels::ZERO);
+            let mut box_quad = fill(
+                Bounds::new(point(box_x, top), size(box_w, bottom - top)),
+                self.palette.code_block_background,
+            );
+            box_quad.corner_radii = Corners::all(metrics.code_radius);
+            box_quad.border_widths = Edges::all(px(1.0));
+            box_quad.border_color = self.palette.code_block_border;
+            window.paint_quad(box_quad);
+        }
         for index in lines {
             let Some(line) = layout.lines.get(index) else {
                 break;
@@ -2608,6 +2660,7 @@ impl Prepaint {
             }
             for depth in 0..line.quote {
                 let x = bounds.origin.x
+                    + metrics.callout_padding_x
                     + metrics.quote_indent * f32::from(depth)
                     + metrics.quote_indent * 0.25;
                 let bar_height = (line.height - line.pad_top - line.pad_bottom).max(Pixels::ZERO);
@@ -2618,6 +2671,84 @@ impl Prepaint {
                     ),
                     self.palette.quote_bar,
                 ));
+            }
+            if line.rule {
+                let y = top + (line.height - metrics.rule_thickness) * 0.5;
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(bounds.origin.x + line.x, y),
+                        size(line.wrap_width, metrics.rule_thickness),
+                    ),
+                    self.palette.rule,
+                ));
+            }
+            if let Some(table) = &line.table
+                && !table.delimiter
+            {
+                let row_top = top + line.table_handle_band;
+                let row_height = line.height - line.table_handle_band;
+                let first_row =
+                    table.header || index == 0 || layout.lines[index - 1].table.is_none();
+                let mut left = bounds.origin.x + table.left;
+                for (column, &width) in table.columns.iter().enumerate() {
+                    let x = left;
+                    left += width;
+                    if table.header {
+                        window.paint_quad(fill(
+                            Bounds::new(point(x, row_top), size(width, row_height)),
+                            self.palette.table_header_background,
+                        ));
+                    }
+                    let border = |window: &mut Window, x, y, w, h| {
+                        window.paint_quad(fill(
+                            Bounds::new(point(x, y), size(w, h)),
+                            self.palette.table_border,
+                        ));
+                    };
+                    if first_row {
+                        border(window, x, row_top, width, px(1.0));
+                    }
+                    border(window, x, row_top + row_height - px(1.0), width, px(1.0));
+                    border(window, x, row_top, px(1.0), row_height);
+                    if column + 1 == table.columns.len() {
+                        border(window, x + width - px(1.0), row_top, px(1.0), row_height);
+                    }
+                    if let Some(cell) = line.cells.get(column) {
+                        let cell_origin = point(
+                            bounds.origin.x + cell.x,
+                            row_top + line.pad_top - line.table_handle_band,
+                        );
+                        cell.shaped
+                            .paint(
+                                cell_origin,
+                                line.line_height,
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            )
+                            .ok();
+                    }
+                }
+                continue;
+            }
+            if let Some(slot) = &line.image {
+                let img_top = top + line.pad_top;
+                let image_bounds = Bounds::new(
+                    point(bounds.origin.x + line.x + px(super::image::INSET), img_top),
+                    size(slot.width, slot.height),
+                );
+                let radii = Corners::all(px(4.0));
+                window
+                    .paint_image(
+                        image_bounds,
+                        image_bounds,
+                        radii,
+                        slot.data.clone(),
+                        0,
+                        false,
+                    )
+                    .ok();
             }
             let text_top = top + line.pad_top;
             if let (Some(display), Some(shaped)) = (&line.display, &line.shaped) {

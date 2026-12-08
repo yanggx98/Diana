@@ -7,6 +7,14 @@ may change behaviour).
 
 ## [Unreleased]
 
+### Added
+
+- Support nesting other blocks inside callouts (headings, bullet/numbered/task lists with `Enter`/`Tab`/`Shift+Tab`/`Backspace` editing, fenced code blocks with syntax highlighting and clean copying, tables with in-place editing, standalone images, horizontal rules, and nested blockquotes); nested callouts inside callouts remain unsupported.
+- Upgrade the right-hand outline panel to show both backlinks (with line context snippets that jump directly to the link occurrence) and live outgoing links (with `#heading` anchors and missing/broken link indicators), and keep the panel available even on notes without headings.
+- Enhance note-link completion with full-width `【【` trigger support, in-note (`[[#heading`) and cross-note (`[[note#heading`) heading anchor completion, custom display labels (`[[note|label`), and one-step "Create note" for missing targets.
+- Automatically rewrite affected relative/root Markdown links across the vault (and in the open editor) when renaming a note or folder, preserving link text, `#anchor`, titles, `./`, `%20`, and `<...>` formatting while skipping code blocks, inline code, HTML comments, and front matter.
+- Add an interactive Local (1-hop / 2-hop) and Global **Link Graph** (`Ctrl/Cmd+Shift+G` or title-bar button) with pan, zoom, node dragging, neighbor highlighting, orphan/broken-link filters, and click/double-click navigation.
+
 ## [0.9.0] - 2026-12-07
 
 ### Added

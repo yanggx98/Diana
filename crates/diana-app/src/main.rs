@@ -11,6 +11,7 @@ mod emoji_packs;
 mod emoji_picker;
 mod find_bar;
 mod git_panel;
+mod graph_view;
 mod i18n;
 mod link_card;
 mod pet;

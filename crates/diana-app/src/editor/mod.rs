@@ -983,12 +983,51 @@ impl Editor {
         rel_path: &str,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.apply_link_completion_with_anchor(title, rel_path, None, cx)
+    }
+
+    /// Replaces the active link trigger with a standard Markdown link (with optional `#anchor`
+    /// and honoring any `|label` alias in the trigger) as one undo step.
+    pub fn apply_link_completion_with_anchor(
+        &mut self,
+        title: &str,
+        rel_path: &str,
+        anchor: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(trigger) = self.link_suggest.take() else {
             return false;
         };
         self.link_suggest_active = false;
         self.link_dismissed = None;
-        let edit = link::apply_link_completion(self.doc.text(), &trigger, title, rel_path);
+        let edit = link::apply_link_completion_with_anchor(
+            self.doc.text(),
+            &trigger,
+            title,
+            rel_path,
+            anchor,
+        );
+        self.edit(cx, |d, now| d.apply_edit(edit, now));
+        true
+    }
+
+    /// Applies byte-exact link rewrites (e.g. after renaming a linked note) to the open document.
+    pub fn apply_link_rewrites(
+        &mut self,
+        rewrites: &[link::LinkRewrite],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if rewrites.is_empty() {
+            return false;
+        }
+        let updated = link::apply_link_rewrites(self.doc.text(), rewrites);
+        let len = self.doc.text().len();
+        let caret = self.doc.selection().head.min(updated.len());
+        let edit = diana_core::FormatEdit {
+            range: 0..len,
+            replacement: updated,
+            selection: diana_core::Selection::caret(caret),
+        };
         self.edit(cx, |d, now| d.apply_edit(edit, now));
         true
     }
