@@ -392,6 +392,52 @@ impl Typography {
     }
 }
 
+/// Localized ghost placeholder hints drawn on empty documents and empty Markdown blocks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GhostLabels {
+    pub empty_doc: String,
+    pub headings: [String; 6],
+    pub quote: String,
+    pub task: String,
+    pub list: String,
+}
+
+impl Default for GhostLabels {
+    fn default() -> Self {
+        Self {
+            empty_doc: "Write something, or type / for commands…".to_owned(),
+            headings: [
+                "Heading 1".to_owned(),
+                "Heading 2".to_owned(),
+                "Heading 3".to_owned(),
+                "Heading 4".to_owned(),
+                "Heading 5".to_owned(),
+                "Heading 6".to_owned(),
+            ],
+            quote: "Quote".to_owned(),
+            task: "To-do".to_owned(),
+            list: "List item".to_owned(),
+        }
+    }
+}
+
+impl GhostLabels {
+    /// Returns the placeholder text for `kind`.
+    pub fn text(&self, kind: diana_core::typing::GhostKind) -> &str {
+        use diana_core::typing::GhostKind;
+        match kind {
+            GhostKind::EmptyDoc => &self.empty_doc,
+            GhostKind::Heading(level) => self
+                .headings
+                .get(level.saturating_sub(1) as usize)
+                .map_or("Heading", String::as_str),
+            GhostKind::Quote => &self.quote,
+            GhostKind::Task => &self.task,
+            GhostKind::List => &self.list,
+        }
+    }
+}
+
 /// Default monospace font family name for code and Source mode (bundled at start-up).
 pub const fn default_mono_font_family() -> &'static str {
     "JetBrains Mono"

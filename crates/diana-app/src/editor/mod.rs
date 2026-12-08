@@ -22,7 +22,8 @@ pub use scroll::{
     clamp_focus_dim_opacity, clamp_focus_shade_opacity,
 };
 pub use style::{
-    HighlightColor, HighlightStyle, Palette, Typography, callout_colors, default_mono_font_family,
+    GhostLabels, HighlightColor, HighlightStyle, Palette, Typography, callout_colors,
+    default_mono_font_family,
 };
 
 use crate::diagram;
@@ -97,6 +98,7 @@ actions!(
         Copy,
         Cut,
         Paste,
+        PastePlain,
         Undo,
         Redo,
         MoveBlockUp,
@@ -196,6 +198,8 @@ pub(crate) struct EditorAnim {
     pub(crate) caret_scroll: scroll::CaretScroll,
     /// Brief paint-only highlight pulse on the target heading after an outline jump.
     pub(crate) jump_flash: Option<scroll::JumpFlash>,
+    /// Brief paint-only highlight pulse over the affected range after an undo or redo.
+    pub(crate) edit_flash: Option<scroll::EditFlash>,
     /// Paint-only spotlight dim state for typewriter mode.
     pub(crate) focus_dim: scroll::FocusDim,
 }
@@ -213,6 +217,7 @@ impl EditorAnim {
         self.loading_epoch = None;
         self.caret_scroll.cancel();
         self.jump_flash = None;
+        self.edit_flash = None;
         self.focus_dim.reset();
     }
 
@@ -296,6 +301,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new(command!("c"), Copy, c),
         KeyBinding::new(command!("x"), Cut, c),
         KeyBinding::new(command!("v"), Paste, c),
+        KeyBinding::new(command!("shift-v"), PastePlain, c),
         KeyBinding::new(command!("z"), Undo, c),
         KeyBinding::new(command!("y"), Redo, c),
         KeyBinding::new(command!("shift-z"), Redo, c),
@@ -460,6 +466,8 @@ pub struct Editor {
     palette: Palette,
     /// Vertical rhythm and spacing parameters for Live mode.
     typography: Typography,
+    /// Localized ghost placeholder hints for empty documents and empty Markdown blocks.
+    pub(crate) ghost_labels: GhostLabels,
     /// Fixed-width font (with optional fallbacks) for inline code, code blocks and front matter.
     mono_font: gpui::Font,
     /// The images of the note (loaded from local files, never from the network).
@@ -694,6 +702,7 @@ impl Editor {
             live: false,
             palette: Palette::default(),
             typography: Typography::default(),
+            ghost_labels: GhostLabels::default(),
             mono_font: gpui::font(default_mono_font_family()),
             images: Rc::default(),
             diagrams: diagram::Diagrams::default(),
@@ -1782,6 +1791,7 @@ impl Editor {
             let mut anim = self.anim.borrow_mut();
             anim.callout_fold = None;
             anim.block_delete = None;
+            anim.edit_flash = None;
             anim.focus_dim.wake();
         }
         self.hovered_block = None;
@@ -2236,6 +2246,17 @@ impl Editor {
             return;
         }
         self.unmark();
+        if self.doc.selection().is_empty() {
+            let head = self.doc.selection().head;
+            let spans = self.spans().unwrap_or_default();
+            if let Some(target) = diana_core::typing::tab_out_target(self.doc.text(), &spans, head)
+            {
+                self.doc.set_selection(Selection::caret(target));
+                self.moved(cx);
+                cx.emit(EditorEvent::TypeSound(TypeSoundKind::Space));
+                return;
+            }
+        }
         if self.doc.indent(false, Instant::now())
             || (!self.live
                 && !self.doc.selection().is_empty()
@@ -2398,12 +2419,29 @@ impl Editor {
     }
 
     fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+        self.paste_inner(true, cx);
+    }
+
+    fn paste_plain(&mut self, _: &PastePlain, _: &mut Window, cx: &mut Context<Self>) {
+        self.paste_inner(false, cx);
+    }
+
+    fn paste_inner(&mut self, smart: bool, cx: &mut Context<Self>) {
         let Some(item) = cx.read_from_clipboard() else {
             return;
         };
         // text wins: a browser copies the picture next to the words it copied
         if let Some(text) = item.text() {
             let mut range = self.doc.selection().range();
+            if smart {
+                let spans = self.spans().unwrap_or_default();
+                if let Some(edit) =
+                    diana_core::typing::smart_paste(self.doc.text(), &spans, range.clone(), &text)
+                {
+                    self.edit(cx, |d, now| d.apply_edit(edit, now));
+                    return;
+                }
+            }
             let (text, _) = self.prepare_callout_input(&mut range, &text);
             self.edit(cx, |d, now| {
                 d.replace(range, &text, diana_core::EditKind::Other, now)
@@ -2623,19 +2661,29 @@ impl Editor {
         self.request_images(sources, cx);
     }
 
+    /// Updates the localized ghost placeholder hints shown on empty blocks.
+    pub fn set_ghost_labels(&mut self, labels: GhostLabels, cx: &mut Context<Self>) {
+        if self.ghost_labels != labels {
+            self.ghost_labels = labels;
+            cx.notify();
+        }
+    }
+
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
         self.marked_range = None;
         self.anim.borrow_mut().block_spawn = None;
-        if self.doc.undo() {
+        if let Some(range) = self.doc.undo_range() {
             self.changed(cx);
+            self.anim.borrow_mut().edit_flash = Some(scroll::EditFlash::new(range, Instant::now()));
         }
     }
 
     fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
         self.marked_range = None;
         self.anim.borrow_mut().block_spawn = None;
-        if self.doc.redo() {
+        if let Some(range) = self.doc.redo_range() {
             self.changed(cx);
+            self.anim.borrow_mut().edit_flash = Some(scroll::EditFlash::new(range, Instant::now()));
         }
     }
 
@@ -4195,6 +4243,7 @@ impl Render for Editor {
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::paste_plain))
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
             .on_action(cx.listener(|t, _: &FormatBold, _, cx| t.apply_format(Format::Bold, cx)))

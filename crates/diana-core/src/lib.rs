@@ -28,6 +28,7 @@ pub mod spacing;
 pub mod table_edit;
 pub mod tags;
 mod tree;
+pub mod typing;
 pub mod update;
 mod vault;
 pub mod watch;

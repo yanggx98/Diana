@@ -1376,6 +1376,20 @@ impl Element for EditorElement {
                 .any(|cb| prepaint.layout.lines[cb.first].diagram_block.is_some());
         let any_loading = has_loading_card || has_loading_diagram;
         let highlighted_block = editor.highlighted_block;
+        let ghost_hint = (focused
+            && preview.is_none()
+            && live_mode
+            && editor.marked_range.is_none()
+            && editor.slash.is_none()
+            && editor.link_suggest.is_none()
+            && editor.doc.selection().is_empty())
+        .then(|| {
+            let head = editor.doc.selection().head;
+            let spans = editor.spans().unwrap_or_default();
+            let kind = diana_core::typing::ghost_placeholder(editor.doc.text(), &spans, head)?;
+            Some((kind, editor.ghost_labels.text(kind).to_owned(), head))
+        })
+        .flatten();
         let anim_rc = editor.anim.clone();
         let now = std::time::Instant::now();
         let (
@@ -1387,6 +1401,7 @@ impl Element for EditorElement {
             fold_preview,
             delete_preview,
             jump_flash_draw,
+            edit_flash_draw,
             focus_dim_draw,
             needs_frame,
         ) = {
@@ -1595,6 +1610,17 @@ impl Element for EditorElement {
             } else {
                 (None, false)
             };
+            let (edit_flash_draw, edit_flash_moving) = if let Some(flash) = anim.edit_flash.clone()
+            {
+                if let Some(alpha) = flash.alpha(now) {
+                    (Some((flash.range, alpha)), true)
+                } else {
+                    anim.edit_flash = None;
+                    (None, false)
+                }
+            } else {
+                (None, false)
+            };
             let (focus_dim_draw, focus_dim_moving) =
                 anim.focus_dim
                     .step(focus_dim_enabled, focus_target_band, dt);
@@ -1608,6 +1634,7 @@ impl Element for EditorElement {
                 || fold_moving
                 || delete_moving
                 || flash_moving
+                || edit_flash_moving
                 || focus_dim_moving
                 || prepaint.scroll_animating;
             anim.last_frame = if needs_frame { Some(now) } else { None };
@@ -1620,6 +1647,7 @@ impl Element for EditorElement {
                 fold_preview,
                 delete_preview,
                 jump_flash_draw,
+                edit_flash_draw,
                 focus_dim_draw,
                 needs_frame,
             )
@@ -1881,6 +1909,43 @@ impl Element for EditorElement {
             );
         }
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            if let Some((kind, hint, head)) = &ghost_hint {
+                let style = window.text_style();
+                let base_size = style.font_size.to_pixels(window.rem_size());
+                let (font_size, mut font) = match kind {
+                    diana_core::typing::GhostKind::Heading(level) => (
+                        base_size * super::style::heading_scale(*level),
+                        prepaint.font.clone(),
+                    ),
+                    _ => (base_size, prepaint.font.clone()),
+                };
+                if matches!(kind, diana_core::typing::GhostKind::Heading(_)) {
+                    font.weight = gpui::FontWeight::SEMIBOLD;
+                }
+                let run = TextRun {
+                    len: hint.len(),
+                    font,
+                    color: palette.marker.opacity(0.55),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped = window.text_system().shape_line(
+                    SharedString::from(hint.clone()),
+                    font_size,
+                    &[run],
+                    None,
+                );
+                let head_at = prepaint.layout.position_for_index(*head);
+                let line_h = prepaint.layout.line_height_at(*head);
+                let at = point(
+                    bounds.origin.x + head_at.x + px(3.0),
+                    bounds.origin.y + head_at.y,
+                );
+                shaped
+                    .paint(at, line_h, TextAlign::Left, None, window, cx)
+                    .ok();
+            }
             if focused
                 && preview.is_none()
                 && let (Some(mut caret), Some(local)) = (prepaint.caret.clone(), caret_draw_bounds)
@@ -1931,6 +1996,43 @@ impl Element for EditorElement {
             );
             flash.corner_radii = Corners::all(px(6.0));
             window.paint_quad(flash);
+        }
+        if preview.is_none()
+            && let Some((flash_range, alpha)) = edit_flash_draw
+            && alpha > 0.01
+        {
+            if !flash_range.is_empty() {
+                for rect in prepaint.layout.selection_rects(
+                    flash_range.start,
+                    flash_range.end,
+                    bounds.size.width,
+                ) {
+                    let mut flash = fill(
+                        Bounds::new(
+                            point(
+                                bounds.origin.x + rect.origin.x - px(2.0),
+                                bounds.origin.y + rect.origin.y,
+                            ),
+                            size(rect.size.width + px(4.0), rect.size.height),
+                        ),
+                        palette.link.opacity(alpha * 0.18),
+                    );
+                    flash.corner_radii = Corners::all(px(3.0));
+                    window.paint_quad(flash);
+                }
+            } else {
+                let at = prepaint.layout.position_for_index(flash_range.start);
+                let h = prepaint.layout.line_height_at(flash_range.start);
+                let mut flash = fill(
+                    Bounds::new(
+                        point(bounds.origin.x + at.x - px(7.0), bounds.origin.y + at.y),
+                        size(px(14.0), h),
+                    ),
+                    palette.link.opacity(alpha * 0.20),
+                );
+                flash.corner_radii = Corners::all(px(4.0));
+                window.paint_quad(flash);
+            }
         }
 
         if let Some(preview) = &preview {
