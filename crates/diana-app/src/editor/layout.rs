@@ -372,6 +372,15 @@ pub(super) struct DragGeometry {
     pub last: usize,
 }
 
+/// Visual drop indicator line (and optional target callout highlight) for an active block drag.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DropIndicator {
+    pub y: Pixels,
+    pub left: Pixels,
+    pub right: Pixels,
+    pub highlight_callout: Option<usize>,
+}
+
 /// How a Mermaid, PlantUML or Math block is displayed in Live mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum DiagramView {
@@ -2090,10 +2099,232 @@ impl EditorLayout {
         self.block_boxes.get(index).filter(|block| block.top <= y)
     }
 
-    /// Drop boundaries advance when the pointer crosses a block's midpoint.
-    pub fn drop_slot_at(&self, y: Pixels) -> usize {
-        self.block_boxes
-            .partition_point(|block| (block.top + block.bottom) / 2.0 < y)
+    /// Visual line range and vertical bounds `(first, last, top, bottom)` for block `index`,
+    /// expanding a callout header to cover the entire callout card (header + body).
+    pub(super) fn block_visual_span(&self, index: usize) -> Option<(usize, usize, Pixels, Pixels)> {
+        let block = self.block_boxes.iter().find(|b| b.index == index)?;
+        if let Some(c) = self.callout_boxes.iter().find(|c| c.first == block.first) {
+            let bottom = if c.folded {
+                let header = &self.lines[c.first];
+                header.y + header.height
+            } else {
+                let last_line = &self.lines[c.last];
+                (last_line.y + last_line.height).max(c.bottom)
+            };
+            Some((c.first, c.last, block.top, bottom))
+        } else {
+            Some((block.first, block.last, block.top, block.bottom))
+        }
+    }
+
+    /// Returns the callout enclosing `block` when `block` is a child inside a callout (not its
+    /// header).
+    pub(super) fn enclosing_callout(&self, block: &BlockBox) -> Option<&CalloutBox> {
+        self.callout_boxes
+            .iter()
+            .find(|c| c.first < block.first && block.last <= c.last)
+    }
+
+    /// Resolves the explicit [`diana_core::block_edit::DropTarget`] for a block drag at content
+    /// coordinate `y`. The document stays stationary during block drags, so hit-testing and the
+    /// painted drop indicator share exact 1:1 coordinates.
+    pub fn hit_drop_target(
+        &self,
+        y: Pixels,
+        from: usize,
+        protect_front: bool,
+    ) -> Option<diana_core::block_edit::DropTarget> {
+        use diana_core::block_edit::DropTarget;
+        let moving = self.block_boxes.get(from)?;
+        let moving_callout = self.callout_boxes.iter().any(|c| c.first == moving.first);
+        let min_top_level = usize::from(protect_front);
+
+        // 1. Inside an unfolded callout card (unless dragging another callout).
+        if !moving_callout
+            && let Some(c) = self
+                .callout_boxes
+                .iter()
+                .find(|c| !c.folded && c.top <= y && y <= c.bottom)
+            && let Some(callout_idx) = self.block_boxes.iter().position(|b| b.first == c.first)
+        {
+            let top_edge_zone = c.top + (c.header_bottom - c.top) * 0.35;
+            if y < top_edge_zone {
+                return Some(DropTarget::TopLevel {
+                    before: callout_idx.max(min_top_level),
+                });
+            }
+            let mut group_end = callout_idx + 1;
+            while group_end < self.block_boxes.len() && self.block_boxes[group_end].last <= c.last {
+                group_end += 1;
+            }
+            let children = &self.block_boxes[callout_idx + 1..group_end];
+            let offset = children.partition_point(|b| (b.top + b.bottom) * 0.5 < y);
+            return Some(DropTarget::InsideCallout {
+                callout: callout_idx,
+                before: callout_idx + 1 + offset,
+            });
+        }
+
+        // 2. Top-level slot: each callout counts as one unit spanning its full card height.
+        let mut i = 0;
+        while i < self.block_boxes.len() {
+            let b = &self.block_boxes[i];
+            if let Some(c) = self.callout_boxes.iter().find(|c| c.first == b.first) {
+                let mut group_end = i + 1;
+                while group_end < self.block_boxes.len()
+                    && self.block_boxes[group_end].last <= c.last
+                {
+                    group_end += 1;
+                }
+                if (c.top + c.bottom) * 0.5 >= y {
+                    return Some(DropTarget::TopLevel {
+                        before: i.max(min_top_level),
+                    });
+                }
+                i = group_end;
+            } else {
+                if (b.top + b.bottom) * 0.5 >= y {
+                    return Some(DropTarget::TopLevel {
+                        before: i.max(min_top_level),
+                    });
+                }
+                i += 1;
+            }
+        }
+        Some(DropTarget::TopLevel {
+            before: self.block_boxes.len().max(min_top_level),
+        })
+    }
+
+    /// Returns `(callout_start_byte, first_line_to_shift)` when `target` drops inside a callout,
+    /// so the callout container can smoothly expand to welcome the dragged block.
+    pub(super) fn callout_expand_anchor(
+        &self,
+        target: diana_core::block_edit::DropTarget,
+    ) -> Option<(usize, usize)> {
+        let diana_core::block_edit::DropTarget::InsideCallout { callout, before } = target else {
+            return None;
+        };
+        let header = self.block_boxes.get(callout)?;
+        let c = self
+            .callout_boxes
+            .iter()
+            .find(|c| c.first == header.first)?;
+        let mut group_end = callout + 1;
+        while group_end < self.block_boxes.len() && self.block_boxes[group_end].last <= c.last {
+            group_end += 1;
+        }
+        let shift_from = if before < group_end {
+            self.block_boxes[before].first
+        } else {
+            c.last + 1
+        };
+        Some((c.start, shift_from))
+    }
+
+    /// Visual geometry for the drop indicator line of `target` in content coordinates.
+    /// `callout_expand` is the current smooth expansion height of the target callout (`0` when
+    /// not expanded).
+    pub(super) fn drop_indicator(
+        &self,
+        target: diana_core::block_edit::DropTarget,
+        width: Pixels,
+        metrics: &BlockMetrics,
+        callout_expand: Pixels,
+    ) -> Option<DropIndicator> {
+        use diana_core::block_edit::DropTarget;
+        match target {
+            DropTarget::InsideCallout { callout, before } => {
+                let header = self.block_boxes.get(callout)?;
+                let c = self
+                    .callout_boxes
+                    .iter()
+                    .find(|c| c.first == header.first)?;
+                let mut group_end = callout + 1;
+                while group_end < self.block_boxes.len()
+                    && self.block_boxes[group_end].last <= c.last
+                {
+                    group_end += 1;
+                }
+                let y = if callout + 1 == group_end {
+                    (c.header_bottom + c.bottom + callout_expand) * 0.5
+                } else if before <= callout + 1 {
+                    let first_child = &self.block_boxes[callout + 1];
+                    (c.header_bottom + first_child.top + callout_expand) * 0.5
+                } else if before >= group_end {
+                    c.bottom + callout_expand * 0.5 - metrics.callout_padding_y * 0.5
+                } else {
+                    let prev = &self.block_boxes[before - 1];
+                    let next = &self.block_boxes[before];
+                    (prev.bottom + next.top + callout_expand) * 0.5
+                };
+                let left = metrics.callout_padding_x;
+                let right = (width - metrics.callout_padding_x).max(left + px(20.0));
+                Some(DropIndicator {
+                    y,
+                    left,
+                    right,
+                    highlight_callout: Some(c.start),
+                })
+            }
+            DropTarget::TopLevel { before } => {
+                let prev_bottom = before.checked_sub(1).and_then(|idx| {
+                    let prev = self.block_boxes.get(idx)?;
+                    let callout_bottom = self
+                        .callout_boxes
+                        .iter()
+                        .find(|c| c.first <= prev.first && prev.last <= c.last)
+                        .map(|c| c.bottom);
+                    Some(callout_bottom.unwrap_or(prev.bottom))
+                });
+                let next_top = self.block_boxes.get(before).map(|next| {
+                    self.callout_boxes
+                        .iter()
+                        .find(|c| c.first == next.first)
+                        .map_or(next.top, |c| c.top)
+                });
+                let y = match (prev_bottom, next_top) {
+                    (Some(pb), Some(nt)) => (pb + nt) * 0.5,
+                    (None, Some(nt)) => (nt - px(4.0)).max(px(1.0)),
+                    (Some(pb), None) => pb + px(4.0),
+                    (None, None) => px(2.0),
+                };
+                // Align the indicator left edge to nested list indentation when dropping inside
+                // an indented list level.
+                let list_indent = |idx: usize| -> Pixels {
+                    let Some(block) = self.block_boxes.get(idx) else {
+                        return Pixels::ZERO;
+                    };
+                    let Some(line) = self.lines.get(block.first) else {
+                        return Pixels::ZERO;
+                    };
+                    let is_list = line
+                        .display
+                        .as_ref()
+                        .is_some_and(|d| d.block.gutter.is_some());
+                    if is_list && line.x > metrics.gutter_width {
+                        (line.x - metrics.gutter_width).max(Pixels::ZERO)
+                    } else {
+                        Pixels::ZERO
+                    }
+                };
+                let next_indent = list_indent(before);
+                let prev_indent = before.checked_sub(1).map_or(Pixels::ZERO, list_indent);
+                let left = if next_indent > Pixels::ZERO {
+                    next_indent
+                } else if prev_indent > Pixels::ZERO && self.block_boxes.get(before).is_some() {
+                    prev_indent.min(next_indent)
+                } else {
+                    Pixels::ZERO
+                };
+                Some(DropIndicator {
+                    y,
+                    left,
+                    right: width,
+                    highlight_callout: None,
+                })
+            }
+        }
     }
 
     pub(super) fn drag_geometry(
@@ -2877,6 +3108,7 @@ impl EditorLayout {
             let lh = line.line_height;
             let text_height = line.height - line.pad_top - line.pad_bottom;
             let rows = ((f32::from(text_height) / f32::from(lh).max(1.0)).round() as usize).max(1);
+            let line_right = (line.x + line.wrap_width).min(width);
             for row in 0..rows {
                 let y = line.y + line.pad_top + lh * row as f32;
                 if y + lh <= a.y || y > b.y {
@@ -2885,7 +3117,7 @@ impl EditorLayout {
                 let is_start = a.y >= y && a.y < y + lh;
                 let is_end = b.y >= y && b.y < y + lh;
                 let x0 = if is_start { a.x } else { line.x };
-                let x1 = if is_end { b.x } else { width };
+                let x1 = if is_end { b.x } else { line_right };
                 rects.push(Bounds::new(point(x0, y), size((x1 - x0).max(px(2.0)), lh)));
             }
         }

@@ -230,6 +230,56 @@ pub struct Palette {
     pub syntax_punctuation: Hsla,
 }
 
+impl Palette {
+    /// Returns a copy of this palette with every color's alpha scaled by `alpha` (0..=1).
+    pub fn with_opacity(self, alpha: f32) -> Self {
+        let f = |c: Hsla| Hsla {
+            a: (c.a * alpha).clamp(0.0, 1.0),
+            ..c
+        };
+        Self {
+            dark: self.dark,
+            background: f(self.background),
+            block_control_background: f(self.block_control_background),
+            highlight_style: self.highlight_style,
+            highlight_color: self.highlight_color,
+            card_style: self.card_style,
+            link: f(self.link),
+            code_background: f(self.code_background),
+            marker: f(self.marker),
+            caret: f(self.caret),
+            handle: f(self.handle),
+            drag_background: f(self.drag_background),
+            drag_shadow: f(self.drag_shadow),
+            handle_hover: f(self.handle_hover),
+            selection: f(self.selection),
+            search_match: f(self.search_match),
+            search_active_match: f(self.search_active_match),
+            quote_bar: f(self.quote_bar),
+            code_block_background: f(self.code_block_background),
+            tag: f(self.tag),
+            tag_background: f(self.tag_background),
+            code_block_border: f(self.code_block_border),
+            rule: f(self.rule),
+            table_border: f(self.table_border),
+            table_header_background: f(self.table_header_background),
+            image_border: f(self.image_border),
+            image_placeholder: f(self.image_placeholder),
+            checkbox: f(self.checkbox),
+            checkbox_check: f(self.checkbox_check),
+            syntax_keyword: f(self.syntax_keyword),
+            syntax_string: f(self.syntax_string),
+            syntax_comment: f(self.syntax_comment),
+            syntax_number: f(self.syntax_number),
+            syntax_constant: f(self.syntax_constant),
+            syntax_function: f(self.syntax_function),
+            syntax_type: f(self.syntax_type),
+            syntax_operator: f(self.syntax_operator),
+            syntax_punctuation: f(self.syntax_punctuation),
+        }
+    }
+}
+
 impl Default for Palette {
     fn default() -> Self {
         Self {

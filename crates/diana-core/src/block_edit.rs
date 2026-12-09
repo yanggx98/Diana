@@ -185,9 +185,58 @@ pub fn block_at(blocks: &[Block], offset: usize) -> Option<usize> {
     (offset < blocks[index].range.end).then_some(index)
 }
 
+/// Explicit drop destination for a block drag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropTarget {
+    /// Insert at the document's top level before `before` (or at the end when `before == blocks.len()`).
+    TopLevel { before: usize },
+    /// Insert inside the callout whose header is at `callout`, before block index `before`
+    /// (which may be the exclusive end of the callout's children to append at the end).
+    InsideCallout { callout: usize, before: usize },
+}
+
 /// Moves a block before another block, or to the end when `to` is the block count.
 pub fn move_block(text: &str, spans: &[Span], from: usize, to: usize) -> Option<FormatEdit> {
-    move_in(text, &blocks(text, spans), from, to)
+    move_in(text, &blocks(text, spans), from, to, false)
+}
+
+/// Moves a block to an explicit [`DropTarget`].
+pub fn move_block_to(
+    text: &str,
+    spans: &[Span],
+    from: usize,
+    target: DropTarget,
+) -> Option<FormatEdit> {
+    let blocks = blocks(text, spans);
+    match target {
+        DropTarget::TopLevel { before } => move_in_explicit(text, &blocks, from, before, false),
+        DropTarget::InsideCallout { callout, before } => {
+            if !blocks
+                .get(callout)
+                .is_some_and(|b| is_callout_header(text, b))
+            {
+                return None;
+            }
+            let group_end = callout_group_end(text, &blocks, callout);
+            if before <= callout || before > group_end {
+                return None;
+            }
+            move_in_explicit(text, &blocks, from, before, true)
+        }
+    }
+}
+
+/// Moves a block to slot `to`. When `into_callout` is true and the block immediately before `to`
+/// belongs to a callout, the moved block is appended inside that callout instead of outside after
+/// it.
+pub fn move_block_into_callout(
+    text: &str,
+    spans: &[Span],
+    from: usize,
+    to: usize,
+    into_callout: bool,
+) -> Option<FormatEdit> {
+    move_in(text, &blocks(text, spans), from, to, into_callout)
 }
 
 fn leading_ws(s: &str) -> &str {
@@ -294,13 +343,37 @@ fn requote_and_reindent(
         .join("\n")
 }
 
-/// Returns `"> "` when slot `to` lies inside a callout (after a callout header/child and before
-/// another child of that same callout), or `""` when outside a callout.
+/// True when `blocks[idx]` belongs to a callout (either its header or one of its body blocks).
+fn in_callout(text: &str, blocks: &[Block], idx: usize) -> bool {
+    if quote_prefix_of(text, &blocks[idx]).is_empty() {
+        return false;
+    }
+    let mut i = idx;
+    loop {
+        if is_callout_header(text, &blocks[i]) {
+            return true;
+        }
+        if i == 0 {
+            return false;
+        }
+        let prev = &blocks[i - 1];
+        if quote_prefix_of(text, prev).is_empty()
+            || !gap_stays_in_quote(text, prev.range.end..blocks[i].range.start)
+        {
+            return false;
+        }
+        i -= 1;
+    }
+}
+
+/// Returns `"> "` when slot `to` lies inside a callout (between two blocks of the same callout, or
+/// at the end of a callout when `into_callout` is true), or `""` when outside a callout.
 fn target_quote_for_move(
     text: &str,
     blocks: &[Block],
     moving: &Range<usize>,
     to: usize,
+    into_callout: bool,
 ) -> &'static str {
     let prev = (0..to).rev().find(|i| !moving.contains(i));
     let next = (to..blocks.len()).find(|i| !moving.contains(i));
@@ -314,6 +387,12 @@ fn target_quote_for_move(
         {
             return "> ";
         }
+    }
+    if into_callout
+        && let Some(pi) = prev
+        && in_callout(text, blocks, pi)
+    {
+        return "> ";
     }
     ""
 }
@@ -366,6 +445,53 @@ fn target_indent_for_move<'a>(
     }
 }
 
+/// Whether CommonMark requires a blank `>` line between `a` and `b` inside a callout so they do
+/// not merge into one block.
+fn needs_blank_in_callout(a: BlockKind, b: BlockKind) -> bool {
+    matches!(
+        (a, b),
+        (BlockKind::Paragraph, BlockKind::Paragraph | BlockKind::Rule)
+            | (BlockKind::List | BlockKind::Table, BlockKind::Paragraph)
+    )
+}
+
+/// Whether CommonMark requires a blank line between two blocks that are not in the same callout
+/// so they do not merge or lazy-continue.
+fn needs_blank_outside(a: &Block, a_quoted: bool, b: &Block, b_quoted: bool) -> bool {
+    if a_quoted && b_quoted {
+        // Two adjacent blockquotes/callouts merge without a blank line.
+        return true;
+    }
+    if a_quoted && !b_quoted && b.kind == BlockKind::Paragraph {
+        // A plain paragraph right after a blockquote lazy-continues into it.
+        return true;
+    }
+    matches!(
+        (a.kind, b.kind),
+        (BlockKind::Paragraph, BlockKind::Paragraph | BlockKind::Rule)
+            | (BlockKind::List | BlockKind::Table, BlockKind::Paragraph)
+    )
+}
+
+/// True when the document already separates top-level blocks with blank lines. Tight Live-mode
+/// notes (single `\n` between blocks) return `false` so dragging never invents blank lines.
+fn document_uses_blank_gaps(text: &str, blocks: &[Block]) -> bool {
+    for pair in blocks.windows(2) {
+        let a_q = !quote_prefix_of(text, &pair[0]).is_empty();
+        let b_q = !quote_prefix_of(text, &pair[1]).is_empty();
+        if a_q && b_q && !is_callout_header(text, &pair[1]) {
+            continue;
+        }
+        if pair[0].kind == BlockKind::List && pair[1].kind == BlockKind::List {
+            continue;
+        }
+        if text[pair[0].range.end..pair[1].range.start].contains('\n') {
+            return true;
+        }
+    }
+    false
+}
+
 /// Separator string to place between two adjacent blocks when reassembling after a move.
 fn separator_between(
     text: &str,
@@ -373,21 +499,48 @@ fn separator_between(
     a_quoted: bool,
     b: &Block,
     b_quoted: bool,
+    prefer_blank_outside: bool,
 ) -> &'static str {
     if a_quoted && b_quoted && !is_callout_header(text, b) {
-        if is_callout_header(text, a) || (a.kind == BlockKind::List && b.kind == BlockKind::List) {
+        if is_callout_header(text, a) || !needs_blank_in_callout(a.kind, b.kind) {
             ""
         } else {
             ">\n"
         }
     } else if a.kind == BlockKind::List && b.kind == BlockKind::List {
         ""
-    } else {
+    } else if prefer_blank_outside || needs_blank_outside(a, a_quoted, b, b_quoted) {
         "\n"
+    } else {
+        ""
     }
 }
 
-fn move_in(text: &str, blocks: &[Block], from: usize, to: usize) -> Option<FormatEdit> {
+fn move_in(
+    text: &str,
+    blocks: &[Block],
+    from: usize,
+    to: usize,
+    into_callout: bool,
+) -> Option<FormatEdit> {
+    let moving_callout = is_callout_header(text, blocks.get(from)?);
+    let moving = if moving_callout {
+        from..callout_group_end(text, blocks, from)
+    } else {
+        from..from + 1
+    };
+    let target_in_callout =
+        !target_quote_for_move(text, blocks, &moving, to, into_callout).is_empty();
+    move_in_explicit(text, blocks, from, to, target_in_callout)
+}
+
+fn move_in_explicit(
+    text: &str,
+    blocks: &[Block],
+    from: usize,
+    to: usize,
+    target_in_callout: bool,
+) -> Option<FormatEdit> {
     if blocks.get(from)?.kind == BlockKind::FrontMatter
         || to > blocks.len()
         || blocks
@@ -403,17 +556,23 @@ fn move_in(text: &str, blocks: &[Block], from: usize, to: usize) -> Option<Forma
     } else {
         from..from + 1
     };
-    if to >= moving.start && to <= moving.end {
-        return None;
-    }
 
-    let new_quote = target_quote_for_move(text, blocks, &moving, to);
+    let old_quote = quote_prefix_of(text, &blocks[from]);
+    let new_quote = if target_in_callout { "> " } else { "" };
     // Disallow dragging a callout into another callout.
     if moving_callout && !new_quote.is_empty() {
         return None;
     }
+    if to >= moving.start && to <= moving.end {
+        let crossing_callout_edge = !moving_callout
+            && ((to == moving.start && old_quote.is_empty() && !new_quote.is_empty())
+                || (to == moving.end && !old_quote.is_empty() && new_quote.is_empty()));
+        if !crossing_callout_edge {
+            return None;
+        }
+    }
 
-    let old_quote = quote_prefix_of(text, &blocks[from]);
+    let prefer_blank_outside = document_uses_blank_gaps(text, blocks);
     let old_indent =
         leading_ws(&text[blocks[from].range.start + old_quote.len()..blocks[from].range.end]);
     let new_indent = if moving_callout {
@@ -449,14 +608,19 @@ fn move_in(text: &str, blocks: &[Block], from: usize, to: usize) -> Option<Forma
     let mut replacement = String::new();
     if let Some(prev_blk) = before {
         let first_idx = order[0];
-        let sep = separator_between(
-            text,
-            prev_blk,
-            !quote_prefix_of(text, prev_blk).is_empty(),
-            &blocks[first_idx],
-            is_quoted_after(first_idx),
-        );
-        replacement.push_str(sep);
+        if first_idx == first && !moving.contains(&first_idx) {
+            replacement.push_str(&text[prev_blk.range.end..blocks[first_idx].range.start]);
+        } else {
+            let sep = separator_between(
+                text,
+                prev_blk,
+                !quote_prefix_of(text, prev_blk).is_empty(),
+                &blocks[first_idx],
+                is_quoted_after(first_idx),
+                prefer_blank_outside,
+            );
+            replacement.push_str(sep);
+        }
     }
     let mut selection = start;
     for (position, index) in order.iter().copied().enumerate() {
@@ -471,6 +635,7 @@ fn move_in(text: &str, blocks: &[Block], from: usize, to: usize) -> Option<Forma
                     is_quoted_after(previous),
                     &blocks[index],
                     is_quoted_after(index),
+                    prefer_blank_outside,
                 );
                 replacement.push_str(sep);
             }
@@ -491,14 +656,19 @@ fn move_in(text: &str, blocks: &[Block], from: usize, to: usize) -> Option<Forma
     }
     if let Some(next_blk) = after {
         let last_idx = *order.last().unwrap();
-        let sep = separator_between(
-            text,
-            &blocks[last_idx],
-            is_quoted_after(last_idx),
-            next_blk,
-            !quote_prefix_of(text, next_blk).is_empty(),
-        );
-        replacement.push_str(sep);
+        if last_idx + 1 == end && !moving.contains(&last_idx) {
+            replacement.push_str(&text[blocks[last_idx].range.end..next_blk.range.start]);
+        } else {
+            let sep = separator_between(
+                text,
+                &blocks[last_idx],
+                is_quoted_after(last_idx),
+                next_blk,
+                !quote_prefix_of(text, next_blk).is_empty(),
+                prefer_blank_outside,
+            );
+            replacement.push_str(sep);
+        }
     }
     Some(edit(text, start..limit, replacement, selection))
 }
@@ -507,14 +677,14 @@ fn move_in(text: &str, blocks: &[Block], from: usize, to: usize) -> Option<Forma
 pub fn move_block_up(text: &str, spans: &[Span], caret: usize) -> Option<FormatEdit> {
     let blocks = blocks(text, spans);
     let from = caret_block(text, &blocks, caret)?;
-    move_in(text, &blocks, from, from.checked_sub(1)?)
+    move_in(text, &blocks, from, from.checked_sub(1)?, false)
 }
 
 /// Moves the caret's block below its next neighbor.
 pub fn move_block_down(text: &str, spans: &[Span], caret: usize) -> Option<FormatEdit> {
     let blocks = blocks(text, spans);
     let from = caret_block(text, &blocks, caret)?;
-    move_in(text, &blocks, from, from + 2)
+    move_in(text, &blocks, from, from + 2, false)
 }
 
 fn caret_block(text: &str, blocks: &[Block], caret: usize) -> Option<usize> {
@@ -776,6 +946,7 @@ pub fn delete_block(text: &str, spans: &[Span], index: usize) -> Option<FormatEd
             !quote_prefix_of(text, previous).is_empty(),
             next,
             !quote_prefix_of(text, next).is_empty(),
+            document_uses_blank_gaps(text, &blocks),
         );
         return Some(edit(
             text,
@@ -1122,5 +1293,120 @@ void main()
         let two = "> [!tip] A\n> a1\n\n> [!note] B\n> b1\n";
         let two_spans = parse(two);
         assert_eq!(move_block(two, &two_spans, 0, 3), None);
+    }
+
+    #[test]
+    fn drags_into_end_of_callout_without_extra_blank_lines() {
+        let text = concat!(
+            "> [!tip]\n",
+            "> para\n",
+            "> ```rust\n",
+            "> fn main() {}\n",
+            "> ```\n",
+            "\n",
+            "## Next\n",
+        );
+        let spans = parse(text);
+        // [Header(0), para(1), code(2), Next(3)]
+        assert_eq!(blocks(text, &spans).len(), 4);
+
+        // Drag code block (2) out above the callout (slot 0)
+        let (out, _) = apply(text, move_block_into_callout(text, &spans, 2, 0, false));
+        assert_eq!(
+            out,
+            "```rust\nfn main() {}\n```\n\n> [!tip]\n> para\n\n## Next\n"
+        );
+
+        // Drag code block (now 0) back into the END of the callout (slot 3, into_callout = true):
+        // round-trips cleanly with zero extra blank lines!
+        let out_spans = parse(&out);
+        let (back, _) = apply(&out, move_block_into_callout(&out, &out_spans, 0, 3, true));
+        assert_eq!(back, text);
+
+        // Drag `## Next` (3) UP into the end of the callout (slot 3, into_callout = true)
+        let (pulled_in, _) = apply(text, move_block_into_callout(text, &spans, 3, 3, true));
+        assert_eq!(
+            pulled_in,
+            "> [!tip]\n> para\n> ```rust\n> fn main() {}\n> ```\n> ## Next\n"
+        );
+
+        // Reorder `para` (1) to be the last child of the callout (slot 3, into_callout = true)
+        let (reordered, _) = apply(text, move_block_into_callout(text, &spans, 1, 3, true));
+        assert_eq!(
+            reordered,
+            "> [!tip]\n> ```rust\n> fn main() {}\n> ```\n> para\n\n## Next\n"
+        );
+
+        // Eject last child `code` (2) right below the callout (slot 3, into_callout = false)
+        let (ejected, _) = apply(text, move_block_into_callout(text, &spans, 2, 3, false));
+        assert_eq!(
+            ejected,
+            "> [!tip]\n> para\n\n```rust\nfn main() {}\n```\n\n## Next\n"
+        );
+
+        // Drag into an empty (header-only) callout
+        let empty_callout = "> [!tip]\n\nAfter\n";
+        let empty_spans = parse(empty_callout);
+        let (filled, _) = apply(
+            empty_callout,
+            move_block_to(
+                empty_callout,
+                &empty_spans,
+                1,
+                DropTarget::InsideCallout {
+                    callout: 0,
+                    before: 1,
+                },
+            ),
+        );
+        assert_eq!(filled, "> [!tip]\n> After\n");
+
+        // Tight single-newline document: dragging out of a callout and back in adds ZERO blank lines!
+        let tight = concat!(
+            "```pwsh\n",
+            "cargo run\n",
+            "```\n",
+            "> [!tip]\n",
+            "> para\n",
+            "> ```rust\n",
+            "> fn main() {}\n",
+            "> ```\n",
+            "## Next\n",
+        );
+        let tight_spans = parse(tight);
+        // [pwsh(0), Header(1), para(2), rust(3), Next(4)]
+        let (tight_out, _) = apply(
+            tight,
+            move_block_to(tight, &tight_spans, 3, DropTarget::TopLevel { before: 1 }),
+        );
+        assert_eq!(
+            tight_out,
+            concat!(
+                "```pwsh\n",
+                "cargo run\n",
+                "```\n",
+                "```rust\n",
+                "fn main() {}\n",
+                "```\n",
+                "> [!tip]\n",
+                "> para\n",
+                "## Next\n",
+            )
+        );
+        let tight_out_spans = parse(&tight_out);
+        // Drag `rust` (1) back into the END of the callout (callout=2, before=4)
+        let (tight_back, _) = apply(
+            &tight_out,
+            move_block_to(
+                &tight_out,
+                &tight_out_spans,
+                1,
+                DropTarget::InsideCallout {
+                    callout: 2,
+                    before: 4,
+                },
+            ),
+        );
+        assert_eq!(tight_back, tight);
     }
 }

@@ -7,6 +7,15 @@ may change behaviour).
 
 ## [Unreleased]
 
+### Changed
+
+- Refactor block drag-and-drop to use a free 2D `0.80×` scaled translucent floating preview card, a global indentation-aware horizontal drop indicator bar, smooth callout container expansion when targeting inside a callout (including its last position or an empty callout), and post-drop settle-in with neighbor FLIP transitions.
+
+### Fixed
+
+- Expand callout header selection lift, block menu bounds, and delete animation to cover the entire callout card rather than only its header line, and inset lifted child cards cleanly inside callouts.
+- Avoid inserting spurious blank lines when dragging blocks into or out of callouts in tight single-newline notes, and clamp selection highlight rectangles inside nested code blocks.
+
 ## [0.10.0] - 2026-12-08
 
 ### Added
