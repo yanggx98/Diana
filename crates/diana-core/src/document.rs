@@ -291,6 +291,17 @@ impl Document {
         true
     }
 
+    /// Indents or outdents every line touched by the selection (for Source-mode Tab / Shift+Tab).
+    pub fn indent_lines(&mut self, outdent: bool, now: Instant) -> bool {
+        let Some(edit) = crate::list_edit::indent_lines_edit(self.text(), self.selection, outdent)
+        else {
+            return false;
+        };
+        self.replace(edit.range, &edit.replacement, EditKind::Other, now);
+        self.selection = edit.selection;
+        true
+    }
+
     /// Applies a toolbar format to the selection as one undo step.
     pub fn apply_format(&mut self, format: crate::Format, now: Instant) {
         let edit = crate::apply_format(self.text(), self.selection, format);
@@ -306,23 +317,25 @@ impl Document {
     }
 
     pub fn undo(&mut self) -> bool {
-        match self.history.undo(&mut self.buffer) {
-            Some(selection) => {
-                self.selection = selection;
-                true
-            }
-            None => false,
-        }
+        self.undo_range().is_some()
+    }
+
+    /// Undoes the last entry and returns the affected byte range in the resulting text.
+    pub fn undo_range(&mut self) -> Option<Range<usize>> {
+        let (selection, range) = self.history.undo_with_range(&mut self.buffer)?;
+        self.selection = selection;
+        Some(range)
     }
 
     pub fn redo(&mut self) -> bool {
-        match self.history.redo(&mut self.buffer) {
-            Some(selection) => {
-                self.selection = selection;
-                true
-            }
-            None => false,
-        }
+        self.redo_range().is_some()
+    }
+
+    /// Redoes the last undone entry and returns the affected byte range in the resulting text.
+    pub fn redo_range(&mut self) -> Option<Range<usize>> {
+        let (selection, range) = self.history.redo_with_range(&mut self.buffer)?;
+        self.selection = selection;
+        Some(range)
     }
 
     #[cfg(test)]

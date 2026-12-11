@@ -1,21 +1,23 @@
-//! Per-vault SQLite metadata store (`<vault>/.diana/diana.db`).
-//!
-//! Stores note metadata such as custom emoji icons (and future note links) keyed by
-//! vault-relative forward-slash paths so they stay portable across platforms without modifying
-//! note filenames.
+//! Per-vault local cache database and synchronized icon storage.
 
 use std::{
     collections::HashMap,
-    path::Path,
+    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use thiserror::Error;
 
 /// Errors returned by [`VaultDb`].
 #[derive(Debug, Error)]
 pub enum DbError {
+    #[error(transparent)]
+    IconRead(#[from] toml::de::Error),
+    #[error(transparent)]
+    IconWrite(#[from] toml::ser::Error),
+    #[error("{0}")]
+    IconMigration(String),
     #[error("database IO error: {0}")]
     Io(#[from] std::io::Error),
     #[error("sqlite error: {0}")]
@@ -24,9 +26,10 @@ pub enum DbError {
     Poisoned,
 }
 
-/// Handle to a vault's SQLite database (`<vault>/.diana/diana.db`).
+/// Handle to a vault's SQLite database (`<vault>/.diana/cache/diana.db`).
 #[derive(Clone)]
 pub struct VaultDb {
+    pub(crate) root: PathBuf,
     conn: Arc<Mutex<Connection>>,
 }
 
@@ -37,9 +40,9 @@ impl std::fmt::Debug for VaultDb {
 }
 
 impl VaultDb {
-    /// Opens (or creates) `<vault_root>/.diana/diana.db` and ensures the schema is up to date.
+    /// Opens (or creates) `<vault_root>/.diana/cache/diana.db` and ensures the schema is up to date.
     pub fn open(vault_root: &Path) -> Result<Self, DbError> {
-        let dir = vault_root.join(".diana");
+        let dir = vault_root.join(".diana/cache");
         std::fs::create_dir_all(&dir)?;
         let db_path = dir.join("diana.db");
         let conn = Connection::open(db_path)?;
@@ -47,11 +50,6 @@ impl VaultDb {
             "PRAGMA journal_mode = WAL;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 3000;
-             CREATE TABLE IF NOT EXISTS note_meta (
-                 path TEXT PRIMARY KEY NOT NULL,
-                 icon TEXT,
-                 updated_at INTEGER NOT NULL DEFAULT (unixepoch())
-             );
              CREATE TABLE IF NOT EXISTS link_preview_cache (
                  url TEXT PRIMARY KEY NOT NULL,
                  title TEXT,
@@ -64,7 +62,9 @@ impl VaultDb {
                  fetched_at INTEGER NOT NULL DEFAULT (unixepoch())
              );",
         )?;
+        crate::link_store::init(&conn)?;
         Ok(Self {
+            root: vault_root.to_path_buf(),
             conn: Arc::new(Mutex::new(conn)),
         })
     }
@@ -75,104 +75,97 @@ impl VaultDb {
         let rel = note_path.strip_prefix(vault_root).ok()?;
         let parts: Vec<&str> = rel
             .components()
-            .filter_map(|c| c.as_os_str().to_str())
-            .collect();
+            .map(|c| match c {
+                Component::Normal(part) => part.to_str(),
+                _ => None,
+            })
+            .collect::<Option<_>>()?;
         (!parts.is_empty()).then(|| parts.join("/"))
     }
 
-    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, DbError> {
+    pub(crate) fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, DbError> {
         self.conn.lock().map_err(|_| DbError::Poisoned)
     }
 
-    /// Loads all `(relative_path, icon)` pairs from the database.
+    /// Loads icons from the synchronized file, migrating any legacy database first.
     pub fn load_icons(&self) -> Result<HashMap<String, String>, DbError> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare("SELECT path, icon FROM note_meta WHERE icon IS NOT NULL")?;
-        let mut rows = stmt.query([])?;
-        let mut out = HashMap::new();
-        while let Some(row) = rows.next()? {
-            let path: String = row.get(0)?;
-            let icon: String = row.get(1)?;
-            out.insert(path, icon);
-        }
-        Ok(out)
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::icons::migrate(&self.root)?;
+        let icons = crate::icons::read(&self.root)?;
+        tx.commit()?;
+        drop(conn);
+        Ok(crate::icons::with_disk_paths(&self.root, icons))
     }
 
-    /// Returns the icon for `rel_path`, if any.
     pub fn icon(&self, rel_path: &str) -> Result<Option<String>, DbError> {
-        let conn = self.lock()?;
-        conn.query_row(
-            "SELECT icon FROM note_meta WHERE path = ?1",
-            params![rel_path],
-            |row| row.get::<_, Option<String>>(0),
-        )
-        .optional()
-        .map(Option::flatten)
-        .map_err(DbError::from)
+        let mut icons = self.load_icons()?;
+        Ok(icons.remove(rel_path).or_else(|| {
+            icons
+                .into_iter()
+                .find_map(|(path, icon)| crate::icons::same_path(&path, rel_path).then_some(icon))
+        }))
     }
 
-    /// Sets or removes (`None`) the icon for `rel_path`.
+    fn edit_icons(
+        &self,
+        edit: impl FnOnce(&mut std::collections::BTreeMap<String, String>),
+    ) -> Result<(), DbError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::icons::migrate(&self.root)?;
+        crate::icons::edit(&self.root, edit)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn set_icon(&self, rel_path: &str, icon: Option<&str>) -> Result<(), DbError> {
-        let conn = self.lock()?;
-        match icon {
-            Some(icon) => {
-                conn.execute(
-                    "INSERT INTO note_meta (path, icon, updated_at)
-                     VALUES (?1, ?2, unixepoch())
-                     ON CONFLICT(path) DO UPDATE SET
-                         icon = excluded.icon,
-                         updated_at = unixepoch()",
-                    params![rel_path, icon],
-                )?;
+        self.edit_icons(|icons| {
+            crate::icons::take_icon(icons, rel_path);
+            if let Some(icon) = icon {
+                icons.insert(rel_path.to_owned(), icon.to_owned());
             }
-            None => {
-                conn.execute("DELETE FROM note_meta WHERE path = ?1", params![rel_path])?;
-            }
-        }
-        Ok(())
+        })
     }
 
-    /// Moves metadata from `old_rel_path` to `new_rel_path` after a note rename.
     pub fn rename_note(&self, old_rel_path: &str, new_rel_path: &str) -> Result<(), DbError> {
-        let conn = self.lock()?;
-        conn.execute(
-            "UPDATE note_meta SET path = ?2, updated_at = unixepoch() WHERE path = ?1",
-            params![old_rel_path, new_rel_path],
-        )?;
-        Ok(())
+        self.edit_icons(|icons| {
+            if let Some(icon) = crate::icons::take_icon(icons, old_rel_path) {
+                icons.insert(new_rel_path.to_owned(), icon);
+            }
+        })
     }
 
-    /// Moves the metadata of the folder `old_rel` itself and every item below it to `new_rel`
-    /// after a folder rename.
     pub fn rename_folder(&self, old_rel: &str, new_rel: &str) -> Result<(), DbError> {
-        let conn = self.lock()?;
-        // compared as plain text (not LIKE), so `%` and `_` in a folder name are not wildcards
-        conn.execute(
-            "UPDATE note_meta
-             SET path = ?2 || substr(path, length(?1) + 1), updated_at = unixepoch()
-             WHERE path = ?1 OR substr(path, 1, length(?1) + 1) = ?1 || '/'",
-            params![old_rel, new_rel],
-        )?;
-        Ok(())
+        self.edit_icons(|icons| {
+            let moved: Vec<_> = icons
+                .keys()
+                .filter_map(|path| {
+                    let suffix = crate::icons::folder_suffix(path, old_rel)?;
+                    let new = if suffix.is_empty() {
+                        new_rel.to_owned()
+                    } else {
+                        format!("{new_rel}/{suffix}")
+                    };
+                    Some((path.clone(), new))
+                })
+                .collect();
+            for (old, new) in moved {
+                if let Some(icon) = icons.remove(&old) {
+                    icons.insert(new, icon);
+                }
+            }
+        })
     }
 
-    /// Removes the metadata of the folder `rel_path` itself and every item below it after it is
-    /// deleted.
     pub fn remove_folder(&self, rel_path: &str) -> Result<(), DbError> {
-        let conn = self.lock()?;
-        conn.execute(
-            "DELETE FROM note_meta
-             WHERE path = ?1 OR substr(path, 1, length(?1) + 1) = ?1 || '/'",
-            params![rel_path],
-        )?;
-        Ok(())
+        self.edit_icons(|icons| {
+            icons.retain(|key, _| crate::icons::folder_suffix(key, rel_path).is_none())
+        })
     }
 
-    /// Removes metadata for `rel_path` after a note is deleted.
     pub fn remove_note(&self, rel_path: &str) -> Result<(), DbError> {
-        let conn = self.lock()?;
-        conn.execute("DELETE FROM note_meta WHERE path = ?1", params![rel_path])?;
-        Ok(())
+        self.set_icon(rel_path, None)
     }
 
     /// Loads a cached link card preview by URL, if present.
@@ -260,7 +253,7 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn open_creates_db_and_persists_icons() {
+    fn icons_persist_in_sorted_toml() {
         let dir = TempDir::new().unwrap();
         {
             let db = VaultDb::open(dir.path()).unwrap();
@@ -275,6 +268,57 @@ mod tests {
             Some("📚")
         );
         assert_eq!(icons.get("a.md").map(String::as_str), Some("🎉"));
+        let text = std::fs::read_to_string(dir.path().join(".diana/icons.toml")).unwrap();
+        assert!(text.find("a.md").unwrap() < text.find("notes/Reading.md").unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn icons_follow_the_disk_spelling_and_keep_working_after_edits() {
+        use std::fs;
+
+        let dir = TempDir::new().unwrap();
+        let db = VaultDb::open(dir.path()).unwrap();
+        fs::create_dir(dir.path().join("matter")).unwrap();
+        fs::write(dir.path().join("matter/OTA.md"), "").unwrap();
+        db.set_icon("Matter", Some("📁")).unwrap();
+        db.set_icon("Matter/OTA.md", Some("📚")).unwrap();
+
+        let path = dir.path().join(".diana/icons.toml");
+        let saved = fs::read_to_string(&path).unwrap();
+        let icons = db.load_icons().unwrap();
+        assert_eq!(icons["matter"], "📁");
+        assert_eq!(icons["matter/OTA.md"], "📚");
+        assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+
+        fs::rename(dir.path().join("matter"), dir.path().join("notes")).unwrap();
+        db.rename_folder("matter", "notes").unwrap();
+        assert_eq!(db.icon("notes/OTA.md").unwrap().as_deref(), Some("📚"));
+        db.set_icon("notes/ota.md", Some("🧪")).unwrap();
+        assert_eq!(db.icon("notes/OTA.md").unwrap().as_deref(), Some("🧪"));
+        db.remove_note("notes/OTA.md").unwrap();
+        assert_eq!(db.load_icons().unwrap().len(), 1);
+        db.remove_folder("Notes").unwrap();
+        assert!(db.load_icons().unwrap().is_empty());
+    }
+
+    #[test]
+    fn migration_includes_wal_and_does_not_restore_a_removed_icon() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir(dir.path().join(".diana")).unwrap();
+        let old = Connection::open(dir.path().join(".diana/diana.db")).unwrap();
+        old.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE note_meta(path TEXT PRIMARY KEY, icon TEXT);
+             INSERT INTO note_meta VALUES ('a.md', '📚');",
+        )
+        .unwrap();
+        let db = VaultDb::open(dir.path()).unwrap();
+        assert_eq!(db.icon("a.md").unwrap().as_deref(), Some("📚"));
+        assert!(dir.path().join(".diana/cache/legacy-diana.db").is_file());
+        db.set_icon("a.md", None).unwrap();
+        std::fs::remove_file(dir.path().join(".diana/icons.toml")).unwrap();
+        assert_eq!(db.icon("a.md").unwrap(), None);
     }
 
     #[test]

@@ -28,7 +28,8 @@ use gpui::{
 
 use super::image::{ImageState, ImageStore, fit};
 use super::style::{
-    BlockMetrics, CODE_SCALE, Palette, Typography, heading_line_height, heading_scale, run_for,
+    BlockMetrics, CODE_SCALE, ListStyle, Palette, Typography, heading_line_height, heading_scale,
+    run_for,
 };
 use super::table::{MAX_TABLE_ROWS, column_at, column_widths, fit_columns, text_x};
 
@@ -288,6 +289,7 @@ pub fn card_dimensions(
 pub struct TableGeom {
     pub header: bool,
     pub delimiter: bool,
+    pub left: Pixels,
     pub columns: Rc<Vec<Pixels>>,
 }
 
@@ -363,11 +365,21 @@ impl TableBox {
 /// Geometry shared by the gesture and its paint-only preview.
 pub(super) struct DragGeometry {
     pub from: usize,
+    pub group_len: usize,
     pub count: usize,
     pub extent: Pixels,
     pub bounds: Bounds<Pixels>,
     pub first: usize,
     pub last: usize,
+}
+
+/// Visual drop indicator line (and optional target callout highlight) for an active block drag.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DropIndicator {
+    pub y: Pixels,
+    pub left: Pixels,
+    pub right: Pixels,
+    pub highlight_callout: Option<usize>,
 }
 
 /// How a Mermaid, PlantUML or Math block is displayed in Live mode.
@@ -435,8 +447,22 @@ impl DiagramBox {
     }
 }
 
+impl LineLayout {
+    pub(super) fn diamond_indent(&self) -> Option<u8> {
+        let block = &self.display.as_ref()?.block;
+        (block.gutter.as_deref() == Some("•")).then_some(block.indent)
+    }
+}
+
+pub(super) struct ListGuide {
+    pub first: usize,
+    pub last: usize,
+    pub ends_at_marker: bool,
+}
+
 pub struct EditorLayout {
     pub lines: Vec<LineLayout>,
+    pub(super) list_guides: Vec<ListGuide>,
     /// Row height of body text.
     pub line_height: Pixels,
     pub total_height: Pixels,
@@ -503,6 +529,7 @@ impl CalloutBox {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CodeBox {
     pub left: Pixels,
+    pub right_inset: Pixels,
     pub top: Pixels,
     pub bottom: Pixels,
     /// The block's first and last line (indexes into [`EditorLayout::lines`]).
@@ -510,6 +537,8 @@ pub struct CodeBox {
     pub last: usize,
     /// The language written on the opening fence, when its line is hidden.
     pub label: Option<String>,
+    /// Start byte offset of the enclosing callout, if this code block is nested inside one.
+    pub callout_start: Option<usize>,
 }
 
 impl CodeBox {
@@ -517,7 +546,7 @@ impl CodeBox {
     pub fn copy_button(&self, width: Pixels) -> Bounds<Pixels> {
         Bounds::new(
             point(
-                width - px(BLOCK_CONTROL_INSET + BLOCK_CONTROL_SIZE),
+                width - self.right_inset - px(BLOCK_CONTROL_INSET + BLOCK_CONTROL_SIZE),
                 self.top + px(BLOCK_CONTROL_INSET),
             ),
             size(px(BLOCK_CONTROL_SIZE), px(BLOCK_CONTROL_SIZE)),
@@ -583,10 +612,8 @@ fn line_box(block: Option<&LineBlock>, width: Pixels, m: &BlockMetrics) -> (Pixe
     } else {
         Pixels::ZERO
     };
-    let (x, right) = if b.code != CodeLine::None {
-        (list + m.code_padding_x, m.code_padding_x)
-    } else if let Some(callout) = &b.callout {
-        let mut x = m.callout_padding_x + list;
+    let (mut x, mut right) = if let Some(callout) = &b.callout {
+        let mut x = m.callout_padding_x;
         let mut right = m.callout_padding_x;
         if callout.header {
             x += px(BLOCK_CONTROL_SIZE);
@@ -596,8 +623,13 @@ fn line_box(block: Option<&LineBlock>, width: Pixels, m: &BlockMetrics) -> (Pixe
         }
         (x, right)
     } else {
-        (m.quote_indent * f32::from(b.quote) + list, Pixels::ZERO)
+        (Pixels::ZERO, Pixels::ZERO)
     };
+    x += m.quote_indent * f32::from(b.quote) + list;
+    if b.code != CodeLine::None {
+        x += m.code_padding_x;
+        right += m.code_padding_x;
+    }
     (x, (width - x - right).max(px(20.0)))
 }
 
@@ -993,6 +1025,7 @@ impl LayoutCache {
         EditorLayout {
             lines,
             line_height: setup.line_height,
+            list_guides: Vec::new(),
             total_height: Pixels::ZERO,
             code_boxes: Vec::new(),
             callout_boxes: Vec::new(),
@@ -1001,13 +1034,7 @@ impl LayoutCache {
             block_boxes: Vec::new(),
             table_boxes: Vec::new(),
         }
-        .arranged(
-            &metrics,
-            &setup.typography,
-            input.spans.is_some(),
-            input.blocks,
-            input.callout_folds,
-        )
+        .arranged(input, &metrics)
     }
 
     /// Lays out every run of table rows: shapes their cells and sizes the columns. A table
@@ -1099,14 +1126,31 @@ impl LayoutCache {
             }
             shaped_rows.push(cells);
         }
+        let first_block = rows
+            .first()
+            .and_then(|l| l.display.as_deref())
+            .map(|d| &d.block);
+        let in_callout = first_block.is_some_and(|b| b.callout.is_some());
+        let table_left = if in_callout {
+            metrics.callout_padding_x
+                + metrics.quote_indent * f32::from(first_block.map_or(0, |b| b.quote))
+        } else {
+            Pixels::ZERO
+        };
+        let table_right = if in_callout {
+            metrics.callout_padding_x
+        } else {
+            Pixels::ZERO
+        };
+        let available_width = (input.width - table_left - table_right).max(px(40.0));
         let widths: Vec<Vec<Pixels>> = shaped_rows
             .iter()
             .map(|r| r.iter().map(|c| c.width).collect())
             .collect();
         let natural_columns = column_widths(&widths, metrics.table_cell_padding);
         let natural: Pixels = natural_columns.iter().fold(Pixels::ZERO, |a, w| a + *w);
-        let columns = fit_columns(natural_columns, input.width, metrics.table_cell_padding);
-        if natural > input.width && input.width > Pixels::ZERO {
+        let columns = fit_columns(natural_columns, available_width, metrics.table_cell_padding);
+        if natural > available_width && available_width > Pixels::ZERO {
             for cells in &mut shaped_rows {
                 for (c, cell) in cells.iter_mut().enumerate() {
                     let wrap = (columns[c] - metrics.table_cell_padding * 2.0).max(px(1.0));
@@ -1128,7 +1172,7 @@ impl LayoutCache {
         }
         let columns = Rc::new(columns);
         let mut starts = Vec::with_capacity(columns.len());
-        let mut at = Pixels::ZERO;
+        let mut at = table_left;
         for w in columns.iter() {
             starts.push(at);
             at += *w;
@@ -1148,6 +1192,7 @@ impl LayoutCache {
             line.table = table.map(|t| TableGeom {
                 header: t.header,
                 delimiter: t.delimiter,
+                left: table_left,
                 columns: columns.clone(),
             });
             line.cells = cells;
@@ -1226,6 +1271,7 @@ impl LayoutCache {
             EditorLayout {
                 lines,
                 line_height: setup.line_height,
+                list_guides: Vec::new(),
                 total_height: Pixels::ZERO,
                 code_boxes: Vec::new(),
                 callout_boxes: Vec::new(),
@@ -1234,13 +1280,7 @@ impl LayoutCache {
                 block_boxes: Vec::new(),
                 table_boxes: Vec::new(),
             }
-            .arranged(
-                &setup.block_metrics(),
-                &setup.typography,
-                input.spans.is_some(),
-                input.blocks,
-                input.callout_folds,
-            ),
+            .arranged(input, &setup.block_metrics()),
         )
     }
 
@@ -1329,7 +1369,7 @@ fn estimate_height(
 }
 
 /// Maps nested unordered list bullets (`•`) to distinct glyphs by indentation level.
-fn list_gutter_text(gutter: &str, indent: u8) -> &str {
+pub(crate) fn list_gutter_text(gutter: &str, indent: u8) -> &str {
     if gutter == "•" {
         match indent {
             0 | 1 => "•",
@@ -1659,14 +1699,11 @@ fn hide_pack_emoji_runs(text: &str, runs: Vec<TextRun>, cx: &gpui::App) -> Vec<T
 impl EditorLayout {
     /// Sets each line's padding (blocks, headings, paragraphs and list items) and heights,
     /// and stacks the lines from the top.
-    fn arranged(
-        mut self,
-        metrics: &BlockMetrics,
-        typography: &Typography,
-        live: bool,
-        blocks: &[diana_core::block_edit::Block],
-        callout_folds: &HashMap<usize, bool>,
-    ) -> EditorLayout {
+    fn arranged(mut self, input: &LayoutInput, metrics: &BlockMetrics) -> EditorLayout {
+        let typography = &input.setup.typography;
+        let live = input.spans.is_some();
+        let blocks = input.blocks;
+        let callout_folds = input.callout_folds;
         // Compute callout fold state per run so folded body lines take zero height.
         let n = self.lines.len();
         let mut callout_starts: Vec<Option<usize>> = Vec::with_capacity(n);
@@ -1740,7 +1777,7 @@ impl EditorLayout {
             .enumerate()
             .map(|(idx, l)| {
                 !codes[idx]
-                    && callout_starts[idx].is_none()
+                    && !callout_is_header[idx]
                     && l.display.as_ref().is_some_and(|d| d.block.indent > 0)
             })
             .collect();
@@ -1756,7 +1793,7 @@ impl EditorLayout {
             .lines
             .iter()
             .enumerate()
-            .map(|(idx, l)| l.quote > 0 && !codes[idx] && callout_starts[idx].is_none())
+            .map(|(idx, l)| l.quote > 0 && !codes[idx] && !callout_is_header[idx])
             .collect();
         let is_hidden: Vec<bool> = self
             .lines
@@ -1889,10 +1926,20 @@ impl EditorLayout {
             } else {
                 Pixels::ZERO
             };
+            let is_code_end = codes[i] && (i + 1 == codes.len() || !codes[i + 1] || starts[i + 1]);
             line.pad_bottom = if line.callout_folded {
                 Pixels::ZERO
             } else if callout_last_visible[i] {
-                metrics.callout_margin + metrics.callout_padding_y
+                let inner_bottom = if is_code_end {
+                    metrics.code_padding_y
+                } else if image_height.is_some() || card_height.is_some() {
+                    metrics.image_padding
+                } else if table.is_some() {
+                    table_pad
+                } else {
+                    Pixels::ZERO
+                };
+                inner_bottom + metrics.callout_margin + metrics.callout_padding_y
             } else if callout_is_header[i] {
                 // small breathing room between callout title bar and its first body line
                 metrics.callout_padding_y * 0.45
@@ -1900,7 +1947,7 @@ impl EditorLayout {
                 metrics.image_padding
             } else if table.is_some() {
                 table_pad
-            } else if codes[i] && (i + 1 == codes.len() || !codes[i + 1] || starts[i + 1]) {
+            } else if is_code_end {
                 metrics.code_margin + metrics.code_padding_y
             } else if heading_level > 0 {
                 heading_bottom
@@ -1932,6 +1979,11 @@ impl EditorLayout {
                 Pixels::ZERO
             };
             line.table_handle_band = if line.table.as_ref().is_some_and(|table| table.header)
+                && line
+                    .display
+                    .as_ref()
+                    .and_then(|d| d.block.callout.as_ref())
+                    .is_none()
                 && blocks
                     .binary_search_by_key(&line.start, |block| block.range.start)
                     .is_ok_and(|index| {
@@ -1972,6 +2024,11 @@ impl EditorLayout {
             }
         }
         self.total_height = y;
+        if typography.list_style == ListStyle::DiamondGuides
+            && let Some(spans) = input.spans
+        {
+            self.list_guides = self.find_list_guides(spans, input.text);
+        }
         self.code_boxes = self.find_code_boxes(metrics);
         self.callout_boxes = self.find_callout_boxes(metrics);
         self.diagram_boxes = self.find_diagram_boxes(metrics);
@@ -2027,6 +2084,66 @@ impl EditorLayout {
         self
     }
 
+    fn find_list_guides(&self, spans: &[Span], text: &str) -> Vec<ListGuide> {
+        let delimiter = |item: &Span| {
+            text.get(item.markers.first()?.range.clone())?
+                .trim_start()
+                .chars()
+                .next()
+        };
+        let items: Vec<_> = spans
+            .iter()
+            .filter_map(|span| match span.kind {
+                SpanKind::ListItem { ordered, depth } => Some((span, ordered, depth)),
+                _ => None,
+            })
+            .collect();
+        items
+            .windows(2)
+            .filter_map(|pair| {
+                let (parent, ordered, depth) = pair[0];
+                let (child, _, child_depth) = pair[1];
+                if ordered || child_depth <= depth || child.range.start >= parent.range.end {
+                    return None;
+                }
+                let first = self.line_for_index(parent.range.start)?;
+                let first_line = &self.lines[first];
+                let indent = first_line.diamond_indent()?;
+                if first_line.callout_folded {
+                    return None;
+                }
+                let mut last = self.line_for_index(parent.range.end - 1)?;
+                while last > first && self.lines[last].len == 0 {
+                    last -= 1;
+                }
+                let sibling =
+                    items.partition_point(|(item, _, _)| item.range.start < parent.range.end);
+                let next = items
+                    .get(sibling)
+                    .and_then(|(item, ordered, sibling_depth)| {
+                        let index = self.line_for_index(item.range.start)?;
+                        let line = &self.lines[index];
+                        (!ordered
+                            && *sibling_depth == depth
+                            && delimiter(item) == delimiter(parent)
+                            && text
+                                .get(parent.range.end..item.range.start)?
+                                .trim()
+                                .is_empty()
+                            && line.x == first_line.x
+                            && line.diamond_indent() == Some(indent)
+                            && !line.callout_folded)
+                            .then_some(index)
+                    });
+                (last > first).then_some(ListGuide {
+                    first,
+                    last: next.unwrap_or(last),
+                    ends_at_marker: next.is_some(),
+                })
+            })
+            .collect()
+    }
+
     pub fn table_at(&self, point: Point<Pixels>) -> Option<&TableBox> {
         let index = self
             .table_boxes
@@ -2049,10 +2166,232 @@ impl EditorLayout {
         self.block_boxes.get(index).filter(|block| block.top <= y)
     }
 
-    /// Drop boundaries advance when the pointer crosses a block's midpoint.
-    pub fn drop_slot_at(&self, y: Pixels) -> usize {
-        self.block_boxes
-            .partition_point(|block| (block.top + block.bottom) / 2.0 < y)
+    /// Visual line range and vertical bounds `(first, last, top, bottom)` for block `index`,
+    /// expanding a callout header to cover the entire callout card (header + body).
+    pub(super) fn block_visual_span(&self, index: usize) -> Option<(usize, usize, Pixels, Pixels)> {
+        let block = self.block_boxes.iter().find(|b| b.index == index)?;
+        if let Some(c) = self.callout_boxes.iter().find(|c| c.first == block.first) {
+            let bottom = if c.folded {
+                let header = &self.lines[c.first];
+                header.y + header.height
+            } else {
+                let last_line = &self.lines[c.last];
+                (last_line.y + last_line.height).max(c.bottom)
+            };
+            Some((c.first, c.last, block.top, bottom))
+        } else {
+            Some((block.first, block.last, block.top, block.bottom))
+        }
+    }
+
+    /// Returns the callout enclosing `block` when `block` is a child inside a callout (not its
+    /// header).
+    pub(super) fn enclosing_callout(&self, block: &BlockBox) -> Option<&CalloutBox> {
+        self.callout_boxes
+            .iter()
+            .find(|c| c.first < block.first && block.last <= c.last)
+    }
+
+    /// Resolves the explicit [`diana_core::block_edit::DropTarget`] for a block drag at content
+    /// coordinate `y`. The document stays stationary during block drags, so hit-testing and the
+    /// painted drop indicator share exact 1:1 coordinates.
+    pub fn hit_drop_target(
+        &self,
+        y: Pixels,
+        from: usize,
+        protect_front: bool,
+    ) -> Option<diana_core::block_edit::DropTarget> {
+        use diana_core::block_edit::DropTarget;
+        let moving = self.block_boxes.get(from)?;
+        let moving_callout = self.callout_boxes.iter().any(|c| c.first == moving.first);
+        let min_top_level = usize::from(protect_front);
+
+        // 1. Inside an unfolded callout card (unless dragging another callout).
+        if !moving_callout
+            && let Some(c) = self
+                .callout_boxes
+                .iter()
+                .find(|c| !c.folded && c.top <= y && y <= c.bottom)
+            && let Some(callout_idx) = self.block_boxes.iter().position(|b| b.first == c.first)
+        {
+            let top_edge_zone = c.top + (c.header_bottom - c.top) * 0.35;
+            if y < top_edge_zone {
+                return Some(DropTarget::TopLevel {
+                    before: callout_idx.max(min_top_level),
+                });
+            }
+            let mut group_end = callout_idx + 1;
+            while group_end < self.block_boxes.len() && self.block_boxes[group_end].last <= c.last {
+                group_end += 1;
+            }
+            let children = &self.block_boxes[callout_idx + 1..group_end];
+            let offset = children.partition_point(|b| (b.top + b.bottom) * 0.5 < y);
+            return Some(DropTarget::InsideCallout {
+                callout: callout_idx,
+                before: callout_idx + 1 + offset,
+            });
+        }
+
+        // 2. Top-level slot: each callout counts as one unit spanning its full card height.
+        let mut i = 0;
+        while i < self.block_boxes.len() {
+            let b = &self.block_boxes[i];
+            if let Some(c) = self.callout_boxes.iter().find(|c| c.first == b.first) {
+                let mut group_end = i + 1;
+                while group_end < self.block_boxes.len()
+                    && self.block_boxes[group_end].last <= c.last
+                {
+                    group_end += 1;
+                }
+                if (c.top + c.bottom) * 0.5 >= y {
+                    return Some(DropTarget::TopLevel {
+                        before: i.max(min_top_level),
+                    });
+                }
+                i = group_end;
+            } else {
+                if (b.top + b.bottom) * 0.5 >= y {
+                    return Some(DropTarget::TopLevel {
+                        before: i.max(min_top_level),
+                    });
+                }
+                i += 1;
+            }
+        }
+        Some(DropTarget::TopLevel {
+            before: self.block_boxes.len().max(min_top_level),
+        })
+    }
+
+    /// Returns `(callout_start_byte, first_line_to_shift)` when `target` drops inside a callout,
+    /// so the callout container can smoothly expand to welcome the dragged block.
+    pub(super) fn callout_expand_anchor(
+        &self,
+        target: diana_core::block_edit::DropTarget,
+    ) -> Option<(usize, usize)> {
+        let diana_core::block_edit::DropTarget::InsideCallout { callout, before } = target else {
+            return None;
+        };
+        let header = self.block_boxes.get(callout)?;
+        let c = self
+            .callout_boxes
+            .iter()
+            .find(|c| c.first == header.first)?;
+        let mut group_end = callout + 1;
+        while group_end < self.block_boxes.len() && self.block_boxes[group_end].last <= c.last {
+            group_end += 1;
+        }
+        let shift_from = if before < group_end {
+            self.block_boxes[before].first
+        } else {
+            c.last + 1
+        };
+        Some((c.start, shift_from))
+    }
+
+    /// Visual geometry for the drop indicator line of `target` in content coordinates.
+    /// `callout_expand` is the current smooth expansion height of the target callout (`0` when
+    /// not expanded).
+    pub(super) fn drop_indicator(
+        &self,
+        target: diana_core::block_edit::DropTarget,
+        width: Pixels,
+        metrics: &BlockMetrics,
+        callout_expand: Pixels,
+    ) -> Option<DropIndicator> {
+        use diana_core::block_edit::DropTarget;
+        match target {
+            DropTarget::InsideCallout { callout, before } => {
+                let header = self.block_boxes.get(callout)?;
+                let c = self
+                    .callout_boxes
+                    .iter()
+                    .find(|c| c.first == header.first)?;
+                let mut group_end = callout + 1;
+                while group_end < self.block_boxes.len()
+                    && self.block_boxes[group_end].last <= c.last
+                {
+                    group_end += 1;
+                }
+                let y = if callout + 1 == group_end {
+                    (c.header_bottom + c.bottom + callout_expand) * 0.5
+                } else if before <= callout + 1 {
+                    let first_child = &self.block_boxes[callout + 1];
+                    (c.header_bottom + first_child.top + callout_expand) * 0.5
+                } else if before >= group_end {
+                    c.bottom + callout_expand * 0.5 - metrics.callout_padding_y * 0.5
+                } else {
+                    let prev = &self.block_boxes[before - 1];
+                    let next = &self.block_boxes[before];
+                    (prev.bottom + next.top + callout_expand) * 0.5
+                };
+                let left = metrics.callout_padding_x;
+                let right = (width - metrics.callout_padding_x).max(left + px(20.0));
+                Some(DropIndicator {
+                    y,
+                    left,
+                    right,
+                    highlight_callout: Some(c.start),
+                })
+            }
+            DropTarget::TopLevel { before } => {
+                let prev_bottom = before.checked_sub(1).and_then(|idx| {
+                    let prev = self.block_boxes.get(idx)?;
+                    let callout_bottom = self
+                        .callout_boxes
+                        .iter()
+                        .find(|c| c.first <= prev.first && prev.last <= c.last)
+                        .map(|c| c.bottom);
+                    Some(callout_bottom.unwrap_or(prev.bottom))
+                });
+                let next_top = self.block_boxes.get(before).map(|next| {
+                    self.callout_boxes
+                        .iter()
+                        .find(|c| c.first == next.first)
+                        .map_or(next.top, |c| c.top)
+                });
+                let y = match (prev_bottom, next_top) {
+                    (Some(pb), Some(nt)) => (pb + nt) * 0.5,
+                    (None, Some(nt)) => (nt - px(4.0)).max(px(1.0)),
+                    (Some(pb), None) => pb + px(4.0),
+                    (None, None) => px(2.0),
+                };
+                // Align the indicator left edge to nested list indentation when dropping inside
+                // an indented list level.
+                let list_indent = |idx: usize| -> Pixels {
+                    let Some(block) = self.block_boxes.get(idx) else {
+                        return Pixels::ZERO;
+                    };
+                    let Some(line) = self.lines.get(block.first) else {
+                        return Pixels::ZERO;
+                    };
+                    let is_list = line
+                        .display
+                        .as_ref()
+                        .is_some_and(|d| d.block.gutter.is_some());
+                    if is_list && line.x > metrics.gutter_width {
+                        (line.x - metrics.gutter_width).max(Pixels::ZERO)
+                    } else {
+                        Pixels::ZERO
+                    }
+                };
+                let next_indent = list_indent(before);
+                let prev_indent = before.checked_sub(1).map_or(Pixels::ZERO, list_indent);
+                let left = if next_indent > Pixels::ZERO {
+                    next_indent
+                } else if prev_indent > Pixels::ZERO && self.block_boxes.get(before).is_some() {
+                    prev_indent.min(next_indent)
+                } else {
+                    Pixels::ZERO
+                };
+                Some(DropIndicator {
+                    y,
+                    left,
+                    right: width,
+                    highlight_callout: None,
+                })
+            }
+        }
     }
 
     pub(super) fn drag_geometry(
@@ -2064,21 +2403,38 @@ impl EditorLayout {
         match source {
             Handle::Block(from) => {
                 let block = self.block_boxes.get(from)?;
-                let height = block.bottom - block.top;
-                let gap = self.block_boxes.get(from + 1).map_or_else(
+                // Dragging a callout's header lifts the entire callout card (header + all body
+                // blocks) as one unit.
+                let callout = self.callout_boxes.iter().find(|c| c.first == block.first);
+                let (group_len, top, bottom, first, last) = match callout {
+                    Some(c) => {
+                        let mut end = from + 1;
+                        while end < self.block_boxes.len() && self.block_boxes[end].last <= c.last {
+                            end += 1;
+                        }
+                        let last_line = &self.lines[c.last];
+                        let bottom =
+                            (last_line.y + last_line.height).max(self.block_boxes[end - 1].bottom);
+                        (end - from, block.top, bottom, c.first, c.last)
+                    }
+                    None => (1, block.top, block.bottom, block.first, block.last),
+                };
+                let height = bottom - top;
+                let gap = self.block_boxes.get(from + group_len).map_or_else(
                     || {
                         from.checked_sub(1)
-                            .map_or(Pixels::ZERO, |i| block.top - self.block_boxes[i].bottom)
+                            .map_or(Pixels::ZERO, |i| top - self.block_boxes[i].bottom)
                     },
-                    |next| next.top - block.bottom,
+                    |next| next.top - bottom,
                 );
                 Some(DragGeometry {
                     from,
+                    group_len,
                     count: self.block_boxes.len(),
                     extent: height + gap.max(Pixels::ZERO),
-                    bounds: Bounds::new(point(Pixels::ZERO, block.top), size(width, height)),
-                    first: block.first,
-                    last: block.last,
+                    bounds: Bounds::new(point(Pixels::ZERO, top), size(width, height)),
+                    first,
+                    last,
                 })
             }
             Handle::Table(start, handle) => {
@@ -2116,6 +2472,7 @@ impl EditorLayout {
                 };
                 Some(DragGeometry {
                     from,
+                    group_len: 1,
                     count,
                     extent,
                     bounds,
@@ -2153,15 +2510,35 @@ impl EditorLayout {
         let mut boxes: Vec<CodeBox> = Vec::new();
         let mut open = false;
         for (i, line) in self.lines.iter().enumerate() {
-            if line.code == CodeLine::None {
+            if line.code == CodeLine::None || line.callout_folded {
                 open = false;
                 continue;
             }
+            let callout_start = line
+                .display
+                .as_ref()
+                .and_then(|d| d.block.callout.as_ref())
+                .map(|c| c.start);
+            let is_callout_last = callout_start.is_some_and(|cs| {
+                self.lines.get(i + 1).is_none_or(|next| {
+                    next.callout_folded
+                        || next
+                            .display
+                            .as_ref()
+                            .and_then(|d| d.block.callout.as_ref())
+                            .is_none_or(|nc| nc.start != cs)
+                })
+            });
             let preview_extra = line
                 .diagram_preview
                 .as_ref()
                 .map_or(Pixels::ZERO, |s| s.height + metrics.image_padding * 2.0);
-            let bottom = line.y + line.height - metrics.code_margin - preview_extra;
+            let trailing_margin = if is_callout_last {
+                metrics.callout_margin + metrics.callout_padding_y
+            } else {
+                metrics.code_margin
+            };
+            let bottom = line.y + line.height - trailing_margin - preview_extra;
             // a block that starts right under another one is a box of its own
             let starts = line.display.as_ref().is_some_and(|d| d.block.code_start);
             match boxes.last_mut().filter(|_| open && !starts) {
@@ -2173,6 +2550,11 @@ impl EditorLayout {
                     open = true;
                     boxes.push(CodeBox {
                         left: (line.x - metrics.code_padding_x).max(Pixels::ZERO),
+                        right_inset: if callout_start.is_some() {
+                            metrics.callout_padding_x
+                        } else {
+                            Pixels::ZERO
+                        },
                         top: line.y + metrics.code_margin,
                         bottom,
                         first: i,
@@ -2181,6 +2563,7 @@ impl EditorLayout {
                             .display
                             .as_ref()
                             .and_then(|d| d.block.code_label.clone()),
+                        callout_start,
                     });
                 }
             }
@@ -2298,13 +2681,14 @@ impl EditorLayout {
     /// The line whose picture is under `at` (editor coordinates), if it is drawn there.
     pub fn image_at(&self, at: Point<Pixels>) -> Option<usize> {
         self.lines.iter().position(|line| {
-            line.image.as_ref().is_some_and(|slot| {
-                let (left, top) = (line.x + px(super::image::INSET), line.y + line.pad_top);
-                at.x >= left
-                    && at.x <= left + slot.width
-                    && at.y >= top
-                    && at.y <= top + slot.height
-            })
+            !line.callout_folded
+                && line.image.as_ref().is_some_and(|slot| {
+                    let (left, top) = (line.x + px(super::image::INSET), line.y + line.pad_top);
+                    at.x >= left
+                        && at.x <= left + slot.width
+                        && at.y >= top
+                        && at.y <= top + slot.height
+                })
         })
     }
 
@@ -2375,9 +2759,9 @@ impl EditorLayout {
         if at.x < Pixels::ZERO || at.x > width {
             return None;
         }
-        self.code_boxes
-            .iter()
-            .find(|b| b.left <= at.x && b.top <= at.y && at.y <= b.bottom)
+        self.code_boxes.iter().find(|b| {
+            b.left <= at.x && at.x <= width - b.right_inset && b.top <= at.y && at.y <= b.bottom
+        })
     }
 
     pub fn copy_button_bounds(&self, code: &CodeBox, width: Pixels) -> Bounds<Pixels> {
@@ -2396,8 +2780,16 @@ impl EditorLayout {
     }
 
     /// The code of a block as it would be copied: its code lines (not the fences) one per line.
+    /// For code blocks nested inside a callout or quote, the enclosing quote prefix is stripped.
     /// `None` for a block without any (an empty one).
     pub fn code_text(&self, text: &str, code_box: &CodeBox) -> Option<String> {
+        let open_line = &self.lines[code_box.first];
+        let open_src = &text[open_line.start..open_line.start + open_line.len];
+        let quote_depth = open_src
+            .bytes()
+            .take_while(|b| matches!(b, b' ' | b'>'))
+            .filter(|&b| b == b'>')
+            .count();
         let lines: Vec<&str> = self.lines[code_box.first..=code_box.last]
             .iter()
             .filter(|l| {
@@ -2405,7 +2797,30 @@ impl EditorLayout {
                     .as_ref()
                     .is_some_and(|d| d.block.code == CodeLine::Content)
             })
-            .map(|l| &text[l.start..l.start + l.len])
+            .map(|l| {
+                let raw = &text[l.start..l.start + l.len];
+                if quote_depth == 0 {
+                    return raw;
+                }
+                let bytes = raw.as_bytes();
+                let (mut i, mut d) = (0, 0);
+                while d < quote_depth {
+                    let mut j = i;
+                    while j < i + 3 && bytes.get(j) == Some(&b' ') {
+                        j += 1;
+                    }
+                    if bytes.get(j) != Some(&b'>') {
+                        break;
+                    }
+                    j += 1;
+                    d += 1;
+                    if bytes.get(j) == Some(&b' ') {
+                        j += 1;
+                    }
+                    i = j;
+                }
+                &raw[i..]
+            })
             .collect();
         (!lines.is_empty()).then(|| lines.join("\n"))
     }
@@ -2494,7 +2909,8 @@ impl EditorLayout {
             if line.cells.is_empty() {
                 return line.start;
             }
-            let column = column_at(&table.columns, pt.x).min(line.cells.len() - 1);
+            let column = column_at(&table.columns, (pt.x - table.left).max(Pixels::ZERO))
+                .min(line.cells.len() - 1);
             let cell = &line.cells[column];
             let rows = (line.height - line.pad_top - line.pad_bottom).max(px(1.0));
             let local_y = (y - line.y - line.pad_top)
@@ -2728,7 +3144,7 @@ impl EditorLayout {
                     let lh = line.line_height;
                     let col_right = table_geom.columns[..=c]
                         .iter()
-                        .fold(Pixels::ZERO, |acc, w| acc + *w);
+                        .fold(table_geom.left, |acc, w| acc + *w);
                     if (p0.y - p1.y).abs() < px(0.5) {
                         rects.push(Bounds::new(
                             point(cell.x + p0.x, line.y + line.pad_top + p0.y),
@@ -2759,6 +3175,7 @@ impl EditorLayout {
             let lh = line.line_height;
             let text_height = line.height - line.pad_top - line.pad_bottom;
             let rows = ((f32::from(text_height) / f32::from(lh).max(1.0)).round() as usize).max(1);
+            let line_right = (line.x + line.wrap_width).min(width);
             for row in 0..rows {
                 let y = line.y + line.pad_top + lh * row as f32;
                 if y + lh <= a.y || y > b.y {
@@ -2767,7 +3184,7 @@ impl EditorLayout {
                 let is_start = a.y >= y && a.y < y + lh;
                 let is_end = b.y >= y && b.y < y + lh;
                 let x0 = if is_start { a.x } else { line.x };
-                let x1 = if is_end { b.x } else { width };
+                let x1 = if is_end { b.x } else { line_right };
                 rects.push(Bounds::new(point(x0, y), size((x1 - x0).max(px(2.0)), lh)));
             }
         }

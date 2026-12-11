@@ -15,14 +15,18 @@ mod scroll;
 mod style;
 mod table;
 
+pub(crate) use card_paint::link_card_preview;
 pub use element::HighlightPreview;
+pub(crate) use element::paint_list_diamond;
+pub(crate) use layout::list_gutter_text;
 pub use scroll::{
     FOCUS_DIM_OPACITY_DEFAULT, FOCUS_DIM_OPACITY_STEP, FOCUS_SHADE_OPACITY_DEFAULT,
     FOCUS_SHADE_OPACITY_STEP, OutlineScroll, OutlineScrollStyle, TypewriterDim, bottom_overscroll,
     clamp_focus_dim_opacity, clamp_focus_shade_opacity,
 };
 pub use style::{
-    HighlightColor, HighlightStyle, Palette, Typography, callout_colors, default_mono_font_family,
+    HighlightColor, HighlightStyle, ListStyle, Palette, Typography, callout_colors,
+    default_mono_font_family,
 };
 
 use crate::diagram;
@@ -97,6 +101,7 @@ actions!(
         Copy,
         Cut,
         Paste,
+        PastePlain,
         Undo,
         Redo,
         MoveBlockUp,
@@ -190,12 +195,19 @@ pub(crate) struct EditorAnim {
     pub(crate) callout_fold: Option<block_anim::CalloutFoldAnim>,
     /// Active exit animation for a deleted block in Live mode.
     pub(crate) block_delete: Option<block_anim::BlockDelete>,
+    /// Smooth expansion of a callout card while dragging a block inside it:
+    /// `(callout_start_byte, shift_from_line, linear progress 0..=1)`.
+    pub(crate) callout_drag_expand: Option<(usize, usize, f32)>,
+    /// Post-drop settle-in and neighbor FLIP animation after releasing a block drag.
+    pub(crate) block_drop: Option<block_anim::BlockDropAnim>,
     /// Start time of the current async loading pulse (cards / diagrams), `None` when idle.
     pub(crate) loading_epoch: Option<Instant>,
     /// Smooth viewport scroll controller that keeps the caret in view.
     pub(crate) caret_scroll: scroll::CaretScroll,
     /// Brief paint-only highlight pulse on the target heading after an outline jump.
     pub(crate) jump_flash: Option<scroll::JumpFlash>,
+    /// Brief paint-only highlight pulse over the affected range after an undo or redo.
+    pub(crate) edit_flash: Option<scroll::EditFlash>,
     /// Paint-only spotlight dim state for typewriter mode.
     pub(crate) focus_dim: scroll::FocusDim,
 }
@@ -210,9 +222,12 @@ impl EditorAnim {
         self.block_spawn = None;
         self.callout_fold = None;
         self.block_delete = None;
+        self.callout_drag_expand = None;
+        self.block_drop = None;
         self.loading_epoch = None;
         self.caret_scroll.cancel();
         self.jump_flash = None;
+        self.edit_flash = None;
         self.focus_dim.reset();
     }
 
@@ -296,6 +311,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new(command!("c"), Copy, c),
         KeyBinding::new(command!("x"), Cut, c),
         KeyBinding::new(command!("v"), Paste, c),
+        KeyBinding::new(command!("shift-v"), PastePlain, c),
         KeyBinding::new(command!("z"), Undo, c),
         KeyBinding::new(command!("y"), Redo, c),
         KeyBinding::new(command!("shift-z"), Redo, c),
@@ -507,6 +523,8 @@ pub struct Editor {
     block_drag_focus: Option<gpui::Subscription>,
     block_drag_frame_pending: bool,
     drag_motion: Rc<drag::DragMotion>,
+    /// Cached 0.80x scaled snapshot of the dragged block for the floating drag card.
+    pub(crate) drag_card: RefCell<Option<Rc<element::DragCardSnapshot>>>,
     /// The block whose code was just copied (first line) and when: its button shows a tick.
     pub(crate) copied_code: Option<(usize, Instant)>,
     /// The link card whose URL was just copied (block start) and when: its button shows a tick.
@@ -684,6 +702,16 @@ pub(crate) fn drag_selection(
     }
 }
 
+/// A horizontal block edge in window coordinates (horizontal rule, code block, callout, image,
+/// diagram, or link card top) that external overlays can align to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EditorPerch {
+    pub id: u64,
+    pub left_x: Pixels,
+    pub right_x: Pixels,
+    pub y: Pixels,
+}
+
 impl Editor {
     pub fn new(doc: Document, cx: &mut Context<Self>) -> Self {
         Self {
@@ -727,6 +755,7 @@ impl Editor {
             block_drag_focus: None,
             block_drag_frame_pending: false,
             drag_motion: Rc::default(),
+            drag_card: RefCell::new(None),
             copied_code: None,
             copied_card: None,
             callout_folds: std::collections::HashMap::new(),
@@ -797,6 +826,123 @@ impl Editor {
             point(bounds.origin.x + at.x, bounds.origin.y + moved + at.y),
             gpui::size(px(1.0), layout.line_height_at(head)),
         ))
+    }
+
+    /// Current vertical scroll offset of the editor's outer scroll container (`<= 0`).
+    pub fn scroll_offset_y(&self) -> Pixels {
+        self.scroll.as_ref().map_or(Pixels::ZERO, |s| s.offset().y)
+    }
+
+    /// Left and right edge of the text column in window coordinates (from the last paint), so
+    /// decoration behind the text can keep clear of it.
+    pub fn text_column(&self) -> Option<(Pixels, Pixels)> {
+        let b = self.last_bounds?;
+        Some((b.origin.x, b.origin.x + b.size.width))
+    }
+
+    /// Returns horizontal block top edges currently laid out in window coordinates (horizontal
+    /// rules, code blocks, callouts, link cards, diagrams, and standalone images), excluding the
+    /// block containing the caret so overlays never obscure active editing.
+    pub fn visible_perches(&self) -> Vec<EditorPerch> {
+        if !self.live {
+            return Vec::new();
+        }
+        let (Some(layout), Some(bounds)) = (self.layout.as_ref(), self.last_bounds) else {
+            return Vec::new();
+        };
+        let moved = self
+            .scroll
+            .as_ref()
+            .map_or(Pixels::ZERO, |s| s.offset().y - self.last_scroll_y);
+        let head = self.doc.selection().head;
+        let caret_line = layout
+            .lines
+            .partition_point(|l| l.start + l.len < head)
+            .min(layout.lines.len().saturating_sub(1));
+        let mut out = Vec::new();
+        let mut push = |id: u64, left_x: Pixels, right_x: Pixels, y: Pixels| {
+            if right_x - left_x >= px(52.0) {
+                out.push(EditorPerch {
+                    id,
+                    left_x,
+                    right_x,
+                    y,
+                });
+            }
+        };
+
+        for cb in &layout.code_boxes {
+            if caret_line >= cb.first && caret_line <= cb.last {
+                continue;
+            }
+            push(
+                (1u64 << 56) | (cb.first as u64),
+                bounds.origin.x + cb.left + px(8.0),
+                bounds.origin.x + bounds.size.width - cb.right_inset - px(44.0),
+                bounds.origin.y + moved + cb.top,
+            );
+        }
+
+        for cb in &layout.callout_boxes {
+            if caret_line >= cb.first && caret_line <= cb.last {
+                continue;
+            }
+            push(
+                (2u64 << 56) | (cb.start as u64),
+                bounds.origin.x + px(8.0),
+                bounds.origin.x + bounds.size.width - px(44.0),
+                bounds.origin.y + moved + cb.top,
+            );
+        }
+
+        for card in &layout.card_boxes {
+            if caret_line == card.line {
+                continue;
+            }
+            push(
+                (3u64 << 56) | (card.start as u64),
+                bounds.origin.x + card.rect.origin.x + px(8.0),
+                bounds.origin.x + card.rect.right() - px(44.0),
+                bounds.origin.y + moved + card.rect.origin.y,
+            );
+        }
+
+        for db in &layout.diagram_boxes {
+            if caret_line >= db.first && caret_line <= db.last {
+                continue;
+            }
+            push(
+                (4u64 << 56) | (db.start as u64),
+                bounds.origin.x + px(8.0),
+                bounds.origin.x + bounds.size.width - px(92.0),
+                bounds.origin.y + moved + db.top,
+            );
+        }
+
+        for (idx, line) in layout.lines.iter().enumerate() {
+            if idx == caret_line || line.callout_folded {
+                continue;
+            }
+            if line.display.as_ref().is_some_and(|d| d.block.rule) {
+                push(
+                    (5u64 << 56) | (idx as u64),
+                    bounds.origin.x + px(8.0),
+                    bounds.origin.x + bounds.size.width - px(8.0),
+                    bounds.origin.y + moved + line.y + line.height * 0.5,
+                );
+            } else if let Some(img) = &line.image
+                && line.diagram_start.is_none()
+            {
+                push(
+                    (6u64 << 56) | (idx as u64),
+                    bounds.origin.x + line.x + px(4.0),
+                    bounds.origin.x + line.x + img.width - px(4.0),
+                    bounds.origin.y + moved + line.y + line.pad_top,
+                );
+            }
+        }
+
+        out
     }
 
     /// Window coordinates of the current non-empty selection's first line in Live mode, for
@@ -983,12 +1129,51 @@ impl Editor {
         rel_path: &str,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.apply_link_completion_with_anchor(title, rel_path, None, cx)
+    }
+
+    /// Replaces the active link trigger with a standard Markdown link (with optional `#anchor`
+    /// and honoring any `|label` alias in the trigger) as one undo step.
+    pub fn apply_link_completion_with_anchor(
+        &mut self,
+        title: &str,
+        rel_path: &str,
+        anchor: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(trigger) = self.link_suggest.take() else {
             return false;
         };
         self.link_suggest_active = false;
         self.link_dismissed = None;
-        let edit = link::apply_link_completion(self.doc.text(), &trigger, title, rel_path);
+        let edit = link::apply_link_completion_with_anchor(
+            self.doc.text(),
+            &trigger,
+            title,
+            rel_path,
+            anchor,
+        );
+        self.edit(cx, |d, now| d.apply_edit(edit, now));
+        true
+    }
+
+    /// Applies byte-exact link rewrites (e.g. after renaming a linked note) to the open document.
+    pub fn apply_link_rewrites(
+        &mut self,
+        rewrites: &[link::LinkRewrite],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if rewrites.is_empty() {
+            return false;
+        }
+        let updated = link::apply_link_rewrites(self.doc.text(), rewrites);
+        let len = self.doc.text().len();
+        let caret = self.doc.selection().head.min(updated.len());
+        let edit = diana_core::FormatEdit {
+            range: 0..len,
+            replacement: updated,
+            selection: diana_core::Selection::caret(caret),
+        };
         self.edit(cx, |d, now| d.apply_edit(edit, now));
         true
     }
@@ -1258,6 +1443,18 @@ impl Editor {
         });
     }
 
+    /// Moves a block to an explicit [`block_edit::DropTarget`] as one undo step.
+    pub fn move_block_to(
+        &mut self,
+        from: usize,
+        target: block_edit::DropTarget,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_block(cx, |text, spans| {
+            block_edit::move_block_to(text, spans, from, target)
+        });
+    }
+
     /// Puts a block's Markdown on the clipboard (without its trailing line break).
     pub fn copy_block(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
         let Some(range) = self
@@ -1286,8 +1483,8 @@ impl Editor {
     pub fn block_vertical_bounds(&self, index: usize) -> Option<(Pixels, Pixels)> {
         let bounds = self.last_bounds?;
         let layout = self.layout.as_ref()?;
-        let b = layout.block_boxes.iter().find(|b| b.index == index)?;
-        Some((bounds.origin.y + b.top, bounds.origin.y + b.bottom))
+        let (_, _, top, bottom) = layout.block_visual_span(index)?;
+        Some((bounds.origin.y + top, bounds.origin.y + bottom))
     }
 
     /// Converts top-level block `index` into `target` as one undo step.
@@ -1305,13 +1502,16 @@ impl Editor {
     /// Deletes a block as one undo step.
     pub fn delete_block(&mut self, index: usize, cx: &mut Context<Self>) {
         let pending_delete = self.layout.as_ref().and_then(|layout| {
-            let b = layout.block_boxes.iter().find(|b| b.index == index)?;
-            let top = layout.lines.get(b.first).map_or(b.top, |l| l.y.min(b.top));
+            let (first, last, span_top, span_bottom) = layout.block_visual_span(index)?;
+            let top = layout
+                .lines
+                .get(first)
+                .map_or(span_top, |l| l.y.min(span_top));
             let bottom = layout
                 .lines
-                .get(b.last)
-                .map_or(b.bottom, |l| (l.y + l.height).max(b.bottom));
-            self.capture_block_delete(b.first, b.last, b.first, top, bottom, cx)
+                .get(last)
+                .map_or(span_bottom, |l| (l.y + l.height).max(span_bottom));
+            self.capture_block_delete(first, last, first, top, bottom, cx)
         });
         let prev_version = self.version;
         self.edit_block(cx, |text, spans| {
@@ -1743,6 +1943,7 @@ impl Editor {
             let mut anim = self.anim.borrow_mut();
             anim.callout_fold = None;
             anim.block_delete = None;
+            anim.edit_flash = None;
             anim.focus_dim.wake();
         }
         self.hovered_block = None;
@@ -2186,7 +2387,8 @@ impl Editor {
         true
     }
 
-    /// Tab: next cell in a table, indents list lines, anywhere else inserts spaces.
+    /// Tab: next cell in a table, indents list lines (or selected lines in Source mode), anywhere
+    /// else inserts spaces.
     fn tab(&mut self, cx: &mut Context<Self>) {
         if self.slash_key(SlashKey::Accept, cx) || self.link_suggest_key(SlashKey::Accept, cx) {
             return;
@@ -2196,7 +2398,22 @@ impl Editor {
             return;
         }
         self.unmark();
-        if self.doc.indent(false, Instant::now()) {
+        if self.doc.selection().is_empty() {
+            let head = self.doc.selection().head;
+            let spans = self.spans().unwrap_or_default();
+            if let Some(target) = diana_core::typing::tab_out_target(self.doc.text(), &spans, head)
+            {
+                self.doc.set_selection(Selection::caret(target));
+                self.moved(cx);
+                cx.emit(EditorEvent::TypeSound(TypeSoundKind::Space));
+                return;
+            }
+        }
+        if self.doc.indent(false, Instant::now())
+            || (!self.live
+                && !self.doc.selection().is_empty()
+                && self.doc.indent_lines(false, Instant::now()))
+        {
             self.changed(cx);
         } else {
             self.edit(cx, |d, now| d.insert(TAB, now));
@@ -2204,14 +2421,19 @@ impl Editor {
         cx.emit(EditorEvent::TypeSound(TypeSoundKind::Space));
     }
 
-    /// Shift+Tab: previous cell in a table, outdents list lines, does nothing elsewhere.
+    /// Shift+Tab: previous cell in a table, outdents list lines (or arbitrary lines in Source
+    /// mode), does nothing elsewhere.
     fn outdent(&mut self, cx: &mut Context<Self>) {
         if self.table_tab(true, cx) {
             cx.emit(EditorEvent::TypeSound(TypeSoundKind::Space));
             return;
         }
         self.unmark();
-        if self.doc.indent(true, Instant::now()) {
+        if self.doc.indent(true, Instant::now())
+            || (!self.live
+                && !self.doc.selection().is_empty()
+                && self.doc.indent_lines(true, Instant::now()))
+        {
             self.changed(cx);
             cx.emit(EditorEvent::TypeSound(TypeSoundKind::Space));
         }
@@ -2349,12 +2571,29 @@ impl Editor {
     }
 
     fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+        self.paste_inner(true, cx);
+    }
+
+    fn paste_plain(&mut self, _: &PastePlain, _: &mut Window, cx: &mut Context<Self>) {
+        self.paste_inner(false, cx);
+    }
+
+    fn paste_inner(&mut self, smart: bool, cx: &mut Context<Self>) {
         let Some(item) = cx.read_from_clipboard() else {
             return;
         };
         // text wins: a browser copies the picture next to the words it copied
         if let Some(text) = item.text() {
             let mut range = self.doc.selection().range();
+            if smart {
+                let spans = self.spans().unwrap_or_default();
+                if let Some(edit) =
+                    diana_core::typing::smart_paste(self.doc.text(), &spans, range.clone(), &text)
+                {
+                    self.edit(cx, |d, now| d.apply_edit(edit, now));
+                    return;
+                }
+            }
             let (text, _) = self.prepare_callout_input(&mut range, &text);
             self.edit(cx, |d, now| {
                 d.replace(range, &text, diana_core::EditKind::Other, now)
@@ -2577,16 +2816,18 @@ impl Editor {
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
         self.marked_range = None;
         self.anim.borrow_mut().block_spawn = None;
-        if self.doc.undo() {
+        if let Some(range) = self.doc.undo_range() {
             self.changed(cx);
+            self.anim.borrow_mut().edit_flash = Some(scroll::EditFlash::new(range, Instant::now()));
         }
     }
 
     fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
         self.marked_range = None;
         self.anim.borrow_mut().block_spawn = None;
-        if self.doc.redo() {
+        if let Some(range) = self.doc.redo_range() {
             self.changed(cx);
+            self.anim.borrow_mut().edit_flash = Some(scroll::EditFlash::new(range, Instant::now()));
         }
     }
 
@@ -2847,6 +3088,7 @@ impl Editor {
             self.block_drag = Some(BlockDrag {
                 source,
                 slot: 0,
+                target: None,
                 start: event.position,
                 grab,
                 active: false,
@@ -3148,12 +3390,32 @@ impl Editor {
     /// Cancels a handle gesture when its editor loses focus or its document changes.
     pub fn cancel_block_drag(&mut self, cx: &mut Context<Self>) -> bool {
         self.block_drag_focus = None;
-        let cancelled = self.block_drag.take().is_some();
+        let drag = self.block_drag.take();
+        *self.drag_card.borrow_mut() = None;
         Rc::make_mut(&mut self.drag_motion).clear();
-        if cancelled {
+        if let Some(drag) = drag {
+            let mut anim = self.anim.borrow_mut();
+            anim.callout_drag_expand = None;
+            if drag.active
+                && let Handle::Block(from) = drag.source
+                && let Some(layout) = self.layout.as_ref()
+                && let Some(block) = layout.block_boxes.get(from)
+            {
+                let release_origin = element::block_drag_card_origin(self.last_mouse, drag.grab);
+                let start_byte = layout.lines[block.first].start;
+                anim.block_drop = Some(block_anim::BlockDropAnim::new(
+                    release_origin,
+                    start_byte,
+                    Vec::new(),
+                    false,
+                ));
+            }
+            drop(anim);
             cx.notify();
+            true
+        } else {
+            false
         }
-        cancelled
     }
 
     fn finish_block_drag(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
@@ -3162,7 +3424,9 @@ impl Editor {
         let Some(drag) = self.block_drag.take() else {
             return;
         };
+        *self.drag_card.borrow_mut() = None;
         self.block_drag_focus = None;
+        self.anim.borrow_mut().callout_drag_expand = None;
         if drag.active {
             if self
                 .scroll
@@ -3170,7 +3434,39 @@ impl Editor {
                 .is_none_or(|scroll| scroll.bounds().contains(&position))
             {
                 match drag.source {
-                    Handle::Block(from) => self.move_block(from, drag.slot, cx),
+                    Handle::Block(from) => {
+                        if let Some(target) = drag.target {
+                            let release_origin =
+                                element::block_drag_card_origin(position, drag.grab);
+                            let old_neighbors = self.capture_drop_neighbors(from);
+                            let prev_version = self.version;
+                            self.move_block_to(from, target, cx);
+                            if self.version != prev_version {
+                                let moved_start = self.doc.selection().head;
+                                let mut anim = self.anim.borrow_mut();
+                                anim.block_spawn = None;
+                                anim.block_delete = None;
+                                anim.block_drop = Some(block_anim::BlockDropAnim::new(
+                                    release_origin,
+                                    moved_start,
+                                    old_neighbors,
+                                    true,
+                                ));
+                            } else if let Some(layout) = self.layout.as_ref()
+                                && let Some(block) = layout.block_boxes.get(from)
+                            {
+                                // No-op drop: spring the card smoothly back home.
+                                let start_byte = layout.lines[block.first].start;
+                                self.anim.borrow_mut().block_drop =
+                                    Some(block_anim::BlockDropAnim::new(
+                                        release_origin,
+                                        start_byte,
+                                        Vec::new(),
+                                        false,
+                                    ));
+                            }
+                        }
+                    }
                     Handle::Table(start, handle) => {
                         let op = match handle {
                             TableHandle::Row(from) => TableOp::MoveRow {
@@ -3187,6 +3483,18 @@ impl Editor {
                         });
                     }
                 }
+            } else if let Handle::Block(from) = drag.source
+                && let Some(layout) = self.layout.as_ref()
+                && let Some(block) = layout.block_boxes.get(from)
+            {
+                let release_origin = element::block_drag_card_origin(position, drag.grab);
+                let start_byte = layout.lines[block.first].start;
+                self.anim.borrow_mut().block_drop = Some(block_anim::BlockDropAnim::new(
+                    release_origin,
+                    start_byte,
+                    Vec::new(),
+                    false,
+                ));
             }
         } else if self.handle_under_pointer(position) == Some(drag.source) {
             match drag.source {
@@ -3203,6 +3511,27 @@ impl Editor {
         cx.notify();
     }
 
+    fn capture_drop_neighbors(&self, from: usize) -> Vec<(u64, Pixels)> {
+        let Some(layout) = self.layout.as_ref() else {
+            return Vec::new();
+        };
+        let Some((m_first, m_last, _, _)) = layout.block_visual_span(from) else {
+            return Vec::new();
+        };
+        let text = self.doc.text();
+        layout
+            .block_boxes
+            .iter()
+            .filter(|b| !(b.first >= m_first && b.last <= m_last))
+            .map(|b| {
+                let start = layout.lines[b.first].start;
+                let last = &layout.lines[b.last];
+                let end = (last.start + last.len).min(text.len());
+                (block_anim::block_text_hash(&text[start..end]), b.top)
+            })
+            .collect()
+    }
+
     fn update_block_slot(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         let (Some(mut drag), Some(layout), Some(bounds)) =
             (self.block_drag, self.layout.as_ref(), self.last_bounds)
@@ -3217,34 +3546,33 @@ impl Editor {
                 .as_ref()
                 .map_or(Pixels::ZERO, |s| s.offset().y - self.last_scroll_y);
             let local = position - bounds.origin - point(Pixels::ZERO, scroll_delta);
-            drag.slot = match drag.source {
-                Handle::Block(_) => {
+            match drag.source {
+                Handle::Block(from) => {
                     let protect_front = self.blocks().is_some_and(|blocks| {
                         blocks
                             .first()
                             .is_some_and(|block| block.kind == BlockKind::FrontMatter)
                     });
-                    layout.drop_slot_at(local.y).max(usize::from(protect_front))
+                    drag.target = layout.hit_drop_target(local.y, from, protect_front);
                 }
                 Handle::Table(start, handle) => {
                     let Some(table) = layout.table_starting_at(start) else {
                         self.cancel_block_drag(cx);
                         return;
                     };
-                    table.drop_slot(handle, local)
+                    drag.slot = table.drop_slot(handle, local);
+                    if let Some(geometry) = layout.drag_geometry(drag.source, bounds.size.width) {
+                        Rc::make_mut(&mut self.drag_motion).retarget(
+                            geometry.count,
+                            geometry.from,
+                            geometry.group_len,
+                            drag.slot,
+                            geometry.extent,
+                            Instant::now(),
+                        );
+                    }
                 }
-            };
-        }
-        if drag.active
-            && let Some(geometry) = layout.drag_geometry(drag.source, bounds.size.width)
-        {
-            Rc::make_mut(&mut self.drag_motion).retarget(
-                geometry.count,
-                geometry.from,
-                drag.slot,
-                geometry.extent,
-                Instant::now(),
-            );
+            }
         }
         self.block_drag = Some(drag);
     }
@@ -3558,6 +3886,7 @@ enum Handle {
 struct BlockDrag {
     source: Handle,
     slot: usize,
+    target: Option<block_edit::DropTarget>,
     start: Point<Pixels>,
     grab: Point<Pixels>,
     active: bool,
@@ -4145,6 +4474,7 @@ impl Render for Editor {
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::paste_plain))
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
             .on_action(cx.listener(|t, _: &FormatBold, _, cx| t.apply_format(Format::Bold, cx)))
@@ -4491,12 +4821,16 @@ mod gpui_tests {
             e.block_drag = Some(BlockDrag {
                 source: Handle::Block(0),
                 slot: 0,
+                target: None,
                 start,
                 grab: Point::default(),
                 active: false,
             });
             e.update_block_slot(end, cx);
-            assert!(e.drag_motion.offset(1, settled()) < Pixels::ZERO);
+            assert_eq!(
+                e.block_drag.unwrap().target,
+                Some(block_edit::DropTarget::TopLevel { before: 3 })
+            );
         });
         cx.simulate_keystrokes("escape");
         editor.read_with(cx, |e, _| {
@@ -4507,12 +4841,16 @@ mod gpui_tests {
             e.block_drag = Some(BlockDrag {
                 source: Handle::Block(0),
                 slot: 3,
+                target: None,
                 start,
                 grab: Point::default(),
                 active: true,
             });
             e.update_block_slot(end, cx);
-            assert!(e.drag_motion.offset(1, settled()) < Pixels::ZERO);
+            assert_eq!(
+                e.block_drag.unwrap().target,
+                Some(block_edit::DropTarget::TopLevel { before: 3 })
+            );
             e.set_document(Document::from_bytes(original.as_bytes()).unwrap(), cx);
             assert!(e.block_drag.is_none());
             assert_eq!(e.drag_motion.offset(1, settled()), Pixels::ZERO);
@@ -4522,12 +4860,16 @@ mod gpui_tests {
             e.block_drag = Some(BlockDrag {
                 source: Handle::Block(0),
                 slot: 0,
+                target: None,
                 start,
                 grab: Point::default(),
                 active: false,
             });
             e.update_block_slot(end, cx);
-            assert!(e.drag_motion.offset(1, settled()) < Pixels::ZERO);
+            assert_eq!(
+                e.block_drag.unwrap().target,
+                Some(block_edit::DropTarget::TopLevel { before: 3 })
+            );
             e.finish_block_drag(end, cx);
             assert!(e.block_drag.is_none());
             assert_eq!(e.drag_motion.offset(1, settled()), Pixels::ZERO);
@@ -4945,7 +5287,7 @@ body", cx,
         cx.dispatch_action(FormatSpacing);
         assert_eq!(
             text(&editor, cx),
-            "用 Rust 写第 1 个程序，跳过`msvc-build-tools`。"
+            "用 Rust 写第 1 个程序，跳过 `msvc-build-tools`。"
         );
         cx.dispatch_action(Undo);
         assert_eq!(
@@ -5101,6 +5443,37 @@ body", cx,
             assert!(line.gutter.is_none());
         });
         assert_eq!(shown(&editor, cx)[0], "- a");
+    }
+
+    #[gpui::test]
+    fn list_guides_reach_the_next_sibling_or_last_child(cx: &mut TestAppContext) {
+        let source = "- parent\n  - child\n    - grandchild\n\n- sibling\n\nplain";
+        let (editor, cx) = setup_live(source, cx);
+        caret_to(&editor, source.len(), cx);
+        editor.read_with(cx, |e, _| {
+            assert!(e.layout.as_ref().unwrap().list_guides.is_empty());
+        });
+
+        editor.update(cx, |e, cx| {
+            e.set_typography(
+                Typography {
+                    list_style: ListStyle::DiamondGuides,
+                    ..Typography::default()
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        editor.read_with(cx, |e, _| {
+            let layout = e.layout.as_ref().unwrap();
+            let guides: Vec<_> = layout
+                .list_guides
+                .iter()
+                .map(|g| (g.first, g.last, g.ends_at_marker))
+                .collect();
+            assert_eq!(guides, [(0, 4, true), (1, 2, false)]);
+        });
+        assert_eq!(text(&editor, cx), source);
     }
 
     #[gpui::test]
@@ -5702,6 +6075,16 @@ body", cx,
         cx.dispatch_action(SelectAll);
         cx.dispatch_action(Tab);
         assert_eq!(text(&editor, cx), "    - a\n    - b\n    - c");
+    }
+
+    #[gpui::test]
+    fn source_mode_selection_tab_and_shift_tab_indent_lines(cx: &mut TestAppContext) {
+        let (editor, cx) = setup("alpha\nbeta", cx);
+        cx.dispatch_action(SelectAll);
+        cx.dispatch_action(Tab);
+        assert_eq!(text(&editor, cx), "    alpha\n    beta");
+        cx.dispatch_action(OutdentLine);
+        assert_eq!(text(&editor, cx), "alpha\nbeta");
     }
 
     #[gpui::test]
@@ -7086,5 +7469,140 @@ b"
                 TypeSoundKind::Space,
             ]
         );
+    }
+
+    #[gpui::test]
+    fn callout_visual_span_and_nested_code_selection_bounds(cx: &mut TestAppContext) {
+        let md = concat!(
+            "> [!tip]+\n",
+            "> body paragraph\n",
+            ">\n",
+            "> ```rust\n",
+            "> fn main() {\n",
+            ">     println!(\"hi\");\n",
+            "> }\n",
+            "> ```\n",
+            "\n",
+            "## Next\n",
+        );
+        let (editor, cx) = setup_live(md, cx);
+        editor.read_with(cx, |e, _| {
+            let layout = e.layout.as_ref().unwrap();
+            let callout = &layout.callout_boxes[0];
+            assert!(callout.last > callout.first);
+
+            // Header block (index 0) expands to cover the whole callout card.
+            let (first, last, top, bottom) = layout.block_visual_span(0).unwrap();
+            assert_eq!(first, callout.first);
+            assert_eq!(last, callout.last);
+            assert!(bottom >= callout.bottom);
+            assert!(bottom > layout.block_boxes[0].bottom);
+            assert!(layout.enclosing_callout(&layout.block_boxes[0]).is_none());
+
+            // Child blocks inside the callout keep their own span and report their enclosing callout.
+            let child = &layout.block_boxes[1];
+            let (c_first, c_last, _, _) = layout.block_visual_span(child.index).unwrap();
+            assert_eq!((c_first, c_last), (child.first, child.last));
+            assert_eq!(
+                layout.enclosing_callout(child).map(|c| c.start),
+                Some(callout.start)
+            );
+
+            // Selection inside the nested code block stays within its inner text column.
+            let fn_start = md.find("fn main").unwrap();
+            let print_end = md.find("println").unwrap() + 7;
+            let editor_w = e.last_bounds.unwrap().size.width;
+            let rects = layout.selection_rects(fn_start, print_end, editor_w);
+            assert!(!rects.is_empty());
+            for rect in &rects {
+                assert!(
+                    rect.origin.x + rect.size.width < editor_w,
+                    "nested code selection rect should stay inside callout/code box"
+                );
+            }
+
+            // block_vertical_bounds matches the expanded callout span.
+            let (win_top, win_bottom) = e.block_vertical_bounds(0).unwrap();
+            let origin_y = e.last_bounds.unwrap().origin.y;
+            assert_eq!(win_top, origin_y + top);
+            assert_eq!(win_bottom, origin_y + bottom);
+        });
+
+        // When folded, the callout visual span shrinks to the header height.
+        editor.update(cx, |e, cx| e.toggle_callout_fold(0, cx));
+        redraw(cx);
+        redraw(cx);
+        editor.read_with(cx, |e, _| {
+            let layout = e.layout.as_ref().unwrap();
+            let callout = &layout.callout_boxes[0];
+            assert!(callout.folded);
+            let (_, _, _, bottom) = layout.block_visual_span(0).unwrap();
+            let header = &layout.lines[callout.first];
+            assert_eq!(bottom, header.y + header.height);
+            // Folded callouts do not accept drop-into targets.
+            assert!(matches!(
+                layout.hit_drop_target(callout.bottom, 3, false),
+                Some(block_edit::DropTarget::TopLevel { .. })
+            ));
+        });
+
+        // Unfold and verify hit_drop_target + drop_indicator distinguish inside-bottom vs outside-below.
+        editor.update(cx, |e, cx| e.toggle_callout_fold(0, cx));
+        redraw(cx);
+        redraw(cx);
+        editor.read_with(cx, |e, _| {
+            let layout = e.layout.as_ref().unwrap();
+            let callout = &layout.callout_boxes[0];
+            assert!(!callout.folded);
+            let metrics = BlockMetrics::new(px(15.0));
+            let editor_w = e.last_bounds.unwrap().size.width;
+
+            // Inside bottom of callout -> InsideCallout at end, indented indicator + callout highlight.
+            let target_in = layout.hit_drop_target(callout.bottom - px(2.0), 3, false);
+            assert_eq!(
+                target_in,
+                Some(block_edit::DropTarget::InsideCallout {
+                    callout: 0,
+                    before: 3,
+                })
+            );
+            assert_eq!(
+                layout.callout_expand_anchor(target_in.unwrap()),
+                Some((callout.start, callout.last + 1))
+            );
+            let ind_in = layout
+                .drop_indicator(target_in.unwrap(), editor_w, &metrics, Pixels::ZERO)
+                .unwrap();
+            assert_eq!(ind_in.highlight_callout, Some(callout.start));
+            assert!(ind_in.left > Pixels::ZERO);
+            assert!(ind_in.y < callout.bottom);
+
+            // Expanded callout shifts the bottom indicator down cleanly inside the expanded pocket.
+            let ind_expanded = layout
+                .drop_indicator(target_in.unwrap(), editor_w, &metrics, px(24.0))
+                .unwrap();
+            assert!(ind_expanded.y > ind_in.y);
+            assert!(ind_expanded.y < callout.bottom + px(24.0));
+
+            // Just below callout.bottom -> TopLevel after callout, full-width indicator + no highlight.
+            let target_out = layout.hit_drop_target(callout.bottom + px(4.0), 3, false);
+            assert_eq!(
+                target_out,
+                Some(block_edit::DropTarget::TopLevel { before: 3 })
+            );
+            assert_eq!(layout.callout_expand_anchor(target_out.unwrap()), None);
+            let ind_out = layout
+                .drop_indicator(target_out.unwrap(), editor_w, &metrics, Pixels::ZERO)
+                .unwrap();
+            assert_eq!(ind_out.highlight_callout, None);
+            assert_eq!(ind_out.left, Pixels::ZERO);
+            assert!(ind_out.y > callout.bottom);
+
+            // Dragging another callout (block 0) never targets InsideCallout.
+            assert!(matches!(
+                layout.hit_drop_target(callout.bottom - px(2.0), 0, false),
+                Some(block_edit::DropTarget::TopLevel { .. })
+            ));
+        });
     }
 }

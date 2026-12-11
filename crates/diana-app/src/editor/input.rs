@@ -83,6 +83,38 @@ impl EntityInputHandler for Editor {
             new_text
         };
         let (new_text, _) = self.prepare_callout_input(&mut range, new_text);
+        if !composing && range == self.doc.selection().range() {
+            let now = Instant::now();
+            if let Some(edit) =
+                diana_core::typing::wrap_selection(self.doc.text(), range.clone(), &new_text)
+            {
+                self.doc.apply_edit(edit, now);
+                self.marked_range = None;
+                self.changed(cx);
+                cx.emit(EditorEvent::TypeSound(TypeSoundKind::Key));
+                return;
+            }
+            if self.live {
+                let spans = self.spans().unwrap_or_default();
+                if let Some(edit) = diana_core::typing::cjk_trigger(
+                    self.doc.text(),
+                    &spans,
+                    range.clone(),
+                    &new_text,
+                ) {
+                    let sound = if new_text == " " {
+                        TypeSoundKind::Space
+                    } else {
+                        TypeSoundKind::Key
+                    };
+                    self.doc.apply_edit(edit, now);
+                    self.marked_range = None;
+                    self.changed(cx);
+                    cx.emit(EditorEvent::TypeSound(sound));
+                    return;
+                }
+            }
+        }
         let auto_space = self.live && cx.try_global::<super::AutoSpace>().is_none_or(|a| a.0);
         let (new_text, caret_after) = if auto_space {
             let spans = self.spans().unwrap_or_default();

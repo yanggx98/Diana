@@ -9,9 +9,10 @@
 use std::time::{Duration, Instant};
 
 use diana_core::pet::{
-    BUBBLE_ROWS, HabitatProp, HabitatPropMode, PET_GRID_W, PROP_GRID_H, PROP_GRID_W, PetSpecies,
-    PetState, PetStyle, PixelRun, PropState, TickMode, detach_stack, render_prop_runs, stack_depth,
-    step_roster_ecology, sync_stack_positions_for_style, try_snap_stack_for_style,
+    BUBBLE_ROWS, HabitatProp, HabitatPropMode, MAX_LIFT_PX, PET_GRID_W, PROP_GRID_H, PROP_GRID_W,
+    PerchLedge, PetSpecies, PetState, PetStyle, PixelRun, PropState, TickMode, detach_stack,
+    render_prop_runs, stack_depth, step_roster_ecology_with_ledges, sync_perches,
+    sync_stack_positions_for_style, try_snap_stack_for_style,
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -28,6 +29,7 @@ pub struct PetSettings {
     pub species: Vec<PetSpecies>,
     pub prop_mode: HabitatPropMode,
     pub style: PetStyle,
+    pub roam_blocks: bool,
 }
 
 impl Default for PetSettings {
@@ -37,6 +39,7 @@ impl Default for PetSettings {
             species: PetSpecies::ALL.to_vec(),
             prop_mode: HabitatPropMode::Auto,
             style: PetStyle::Mascot,
+            roam_blocks: true,
         }
     }
 }
@@ -99,6 +102,13 @@ pub struct PetView {
     pet_hold_task: Option<Task<()>>,
     drag: Option<DragSession>,
     max_travel_x: f32,
+    max_lift_y: f32,
+    roam_blocks: bool,
+    pane_bounds: Option<Bounds<Pixels>>,
+    raw_perches: Vec<crate::editor::EditorPerch>,
+    ledges: Vec<PerchLedge>,
+    last_scroll_y: Option<f32>,
+    last_world_sync: Instant,
 }
 
 impl PetView {
@@ -126,6 +136,13 @@ impl PetView {
             pet_hold_task: None,
             drag: None,
             max_travel_x: DEFAULT_MAX_TRAVEL_X,
+            max_lift_y: MAX_LIFT_PX,
+            roam_blocks: cfg.roam_blocks,
+            pane_bounds: None,
+            raw_perches: Vec::new(),
+            ledges: Vec::new(),
+            last_scroll_y: None,
+            last_world_sync: Instant::now(),
         };
         view.sync_timer(cx);
         view
@@ -143,13 +160,15 @@ impl PetView {
         }
     }
 
-    /// Synchronizes visibility, active species list, habitat prop mode, and pixel style.
+    /// Synchronizes visibility, active species list, habitat prop mode, pixel style, and block
+    /// roaming preference.
     pub fn sync_config(
         &mut self,
         visible: bool,
         species: &[PetSpecies],
         prop_mode: HabitatPropMode,
         style: PetStyle,
+        roam_blocks: bool,
         cx: &mut Context<Self>,
     ) {
         let effective_visible = visible && !species.is_empty();
@@ -161,10 +180,23 @@ impl PetView {
                 .any(|(p, &s)| p.species != s);
         let prop_changed = self.prop_mode != prop_mode;
         let style_changed = self.style != style;
+        let roam_changed = self.roam_blocks != roam_blocks;
 
-        if self.visible == effective_visible && !species_changed && !prop_changed && !style_changed
+        if self.visible == effective_visible
+            && !species_changed
+            && !prop_changed
+            && !style_changed
+            && !roam_changed
         {
             return;
+        }
+
+        if roam_changed {
+            self.roam_blocks = roam_blocks;
+            if !roam_blocks {
+                sync_perches(&mut self.pets, &[], 0.0, 0.016, false);
+                sync_stack_positions_for_style(&mut self.pets, self.style);
+            }
         }
 
         if style_changed {
@@ -221,6 +253,76 @@ impl PetView {
         }
         self.sync_timer(cx);
         cx.notify();
+    }
+
+    /// Synchronizes visible document block ledges and scroll movement from the active editor.
+    pub fn sync_world(
+        &mut self,
+        perches: Vec<crate::editor::EditorPerch>,
+        scroll_y: Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.visible {
+            self.raw_perches.clear();
+            self.ledges.clear();
+            self.last_scroll_y = None;
+            return;
+        }
+        let scroll_f = f32::from(scroll_y);
+        let scroll_dy = self.last_scroll_y.map_or(0.0, |prev| scroll_f - prev);
+        self.last_scroll_y = Some(scroll_f);
+        let dt = self.last_world_sync.elapsed().as_secs_f32().max(0.012);
+        self.last_world_sync = Instant::now();
+
+        self.raw_perches = perches;
+        self.rebuild_ledges();
+        if sync_perches(
+            &mut self.pets,
+            &self.ledges,
+            scroll_dy,
+            dt,
+            self.roam_blocks,
+        ) {
+            sync_stack_positions_for_style(&mut self.pets, self.style);
+            self.sync_timer(cx);
+        }
+    }
+
+    fn rebuild_ledges(&mut self) {
+        self.ledges.clear();
+        if !self.roam_blocks {
+            return;
+        }
+        let Some(bounds) = self.pane_bounds else {
+            return;
+        };
+        let home_right = self.pet_home_right();
+        let anchor_right = f32::from(bounds.right()) - home_right;
+        let anchor_bottom = f32::from(bounds.bottom()) - BOTTOM_MARGIN;
+        let pane_top = f32::from(bounds.top());
+        let pet_h = (self.style.grid_height() + BUBBLE_ROWS) as f32 * PX;
+        let min_x = -self.max_travel_x.max(0.0);
+
+        for p in &self.raw_perches {
+            let y_win = f32::from(p.y);
+            if y_win - pet_h < pane_top + 12.0 {
+                continue;
+            }
+            let ledge_y = y_win - anchor_bottom;
+            if ledge_y > -24.0 {
+                continue;
+            }
+            let left_x = (f32::from(p.left_x) + PET_W - anchor_right).clamp(min_x, 0.0);
+            let right_x = (f32::from(p.right_x) - anchor_right).clamp(min_x, 0.0);
+            if right_x - left_x >= 4.0 {
+                self.ledges.push(PerchLedge {
+                    id: p.id,
+                    left_x,
+                    right_x,
+                    y: ledge_y,
+                });
+            }
+        }
     }
 
     /// Notifies all active pets that the user typed or edited the note.
@@ -393,8 +495,13 @@ impl PetView {
                 pet.begin_drag(now);
             }
         }
+        let max_lift_y = if self.roam_blocks {
+            self.max_lift_y
+        } else {
+            MAX_LIFT_PX
+        };
         if let Some(pet) = self.pet_mut(species) {
-            pet.drag_to(target_x, target_y, max_travel_x);
+            pet.drag_to_bounded(target_x, target_y, max_travel_x, max_lift_y);
         }
         self.sync_timer(cx);
         cx.notify();
@@ -450,18 +557,33 @@ impl PetView {
                     .update(cx, |this, cx| {
                         let now = this.now_ms();
                         let max_travel = this.max_travel_x;
+                        let max_lift = if this.roam_blocks {
+                            this.max_lift_y
+                        } else {
+                            MAX_LIFT_PX
+                        };
+                        let ledges = this.ledges.clone();
+                        let roam_blocks = this.roam_blocks;
                         let step_anim =
                             this.tick_mode != TickMode::Physics || this.prop_tick.is_multiple_of(6);
                         this.prop_tick = this.prop_tick.wrapping_add(1);
                         for pet in &mut this.pets {
                             if pet.airborne {
-                                pet.step_physics(dt, max_travel);
+                                pet.step_physics_with_ledges(dt, max_travel, max_lift, &ledges);
                             }
                             if step_anim {
                                 pet.step_tick(now);
                             }
                         }
-                        step_roster_ecology(&mut this.pets, dt, now, max_travel);
+                        step_roster_ecology_with_ledges(
+                            &mut this.pets,
+                            dt,
+                            now,
+                            max_travel,
+                            max_lift,
+                            &ledges,
+                            roam_blocks,
+                        );
                         sync_stack_positions_for_style(&mut this.pets, this.style);
                         if this.prop_tick.is_multiple_of(600) {
                             this.prop = this.prop_mode.resolve_now();
@@ -649,13 +771,18 @@ impl Render for PetView {
                     move |bounds, _, cx| {
                         let avail =
                             (f32::from(bounds.size.width) - home_right - PET_W - 16.0).max(40.0);
+                        let lift = (f32::from(bounds.size.height) - BOTTOM_MARGIN - pet_h - 8.0)
+                            .max(MAX_LIFT_PX);
                         entity_for_rail.update(cx, |this, _| {
+                            this.pane_bounds = Some(bounds);
                             this.max_travel_x = avail;
+                            this.max_lift_y = lift;
                             for pet in &mut this.pets {
                                 if pet.offset_x < -avail {
                                     pet.offset_x = -avail;
                                 }
                             }
+                            this.rebuild_ledges();
                             sync_stack_positions_for_style(&mut this.pets, this.style);
                         });
                     },

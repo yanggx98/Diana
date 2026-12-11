@@ -44,6 +44,8 @@ pub struct Config {
     pub paragraph_spacing: Option<f32>,
     /// Extra vertical space between list items in Live mode (px); `None` means default (6.0).
     pub list_item_spacing: Option<f32>,
+    /// Unordered list marker style in Live mode; missing values use the classic style.
+    pub list_style: Option<String>,
     /// Vertical outer margin above and below blocks in Live mode (px); `None` means default (14.0).
     pub block_margin: Option<f32>,
     /// Heading top-padding scale multiplier in Live mode; `None` means default (1.35).
@@ -98,6 +100,16 @@ pub struct Config {
     pub pet_prop: Option<String>,
     /// Desktop pet visual style (`"mascot"` or `"chibi"`); `None` means `"mascot"`.
     pub pet_style: Option<String>,
+    /// Whether desktop pets may jump onto and perch on visible document blocks; `None` means on (`true`).
+    pub pet_roam_blocks: Option<bool>,
+    /// What falls behind the note text (`"none"`, `"rain"`, `"storm"`, `"snow"`, `"petal"`, `"leaf"`); `None` means `"none"`.
+    pub weather_precip: Option<String>,
+    /// How windy the weather canvas is (`"none"`, `"breeze"`, `"gust"`); `None` means `"none"`.
+    pub weather_wind: Option<String>,
+    /// Whether the weather fades out right behind the text column; `None` means on.
+    pub weather_avoid_text: Option<bool>,
+    /// Whether a storm flashes lightning; `None` means on.
+    pub weather_lightning: Option<bool>,
 }
 
 /// How many recent emojis are kept.
@@ -215,6 +227,7 @@ mod tests {
             editor_width: Some("wide".into()),
             paragraph_spacing: Some(12.0),
             list_item_spacing: Some(6.0),
+            list_style: Some("diamond_guides".into()),
             block_margin: Some(16.0),
             heading_spacing: Some(1.4),
             highlight_style: Some("sketch_brush".into()),
@@ -242,6 +255,11 @@ mod tests {
             enabled_pets: Some(vec!["gemini".into(), "claude".into()]),
             pet_prop: Some("lamp".into()),
             pet_style: Some("chibi".into()),
+            pet_roam_blocks: Some(false),
+            weather_precip: Some("snow".into()),
+            weather_wind: Some("gust".into()),
+            weather_avoid_text: Some(false),
+            weather_lightning: Some(false),
         };
         config.save_to(&path).unwrap();
         assert_eq!(Config::load_from(&path), config);

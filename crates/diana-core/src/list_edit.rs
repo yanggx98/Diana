@@ -53,18 +53,25 @@ fn parse_marker(line: &str) -> Option<Marker> {
 }
 
 /// Finds the number of the nearest preceding ordered list item at `target_indent` columns
-/// before `before_line_start`, skipping deeper nested items and continuation lines.
+/// before `before_line_start` (within the same `quote_depth`), skipping deeper nested items
+/// and continuation lines.
 fn prev_ordered_number(
     text: &str,
     before_line_start: usize,
     target_indent: usize,
     delimiter: char,
+    quote_depth: usize,
 ) -> Option<u64> {
     let mut pos = before_line_start;
     while pos > 0 {
         let prev_end = pos - 1; // byte before '\n'
         let prev_start = text[..prev_end].rfind('\n').map_or(0, |i| i + 1);
-        let line = &text[prev_start..prev_end];
+        let raw_line = &text[prev_start..prev_end];
+        let (q_len, q_d) = markdown::quote_prefix(raw_line);
+        if q_d != quote_depth {
+            return None;
+        }
+        let line = &raw_line[q_len..];
         if line.trim().is_empty() {
             return None;
         }
@@ -135,7 +142,7 @@ pub fn enter_edit(text: &str, selection: Selection) -> Option<FormatEdit> {
             if fence_pos > 0 {
                 let prefix: String = open_src[..fence_pos]
                     .chars()
-                    .map(|c| if c == '\t' { '\t' } else { ' ' })
+                    .map(|c| if matches!(c, '\t' | '>') { c } else { ' ' })
                     .collect();
                 let replacement = format!("\n{prefix}");
                 return Some(FormatEdit {
@@ -156,7 +163,7 @@ pub fn enter_edit(text: &str, selection: Selection) -> Option<FormatEdit> {
         return None;
     }
 
-    // a quoted line
+    // a quoted line (including inside a callout)
     if let Some(quote_marker) = spans
         .iter()
         .filter(|s| matches!(s.kind, SpanKind::BlockQuote { .. }) && covers(s, &line_range))
@@ -170,10 +177,77 @@ pub fn enter_edit(text: &str, selection: Selection) -> Option<FormatEdit> {
             return None;
         }
         let prefix = &text[quote_marker.range.clone()];
-        if text[quote_marker.range.end..line_range.end]
-            .trim()
-            .is_empty()
+        let after_quote = &text[quote_marker.range.end..line_range.end];
+        let q_depth = prefix.matches('>').count();
+        if let Some(marker) = parse_marker(after_quote)
+            && range.start >= quote_marker.range.end + marker.len
         {
+            let content = &after_quote[marker.len..];
+            let task = ["[ ]", "[x]", "[X]"].iter().any(|t| content.starts_with(t))
+                && (content.len() == 3 || content[3..].starts_with([' ', '\t']));
+            let rest = if task {
+                content[3..].trim()
+            } else {
+                content.trim()
+            };
+            if rest.is_empty() {
+                let indent = &after_quote[..marker.indent_len];
+                if indent_width(indent) > 0 {
+                    let unit = markdown::indent_unit(text);
+                    let n = if indent.starts_with('\t') {
+                        1
+                    } else {
+                        indent.chars().take_while(|&c| c == ' ').count().min(unit)
+                    };
+                    if let Bullet::Number { delimiter, .. } = marker.bullet {
+                        let new_indent = &indent[n..];
+                        let new_num = prev_ordered_number(
+                            text,
+                            line_range.start,
+                            indent_width(new_indent),
+                            delimiter,
+                            q_depth,
+                        )
+                        .map_or(1, |prev| prev + 1);
+                        let old_prefix_len = marker.indent_len + marker.bullet_len;
+                        let new_prefix = format!("{new_indent}{new_num}{delimiter}");
+                        let new_head = range.start + new_prefix.len() - old_prefix_len;
+                        return Some(FormatEdit {
+                            range: quote_marker.range.end..quote_marker.range.end + old_prefix_len,
+                            replacement: new_prefix,
+                            selection: Selection::caret(new_head),
+                        });
+                    }
+                    return Some(FormatEdit {
+                        range: quote_marker.range.end..quote_marker.range.end + n,
+                        replacement: String::new(),
+                        selection: Selection::caret(range.start - n),
+                    });
+                }
+                // Top-level empty list item inside a quote/callout: exit the list but stay in
+                // the quote/callout.
+                return Some(FormatEdit {
+                    range: quote_marker.range.end..line_range.end,
+                    replacement: String::new(),
+                    selection: Selection::caret(quote_marker.range.end),
+                });
+            }
+            let bullet = match marker.bullet {
+                Bullet::Char(c) => c.to_string(),
+                Bullet::Number { n, delimiter } => format!("{}{delimiter}", n + 1),
+            };
+            let replacement = format!(
+                "\n{prefix}{}{bullet} {}",
+                &after_quote[..marker.indent_len],
+                if task { "[ ] " } else { "" }
+            );
+            return Some(FormatEdit {
+                selection: Selection::caret(range.start + replacement.len()),
+                range,
+                replacement,
+            });
+        }
+        if after_quote.trim().is_empty() {
             return Some(FormatEdit {
                 range: line_range.clone(),
                 replacement: String::new(),
@@ -220,6 +294,7 @@ pub fn enter_edit(text: &str, selection: Selection) -> Option<FormatEdit> {
                     line_range.start,
                     indent_width(new_indent),
                     delimiter,
+                    0,
                 )
                 .map_or(1, |prev| prev + 1);
                 let old_prefix_len = marker.indent_len + marker.bullet_len;
@@ -288,12 +363,15 @@ pub fn backspace_edit(text: &str, selection: Selection) -> Option<FormatEdit> {
                 .find("```")
                 .or_else(|| open_src.find("~~~"))
                 .unwrap_or(0);
-            let prefix_cols = indent_width(&open_src[..fence_pos]);
+            let (open_q, open_qd) = markdown::quote_prefix(&open_src[..fence_pos]);
+            let prefix_cols = indent_width(&open_src[open_q..fence_pos]);
             let before = &text[line_range.start..caret];
-            if prefix_cols > 0
+            let before_q = markdown::quote_prefix_up_to(before, open_qd);
+            let before_ws = &before[before_q..];
+            if (open_qd > 0 || prefix_cols > 0)
                 && !before.is_empty()
-                && before.bytes().all(|b| matches!(b, b' ' | b'\t'))
-                && indent_width(before) <= prefix_cols
+                && before_ws.bytes().all(|b| matches!(b, b' ' | b'\t'))
+                && indent_width(before_ws) <= prefix_cols
             {
                 let start = line_range.start - 1;
                 return Some(FormatEdit {
@@ -309,17 +387,16 @@ pub fn backspace_edit(text: &str, selection: Selection) -> Option<FormatEdit> {
     if spans.iter().any(|s| {
         matches!(
             s.kind,
-            SpanKind::TableRow { .. }
-                | SpanKind::TableDelimiter
-                | SpanKind::FrontMatter
-                | SpanKind::BlockQuote { .. }
+            SpanKind::TableRow { .. } | SpanKind::TableDelimiter | SpanKind::FrontMatter
         ) && covers(s, &line_range)
     }) {
         return None;
     }
 
-    // 2. Right after a list marker (or task box).
-    let line = &text[line_range.clone()];
+    // 2. Right after a list marker (or task box), either top-level or inside a quote/callout.
+    let raw_line = &text[line_range.clone()];
+    let (q_len, q_depth) = markdown::quote_prefix(raw_line);
+    let line = &raw_line[q_len..];
     let marker = parse_marker(line)?;
     let content = &line[marker.len..];
     let mut marker_end = marker.len;
@@ -330,8 +407,17 @@ pub fn backspace_edit(text: &str, selection: Selection) -> Option<FormatEdit> {
         let ws = after_box.len() - after_box.trim_start_matches([' ', '\t']).len();
         marker_end += 3 + ws;
     }
-    if caret != line_range.start + marker_end {
+    let content_start = line_range.start + q_len;
+    if caret != content_start + marker_end {
         return None;
+    }
+    if q_depth > 0 {
+        // Inside a quote/callout, remove the list marker while keeping the quote prefix.
+        return Some(FormatEdit {
+            range: content_start..caret,
+            replacement: String::new(),
+            selection: Selection::caret(content_start),
+        });
     }
     if line[marker_end..].trim().is_empty() {
         let remove_start = if line_range.start > 0 {
@@ -356,10 +442,13 @@ pub fn backspace_edit(text: &str, selection: Selection) -> Option<FormatEdit> {
 /// or loses one indentation unit. `None` unless all the selected lines are list items.
 pub fn indent_edit(text: &str, selection: Selection, outdent: bool) -> Option<FormatEdit> {
     let lines = selected_lines(text, &selection.range());
-    if !lines
-        .iter()
-        .all(|l| parse_marker(&text[l.clone()]).is_some())
-    {
+    let first_line = &text[lines.first()?.clone()];
+    let (_, quote_depth) = markdown::quote_prefix(first_line);
+    if !lines.iter().all(|l| {
+        let raw = &text[l.clone()];
+        let (q_len, q_d) = markdown::quote_prefix(raw);
+        q_d == quote_depth && parse_marker(&raw[q_len..]).is_some()
+    }) {
         return None;
     }
     let spans = markdown::parse(text);
@@ -393,7 +482,10 @@ pub fn indent_edit(text: &str, selection: Selection, outdent: bool) -> Option<Fo
     };
 
     for l in &lines {
-        let line = &text[l.clone()];
+        let raw = &text[l.clone()];
+        let (q_len, _) = markdown::quote_prefix(raw);
+        let q_prefix = &raw[..q_len];
+        let line = &raw[q_len..];
         let m = parse_marker(line)?;
         let old_indent = &line[..m.indent_len];
         let old_width = indent_width(old_indent);
@@ -406,12 +498,12 @@ pub fn indent_edit(text: &str, selection: Selection, outdent: bool) -> Option<Fo
             if n > 0 {
                 any_indent_change = true;
             }
-            (n, String::new(), old_indent[n..].to_owned())
+            (q_len + n, q_prefix.to_owned(), old_indent[n..].to_owned())
         } else {
             any_indent_change = true;
             let added = " ".repeat(unit);
             let combined = format!("{added}{old_indent}");
-            (0, added, combined)
+            (q_len, format!("{q_prefix}{added}"), combined)
         };
         let new_width = indent_width(&new_indent);
 
@@ -421,13 +513,14 @@ pub fn indent_edit(text: &str, selection: Selection, outdent: bool) -> Option<Fo
                 .any(|&(w, d)| w == old_width && d == delimiter)
             {
                 let before_old =
-                    prev_ordered_number(text, lines[0].start, old_width, delimiter).unwrap_or(0);
+                    prev_ordered_number(text, lines[0].start, old_width, delimiter, quote_depth)
+                        .unwrap_or(0);
                 set_counter(&mut counters, old_width, delimiter, before_old);
                 touched_old_levels.push((old_width, delimiter));
             }
             let next_num = match get_counter(&counters, new_width, delimiter) {
                 Some(prev) => prev + 1,
-                None => prev_ordered_number(text, l.start, new_width, delimiter)
+                None => prev_ordered_number(text, l.start, new_width, delimiter, quote_depth)
                     .map_or(1, |prev| prev + 1),
             };
             set_counter(&mut counters, new_width, delimiter, next_num);
@@ -435,8 +528,8 @@ pub fn indent_edit(text: &str, selection: Selection, outdent: bool) -> Option<Fo
             counters.retain(|(iw, _, _)| *iw <= new_width);
             edits.push(PrefixEdit {
                 line_start: l.start,
-                old_len: m.indent_len + m.bullet_len,
-                new: format!("{new_indent}{next_num}{delimiter}"),
+                old_len: q_len + m.indent_len + m.bullet_len,
+                new: format!("{q_prefix}{new_indent}{next_num}{delimiter}"),
             });
         } else {
             edits.push(PrefixEdit {
@@ -462,7 +555,13 @@ pub fn indent_edit(text: &str, selection: Selection, outdent: bool) -> Option<Fo
             }
             pos += 1;
             let le = text[pos..].find('\n').map_or(text.len(), |i| pos + i);
-            let line = &text[pos..le];
+            let raw = &text[pos..le];
+            let (q_len, q_d) = markdown::quote_prefix(raw);
+            if q_d != quote_depth {
+                break;
+            }
+            let q_prefix = &raw[..q_len];
+            let line = &raw[q_len..];
             if line.trim().is_empty() {
                 break;
             }
@@ -481,8 +580,11 @@ pub fn indent_edit(text: &str, selection: Selection, outdent: bool) -> Option<Fo
                         all_lines.push(pos..le);
                         edits.push(PrefixEdit {
                             line_start: pos,
-                            old_len: m.indent_len + m.bullet_len,
-                            new: format!("{}{expected}{delimiter}", &line[..m.indent_len]),
+                            old_len: q_len + m.indent_len + m.bullet_len,
+                            new: format!(
+                                "{q_prefix}{}{expected}{delimiter}",
+                                &line[..m.indent_len]
+                            ),
                         });
                     }
                 } else {
@@ -503,6 +605,57 @@ pub fn indent_edit(text: &str, selection: Selection, outdent: bool) -> Option<Fo
     }
 
     Some(apply_prefixes(text, &all_lines, &edits, selection))
+}
+
+/// Indents (`outdent` false) or outdents every line touched by `selection`, regardless of whether
+/// the lines are list items (used for Source-mode selection Tab / Shift+Tab). Blank lines inside a
+/// multi-line selection are left untouched when indenting.
+pub fn indent_lines_edit(text: &str, selection: Selection, outdent: bool) -> Option<FormatEdit> {
+    let lines = selected_lines(text, &selection.range());
+    if lines.is_empty() {
+        return None;
+    }
+    let unit = markdown::indent_unit(text);
+    let pad = " ".repeat(unit);
+    let multi = lines.len() > 1;
+    let mut edits: Vec<PrefixEdit> = Vec::with_capacity(lines.len());
+    let mut changed = false;
+
+    for l in &lines {
+        let line = &text[l.clone()];
+        if outdent {
+            let n = if line.starts_with('\t') {
+                1
+            } else {
+                line.chars().take_while(|&c| c == ' ').count().min(unit)
+            };
+            if n > 0 {
+                changed = true;
+            }
+            edits.push(PrefixEdit {
+                line_start: l.start,
+                old_len: n,
+                new: String::new(),
+            });
+        } else if multi && line.is_empty() {
+            edits.push(PrefixEdit {
+                line_start: l.start,
+                old_len: 0,
+                new: String::new(),
+            });
+        } else {
+            changed = true;
+            edits.push(PrefixEdit {
+                line_start: l.start,
+                old_len: 0,
+                new: pad.clone(),
+            });
+        }
+    }
+    if !changed {
+        return None;
+    }
+    Some(apply_prefixes(text, &lines, &edits, selection))
 }
 
 #[cfg(test)]
@@ -716,5 +869,57 @@ mod tests {
         p.set_selection(Selection::caret(4));
         p.enter(now);
         assert_eq!(p.text(), "para\n");
+    }
+
+    #[test]
+    fn callout_nested_list_and_code_editing() {
+        // Enter continues list/task items inside a callout
+        assert_eq!(
+            enter("> [!tip] T\n> - one‸").as_deref(),
+            Some("> [!tip] T\n> - one\n> - ‸")
+        );
+        assert_eq!(
+            enter("> [!tip] T\n> - [x] done‸").as_deref(),
+            Some("> [!tip] T\n> - [x] done\n> - [ ] ‸")
+        );
+        // Empty list item inside a callout exits the list but stays in the callout
+        assert_eq!(
+            enter("> [!tip] T\n> - ‸").as_deref(),
+            Some("> [!tip] T\n> ‸")
+        );
+        // Tab / Shift+Tab indents and outdents list items inside a callout
+        assert_eq!(
+            indent("> [!tip] T\n> - a\n> - b‸", false).as_deref(),
+            Some("> [!tip] T\n> - a\n>     - b‸")
+        );
+        assert_eq!(
+            indent("> [!tip] T\n> - a\n>   - b‸", true).as_deref(),
+            Some("> [!tip] T\n> - a\n> - b‸")
+        );
+        // Enter inside a fenced code block inside a callout keeps `> `
+        assert_eq!(
+            enter("> [!tip] T\n> ```rust\n> let a = 1;‸\n> ```").as_deref(),
+            Some("> [!tip] T\n> ```rust\n> let a = 1;\n> ‸\n> ```")
+        );
+    }
+
+    #[test]
+    fn indent_lines_indents_and_outdents_arbitrary_selected_lines() {
+        let text = "alpha\n\nbeta";
+        let sel = Selection {
+            anchor: 0,
+            head: text.len(),
+        };
+        let edit = indent_lines_edit(text, sel, false).unwrap();
+        let mut out = text.to_owned();
+        out.replace_range(edit.range, &edit.replacement);
+        assert_eq!(out, "    alpha\n\n    beta");
+        assert!(!edit.selection.is_empty());
+
+        let outdent = indent_lines_edit(&out, edit.selection, true).unwrap();
+        let mut back = out.clone();
+        back.replace_range(outdent.range, &outdent.replacement);
+        assert_eq!(back, "alpha\n\nbeta");
+        assert_eq!(indent_lines_edit(&back, outdent.selection, true), None);
     }
 }

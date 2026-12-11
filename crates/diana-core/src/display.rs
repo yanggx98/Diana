@@ -223,7 +223,8 @@ impl LineDisplay {
     /// map to source offset 0 so clicking or selecting the very left of a heading lands before
     /// the `#` markers instead of after them.
     pub fn source_from_display(&self, display: usize) -> usize {
-        if display == 0 && self.heading > 0 {
+        if display == 0 && self.heading > 0 && self.block.callout.is_none() && self.block.quote == 0
+        {
             return 0;
         }
         for chunk in &self.chunks {
@@ -285,14 +286,16 @@ fn clip(range: &Range<usize>, line_start: usize, len: usize) -> Range<usize> {
     rel(range.start)..rel(range.end)
 }
 
-/// Whether `span` is an image and nothing else is on the line.
+/// Whether `span` is an image and nothing else (except optional quote prefixes) is on the line.
 fn alone_on_line(span: &Span, line: &str, line_start: usize) -> bool {
     let end = line_start + line.len();
     if span.range.start < line_start || span.range.end > end {
         return false;
     }
     let r = clip(&span.range, line_start, line.len());
-    !r.is_empty() && line[..r.start].trim().is_empty() && line[r.end..].trim().is_empty()
+    let before = &line[..r.start];
+    let (q_len, _) = crate::markdown::quote_prefix(before);
+    !r.is_empty() && before[q_len..].trim().is_empty() && line[r.end..].trim().is_empty()
 }
 
 /// Whether a fenced code block span has both opening and closing fences with at least one
@@ -327,7 +330,8 @@ fn revealed_for(span: &Span, line: &str, line_start: usize, selection: &Range<us
 
 /// The language named on an opening fence line (`c++` in `` ```c++ ``), if any.
 fn fence_language(line: &str) -> Option<String> {
-    let info = line.trim_start().trim_start_matches(['`', '~']);
+    let (q_len, _) = crate::markdown::quote_prefix(line);
+    let info = line[q_len..].trim_start().trim_start_matches(['`', '~']);
     crate::highlight::language_of(info).map(str::to_owned)
 }
 
@@ -455,6 +459,12 @@ pub fn display_line_for(
                         fold: callout.fold,
                         has_body,
                     });
+                    if !is_header && let Some((r, _)) = l.markers.first() {
+                        let gt = line[r.clone()].matches('>').count();
+                        if gt > 1 {
+                            block.quote = (gt - 1) as u8;
+                        }
+                    }
                     if is_header && let Some(title) = crate::callout::title_range(line) {
                         let placeholder = line[title.clone()].is_empty();
                         let shown = if placeholder {
@@ -573,11 +583,17 @@ pub fn display_line_for(
     // When a code block is nested inside a list item (`block.indent > 0`), the code box itself
     // is indented to align with the list item, so hide the list-prefix whitespace on every line
     // of the block (including while revealed) to avoid double-indenting inside the box.
-    let code_indent_hide: usize = if block.code != CodeLine::None && block.indent > 0 {
+    let code_indent_hide: Option<Range<usize>> = if block.code != CodeLine::None && block.indent > 0
+    {
+        let quote_end = locals
+            .iter()
+            .find(|l| matches!(l.span.kind, SpanKind::BlockQuote { .. }))
+            .and_then(|l| l.markers.first())
+            .map_or(0, |(r, _)| r.end);
         locals
             .iter()
             .find(|l| l.span.kind == SpanKind::CodeBlock)
-            .map_or(0, |l| {
+            .and_then(|l| {
                 let s = l.span;
                 let is_fence_marker = |r: &Range<usize>| {
                     let abs_start = line_start + r.start;
@@ -595,22 +611,27 @@ pub fn display_line_for(
                 if let Some((r, _)) = l
                     .markers
                     .iter()
-                    .find(|(r, _)| r.start == 0 && !is_fence_marker(r))
+                    .find(|(r, _)| r.start == quote_end && !is_fence_marker(r))
                 {
-                    r.end
+                    Some(r.clone())
                 } else if block.code == CodeLine::Fence {
-                    line.bytes()
+                    let ws = line[quote_end..]
+                        .bytes()
                         .take_while(|b| matches!(b, b' ' | b'\t'))
-                        .count()
+                        .count();
+                    (ws > 0).then_some(quote_end..quote_end + ws)
                 } else {
-                    0
+                    None
                 }
             })
     } else {
-        0
+        None
     };
-    if code_indent_hide > 0 && code_indent_hide < len {
-        cuts.push(code_indent_hide);
+    if let Some(r) = &code_indent_hide
+        && r.end < len
+    {
+        cuts.push(r.start);
+        cuts.push(r.end);
         cuts.sort_unstable();
         cuts.dedup();
     }
@@ -626,7 +647,10 @@ pub fn display_line_for(
         if a < skip_until {
             continue;
         }
-        if code_indent_hide > 0 && b <= code_indent_hide {
+        if code_indent_hide
+            .as_ref()
+            .is_some_and(|r| a >= r.start && b <= r.end)
+        {
             continue;
         }
         let mut style = RunStyle::default();
@@ -774,7 +798,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_languages_and_quoted_code_are_not_highlighted() {
+    fn unknown_languages_are_not_highlighted_and_quoted_code_is_highlighted() {
         for text in ["```nope\nlet a = 1;\n```", "```\nlet a = 1;\n```"] {
             let spans = parse(text);
             let start = text.find('\n').unwrap() + 1;
@@ -783,7 +807,14 @@ mod tests {
         }
         let quoted = "> ```rust\n> let a = 1;\n> ```";
         let spans = parse(quoted);
-        assert!(spans.iter().all(|s| s.tokens.is_empty()));
+        let start = quoted.find('\n').unwrap() + 1;
+        let d = display_line("> let a = 1;", start, &spans, &(100..100));
+        let tokens = token_texts(&d);
+        assert!(
+            tokens.contains(&("let".to_owned(), Token::Keyword)),
+            "{tokens:?}"
+        );
+        assert!(tokens.contains(&("1".to_owned(), Token::Number)));
     }
 
     #[test]
@@ -1187,5 +1218,78 @@ mod block_tests {
         let plain = &lines_of("a", 100..100)[0];
         assert_eq!(item.text, plain.text);
         assert_ne!(item.shape_key(), plain.shape_key());
+    }
+
+    #[test]
+    fn callout_nests_blocks_without_nesting_callouts() {
+        let text = concat!(
+            "> [!tip] Title\n",
+            "> ## Heading\n",
+            "> - bullet\n",
+            "> - [ ] task\n",
+            "> ---\n",
+            "> ![pic](a.png)\n",
+            "> ```rust\n",
+            "> let x = 1;\n",
+            "> ```\n",
+            "> | a | b |\n",
+            "> | :--- | ---: |\n",
+            "> | 1 | 2 |\n",
+            "> > [!note] not a nested callout",
+        );
+        let l = lines_of(text, 999..999);
+        assert!(l[0].block.callout.as_ref().is_some_and(|c| c.header));
+        // Heading inside callout
+        assert!(l[1].block.callout.is_some());
+        assert_eq!(l[1].heading, 2);
+        assert_eq!(l[1].text, "Heading");
+        // Bullet list inside callout
+        assert!(l[2].block.callout.is_some());
+        assert_eq!(l[2].block.indent, 1);
+        assert_eq!(l[2].block.gutter.as_deref(), Some("•"));
+        assert_eq!(l[2].text, "bullet");
+        // Task list inside callout
+        assert!(l[3].block.callout.is_some());
+        assert_eq!(l[3].block.indent, 1);
+        assert_eq!(l[3].text, "☐ task");
+        // Horizontal rule inside callout
+        assert!(l[4].block.callout.is_some());
+        assert!(l[4].block.rule);
+        // Standalone image inside callout
+        assert!(l[5].block.callout.is_some());
+        assert_eq!(
+            l[5].block.image.as_ref().map(|i| i.source.as_str()),
+            Some("a.png")
+        );
+        // Fenced code block inside callout with hidden fences and syntax highlighting
+        assert!(l[6].block.callout.is_some());
+        assert_eq!(l[6].block.code, CodeLine::HiddenFence);
+        assert_eq!(l[6].block.code_label.as_deref(), Some("rust"));
+        assert!(l[7].block.callout.is_some());
+        assert_eq!(l[7].block.code, CodeLine::Content);
+        assert_eq!(l[7].text, "let x = 1;");
+        let tokens: Vec<_> = l[7]
+            .runs
+            .iter()
+            .filter_map(|r| {
+                r.style
+                    .token
+                    .map(|t| (l[7].text[r.range.clone()].to_owned(), t))
+            })
+            .collect();
+        assert!(
+            tokens.contains(&("let".to_owned(), Token::Keyword)),
+            "{tokens:?}"
+        );
+        assert_eq!(l[8].block.code, CodeLine::HiddenFence);
+        // Table inside callout
+        assert!(l[9].block.callout.is_some());
+        assert!(l[9].block.table.as_ref().is_some_and(|t| t.header));
+        assert!(l[10].block.table.as_ref().is_some_and(|t| t.delimiter));
+        assert!(l[11].block.table.as_ref().is_some_and(|t| !t.header));
+        // Nested `> > [!note]` renders as an inner quote bar, NOT a nested callout
+        assert!(l[12].block.callout.as_ref().is_some_and(|c| !c.header));
+        assert_eq!(l[12].block.quote, 1);
+        assert_eq!(l[12].text, "[!note] not a nested callout");
     }
 }

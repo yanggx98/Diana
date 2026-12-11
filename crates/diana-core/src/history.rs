@@ -1,6 +1,9 @@
 //! Undo and redo with coalescing of consecutive typing.
 
-use std::time::{Duration, Instant};
+use std::{
+    ops::Range,
+    time::{Duration, Instant},
+};
 
 use crate::{Buffer, Edit, Selection};
 
@@ -107,27 +110,72 @@ impl History {
 
     /// Undoes the last entry; returns the selection from before it.
     pub fn undo(&mut self, buffer: &mut Buffer) -> Option<Selection> {
+        self.undo_with_range(buffer).map(|(selection, _)| selection)
+    }
+
+    /// Undoes the last entry; returns the restored selection and the affected byte range in the
+    /// resulting buffer.
+    pub fn undo_with_range(&mut self, buffer: &mut Buffer) -> Option<(Selection, Range<usize>)> {
         let entry = self.undo.pop()?;
+        let mut span: Option<(usize, usize)> = None;
         for edit in entry.edits.iter().rev() {
-            buffer.apply(&edit.inverse());
+            let inv = edit.inverse();
+            buffer.apply(&inv);
+            span = Some(accumulate_span(span, &inv));
         }
         let selection = entry.before;
+        let range = span
+            .map(|(lo, hi)| lo..hi)
+            .unwrap_or_else(|| selection.range());
         self.redo.push(entry);
         self.closed = true;
-        Some(selection)
+        Some((selection, range))
     }
 
     /// Redoes the last undone entry; returns the selection from after it.
     pub fn redo(&mut self, buffer: &mut Buffer) -> Option<Selection> {
+        self.redo_with_range(buffer).map(|(selection, _)| selection)
+    }
+
+    /// Redoes the last undone entry; returns the restored selection and the affected byte range
+    /// in the resulting buffer.
+    pub fn redo_with_range(&mut self, buffer: &mut Buffer) -> Option<(Selection, Range<usize>)> {
         let entry = self.redo.pop()?;
+        let mut span: Option<(usize, usize)> = None;
         for edit in &entry.edits {
             buffer.apply(edit);
+            span = Some(accumulate_span(span, edit));
         }
         let selection = entry.after;
+        let range = span
+            .map(|(lo, hi)| lo..hi)
+            .unwrap_or_else(|| selection.range());
         self.undo.push(entry);
         self.closed = true;
-        Some(selection)
+        Some((selection, range))
     }
+}
+
+fn accumulate_span(prev: Option<(usize, usize)>, edit: &Edit) -> (usize, usize) {
+    let old_start = edit.range.start;
+    let old_end = edit.range.end;
+    let new_end = old_start + edit.new.len();
+    let Some((lo, hi)) = prev else {
+        return (old_start, new_end);
+    };
+    let shift = |pos: usize, is_end: bool| -> usize {
+        if pos >= old_end {
+            pos - old_end + new_end
+        } else if pos > old_start {
+            if is_end { new_end } else { old_start }
+        } else {
+            pos
+        }
+    };
+    (
+        shift(lo, false).min(old_start),
+        shift(hi, true).max(new_end),
+    )
 }
 
 #[cfg(test)]

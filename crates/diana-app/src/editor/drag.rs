@@ -6,8 +6,15 @@ use gpui::{Pixels, ease_in_out};
 
 const DURATION: Duration = Duration::from_millis(140);
 
-fn displacement(index: usize, from: usize, slot: usize, extent: Pixels) -> Pixels {
-    if from < index && index < slot {
+fn displacement(
+    index: usize,
+    from: usize,
+    group_len: usize,
+    slot: usize,
+    extent: Pixels,
+) -> Pixels {
+    let from_end = from + group_len.max(1);
+    if from_end <= index && index < slot {
         -extent
     } else if slot <= index && index < from {
         extent
@@ -37,7 +44,7 @@ impl Shift {
 #[derive(Clone, Default)]
 pub(super) struct DragMotion {
     shifts: Vec<Shift>,
-    destination: Option<(usize, usize, usize, Pixels)>,
+    destination: Option<(usize, usize, usize, usize, Pixels)>,
 }
 
 impl DragMotion {
@@ -45,11 +52,12 @@ impl DragMotion {
         &mut self,
         count: usize,
         from: usize,
+        group_len: usize,
         slot: usize,
         extent: Pixels,
         now: Instant,
     ) {
-        let destination = (count, from, slot, extent);
+        let destination = (count, from, group_len, slot, extent);
         if self.destination == Some(destination) {
             return;
         }
@@ -63,7 +71,7 @@ impl DragMotion {
             },
         );
         for (index, shift) in self.shifts.iter_mut().enumerate() {
-            let target = displacement(index, from, slot, extent);
+            let target = displacement(index, from, group_len, slot, extent);
             if target != shift.target {
                 *shift = Shift {
                     start: shift.at(now),
@@ -104,7 +112,7 @@ mod tests {
     fn only_items_between_source_and_slot_make_room() {
         let offsets = |from, slot| {
             (0..5)
-                .map(|i| f32::from(displacement(i, from, slot, px(42.0))))
+                .map(|i| f32::from(displacement(i, from, 1, slot, px(42.0))))
                 .collect::<Vec<_>>()
         };
         assert_eq!(offsets(1, 4), [0., 0., -42., -42., 0.]);
@@ -119,13 +127,13 @@ mod tests {
         let mut motion = DragMotion::default();
         let now = Instant::now();
         let half = now + DURATION / 2;
-        motion.retarget(4, 0, 3, px(42.0), now);
+        motion.retarget(4, 0, 1, 3, px(42.0), now);
         let intermediate = motion.offset(1, half);
         assert!(intermediate < Pixels::ZERO && intermediate > px(-42.0));
-        motion.retarget(4, 0, 4, px(42.0), half);
+        motion.retarget(4, 0, 1, 4, px(42.0), half);
         assert_eq!(motion.offset(1, now + DURATION), px(-42.0));
         let target = motion.offset(2, half);
-        motion.retarget(4, 0, 1, px(42.0), half);
+        motion.retarget(4, 0, 1, 1, px(42.0), half);
         assert_eq!(motion.offset(2, half), target);
         assert!(motion.moving(half));
         assert!(!motion.moving(half + DURATION));

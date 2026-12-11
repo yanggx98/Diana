@@ -268,7 +268,7 @@ fn parse_branch_header(header: &str) -> (String, usize, usize) {
 /// configures `origin` to `remote_url`.
 pub fn init_repo(repo: &Path, remote_url: Option<&str>) -> Result<(), GitError> {
     run_ok(repo, &["init"])?;
-    ensure_gitignore(repo)?;
+    prepare_local_data(repo)?;
     if let Some(url) = remote_url.map(str::trim).filter(|u| !u.is_empty()) {
         set_remote(repo, url)?;
     }
@@ -277,12 +277,18 @@ pub fn init_repo(repo: &Path, remote_url: Option<&str>) -> Result<(), GitError> 
 
 fn ensure_gitignore(repo: &Path) -> Result<(), GitError> {
     let path = repo.join(".gitignore");
-    let mut content = fs::read_to_string(&path).unwrap_or_default();
+    let mut content = match fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
     let defaults = [
         ".DS_Store",
         "Thumbs.db",
         ".diana/*.db-wal",
         ".diana/*.db-shm",
+        "/.diana/diana.db",
+        "/.diana/cache/",
     ];
     let mut changed = false;
     for entry in defaults {
@@ -299,6 +305,65 @@ fn ensure_gitignore(repo: &Path) -> Result<(), GitError> {
         fs::write(&path, content)?;
     }
     Ok(())
+}
+
+fn prepare_local_data(repo: &Path) -> Result<(), GitError> {
+    if repo.join(crate::icons::LEGACY_DB).try_exists()? || legacy_db_conflict(repo)?.is_some() {
+        crate::VaultDb::open(repo)
+            .and_then(|db| db.load_icons())
+            .map_err(|e| GitError::CommandFailed(e.to_string()))?;
+    }
+    ensure_gitignore(repo)?;
+    // The old DB can be dirty or staged already. Only update the index for Diana's
+    // disposable paths after the icon migration has succeeded.
+    run_ok(
+        repo,
+        &[
+            "rm",
+            "--cached",
+            "-r",
+            "-f",
+            "--ignore-unmatch",
+            "--",
+            crate::icons::LEGACY_DB,
+            ".diana/diana.db-wal",
+            ".diana/diana.db-shm",
+            ".diana/cache",
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn legacy_db_conflict(repo: &Path) -> Result<Option<[Option<Vec<u8>>; 3]>, GitError> {
+    let out = match git(repo, &["ls-files", "-u", "--", crate::icons::LEGACY_DB]) {
+        Ok(out) if out.status.success() => out,
+        Ok(_) | Err(GitError::NotInstalled) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut stages = [None, None, None];
+    let mut found = false;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let Some((entry, _)) = line.split_once('\t') else {
+            continue;
+        };
+        let mut fields = entry.split_whitespace();
+        let (Some(_mode), Some(oid), Some(stage)) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let Some(index) = stage.parse::<usize>().ok().filter(|n| (1..=3).contains(n)) else {
+            continue;
+        };
+        let blob = git(repo, &["cat-file", "blob", oid])?;
+        if !blob.status.success() {
+            return Err(GitError::CommandFailed(format!(
+                "Cannot read legacy database object {oid}"
+            )));
+        }
+        stages[index - 1] = Some(blob.stdout);
+        found = true;
+    }
+    Ok(found.then_some(stages))
 }
 
 /// Sets or updates the `origin` remote URL.
@@ -329,6 +394,7 @@ pub fn commit_all(repo: &Path, message: &str) -> Result<bool, GitError> {
             "Commit message cannot be empty".to_owned(),
         ));
     }
+    prepare_local_data(repo)?;
     run_ok(repo, &["add", "-A"])?;
     let status_out = run_ok(repo, &["status", "--porcelain"])?;
     if status_out.trim().is_empty() {
@@ -439,6 +505,9 @@ pub fn resolve_conflict(
     rel_path: &str,
     choice: ConflictChoice,
 ) -> Result<(), GitError> {
+    if rel_path == crate::icons::LEGACY_DB {
+        return prepare_local_data(repo);
+    }
     let flag = match choice {
         ConflictChoice::Ours => "--ours",
         ConflictChoice::Theirs => "--theirs",
@@ -450,6 +519,7 @@ pub fn resolve_conflict(
 
 /// Stages any remaining resolved files, continues an in-progress rebase, and pushes if clean.
 pub fn continue_rebase(repo: &Path) -> Result<SyncOutcome, GitError> {
+    prepare_local_data(repo)?;
     run_ok(repo, &["add", "-A"])?;
     let mut cmd = base_git();
     cmd.current_dir(repo)
@@ -522,6 +592,79 @@ mod tests {
         git_with_identity(b.path(), &["config", "core.autocrlf", "false"]);
 
         (bare, a, b)
+    }
+
+    fn write_legacy_icon(repo: &Path, note: &str, icon: &str) {
+        fs::create_dir_all(repo.join(".diana")).unwrap();
+        let conn = rusqlite::Connection::open(repo.join(crate::icons::LEGACY_DB)).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS note_meta(path TEXT PRIMARY KEY, icon TEXT);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO note_meta VALUES (?1, ?2)",
+            [note, icon],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn commit_migrates_and_untracks_only_local_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git_with_identity(repo, &["init"]);
+        git_with_identity(repo, &["config", "user.name", "Test"]);
+        git_with_identity(repo, &["config", "user.email", "test@example.com"]);
+        write_legacy_icon(repo, "note.md", "📚");
+        fs::create_dir(repo.join(".diana/cache")).unwrap();
+        fs::write(repo.join(".diana/cache/cover"), "cached").unwrap();
+        fs::write(repo.join("note.md"), "hello").unwrap();
+        git_with_identity(repo, &["add", "."]);
+        git_with_identity(repo, &["commit", "-m", "old vault"]);
+
+        assert!(commit_all(repo, "migrate").unwrap());
+        let files = run_ok(repo, &["ls-files"]).unwrap();
+        assert!(files.lines().any(|path| path == ".diana/icons.toml"));
+        assert!(
+            !files
+                .lines()
+                .any(|path| path.contains(".db") || path.contains("/cache/"))
+        );
+        assert!(repo.join(crate::icons::LEGACY_DB).is_file());
+        assert!(repo.join(".diana/cache/cover").is_file());
+        assert_eq!(
+            crate::VaultDb::open(repo)
+                .unwrap()
+                .icon("note.md")
+                .unwrap()
+                .as_deref(),
+            Some("📚")
+        );
+        assert!(!commit_all(repo, "already migrated").unwrap());
+    }
+
+    #[test]
+    fn conflicting_legacy_databases_keep_icons_from_both_sides() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git_with_identity(repo, &["init", "-b", "main"]);
+        write_legacy_icon(repo, "base.md", "📚");
+        git_with_identity(repo, &["add", "."]);
+        git_with_identity(repo, &["commit", "-m", "base"]);
+        git_with_identity(repo, &["checkout", "-b", "other"]);
+        write_legacy_icon(repo, "other.md", "🔥");
+        git_with_identity(repo, &["commit", "-am", "other"]);
+        git_with_identity(repo, &["checkout", "main"]);
+        write_legacy_icon(repo, "main.md", "🧳");
+        git_with_identity(repo, &["commit", "-am", "main"]);
+        assert!(!git(repo, &["merge", "other"]).unwrap().status.success());
+
+        prepare_local_data(repo).unwrap();
+        let icons = crate::VaultDb::open(repo).unwrap().load_icons().unwrap();
+        assert_eq!(icons.len(), 3);
+        assert_eq!(icons["other.md"], "🔥");
+        assert_eq!(icons["main.md"], "🧳");
+        assert!(conflict_paths(repo).unwrap().is_empty());
     }
 
     #[test]

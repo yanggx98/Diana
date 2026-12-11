@@ -60,7 +60,7 @@ const SCROLL_FRICTION: f32 = 7.0;
 /// The fastest the note may be scrolled by the wheel, in px per second.
 const SCROLL_MAX_SPEED: f32 = 15_000.0;
 const OUTLINE_COLLAPSED: f32 = 26.0;
-const OUTLINE_EXPANDED: f32 = 150.0;
+const OUTLINE_EXPANDED: f32 = 184.0;
 const OUTLINE_ROW_HEIGHT: f32 = 26.0;
 const OUTLINE_SECONDS: f32 = 0.22;
 const TREE_ROW_HEIGHT: f32 = 28.0;
@@ -105,6 +105,7 @@ actions!(
         FindInNote,
         ToggleMinimal,
         ToggleView,
+        ToggleGraph,
         ZoomIn,
         ZoomOut,
         ZoomReset
@@ -157,6 +158,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new(command!("p"), FindInVault, None),
         KeyBinding::new(command!("f"), FindInNote, None),
         KeyBinding::new(command!("shift-m"), ToggleMinimal, None),
+        KeyBinding::new(command!("shift-g"), ToggleGraph, None),
         KeyBinding::new(command!("shift-l"), ToggleView, None),
         KeyBinding::new(command!("="), ZoomIn, None),
         KeyBinding::new(command!("+"), ZoomIn, None),
@@ -181,9 +183,24 @@ enum SidebarTab {
     Tags,
 }
 
-/// State of the floating note-link completion popup (`[[query` or `[label](query`).
+/// One candidate row in the floating note-link completion popup.
+#[derive(Clone)]
+enum LinkCandidate {
+    /// Link to an existing note in the vault.
+    Note(Note),
+    /// Link to a heading inside the current note (`note: None`) or another note (`note: Some(_)`).
+    Heading {
+        note: Option<Note>,
+        heading: String,
+        slug: String,
+    },
+    /// Create a brand-new note in the current note's folder and insert a link to it.
+    CreateNote { title: String },
+}
+
+/// State of the floating note-link completion popup (`[[query`, `【【query`, or `[label](query`).
 struct OpenLinkMenu {
-    matches: Vec<Note>,
+    matches: Vec<LinkCandidate>,
     selected: usize,
 }
 
@@ -290,7 +307,7 @@ enum ViewMode {
 
 /// The editor's colors from the app theme. This is the only place the editor meets the UI
 /// component library's theme.
-fn editor_palette(cx: &App) -> Palette {
+pub(crate) fn editor_palette(cx: &App) -> Palette {
     let t = cx.theme();
     // a code block is a faint veil of the text color over the page, so it shows on any theme
     let veil = if t.is_dark() { 0.07 } else { 0.045 };
@@ -458,7 +475,14 @@ fn active_folder_range(
     Some((start, end))
 }
 
-/// The headings and word count of a note's text, kept until the text changes.
+/// An open link graph overlay and its event subscription.
+struct OpenGraph {
+    view: Entity<crate::graph_view::GraphView>,
+    _sub: Subscription,
+}
+
+/// The headings, word count, front matter and live outgoing links of a note's text, kept until
+/// the text changes.
 struct OutlineCache {
     editor: EntityId,
     version: u64,
@@ -466,6 +490,73 @@ struct OutlineCache {
     words: usize,
     /// The note's front matter, when it has any keys.
     front: Option<Rc<FrontMatter>>,
+    /// Live outgoing note links parsed from the open note's text.
+    outgoing: Rc<Vec<diana_core::link::NoteLink>>,
+}
+
+/// An item being dragged in the sidebar file tree to move into another folder.
+#[derive(Clone, Debug)]
+enum DraggedTreeItem {
+    Note(Note),
+    Folder { path: PathBuf, name: String },
+}
+
+impl DraggedTreeItem {
+    fn can_move_to(&self, dest_folder: &Path) -> bool {
+        match self {
+            Self::Note(note) => note.path.parent() != Some(dest_folder),
+            Self::Folder { path, .. } => {
+                path.parent() != Some(dest_folder)
+                    && path != dest_folder
+                    && !dest_folder.starts_with(path)
+            }
+        }
+    }
+
+    fn label(&self) -> &str {
+        match self {
+            Self::Note(note) => &note.title,
+            Self::Folder { name, .. } => name,
+        }
+    }
+
+    fn is_folder(&self) -> bool {
+        matches!(self, Self::Folder { .. })
+    }
+}
+
+/// Floating preview pill rendered under the cursor while dragging a sidebar tree item.
+struct TreeDragPreview {
+    label: String,
+    is_folder: bool,
+}
+
+impl Render for TreeDragPreview {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = cx.theme();
+        h_flex()
+            .px_2p5()
+            .py_1()
+            .gap_1p5()
+            .items_center()
+            .rounded(t.radius)
+            .bg(t.popover)
+            .border_1()
+            .border_color(t.primary)
+            .text_xs()
+            .text_color(t.foreground)
+            .opacity(0.92)
+            .child(
+                Icon::new(if self.is_folder {
+                    IconName::Folder
+                } else {
+                    IconName::FileText
+                })
+                .xsmall()
+                .text_color(t.primary),
+            )
+            .child(self.label.clone())
+    }
 }
 
 /// What the inline name input in the sidebar is for.
@@ -886,7 +977,7 @@ pub struct Workspace {
     delete_folder: Option<PathBuf>,
     vault: Option<Vault>,
     db: Option<VaultDb>,
-    /// Note and folder icons keyed by full path, loaded from `<vault>/.diana/diana.db`.
+    /// Note and folder icons keyed by full path, loaded from `<vault>/.diana/icons.toml`.
     note_icons: HashMap<PathBuf, String>,
     /// Current window DPI scale factor, updated each frame for crisp emoji rasterization.
     display_scale: f32,
@@ -951,8 +1042,12 @@ pub struct Workspace {
     prop_edit: Option<PropEdit>,
     /// The tags of every note, kept up to date (see `refresh_tag_index`).
     tag_index: TagIndex,
-    /// Outgoing/incoming note links across the vault, refreshed alongside `tag_index`.
-    backlink_index: diana_core::link::BacklinkIndex,
+    /// Cached incoming links for the open note.
+    backlinks: Vec<diana_core::link::Backlink>,
+    backlink_query: Option<gpui::Task<()>>,
+    graph_load: Option<gpui::Task<()>>,
+    /// Open link graph overlay, if any.
+    graph: Option<OpenGraph>,
     /// What the tag index still has to read (see `queue_tags`), and the task doing it.
     tag_sync: bool,
     tag_files: std::collections::BTreeSet<PathBuf>,
@@ -1003,6 +1098,8 @@ pub struct Workspace {
     watch_task: Option<Task<()>>,
     /// Desktop pet (Gemini) floating in the bottom-right corner of the note pane.
     pet: Entity<crate::pet::PetView>,
+    /// Weather canvas painted behind the note text.
+    weather: Entity<crate::weather::WeatherView>,
 }
 
 impl Workspace {
@@ -1093,7 +1190,10 @@ impl Workspace {
             props_open: false,
             prop_edit: None,
             tag_index: TagIndex::default(),
-            backlink_index: diana_core::link::BacklinkIndex::default(),
+            backlinks: Vec::new(),
+            backlink_query: None,
+            graph_load: None,
+            graph: None,
             tag_sync: false,
             tag_files: Default::default(),
             tag_task: None,
@@ -1121,6 +1221,7 @@ impl Workspace {
             watcher: None,
             watch_task: None,
             pet: cx.new(crate::pet::PetView::new),
+            weather: cx.new(crate::weather::WeatherView::new),
         };
         match vault {
             Some(Ok(vault)) => {
@@ -1135,6 +1236,8 @@ impl Workspace {
         this._activation = Some(cx.observe_window_activation(window, |this, window, cx| {
             let active = window.is_window_active();
             this.pet.update(cx, |p, cx| p.set_window_active(active, cx));
+            this.weather
+                .update(cx, |w, cx| w.set_window_active(active, cx));
             if active {
                 this.check_external(cx);
             } else {
@@ -1280,6 +1383,7 @@ impl Workspace {
         let Some(vault) = self.vault.clone() else {
             return;
         };
+        let root = vault.root().to_path_buf();
         let existing_db = self.db.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -1290,19 +1394,19 @@ impl Workspace {
                         Some(db) => db,
                         None => VaultDb::open(vault.root()).map_err(|e| e.to_string())?,
                     };
-                    let raw_icons = db.load_icons().map_err(|e| e.to_string())?;
-                    let mut icons = HashMap::with_capacity(raw_icons.len());
-                    for (rel, icon) in raw_icons {
-                        let mut full = vault.root().to_path_buf();
-                        for part in rel.split('/') {
-                            full.push(part);
-                        }
-                        icons.insert(full, icon);
-                    }
+                    let icons = db.load_icons().map(|icons| {
+                        icons
+                            .into_iter()
+                            .map(|(rel, icon)| (vault.root().join(rel), icon))
+                            .collect()
+                    });
                     Ok::<_, String>((tree, db, icons))
                 })
                 .await;
             this.update(cx, |this, cx| {
+                if this.vault.as_ref().map(Vault::root) != Some(root.as_path()) {
+                    return;
+                }
                 match result {
                     Ok((tree, db, icons)) => {
                         if this.tree.is_none() {
@@ -1310,8 +1414,14 @@ impl Workspace {
                         }
                         this.tree = Some(tree);
                         this.db = Some(db);
-                        this.note_icons = icons;
-                        this.status = None;
+                        match icons {
+                            Ok(icons) => {
+                                this.note_icons = icons;
+                                this.status = None;
+                            }
+                            Err(error) => this.status = Some(error.to_string().into()),
+                        }
+                        this.refresh_backlinks(cx);
                         this.refresh_tag_index(cx);
                         if let Some(path) = this.restore.take() {
                             this.restore_note(&path, cx);
@@ -1360,6 +1470,8 @@ impl Workspace {
         self.selected = Some(note.clone());
         self.editor = None;
         self.editor_note = None;
+        self.backlinks.clear();
+        self.backlink_query = None;
         self.editor_sub = None;
         self.save = SaveState::Saved;
         self.save_timer = None;
@@ -1567,6 +1679,86 @@ impl Workspace {
         }
     }
 
+    fn toggle_graph(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.graph_load.take().is_some() {
+            return;
+        }
+        if self.graph.take().is_some() {
+            self.focus_editor_or_root(window, cx);
+            cx.notify();
+            return;
+        }
+        let (Some(vault), Some(db)) = (self.vault.as_ref(), self.db.clone()) else {
+            return;
+        };
+        let root = vault.root().to_path_buf();
+        let notes = self
+            .tree
+            .as_ref()
+            .map(Folder::all_notes)
+            .unwrap_or_default();
+        let current = self.editor_note.as_ref().map(|n| n.path.clone());
+        let live_text = self
+            .editor
+            .as_ref()
+            .map(|editor| editor.read(cx).doc().text().to_owned());
+        self.graph_load = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut index = db.link_graph_snapshot(&notes)?;
+                    if let (Some(path), Some(text)) = (&current, live_text) {
+                        index.set(&root, path.clone(), &text);
+                    }
+                    Ok::<_, diana_core::DbError>((index, notes, current))
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.graph_load = None;
+                match result {
+                    Ok((index, notes, current)) => {
+                        this.open_graph(index, notes, current, window, cx)
+                    }
+                    Err(e) => {
+                        this.status = Some(e.to_string().into());
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        }));
+    }
+
+    fn open_graph(
+        &mut self,
+        index: diana_core::link::LinkIndex,
+        notes: Vec<Note>,
+        current: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.new(|cx| crate::graph_view::GraphView::new(index, notes, current, cx));
+        view.read(cx).focus_handle(cx).focus(window, cx);
+        let sub = cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
+            crate::graph_view::GraphEvent::OpenNote(path) => {
+                this.graph = None;
+                this.restore_note(path, cx);
+                cx.notify();
+            }
+            crate::graph_view::GraphEvent::Close => {
+                this.graph = None;
+                this.focus_editor_or_root(window, cx);
+                cx.notify();
+            }
+        });
+        self.graph = Some(OpenGraph { view, _sub: sub });
+        cx.notify();
+    }
+
+    fn render_graph(&self) -> Option<impl IntoElement + use<>> {
+        self.graph.as_ref().map(|g| g.view.clone())
+    }
+
     /// Whether a menu, picker or dialog is covering the window.
     fn overlay_open(&self) -> bool {
         self.menu.is_some()
@@ -1576,6 +1768,7 @@ impl Workspace {
             || self.table_handle_menu.is_some()
             || self.emoji_picker.is_some()
             || self.search_panel.is_some()
+            || self.graph.is_some()
             || self.delete.is_some()
             || self.delete_folder.is_some()
             || self.lightbox.is_some()
@@ -1657,6 +1850,20 @@ impl Workspace {
         }
         self.save_timer = None;
         let db = self.db.clone();
+        let old_notes_in_folder: Vec<PathBuf> = self
+            .tree
+            .as_ref()
+            .map(Folder::all_notes)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|n| n.path.starts_with(&folder))
+            .map(|n| n.path)
+            .collect();
+        let open_other_path = self
+            .editor_note
+            .as_ref()
+            .filter(|n| !n.path.starts_with(&folder))
+            .map(|n| n.path.clone());
         cx.spawn(async move |this, cx| {
             let target = folder.clone();
             let result = cx
@@ -1670,11 +1877,20 @@ impl Workspace {
                     ) {
                         let _ = db.rename_folder(&old_rel, &new_rel);
                     }
-                    Ok::<_, VaultError>(renamed)
+                    let renames: Vec<(PathBuf, PathBuf)> = old_notes_in_folder
+                        .into_iter()
+                        .filter_map(|old_p| {
+                            let rest = old_p.strip_prefix(&target).ok()?;
+                            Some((old_p.clone(), renamed.join(rest)))
+                        })
+                        .collect();
+                    let (files_updated, links_updated) =
+                        rewrite_vault_links(&vault, &renames, open_other_path.as_deref());
+                    Ok::<_, VaultError>((renamed, renames, files_updated, links_updated))
                 })
                 .await;
             this.update(cx, |this, cx| match result {
-                Ok(renamed) => {
+                Ok((renamed, renames, mut files_updated, mut links_updated)) => {
                     this.rename = None;
                     // everything that remembered a path inside the folder follows it
                     let moved =
@@ -1690,6 +1906,23 @@ impl Workspace {
                         .map(|(p, icon)| (moved(&p).unwrap_or(p), icon))
                         .collect();
                     this.search_collapsed.clear();
+                    if open.is_none() {
+                        let (ef, el) = this.rewrite_open_editor_links(&renames, cx);
+                        files_updated += ef;
+                        links_updated += el;
+                    }
+                    if links_updated > 0 {
+                        this.status = Some(
+                            message(
+                                "links_updated",
+                                &[
+                                    ("links", &links_updated.to_string()),
+                                    ("files", &files_updated.to_string()),
+                                ],
+                            )
+                            .into(),
+                        );
+                    }
                     match open.and_then(|n| moved(&n.path).map(|path| Note { path, ..n })) {
                         Some(note) => {
                             this.close_note(cx);
@@ -1794,6 +2027,11 @@ impl Workspace {
         }
         self.save_timer = None;
         let db = self.db.clone();
+        let open_other_path = self
+            .editor_note
+            .as_ref()
+            .filter(|n| n.path != note.path)
+            .map(|n| n.path.clone());
         cx.spawn(async move |this, cx| {
             let target = note.clone();
             let result = cx
@@ -1807,14 +2045,34 @@ impl Workspace {
                     ) {
                         let _ = db.rename_note(&old_rel, &new_rel);
                     }
-                    Ok::<_, VaultError>(renamed)
+                    let renames = vec![(target.path.clone(), renamed.path.clone())];
+                    let (files_updated, links_updated) =
+                        rewrite_vault_links(&vault, &renames, open_other_path.as_deref());
+                    Ok::<_, VaultError>((renamed, renames, files_updated, links_updated))
                 })
                 .await;
             this.update(cx, |this, cx| match result {
-                Ok(renamed) => {
+                Ok((renamed, renames, mut files_updated, mut links_updated)) => {
                     let focus = this.rename.take().is_some_and(|r| r.focus_editor_after);
                     if let Some(icon) = this.note_icons.remove(&note.path) {
                         this.note_icons.insert(renamed.path.clone(), icon);
+                    }
+                    if !open {
+                        let (ef, el) = this.rewrite_open_editor_links(&renames, cx);
+                        files_updated += ef;
+                        links_updated += el;
+                    }
+                    if links_updated > 0 {
+                        this.status = Some(
+                            message(
+                                "links_updated",
+                                &[
+                                    ("links", &links_updated.to_string()),
+                                    ("files", &files_updated.to_string()),
+                                ],
+                            )
+                            .into(),
+                        );
                     }
                     if open {
                         if focus {
@@ -1828,6 +2086,259 @@ impl Workspace {
                     cx.notify();
                 }
                 Err(e) => this.fail_rename(rename_error(&e), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn rewrite_open_editor_links(
+        &mut self,
+        renames: &[(PathBuf, PathBuf)],
+        cx: &mut Context<Self>,
+    ) -> (usize, usize) {
+        let (Some(vault), Some(editor), Some(note)) = (
+            self.vault.as_ref(),
+            self.editor.clone(),
+            self.editor_note.as_ref(),
+        ) else {
+            return (0, 0);
+        };
+        let rewrites = diana_core::link::rewrite_links_in_text(
+            vault.root(),
+            &note.path,
+            &note.path,
+            editor.read(cx).doc().text(),
+            renames,
+        );
+        if rewrites.is_empty() {
+            return (0, 0);
+        }
+        let count = rewrites.len();
+        editor.update(cx, |e, cx| {
+            e.apply_link_rewrites(&rewrites, cx);
+        });
+        (1, count)
+    }
+
+    fn perform_move_tree_item(
+        &mut self,
+        item: DraggedTreeItem,
+        dest_folder: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if !item.can_move_to(&dest_folder) {
+            return;
+        }
+        match item {
+            DraggedTreeItem::Note(note) => self.perform_move_note(note, dest_folder, cx),
+            DraggedTreeItem::Folder { path, .. } => self.perform_move_folder(path, dest_folder, cx),
+        }
+    }
+
+    fn perform_move_note(&mut self, note: Note, dest_folder: PathBuf, cx: &mut Context<Self>) {
+        let Some(vault) = self.vault.clone() else {
+            return;
+        };
+        let open = self.is_open(&note);
+        if open && self.save == SaveState::Saving {
+            self.status = Some(tr("saving_retry").into());
+            cx.notify();
+            return;
+        }
+        if open && !self.can_close(cx) {
+            self.close_warned = false;
+            self.status = Some(tr("save_before_action").into());
+            cx.notify();
+            return;
+        }
+        self.save_timer = None;
+        let db = self.db.clone();
+        let open_other_path = self
+            .editor_note
+            .as_ref()
+            .filter(|n| n.path != note.path)
+            .map(|n| n.path.clone());
+        let dest = dest_folder.clone();
+        cx.spawn(async move |this, cx| {
+            let target = note.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let moved = vault.move_note(&target, &dest)?;
+                    if let (Some(db), Some(old_rel), Some(new_rel)) = (
+                        db,
+                        VaultDb::rel_key(vault.root(), &target.path),
+                        VaultDb::rel_key(vault.root(), &moved.path),
+                    ) {
+                        let _ = db.rename_note(&old_rel, &new_rel);
+                    }
+                    let renames = vec![(target.path.clone(), moved.path.clone())];
+                    let (files_updated, links_updated) =
+                        rewrite_vault_links(&vault, &renames, open_other_path.as_deref());
+                    Ok::<_, VaultError>((moved, renames, files_updated, links_updated))
+                })
+                .await;
+            this.update(cx, |this, cx| match result {
+                Ok((moved, renames, mut files_updated, mut links_updated)) => {
+                    if let Some(icon) = this.note_icons.remove(&note.path) {
+                        this.note_icons.insert(moved.path.clone(), icon);
+                    }
+                    if this.vault.as_ref().is_some_and(|v| dest_folder != v.root()) {
+                        this.expanded.insert(dest_folder);
+                    }
+                    if !open {
+                        let (ef, el) = this.rewrite_open_editor_links(&renames, cx);
+                        files_updated += ef;
+                        links_updated += el;
+                    }
+                    if links_updated > 0 {
+                        this.status = Some(
+                            message(
+                                "links_updated",
+                                &[
+                                    ("links", &links_updated.to_string()),
+                                    ("files", &files_updated.to_string()),
+                                ],
+                            )
+                            .into(),
+                        );
+                    }
+                    if open {
+                        this.close_note(cx);
+                        this.select_note(moved, cx);
+                    } else {
+                        this.reload(cx);
+                    }
+                    cx.notify();
+                }
+                Err(e) => {
+                    this.status = Some(rename_error(&e));
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn perform_move_folder(
+        &mut self,
+        folder: PathBuf,
+        dest_parent: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(vault) = self.vault.clone() else {
+            return;
+        };
+        let open = self
+            .selected
+            .clone()
+            .filter(|n| n.path.starts_with(&folder));
+        if open.is_some() && self.save == SaveState::Saving {
+            self.status = Some(tr("saving_retry").into());
+            cx.notify();
+            return;
+        }
+        if open.is_some() && !self.can_close(cx) {
+            self.close_warned = false;
+            self.status = Some(tr("save_before_action").into());
+            cx.notify();
+            return;
+        }
+        self.save_timer = None;
+        let db = self.db.clone();
+        let old_notes_in_folder: Vec<PathBuf> = self
+            .tree
+            .as_ref()
+            .map(Folder::all_notes)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|n| n.path.starts_with(&folder))
+            .map(|n| n.path)
+            .collect();
+        let open_other_path = self
+            .editor_note
+            .as_ref()
+            .filter(|n| !n.path.starts_with(&folder))
+            .map(|n| n.path.clone());
+        let dest = dest_parent.clone();
+        cx.spawn(async move |this, cx| {
+            let target = folder.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let moved = vault.move_folder(&target, &dest)?;
+                    if let (Some(db), Some(old_rel), Some(new_rel)) = (
+                        db,
+                        VaultDb::rel_key(vault.root(), &target),
+                        VaultDb::rel_key(vault.root(), &moved),
+                    ) {
+                        let _ = db.rename_folder(&old_rel, &new_rel);
+                    }
+                    let renames: Vec<(PathBuf, PathBuf)> = old_notes_in_folder
+                        .into_iter()
+                        .filter_map(|old_p| {
+                            let rest = old_p.strip_prefix(&target).ok()?;
+                            Some((old_p.clone(), moved.join(rest)))
+                        })
+                        .collect();
+                    let (files_updated, links_updated) =
+                        rewrite_vault_links(&vault, &renames, open_other_path.as_deref());
+                    Ok::<_, VaultError>((moved, renames, files_updated, links_updated))
+                })
+                .await;
+            this.update(cx, |this, cx| match result {
+                Ok((moved_dir, renames, mut files_updated, mut links_updated)) => {
+                    let remap = |p: &Path| {
+                        p.strip_prefix(&folder)
+                            .ok()
+                            .map(|rest| moved_dir.join(rest))
+                    };
+                    this.expanded = this
+                        .expanded
+                        .drain()
+                        .map(|p| remap(&p).unwrap_or(p))
+                        .collect();
+                    if this.vault.as_ref().is_some_and(|v| dest_parent != v.root()) {
+                        this.expanded.insert(dest_parent);
+                    }
+                    this.note_icons = this
+                        .note_icons
+                        .drain()
+                        .map(|(p, icon)| (remap(&p).unwrap_or(p), icon))
+                        .collect();
+                    this.search_collapsed.clear();
+                    if open.is_none() {
+                        let (ef, el) = this.rewrite_open_editor_links(&renames, cx);
+                        files_updated += ef;
+                        links_updated += el;
+                    }
+                    if links_updated > 0 {
+                        this.status = Some(
+                            message(
+                                "links_updated",
+                                &[
+                                    ("links", &links_updated.to_string()),
+                                    ("files", &files_updated.to_string()),
+                                ],
+                            )
+                            .into(),
+                        );
+                    }
+                    match open.and_then(|n| remap(&n.path).map(|path| Note { path, ..n })) {
+                        Some(note) => {
+                            this.close_note(cx);
+                            this.select_note(note, cx);
+                        }
+                        None => this.reload(cx),
+                    }
+                    cx.notify();
+                }
+                Err(e) => {
+                    this.status = Some(rename_error(&e));
+                    cx.notify();
+                }
             })
             .ok();
         })
@@ -1918,6 +2429,43 @@ impl Workspace {
         self.pending_jump = Some((note.path.clone(), range));
         self.pending_focus = true;
         self.select_note(note, cx);
+    }
+
+    fn jump_to_backlink(
+        &mut self,
+        source: Note,
+        entry: diana_core::link::Backlink,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(vault), Some(target), Some(editor)) =
+            (&self.vault, &self.editor_note, self.editor.clone())
+        else {
+            return;
+        };
+        let root = vault.root().to_path_buf();
+        let target = target.path.clone();
+        let old_range = entry.range.clone();
+        cx.spawn(async move |this, cx| {
+            let range = cx
+                .background_executor()
+                .spawn(async move { entry.current_range(&root, &target) })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.editor.as_ref() != Some(&editor) {
+                    return;
+                }
+                if range.as_ref() != Some(&old_range) {
+                    this.refresh_tags_of(vec![source.path.clone()], cx);
+                }
+                if let Some(range) = range {
+                    this.jump_to(source, range, cx);
+                } else {
+                    this.select_note(source, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn render_search_panel(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
@@ -2452,6 +3000,7 @@ impl Workspace {
         self.remember(|c| c.last_note = Some(note.path.clone()));
         self.editor_note = Some(note);
         self.save = SaveState::Saved;
+        self.refresh_backlinks(cx);
     }
 
     // ---- slash menu --------------------------------------------------------------------
@@ -2468,38 +3017,113 @@ impl Workspace {
             cx.notify();
             return;
         };
-        let query = trigger.query.trim().to_lowercase();
+        let (note_q_raw, anchor_q_raw, _) = trigger.parsed_query();
+        let note_q = note_q_raw.trim().to_lowercase();
+        let anchor_q = anchor_q_raw.map(|a| a.trim().to_lowercase());
         let current_path = self.editor_note.as_ref().map(|n| n.path.as_path());
         let root = self.vault.as_ref().map(|v| v.root());
-        let mut ranked: Vec<(u8, Note)> = Vec::new();
         let notes = self
             .tree
             .as_ref()
             .map(diana_core::Folder::all_notes)
             .unwrap_or_default();
-        for note in notes {
-            if current_path.is_some_and(|p| p == note.path) {
-                continue;
-            }
-            let rel = root
-                .and_then(|r| note.path.strip_prefix(r).ok())
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_else(|| note.title.clone());
-            let title_lower = note.title.to_lowercase();
-            let rel_lower = rel.to_lowercase();
-            let rank = if query.is_empty() || title_lower.starts_with(&query) {
-                0
-            } else if title_lower.contains(&query) {
-                1
-            } else if rel_lower.contains(&query) {
-                2
+
+        let matches: Vec<LinkCandidate> = if let Some(aq) = anchor_q {
+            if note_q.is_empty() {
+                // `[[#heading` — complete headings in the currently open note.
+                let text = editor.read(cx).doc().text();
+                headings(text)
+                    .into_iter()
+                    .filter(|h| aq.is_empty() || h.text.to_lowercase().contains(&aq))
+                    .take(10)
+                    .map(|h| LinkCandidate::Heading {
+                        note: None,
+                        slug: diana_core::link::heading_slug(&h.text),
+                        heading: h.text,
+                    })
+                    .collect()
             } else {
-                continue;
-            };
-            ranked.push((rank, note.clone()));
-        }
-        ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.title.cmp(&b.1.title)));
-        let matches: Vec<Note> = ranked.into_iter().take(10).map(|(_, n)| n).collect();
+                // `[[note#heading` — find best matching note and complete its headings.
+                let matched_note = notes
+                    .iter()
+                    .filter(|n| current_path.is_none_or(|p| p != n.path))
+                    .find(|n| n.title.to_lowercase() == note_q)
+                    .or_else(|| {
+                        notes
+                            .iter()
+                            .filter(|n| current_path.is_none_or(|p| p != n.path))
+                            .find(|n| n.title.to_lowercase().starts_with(&note_q))
+                    })
+                    .or_else(|| {
+                        notes
+                            .iter()
+                            .filter(|n| current_path.is_none_or(|p| p != n.path))
+                            .find(|n| n.title.to_lowercase().contains(&note_q))
+                    })
+                    .cloned();
+                if let Some(target_note) = matched_note {
+                    let text =
+                        diana_core::search::read_note_text(&target_note.path).unwrap_or_default();
+                    headings(&text)
+                        .into_iter()
+                        .filter(|h| aq.is_empty() || h.text.to_lowercase().contains(&aq))
+                        .take(10)
+                        .map(|h| LinkCandidate::Heading {
+                            note: Some(target_note.clone()),
+                            slug: diana_core::link::heading_slug(&h.text),
+                            heading: h.text,
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            }
+        } else {
+            let mut ranked: Vec<(u8, Note)> = Vec::new();
+            let mut exact_title_exists = false;
+            for note in notes {
+                if current_path.is_some_and(|p| p == note.path) {
+                    continue;
+                }
+                let rel = root
+                    .and_then(|r| note.path.strip_prefix(r).ok())
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|| note.title.clone());
+                let title_lower = note.title.to_lowercase();
+                let rel_lower = rel.to_lowercase();
+                if !note_q.is_empty() && title_lower == note_q {
+                    exact_title_exists = true;
+                }
+                let rank = if note_q.is_empty() || title_lower.starts_with(&note_q) {
+                    0
+                } else if title_lower.contains(&note_q) {
+                    1
+                } else if rel_lower.contains(&note_q) {
+                    2
+                } else {
+                    continue;
+                };
+                ranked.push((rank, note.clone()));
+            }
+            ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.title.cmp(&b.1.title)));
+            let mut out: Vec<LinkCandidate> = ranked
+                .into_iter()
+                .take(10)
+                .map(|(_, n)| LinkCandidate::Note(n))
+                .collect();
+            let raw_title = note_q_raw.trim();
+            if trigger.kind == diana_core::link::LinkTriggerKind::DoubleBracket
+                && !raw_title.is_empty()
+                && !exact_title_exists
+                && !raw_title.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+            {
+                out.push(LinkCandidate::CreateNote {
+                    title: raw_title.to_owned(),
+                });
+            }
+            out
+        };
+
         if matches.is_empty() {
             self.link_menu = None;
             editor.update(cx, |e, _| e.set_link_suggest_active(false));
@@ -2547,7 +3171,7 @@ impl Workspace {
     }
 
     fn accept_link_completion(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(target) = self
+        let Some(candidate) = self
             .link_menu
             .as_ref()
             .and_then(|m| m.matches.get(index))
@@ -2561,13 +3185,58 @@ impl Workspace {
         let Some(from_dir) = current.path.parent() else {
             return;
         };
-        let Some(rel_path) = diana_core::link::relative_note_link(from_dir, &target.path) else {
-            return;
-        };
         self.link_menu = None;
-        editor.update(cx, |e, cx| {
-            e.apply_link_completion(&target.title, &rel_path, cx);
-        });
+        match candidate {
+            LinkCandidate::Note(target) => {
+                let Some(rel_path) = diana_core::link::relative_note_link(from_dir, &target.path)
+                else {
+                    return;
+                };
+                editor.update(cx, |e, cx| {
+                    e.apply_link_completion(&target.title, &rel_path, cx);
+                });
+            }
+            LinkCandidate::Heading {
+                note,
+                heading,
+                slug,
+            } => {
+                let rel_path = match note {
+                    Some(target) => {
+                        let Some(rel) =
+                            diana_core::link::relative_note_link(from_dir, &target.path)
+                        else {
+                            return;
+                        };
+                        rel
+                    }
+                    None => String::new(),
+                };
+                editor.update(cx, |e, cx| {
+                    e.apply_link_completion_with_anchor(&heading, &rel_path, Some(&slug), cx);
+                });
+            }
+            LinkCandidate::CreateNote { title } => {
+                let Some(vault) = self.vault.clone() else {
+                    return;
+                };
+                let new_path = from_dir.join(format!("{title}.md"));
+                let content = format!("# {title}\n\n");
+                let new_note = Note {
+                    path: new_path.clone(),
+                    title: title.clone(),
+                };
+                if vault.write(&new_note, &content).is_ok()
+                    && let Some(rel_path) =
+                        diana_core::link::relative_note_link(from_dir, &new_path)
+                {
+                    editor.update(cx, |e, cx| {
+                        e.apply_link_completion(&title, &rel_path, cx);
+                    });
+                    self.reload(cx);
+                }
+            }
+        }
         cx.notify();
     }
 
@@ -2609,14 +3278,45 @@ impl Workspace {
         let root = self.vault.as_ref().map(|v| v.root().to_path_buf());
         let selected = menu.selected;
 
-        let rows = menu.matches.iter().enumerate().map(|(ix, note)| {
+        let rows = menu.matches.iter().enumerate().map(|(ix, candidate)| {
             let is_sel = ix == selected;
-            let folder_hint = root
-                .as_ref()
-                .and_then(|r| note.path.parent()?.strip_prefix(r).ok())
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
-                .filter(|s| !s.is_empty());
-            let note_icon = self.note_icons.get(&note.path).cloned();
+            let (row_icon, primary_text, subtitle): (gpui::AnyElement, String, Option<String>) =
+                match candidate {
+                    LinkCandidate::Note(note) => {
+                        let folder_hint = root
+                            .as_ref()
+                            .and_then(|r| note.path.parent()?.strip_prefix(r).ok())
+                            .map(|p| p.to_string_lossy().replace('\\', "/"))
+                            .filter(|s| !s.is_empty());
+                        let row_icon = match self.note_icons.get(&note.path).cloned() {
+                            Some(emoji) => emoji_icon_sized(emoji, 14.0, window.scale_factor(), cx),
+                            None => Icon::new(IconName::FileText)
+                                .size_3p5()
+                                .text_color(muted)
+                                .into_any_element(),
+                        };
+                        (row_icon, note.title.clone(), folder_hint)
+                    }
+                    LinkCandidate::Heading { note, heading, .. } => {
+                        let sub = note.as_ref().map(|n| n.title.clone());
+                        let row_icon = Icon::new(IconName::Heading)
+                            .size_3p5()
+                            .text_color(muted)
+                            .into_any_element();
+                        (row_icon, heading.clone(), sub)
+                    }
+                    LinkCandidate::CreateNote { title } => {
+                        let row_icon = Icon::new(IconName::Plus)
+                            .size_3p5()
+                            .text_color(t.primary)
+                            .into_any_element();
+                        (
+                            row_icon,
+                            message("link_create_note", &[("title", title)]),
+                            None,
+                        )
+                    }
+                };
             h_flex()
                 .id(("link-suggest-row", ix))
                 .h(px(ROW_H))
@@ -2627,13 +3327,7 @@ impl Workspace {
                 .cursor_pointer()
                 .when(is_sel, |d| d.bg(hover))
                 .hover(move |d| d.bg(hover))
-                .child(match note_icon {
-                    Some(emoji) => emoji_icon_sized(emoji, 14.0, window.scale_factor(), cx),
-                    None => Icon::new(IconName::FileText)
-                        .size_3p5()
-                        .text_color(muted)
-                        .into_any_element(),
-                })
+                .child(row_icon)
                 .child(
                     v_flex()
                         .flex_1()
@@ -2643,10 +3337,10 @@ impl Workspace {
                                 .truncate()
                                 .text_sm()
                                 .text_color(fg)
-                                .child(note.title.clone()),
+                                .child(primary_text),
                         )
-                        .when_some(folder_hint, |d, folder| {
-                            d.child(div().truncate().text_xs().text_color(muted).child(folder))
+                        .when_some(subtitle, |d, sub| {
+                            d.child(div().truncate().text_xs().text_color(muted).child(sub))
                         }),
                 )
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -3098,6 +3792,27 @@ impl Workspace {
         self.queue_tags(false, paths, cx);
     }
 
+    fn refresh_backlinks(&mut self, cx: &mut Context<Self>) {
+        let (Some(db), Some(note)) = (self.db.clone(), self.editor_note.as_ref()) else {
+            return;
+        };
+        let path = note.path.clone();
+        self.backlink_query = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { db.backlinks_for(&path) })
+                .await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(entries) => this.backlinks = entries,
+                    Err(error) => this.status = Some(error.to_string().into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
     /// Asks for the tag index to be brought up to date: `sync` lists the tree's notes again,
     /// `files` are read again. One background task does the work, in batches, so two requests
     /// never overwrite each other's result.
@@ -3120,40 +3835,42 @@ impl Workspace {
                         .then(|| this.tree.as_ref().map(Folder::all_notes))
                         .flatten();
                     let root = this.vault.as_ref().map(|v| v.root().to_path_buf());
-                    Some((
-                        this.tag_index.clone(),
-                        this.backlink_index.clone(),
-                        root,
-                        notes,
-                        files,
-                    ))
+                    let files: Vec<_> = files.into_iter().collect();
+                    Some((this.tag_index.clone(), this.db.clone(), root, notes, files))
                 });
-                let Ok(Some((mut index, mut backlinks, root, notes, files))) = work else {
+                let Ok(Some((mut index, db, root, notes, files))) = work else {
                     break;
                 };
-                let (index, backlinks) = cx
+                let (index, link_result) = cx
                     .background_executor()
                     .spawn(async move {
-                        if let Some(notes) = notes {
-                            index.sync(&notes);
-                            if let Some(root) = root.as_deref() {
-                                let paths: Vec<PathBuf> =
-                                    notes.iter().map(|n| n.path.clone()).collect();
-                                backlinks.sync(root, &paths);
-                            }
+                        if let Some(notes) = &notes {
+                            index.sync(notes);
                         }
                         for file in &files {
                             index.refresh_file(file);
-                            if let Some(root) = root.as_deref() {
-                                backlinks.refresh_file(root, file);
-                            }
                         }
-                        (index, backlinks)
+                        let link_result = (|| {
+                            if let Some(db) = db {
+                                if let Some(notes) = notes {
+                                    db.sync_note_links(&notes)?;
+                                }
+                                db.refresh_note_links(&files)?;
+                            }
+                            Ok::<_, diana_core::DbError>(())
+                        })();
+                        (index, link_result)
                     })
                     .await;
                 let applied = this.update(cx, |this, cx| {
+                    if this.vault.as_ref().map(Vault::root) != root.as_deref() {
+                        return;
+                    }
                     this.tag_index = index;
-                    this.backlink_index = backlinks;
+                    if let Err(error) = link_result {
+                        this.status = Some(error.to_string().into());
+                    }
+                    this.refresh_backlinks(cx);
                     cx.notify();
                 });
                 if applied.is_err() {
@@ -3659,9 +4376,13 @@ impl Workspace {
             self.check_external(cx);
         }
         if self
-            .tree
+            .vault
             .as_ref()
-            .is_some_and(|tree| changes.tree_is_stale(tree))
+            .is_some_and(|vault| changes.touches(&vault.root().join(".diana/icons.toml")))
+            || self
+                .tree
+                .as_ref()
+                .is_some_and(|tree| changes.tree_is_stale(tree))
         {
             self.reload(cx);
         }
@@ -3670,7 +4391,6 @@ impl Workspace {
             .changed
             .iter()
             .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("md")))
-            .take(200)
             .cloned()
             .collect();
         self.refresh_tags_of(edited, cx);
@@ -3831,7 +4551,12 @@ impl Workspace {
                 self.db = None;
                 self.note_icons.clear();
                 self.tag_index = TagIndex::default();
-                self.backlink_index = diana_core::link::BacklinkIndex::default();
+                self.backlinks.clear();
+                self.backlink_query = None;
+                self.graph_load = None;
+                self.tag_task = None;
+                self.tag_files.clear();
+                self.tag_sync = false;
                 self.sidebar_tab = SidebarTab::Notes;
                 self.sidebar_tab_anim.reset();
                 self.selected_tag = None;
@@ -3867,6 +4592,8 @@ impl Workspace {
         self.find_bar = None;
         self.editor = None;
         self.editor_note = None;
+        self.backlinks.clear();
+        self.backlink_query = None;
         self.editor_sub = None;
         self.selected = None;
         self.remember(|c| c.last_note = None);
@@ -5580,6 +6307,8 @@ impl Workspace {
             .cursor_pointer()
             .text_sm()
             .text_color(t.sidebar_foreground);
+        let drop_bg = t.primary.opacity(0.14);
+        let drop_border = t.primary;
         let content = match row.kind {
             TreeRowKind::Folder { expanded } => {
                 let editing = self
@@ -5588,12 +6317,40 @@ impl Workspace {
                     .filter(|r| r.target.is_folder_path(&row.path))
                     .map(|r| r.input.clone());
                 let folder_icon = self.note_icons.get(&row.path).cloned();
-                let (path, menu_path) = (row.path.clone(), row.path);
+                let (path, menu_path) = (row.path.clone(), row.path.clone());
+                let drag_item = DraggedTreeItem::Folder {
+                    path: row.path.clone(),
+                    name: row.label.clone(),
+                };
+                let can_drop_path = row.path.clone();
+                let highlight_path = row.path.clone();
+                let drop_path = row.path;
                 let row_el = base
                     .hover(move |d| d.bg(hover))
                     .when(editing.is_none(), |d| {
                         d.on_click(cx.listener(move |this, _, _, cx| this.toggle_folder(&path, cx)))
+                            .on_drag(drag_item, |item, _, _, cx| {
+                                cx.new(|_| TreeDragPreview {
+                                    label: item.label().to_owned(),
+                                    is_folder: item.is_folder(),
+                                })
+                            })
                     })
+                    .can_drop(move |dragged, _, _| {
+                        dragged
+                            .downcast_ref::<DraggedTreeItem>()
+                            .is_some_and(|item| item.can_move_to(&can_drop_path))
+                    })
+                    .drag_over::<DraggedTreeItem>(move |style, item, _, _| {
+                        if item.can_move_to(&highlight_path) {
+                            style.bg(drop_bg).border_1().border_color(drop_border)
+                        } else {
+                            style
+                        }
+                    })
+                    .on_drop(cx.listener(move |this, item: &DraggedTreeItem, _, cx| {
+                        this.perform_move_tree_item(item.clone(), drop_path.clone(), cx);
+                    }))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, e: &MouseDownEvent, _, cx| {
@@ -5633,11 +6390,13 @@ impl Workspace {
                     .as_ref()
                     .filter(|r| r.target.is_note_path(&row.path))
                     .map(|r| r.input.clone());
+                let note_parent = row.path.parent().map(Path::to_path_buf);
                 let note = Note {
                     path: row.path,
                     title: row.label.clone(),
                 };
                 let menu_note = note.clone();
+                let drag_item = DraggedTreeItem::Note(note.clone());
                 let note_icon = self.note_icons.get(&note.path).cloned();
                 let label = row.label;
                 let row_el = base
@@ -5648,6 +6407,33 @@ impl Workspace {
                         d.on_click(
                             cx.listener(move |this, _, _, cx| this.select_note(note.clone(), cx)),
                         )
+                        .on_drag(drag_item, |item, _, _, cx| {
+                            cx.new(|_| TreeDragPreview {
+                                label: item.label().to_owned(),
+                                is_folder: item.is_folder(),
+                            })
+                        })
+                    })
+                    .when_some(note_parent, |d, parent| {
+                        let can_drop_parent = parent.clone();
+                        let highlight_parent = parent.clone();
+                        d.can_drop(move |dragged, _, _| {
+                            dragged
+                                .downcast_ref::<DraggedTreeItem>()
+                                .is_some_and(|item| item.can_move_to(&can_drop_parent))
+                        })
+                        .drag_over::<DraggedTreeItem>(move |style, item, _, _| {
+                            if item.can_move_to(&highlight_parent) {
+                                style.border_b_2().border_color(drop_border)
+                            } else {
+                                style
+                            }
+                        })
+                        .on_drop(cx.listener(
+                            move |this, item: &DraggedTreeItem, _, cx| {
+                                this.perform_move_tree_item(item.clone(), parent.clone(), cx);
+                            },
+                        ))
                     })
                     .on_mouse_down(
                         MouseButton::Right,
@@ -6291,13 +7077,48 @@ impl Workspace {
                                     )
                                 })
                                 // only the rows in view are built, however big the vault is
-                                .child(
+                                .child({
+                                    let root_drop =
+                                        self.vault.as_ref().map(|v| v.root().to_path_buf());
+                                    let root_border = t.primary;
                                     div()
                                         .relative()
                                         .flex_1()
                                         .min_h(px(0.0))
                                         .flex()
                                         .flex_col()
+                                        .rounded(radius)
+                                        .when_some(root_drop, |d, root| {
+                                            let can_drop_root = root.clone();
+                                            let highlight_root = root.clone();
+                                            d.can_drop(move |dragged, _, _| {
+                                                dragged
+                                                    .downcast_ref::<DraggedTreeItem>()
+                                                    .is_some_and(|item| {
+                                                        item.can_move_to(&can_drop_root)
+                                                    })
+                                            })
+                                            .drag_over::<DraggedTreeItem>(
+                                                move |style, item, _, _| {
+                                                    if item.can_move_to(&highlight_root) {
+                                                        style.border_1().border_color(root_border)
+                                                    } else {
+                                                        style
+                                                    }
+                                                },
+                                            )
+                                            .on_drop(
+                                                cx.listener(
+                                                    move |this, item: &DraggedTreeItem, _, cx| {
+                                                        this.perform_move_tree_item(
+                                                            item.clone(),
+                                                            root.clone(),
+                                                            cx,
+                                                        );
+                                                    },
+                                                ),
+                                            )
+                                        })
                                         .children(sel_pill)
                                         .child(
                                             uniform_list(
@@ -6315,8 +7136,8 @@ impl Workspace {
                                             .track_scroll(&self.tree_scroll)
                                             .flex_1()
                                             .min_h(px(0.0)),
-                                        ),
-                                )
+                                        )
+                                })
                                 .when(empty, |d| d.child(hint(empty_text)))
                                 .when(loading, |d| d.child(hint("Loading…")))
                                 .into_any_element()
@@ -6465,6 +7286,12 @@ impl Workspace {
             .is_some_and(|c| c.editor == id && c.version == version);
         if !fresh {
             let text = editor.read(cx).doc().text();
+            let outgoing = match (self.vault.as_ref(), self.editor_note.as_ref()) {
+                (Some(vault), Some(note)) => {
+                    diana_core::link::note_link_entries(vault.root(), &note.path, text)
+                }
+                _ => Vec::new(),
+            };
             *cache = Some(OutlineCache {
                 editor: id,
                 version,
@@ -6473,11 +7300,20 @@ impl Workspace {
                 front: frontmatter::read(text)
                     .filter(|f| !f.is_empty())
                     .map(Rc::new),
+                outgoing: Rc::new(outgoing),
             });
         }
         cache.as_ref().map_or((Rc::default(), None), |c| {
             (c.headings.clone(), Some(c.words))
         })
+    }
+
+    /// The open note's live outgoing links (as of the last `outline_and_words`).
+    fn outgoing_links(&self) -> Rc<Vec<diana_core::link::NoteLink>> {
+        self.outline_cache
+            .borrow()
+            .as_ref()
+            .map_or_else(Rc::default, |c| c.outgoing.clone())
     }
 
     /// The open note's front matter (as of the last `outline_and_words`), when it has keys.
@@ -7352,6 +8188,16 @@ impl Workspace {
                 )
                 .child(
                     div().occlude().child(
+                        icon_button("toggle-graph", IconName::Link)
+                            .tooltip(tr("graph_title"))
+                            .selected(self.graph.is_some())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_graph(window, cx);
+                            })),
+                    ),
+                )
+                .child(
+                    div().occlude().child(
                         icon_button("toggle-outline", IconName::List)
                             .tooltip(tr("outline"))
                             .selected(self.outline_anim.target_on())
@@ -7504,7 +8350,8 @@ impl Workspace {
         let m = self.minimal.eased();
         let rest = 1.0 - m;
         let top_pad = note_top_padding(m);
-        let outline_col = (!heads.is_empty()).then(|| {
+        let has_links = !self.backlinks.is_empty() || !self.outgoing_links().is_empty();
+        let outline_col = (!heads.is_empty() || has_links).then(|| {
             self.render_outline(
                 &heads,
                 active_heading,
@@ -7687,16 +8534,50 @@ impl Workspace {
         let bg = t.background;
         let pet_cfg = crate::pet::settings(cx);
         let show_pet = pet_cfg.enabled && !pet_cfg.species.is_empty();
+        let (perches, scroll_y) = if show_pet && pet_cfg.roam_blocks {
+            self.editor.as_ref().map_or_else(
+                || (Vec::new(), Pixels::ZERO),
+                |ed| {
+                    let e = ed.read(cx);
+                    (e.visible_perches(), e.scroll_offset_y())
+                },
+            )
+        } else {
+            (Vec::new(), Pixels::ZERO)
+        };
         self.pet.update(cx, |p, cx| {
             p.sync_config(
                 show_pet,
                 &pet_cfg.species,
                 pet_cfg.prop_mode,
                 pet_cfg.style,
+                pet_cfg.roam_blocks,
                 cx,
-            )
+            );
+            p.sync_world(perches, scroll_y, cx);
         });
         let pet_view = show_pet.then(|| self.pet.clone());
+
+        let weather_cfg = crate::weather::settings(cx);
+        if weather_cfg.precip != diana_core::weather::Precip::None
+            || weather_cfg.wind != diana_core::weather::Wind::None
+            || self.weather.read(cx).is_active()
+        {
+            let (perches, column) = self.editor.as_ref().map_or_else(
+                || (Vec::new(), None),
+                |ed| {
+                    let e = ed.read(cx);
+                    (e.visible_perches(), e.text_column())
+                },
+            );
+            let dark = cx.theme().is_dark();
+            self.weather
+                .update(cx, |w, cx| w.sync(weather_cfg, dark, perches, column, cx));
+        } else {
+            self.weather
+                .update(cx, |w, cx| w.sync(weather_cfg, false, Vec::new(), None, cx));
+        }
+        let weather_view = self.weather.clone();
 
         v_flex()
             .relative()
@@ -7718,6 +8599,7 @@ impl Workspace {
                             .min_w(px(0.0))
                             .flex()
                             .flex_col()
+                            .child(weather_view)
                             .child(body)
                             .children(scroll_shadow)
                             .children(pet_view)
@@ -7833,50 +8715,146 @@ impl Workspace {
                 }))
         };
 
+        let backlink_entries = &self.backlinks;
+        let outgoing_entries = self.outgoing_links();
+        let has_any_links = !backlink_entries.is_empty() || !outgoing_entries.is_empty();
+
         let expanded_view = show_expanded.then(|| {
-            let rows = heads.iter().enumerate().map(|(i, h)| {
-                let active = i == active_heading;
-                let level = usize::from(h.level);
-                make_row("outline", i, h.line)
-                    .pl(px(8.0 + (level - 1) as f32 * 10.0))
-                    .border_l(px(1.5))
-                    .border_color(line)
-                    .text_xs()
-                    .text_color(if active { primary } else { muted })
-                    .child(div().min_w(px(0.0)).truncate().child(h.text.clone()))
+            let hover = t.list_hover;
+            let radius = t.radius;
+            let danger = t.danger;
+            let headings_section = (!heads.is_empty()).then(|| {
+                let rows = heads.iter().enumerate().map(|(i, h)| {
+                    let active = i == active_heading;
+                    let level = usize::from(h.level);
+                    make_row("outline", i, h.line)
+                        .pl(px(8.0 + (level - 1) as f32 * 10.0))
+                        .border_l(px(1.5))
+                        .border_color(line)
+                        .text_xs()
+                        .text_color(if active { primary } else { muted })
+                        .child(div().min_w(px(0.0)).truncate().child(h.text.clone()))
+                });
+                v_flex().relative().children(rows).child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(px(indicator_y + 4.0))
+                        .w(px(2.0))
+                        .h(px(OUTLINE_ROW_HEIGHT - 8.0))
+                        .rounded_full()
+                        .bg(primary),
+                )
             });
             let backlinks_section = (|| {
-                let current = self.editor_note.as_ref()?;
-                let linked = self.backlink_index.backlinks_to(&current.path);
-                if linked.is_empty() {
+                if backlink_entries.is_empty() {
                     return None;
                 }
                 let tree = self.tree.as_ref()?;
-                let hover = t.list_hover;
-                let radius = t.radius;
-                let entries: Vec<_> = linked
-                    .into_iter()
-                    .filter_map(|path| tree.find_note(&path).cloned())
+                let entries: Vec<_> = backlink_entries
+                    .iter()
+                    .filter_map(|entry| {
+                        let note = tree.find_note(&entry.source)?.clone();
+                        Some((note, entry.clone()))
+                    })
                     .collect();
                 if entries.is_empty() {
                     return None;
                 }
+                let with_sep = !heads.is_empty();
                 Some(
                     v_flex()
-                        .mt_4()
-                        .pt_3()
-                        .border_t_1()
-                        .border_color(line)
+                        .when(with_sep, |d| {
+                            d.mt_4().pt_3().border_t_1().border_color(line)
+                        })
                         .gap_1()
                         .child(div().px_1().text_xs().text_color(muted).child(format!(
                             "{} ({})",
                             tr("backlinks"),
                             entries.len()
                         )))
-                        .children(entries.into_iter().enumerate().map(|(i, note)| {
-                            let path = note.path.clone();
-                            h_flex()
+                        .children(entries.into_iter().enumerate().map(|(i, (note, entry))| {
+                            let jump_note = note.clone();
+                            let title = match &entry.anchor {
+                                Some(anchor) => format!("{} #{anchor}", note.title),
+                                None => note.title.clone(),
+                            };
+                            let snippet = entry.snippet.clone();
+                            v_flex()
                                 .id(("backlink", i))
+                                .px_1p5()
+                                .py_1()
+                                .gap_0p5()
+                                .rounded(radius)
+                                .cursor_pointer()
+                                .hover(move |d| d.bg(hover))
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .text_xs()
+                                        .text_color(primary)
+                                        .child(icon(IconName::Link).xsmall().text_color(muted))
+                                        .child(div().min_w(px(0.0)).truncate().child(title)),
+                                )
+                                .when(!snippet.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .pl(px(18.0))
+                                            .text_size(px(11.0))
+                                            .text_color(muted)
+                                            .truncate()
+                                            .child(snippet),
+                                    )
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.jump_to_backlink(jump_note.clone(), entry.clone(), cx);
+                                }))
+                        })),
+                )
+            })();
+            let outgoing_section = (|| {
+                if outgoing_entries.is_empty() {
+                    return None;
+                }
+                let tree = self.tree.as_ref()?;
+                let with_sep = !heads.is_empty() || backlinks_section.is_some();
+                let count = outgoing_entries.len();
+                Some(
+                    v_flex()
+                        .when(with_sep, |d| {
+                            d.mt_4().pt_3().border_t_1().border_color(line)
+                        })
+                        .gap_1()
+                        .child(div().px_1().text_xs().text_color(muted).child(format!(
+                            "{} ({})",
+                            tr("outgoing_links"),
+                            count
+                        )))
+                        .children(outgoing_entries.iter().enumerate().map(|(i, entry)| {
+                            let found = tree.find_note(&entry.target).cloned();
+                            let exists = found.is_some();
+                            let base_title = found.as_ref().map_or_else(
+                                || {
+                                    entry
+                                        .target
+                                        .file_stem()
+                                        .map(|s| s.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| {
+                                            entry.target.to_string_lossy().into_owned()
+                                        })
+                                },
+                                |n| n.title.clone(),
+                            );
+                            let label = match &entry.anchor {
+                                Some(anchor) => format!("{base_title} #{anchor}"),
+                                None => base_title,
+                            };
+                            let target_path = found.map(|n| n.path);
+                            let anchor = entry.anchor.clone();
+                            let line_no = entry.line;
+                            h_flex()
+                                .id(("outgoing-link", i))
                                 .h(px(OUTLINE_ROW_HEIGHT))
                                 .px_1p5()
                                 .gap_1p5()
@@ -7884,12 +8862,39 @@ impl Workspace {
                                 .rounded(radius)
                                 .cursor_pointer()
                                 .text_xs()
-                                .text_color(muted)
+                                .text_color(if exists { muted } else { danger })
                                 .hover(move |d| d.bg(hover))
-                                .child(icon(IconName::Link).xsmall())
-                                .child(div().min_w(px(0.0)).truncate().child(note.title))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.restore_note(&path, cx);
+                                .child(
+                                    icon(if exists {
+                                        IconName::ExternalLink
+                                    } else {
+                                        IconName::Link
+                                    })
+                                    .xsmall()
+                                    .text_color(if exists { muted } else { danger }),
+                                )
+                                .child(div().flex_1().min_w(px(0.0)).truncate().child(label))
+                                .when(!exists, |d| {
+                                    d.child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(px(10.0))
+                                            .text_color(danger)
+                                            .child(tr("link_broken_badge")),
+                                    )
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(path) = &target_path {
+                                        this.pending_anchor =
+                                            anchor.clone().map(|a| (path.clone(), a));
+                                        this.restore_note(path, cx);
+                                    } else if let Some(editor) = &this.editor {
+                                        this.scroll_velocity = 0.0;
+                                        this.scroll_animating = false;
+                                        editor.update(cx, |e, cx| e.go_to_line_smooth(line_no, cx));
+                                        editor.read(cx).focus_handle(cx).focus(window, cx);
+                                        cx.notify();
+                                    }
                                 }))
                         })),
                 )
@@ -7897,19 +8902,9 @@ impl Workspace {
             v_flex()
                 .w(px(OUTLINE_EXPANDED))
                 .opacity(expand)
-                .child(
-                    v_flex().relative().children(rows).child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .top(px(indicator_y + 4.0))
-                            .w(px(2.0))
-                            .h(px(OUTLINE_ROW_HEIGHT - 8.0))
-                            .rounded_full()
-                            .bg(primary),
-                    ),
-                )
+                .children(headings_section)
                 .children(backlinks_section)
+                .children(outgoing_section)
         });
 
         let ticks_view = show_ticks.then(|| {
@@ -7934,6 +8929,24 @@ impl Workspace {
                 .w(px(OUTLINE_COLLAPSED))
                 .opacity(1.0 - expand)
                 .children(rows)
+                .when(has_any_links, |d| {
+                    d.child(
+                        div()
+                            .id("outline-links-tick")
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .h(px(OUTLINE_ROW_HEIGHT))
+                            .when(!heads.is_empty(), |d| d.mt_2())
+                            .cursor_pointer()
+                            .text_color(muted)
+                            .child(icon(IconName::Link).xsmall())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.outline_anim.set_target(true);
+                                this.kick_animation(window, cx);
+                            })),
+                    )
+                })
         });
 
         div()
@@ -8113,6 +9126,9 @@ impl Render for Workspace {
                 cx.listener(|this, _: &ToggleMinimal, window, cx| this.toggle_minimal(window, cx)),
             )
             .on_action(cx.listener(|this, _: &ToggleView, _, cx| this.toggle_view(cx)))
+            .on_action(
+                cx.listener(|this, _: &ToggleGraph, window, cx| this.toggle_graph(window, cx)),
+            )
             .on_action(cx.listener(|_, _: &ZoomIn, _, cx| crate::settings::step_font_size(1.0, cx)))
             .on_action(
                 cx.listener(|_, _: &ZoomOut, _, cx| crate::settings::step_font_size(-1.0, cx)),
@@ -8149,6 +9165,7 @@ impl Render for Workspace {
             .children(self.render_delete_folder(cx))
             .children(self.render_emoji_picker(window, cx))
             .children(self.render_search_panel(cx))
+            .children(self.render_graph())
             .children(self.render_delete(cx))
             .children(self.render_slash_menu(window, cx))
             .children(self.render_link_menu(window, cx))
@@ -8158,6 +9175,63 @@ impl Render for Workspace {
 }
 
 /// Opens a local attachment file with the operating system's default application.
+/// Scans every note in `vault` (except `skip_path`, which is handled in-memory when open) and
+/// atomically rewrites standard Markdown links affected by `renames`. Returns `(files, links)`.
+fn rewrite_vault_links(
+    vault: &Vault,
+    renames: &[(PathBuf, PathBuf)],
+    skip_path: Option<&Path>,
+) -> (usize, usize) {
+    if renames.is_empty() {
+        return (0, 0);
+    }
+    let Ok(notes) = vault.list_notes() else {
+        return (0, 0);
+    };
+    let mut files_updated = 0usize;
+    let mut links_updated = 0usize;
+    for note in notes {
+        if skip_path.is_some_and(|p| p == note.path) {
+            continue;
+        }
+        let old_path = renames
+            .iter()
+            .find(|(_, new_p)| *new_p == note.path)
+            .map_or(note.path.as_path(), |(old_p, _)| old_p.as_path());
+        let Ok(bytes) = std::fs::read(&note.path) else {
+            continue;
+        };
+        let Ok(raw) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        let (has_bom, body) = match raw.strip_prefix('\u{FEFF}') {
+            Some(stripped) => (true, stripped),
+            None => (false, raw),
+        };
+        let rewrites = diana_core::link::rewrite_links_in_text(
+            vault.root(),
+            old_path,
+            &note.path,
+            body,
+            renames,
+        );
+        if rewrites.is_empty() {
+            continue;
+        }
+        let updated = diana_core::link::apply_link_rewrites(body, &rewrites);
+        let out_str = if has_bom {
+            format!("\u{FEFF}{updated}")
+        } else {
+            updated
+        };
+        if vault.write(&note, &out_str).is_ok() {
+            files_updated += 1;
+            links_updated += rewrites.len();
+        }
+    }
+    (files_updated, links_updated)
+}
+
 fn open_local_file(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     let status = std::process::Command::new("cmd")

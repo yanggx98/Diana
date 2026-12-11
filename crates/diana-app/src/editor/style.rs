@@ -230,6 +230,56 @@ pub struct Palette {
     pub syntax_punctuation: Hsla,
 }
 
+impl Palette {
+    /// Returns a copy of this palette with every color's alpha scaled by `alpha` (0..=1).
+    pub fn with_opacity(self, alpha: f32) -> Self {
+        let f = |c: Hsla| Hsla {
+            a: (c.a * alpha).clamp(0.0, 1.0),
+            ..c
+        };
+        Self {
+            dark: self.dark,
+            background: f(self.background),
+            block_control_background: f(self.block_control_background),
+            highlight_style: self.highlight_style,
+            highlight_color: self.highlight_color,
+            card_style: self.card_style,
+            link: f(self.link),
+            code_background: f(self.code_background),
+            marker: f(self.marker),
+            caret: f(self.caret),
+            handle: f(self.handle),
+            drag_background: f(self.drag_background),
+            drag_shadow: f(self.drag_shadow),
+            handle_hover: f(self.handle_hover),
+            selection: f(self.selection),
+            search_match: f(self.search_match),
+            search_active_match: f(self.search_active_match),
+            quote_bar: f(self.quote_bar),
+            code_block_background: f(self.code_block_background),
+            tag: f(self.tag),
+            tag_background: f(self.tag_background),
+            code_block_border: f(self.code_block_border),
+            rule: f(self.rule),
+            table_border: f(self.table_border),
+            table_header_background: f(self.table_header_background),
+            image_border: f(self.image_border),
+            image_placeholder: f(self.image_placeholder),
+            checkbox: f(self.checkbox),
+            checkbox_check: f(self.checkbox_check),
+            syntax_keyword: f(self.syntax_keyword),
+            syntax_string: f(self.syntax_string),
+            syntax_comment: f(self.syntax_comment),
+            syntax_number: f(self.syntax_number),
+            syntax_constant: f(self.syntax_constant),
+            syntax_function: f(self.syntax_function),
+            syntax_type: f(self.syntax_type),
+            syntax_operator: f(self.syntax_operator),
+            syntax_punctuation: f(self.syntax_punctuation),
+        }
+    }
+}
+
 impl Default for Palette {
     fn default() -> Self {
         Self {
@@ -356,13 +406,42 @@ impl Palette {
     }
 }
 
-/// Vertical rhythm and spacing parameters for Live mode, independent of the UI theme.
+/// The appearance of unordered list markers in Live mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ListStyle {
+    #[default]
+    Classic,
+    Diamond,
+    DiamondGuides,
+}
+
+impl ListStyle {
+    pub const ALL: [Self; 3] = [Self::Classic, Self::Diamond, Self::DiamondGuides];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Classic => "classic",
+            Self::Diamond => "diamond",
+            Self::DiamondGuides => "diamond_guides",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|style| style.id() == id)
+            .unwrap_or_default()
+    }
+}
+
+/// Typography options for Live mode, independent of the UI theme.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Typography {
     /// Extra vertical space after a non-empty paragraph (px).
     pub paragraph_spacing: f32,
     /// Extra vertical space between items in a list (px).
     pub list_item_spacing: f32,
+    pub list_style: ListStyle,
     /// Vertical breathing room above and below block elements (px).
     pub block_margin: f32,
     /// Multiplier for top spacing above headings (e.g. `1.35`).
@@ -374,6 +453,7 @@ impl Default for Typography {
         Self {
             paragraph_spacing: 10.0,
             list_item_spacing: 6.0,
+            list_style: ListStyle::default(),
             block_margin: 14.0,
             heading_spacing: 1.35,
         }
@@ -382,12 +462,13 @@ impl Default for Typography {
 
 impl Typography {
     /// Stable bit representation for layout cache keys.
-    pub fn bits(&self) -> [u32; 4] {
+    pub fn bits(&self) -> [u32; 5] {
         [
             self.paragraph_spacing.to_bits(),
             self.list_item_spacing.to_bits(),
             self.block_margin.to_bits(),
             self.heading_spacing.to_bits(),
+            self.list_style as u32,
         ]
     }
 }
@@ -404,6 +485,7 @@ pub struct BlockMetrics {
     pub indent_per_level: Pixels,
     /// Room for the bullet or number left of a list item's text.
     pub gutter_width: Pixels,
+    pub list_style: ListStyle,
     /// How far quoted text sits from the left edge (the bar is inside this space).
     pub quote_indent: Pixels,
     pub quote_bar_width: Pixels,
@@ -441,6 +523,7 @@ impl BlockMetrics {
             indent_per_level: font_size * 1.6,
             // wide enough for a two-digit number ("10.") right-aligned against the text
             gutter_width: font_size * 2.0,
+            list_style: ListStyle::default(),
             quote_indent: font_size * 1.0,
             quote_bar_width: px(3.0),
             code_padding_x: font_size * 1.0,
@@ -462,6 +545,7 @@ impl BlockMetrics {
 
     pub fn with_typography(font_size: Pixels, typography: &Typography) -> Self {
         let mut metrics = Self::new(font_size);
+        metrics.list_style = typography.list_style;
         let bm = px(typography.block_margin.max(0.0));
         metrics.code_margin = bm;
         metrics.callout_margin = bm;

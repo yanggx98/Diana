@@ -102,6 +102,45 @@ impl JumpFlash {
     }
 }
 
+/// Brief paint-only highlight pulse over the affected byte range after an undo or redo.
+#[derive(Clone, Debug)]
+pub(crate) struct EditFlash {
+    pub range: std::ops::Range<usize>,
+    started: Instant,
+}
+
+impl EditFlash {
+    const FADE_IN_SECS: f32 = 0.06;
+    const HOLD_SECS: f32 = 0.08;
+    const FADE_OUT_SECS: f32 = 0.30;
+
+    pub(crate) fn new(range: std::ops::Range<usize>, now: Instant) -> Self {
+        Self {
+            range,
+            started: now,
+        }
+    }
+
+    /// Returns the highlight intensity in `0.0..=1.0`, or `None` once the pulse has finished.
+    pub(crate) fn alpha(&self, now: Instant) -> Option<f32> {
+        let t = now.saturating_duration_since(self.started).as_secs_f32();
+        let total = Self::FADE_IN_SECS + Self::HOLD_SECS + Self::FADE_OUT_SECS;
+        if t >= total {
+            return None;
+        }
+        if t < Self::FADE_IN_SECS {
+            Some((t / Self::FADE_IN_SECS).clamp(0.0, 1.0))
+        } else if t < Self::FADE_IN_SECS + Self::HOLD_SECS {
+            Some(1.0)
+        } else {
+            let p =
+                ((t - Self::FADE_IN_SECS - Self::HOLD_SECS) / Self::FADE_OUT_SECS).clamp(0.0, 1.0);
+            let inv = 1.0 - p;
+            Some(inv * inv * inv)
+        }
+    }
+}
+
 /// Stop animating and snap to target once within this distance.
 const SETTLE_EPSILON: Pixels = px(0.5);
 

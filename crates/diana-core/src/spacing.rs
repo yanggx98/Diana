@@ -104,14 +104,29 @@ pub fn adjust_input(
     }
 
     let excluded = excluded_ranges(doc_text, spans);
-    if is_excluded_for_input(&excluded, spans, replace_range.start)
-        || in_unclosed_syntax_before(doc_text, replace_range.start)
-    {
+    if is_excluded_for_input(&excluded, spans, replace_range.start) {
         return unchanged();
     }
 
     let prev_char = doc_text[..replace_range.start].chars().next_back();
     let next_char = doc_text[replace_range.end..].chars().next();
+
+    if in_unclosed_syntax_before(doc_text, replace_range.start) {
+        // When closing an unclosed inline code span right before a CJK character (e.g.
+        // `` `rust|语言 `` + `` ` ``), insert a trailing space after the closing backtick.
+        if new_text == "`"
+            && unclosed_backticks_before(doc_text, replace_range.start)
+            && next_char.is_some_and(is_cjk)
+            && !is_excluded_point(&excluded, replace_range.end)
+        {
+            return InputAdjustment {
+                text: "` ".to_owned(),
+                caret_offset: 1,
+                spaced: true,
+            };
+        }
+        return unchanged();
+    }
 
     let mut out = String::with_capacity(new_text.len() + 2);
     let mut spaced = false;
@@ -121,15 +136,34 @@ pub fn adjust_input(
         return unchanged();
     };
 
-    if prev_char.is_some_and(|p| needs_space(p, first)) {
+    let prev_ends_inline_code = spans
+        .iter()
+        .any(|s| s.kind == SpanKind::Code && s.range.end == replace_range.start);
+    let need_left_space = prev_char.is_some_and(|p| {
+        needs_space(p, first)
+            || (is_cjk(p) && first == '`')
+            || (prev_ends_inline_code && is_cjk(first))
+    });
+    if need_left_space {
         out.push(' ');
         spaced = true;
     }
     out.push(first);
 
     let mut last = first;
+    let mut in_code_chunk = first == '`';
     for ch in chars {
-        if needs_space(last, ch) {
+        if ch == '`' {
+            if !in_code_chunk && is_cjk(last) {
+                out.push(' ');
+                spaced = true;
+            }
+            in_code_chunk = !in_code_chunk;
+            out.push(ch);
+            last = ch;
+            continue;
+        }
+        if !in_code_chunk && (needs_space(last, ch) || (last == '`' && is_cjk(ch))) {
             out.push(' ');
             spaced = true;
         }
@@ -138,9 +172,18 @@ pub fn adjust_input(
     }
 
     let caret_offset = out.len();
-    if next_char.is_some_and(|n| needs_space(last, n))
-        && !is_excluded_point(&excluded, replace_range.end)
-    {
+    let next_starts_inline_code = spans
+        .iter()
+        .any(|s| s.kind == SpanKind::Code && s.range.start == replace_range.end);
+    let need_right_space = next_char.is_some_and(|n| {
+        (needs_space(last, n) && !is_excluded_point(&excluded, replace_range.end))
+            || (!in_code_chunk
+                && last == '`'
+                && is_cjk(n)
+                && !is_excluded_point(&excluded, replace_range.end))
+            || (is_cjk(last) && next_starts_inline_code)
+    });
+    if need_right_space {
         out.push(' ');
         spaced = true;
     }
@@ -188,9 +231,37 @@ pub fn format_spacing(
         prev = Some((abs, ch));
     }
 
+    // Also insert spaces around inline code spans (`...`) when adjacent to CJK characters,
+    // without touching the contents inside the code span.
+    for span in spans {
+        if span.kind != SpanKind::Code || span.range.is_empty() {
+            continue;
+        }
+        if span.range.start > target.start
+            && span.range.start < target.end
+            && let Some(prev_ch) = text[..span.range.start].chars().next_back()
+            && is_cjk(prev_ch)
+        {
+            let prev_abs = span.range.start - prev_ch.len_utf8();
+            if !is_excluded_point(&excluded, prev_abs) {
+                insertions.push(span.range.start);
+            }
+        }
+        if span.range.end > target.start
+            && span.range.end < target.end
+            && let Some(next_ch) = text[span.range.end..].chars().next()
+            && is_cjk(next_ch)
+            && !is_excluded_point(&excluded, span.range.end)
+        {
+            insertions.push(span.range.end);
+        }
+    }
+
     if insertions.is_empty() {
         return None;
     }
+    insertions.sort_unstable();
+    insertions.dedup();
 
     let mut replacement = String::with_capacity(target.len() + insertions.len());
     let mut cursor = target.start;
@@ -309,6 +380,25 @@ fn is_excluded_for_input(excluded: &[Range<usize>], spans: &[Span], offset: usiz
     spans
         .iter()
         .any(|s| s.kind == SpanKind::Tag && s.range.start <= offset && offset <= s.range.end)
+}
+
+fn unclosed_backticks_before(text: &str, offset: usize) -> bool {
+    let line_start = text[..offset].rfind('\n').map_or(0, |i| i + 1);
+    let prefix = &text[line_start..offset];
+    let mut backticks = 0usize;
+    let mut escaped = false;
+    for ch in prefix.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '`' => backticks += 1,
+            _ => {}
+        }
+    }
+    backticks % 2 == 1
 }
 
 /// Catches unclosed inline syntax right before `offset` on the same line (while the user is
@@ -605,7 +695,7 @@ title: Rust入门2026
 
 # 如何运行第 1 个 Rust 程序
 
-首先这是因为 Rust 的编译需要 gcc 环境，支持`msvc-build-tools`与 #Rust笔记。
+首先这是因为 Rust 的编译需要 gcc 环境，支持 `msvc-build-tools` 与 #Rust笔记。
 访问[Rust 官网](https://rust-lang.org/zh-CN)或https://example.com/中文，公式$x_1中文$不动。
 
 ```rust
@@ -636,5 +726,32 @@ let msg = \"Rust中文123\";
         assert_eq!(res.edit.replacement, "第 1 段 Rust 内容");
         assert_eq!(res.edit.selection.anchor, 0);
         assert_eq!(res.edit.selection.head, res.edit.replacement.len());
+    }
+
+    #[test]
+    fn inline_code_gets_spaces_around_cjk_on_typing_and_format() {
+        // Typing opening backtick after CJK inserts leading space
+        let doc = "使用";
+        let adj = adjust_input(doc, &parse(doc), doc.len()..doc.len(), "`");
+        assert_eq!(adj.text, " `");
+        assert_eq!(adj.caret_offset, 2);
+
+        // Typing CJK right after closed inline code inserts leading space
+        let doc = "使用 `rust`";
+        let adj = adjust_input(doc, &parse(doc), doc.len()..doc.len(), "语言");
+        assert_eq!(adj.text, " 语言");
+        assert_eq!(adj.caret_offset, adj.text.len());
+
+        // Typing closing backtick right before CJK inserts trailing space
+        let doc = "使用 `rust语言";
+        let pos = "使用 `rust".len();
+        let adj = adjust_input(doc, &parse(doc), pos..pos, "`");
+        assert_eq!(adj.text, "` ");
+        assert_eq!(adj.caret_offset, 1);
+
+        // Formatting wraps inline code with spaces around CJK, leaving inner code untouched
+        let doc = "使用`rust中文`语言，很好";
+        let res = format_spacing(doc, &parse(doc), Selection::caret(0)).unwrap();
+        assert_eq!(res.edit.replacement, "使用 `rust中文` 语言，很好");
     }
 }

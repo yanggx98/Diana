@@ -274,14 +274,16 @@ pub fn cell_below(text: &str, spans: &[Span], caret: usize) -> Option<usize> {
 /// The offset in `line` where the text of cell `column` starts (after its pipe and the space
 /// that follows it).
 fn cell_start(line: &str, column: usize) -> usize {
-    let leading = usize::from(line.trim_start().starts_with('|'));
+    let (q_len, _) = crate::markdown::quote_prefix(line);
+    let inner = &line[q_len..];
+    let leading = usize::from(inner.trim_start().starts_with('|'));
     let wanted = column + leading;
-    let mut at = line.len() - line.trim_start().len();
+    let mut at = inner.len() - inner.trim_start().len();
     if wanted > 0 {
         let mut pipes = 0;
         let mut backslashes = 0;
-        at = line.len();
-        for (i, c) in line.char_indices() {
+        at = inner.len();
+        for (i, c) in inner.char_indices() {
             if c == '|' && backslashes % 2 == 0 {
                 pipes += 1;
                 if pipes == wanted {
@@ -293,12 +295,12 @@ fn cell_start(line: &str, column: usize) -> usize {
         }
     }
     // an empty cell starts right after its pipe; any other at its text
-    let rest = &line[at..];
+    let rest = &inner[at..];
     let cell = rest.split('|').next().unwrap_or("");
     if !cell.trim().is_empty() {
         at += cell.len() - cell.trim_start().len();
     }
-    at
+    q_len + at
 }
 
 impl Table {
@@ -385,11 +387,13 @@ fn table_lines(text: &str, spans: &[Span], caret: usize) -> Option<(Vec<Range<us
         to += 1;
     }
     let group = lines[from..=to].to_vec();
-    // a table inside a quote is left alone: its lines carry a prefix we would lose
-    if group.len() < 2
-        || group
-            .iter()
-            .any(|l| text[l.clone()].trim_start().starts_with('>'))
+    if group.len() < 2 {
+        return None;
+    }
+    let (_, depth) = crate::markdown::quote_prefix(&text[group[0].clone()]);
+    if group
+        .iter()
+        .any(|l| crate::markdown::quote_prefix(&text[l.clone()]).1 != depth)
     {
         return None;
     }
@@ -406,7 +410,10 @@ fn line_of(text: &str, at: usize) -> Range<usize> {
 fn read_table(text: &str, lines: &[Range<usize>]) -> Option<Table> {
     let raw = |i: usize| &text[lines[i].clone()];
     let header_line = raw(0);
-    let indent = header_line[..header_line.len() - header_line.trim_start().len()].to_owned();
+    let (q_len, _) = crate::markdown::quote_prefix(header_line);
+    let after_q = &header_line[q_len..];
+    let ws_len = after_q.len() - after_q.trim_start().len();
+    let indent = header_line[..q_len + ws_len].to_owned();
     let aligns = split_cells(raw(1))
         .iter()
         .map(|c| match (c.starts_with(':'), c.ends_with(':')) {
@@ -427,7 +434,8 @@ fn read_table(text: &str, lines: &[Range<usize>]) -> Option<Table> {
 /// The cells of a table line: the text between unescaped pipes, trimmed. One pipe at the start
 /// and one at the end only frame the row.
 fn split_cells(line: &str) -> Vec<String> {
-    let t = line.trim();
+    let (q_len, _) = crate::markdown::quote_prefix(line);
+    let t = line[q_len..].trim();
     let t = t.strip_prefix('|').unwrap_or(t);
     let t = match t.strip_suffix('|') {
         Some(inner) if !ends_escaped(inner) => inner,
@@ -458,9 +466,11 @@ fn ends_escaped(s: &str) -> bool {
 /// The column of the cell holding byte `offset` of `line`: the unescaped pipes before it, not
 /// counting the one that opens the row.
 fn column_at(line: &str, offset: usize) -> usize {
-    let offset = offset.min(line.len());
-    let before = &line[..offset];
-    let leading = usize::from(line.trim_start().starts_with('|'));
+    let (q_len, _) = crate::markdown::quote_prefix(line);
+    let inner = &line[q_len..];
+    let offset = offset.saturating_sub(q_len).min(inner.len());
+    let before = &inner[..offset];
+    let leading = usize::from(inner.trim_start().starts_with('|'));
     let mut pipes = 0usize;
     let mut backslashes = 0;
     for c in before.chars() {
@@ -737,10 +747,14 @@ mod tests {
     }
 
     #[test]
-    fn a_table_in_a_quote_is_left_alone() {
+    fn table_inside_callout_preserves_quote_prefix() {
         assert_eq!(
-            run("> | a |\n> |---|\n> | ‸1 |", TableOp::InsertRowBelow),
-            None
+            run(
+                "> [!tip] T\n> | a | b |\n> |---|---|\n> | ‸1 | 2 |",
+                TableOp::InsertRowBelow
+            )
+            .as_deref(),
+            Some("> [!tip] T\n> | a | b |\n> | --- | --- |\n> | 1 | 2 |\n> |‸  |  |")
         );
     }
 }

@@ -1573,7 +1573,7 @@ dependencies = [
 
 [[package]]
 name = "diana-app"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "diana-core",
@@ -1597,7 +1597,7 @@ dependencies = [
 
 [[package]]
 name = "diana-core"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "chrono",
  "emojis",
@@ -1612,6 +1612,7 @@ dependencies = [
  "syntect",
  "tempfile",
  "thiserror 2.0.21",
+ "toml 1.2.2+spec-1.1.0",
  "trash",
  "two-face",
  "unicode-segmentation",
