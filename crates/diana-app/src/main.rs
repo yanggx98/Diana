@@ -23,6 +23,7 @@ mod single_instance;
 mod slash_menu;
 mod sound;
 mod update;
+mod weather;
 mod workspace;
 
 use std::path::PathBuf;

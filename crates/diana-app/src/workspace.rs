@@ -1096,6 +1096,8 @@ pub struct Workspace {
     watch_task: Option<Task<()>>,
     /// Desktop pet (Gemini) floating in the bottom-right corner of the note pane.
     pet: Entity<crate::pet::PetView>,
+    /// Weather canvas painted behind the note text.
+    weather: Entity<crate::weather::WeatherView>,
 }
 
 impl Workspace {
@@ -1215,6 +1217,7 @@ impl Workspace {
             watcher: None,
             watch_task: None,
             pet: cx.new(crate::pet::PetView::new),
+            weather: cx.new(crate::weather::WeatherView::new),
         };
         match vault {
             Some(Ok(vault)) => {
@@ -1229,6 +1232,8 @@ impl Workspace {
         this._activation = Some(cx.observe_window_activation(window, |this, window, cx| {
             let active = window.is_window_active();
             this.pet.update(cx, |p, cx| p.set_window_active(active, cx));
+            this.weather
+                .update(cx, |w, cx| w.set_window_active(active, cx));
             if active {
                 this.check_external(cx);
             } else {
@@ -8439,6 +8444,27 @@ impl Workspace {
         });
         let pet_view = show_pet.then(|| self.pet.clone());
 
+        let weather_cfg = crate::weather::settings(cx);
+        if weather_cfg.precip != diana_core::weather::Precip::None
+            || weather_cfg.wind != diana_core::weather::Wind::None
+            || self.weather.read(cx).is_active()
+        {
+            let (perches, column) = self.editor.as_ref().map_or_else(
+                || (Vec::new(), None),
+                |ed| {
+                    let e = ed.read(cx);
+                    (e.visible_perches(), e.text_column())
+                },
+            );
+            let dark = cx.theme().is_dark();
+            self.weather
+                .update(cx, |w, cx| w.sync(weather_cfg, dark, perches, column, cx));
+        } else {
+            self.weather
+                .update(cx, |w, cx| w.sync(weather_cfg, false, Vec::new(), None, cx));
+        }
+        let weather_view = self.weather.clone();
+
         v_flex()
             .relative()
             .flex_1()
@@ -8459,6 +8485,7 @@ impl Workspace {
                             .min_w(px(0.0))
                             .flex()
                             .flex_col()
+                            .child(weather_view)
                             .child(body)
                             .children(scroll_shadow)
                             .children(pet_view)

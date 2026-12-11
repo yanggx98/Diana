@@ -635,6 +635,20 @@ pub fn init(cx: &mut App) {
         style: pet_style,
         roam_blocks: config.pet_roam_blocks.unwrap_or(true),
     });
+    cx.set_global(crate::weather::WeatherSettings {
+        precip: config
+            .weather_precip
+            .as_deref()
+            .and_then(diana_core::weather::Precip::from_id)
+            .unwrap_or_default(),
+        wind: config
+            .weather_wind
+            .as_deref()
+            .and_then(diana_core::weather::Wind::from_id)
+            .unwrap_or_default(),
+        avoid_text: config.weather_avoid_text.unwrap_or(true),
+        lightning: config.weather_lightning.unwrap_or(true),
+    });
     install_themes(cx);
 }
 
@@ -824,6 +838,57 @@ fn set_pet_roam_blocks(enabled: bool, cx: &mut App) {
         }
     }
     cx.refresh_windows();
+}
+
+/// Changes the weather settings, saves them and redraws every window.
+fn update_weather(
+    cx: &mut App,
+    mutate: impl FnOnce(&mut crate::weather::WeatherSettings),
+    persist: impl FnOnce(&mut Config, crate::weather::WeatherSettings),
+) {
+    let mut current = crate::weather::settings(cx);
+    mutate(&mut current);
+    cx.set_global(current);
+    if let Some(path) = config::default_path() {
+        let mut saved = Config::load_from(&path);
+        persist(&mut saved, current);
+        if let Err(e) = saved.save_to(&path) {
+            eprintln!("cannot save weather settings: {e}");
+        }
+    }
+    cx.refresh_windows();
+}
+
+fn set_weather_precip(precip: diana_core::weather::Precip, cx: &mut App) {
+    update_weather(
+        cx,
+        |w| w.precip = precip,
+        |c, w| c.weather_precip = Some(w.precip.id().to_owned()),
+    );
+}
+
+fn set_weather_wind(wind: diana_core::weather::Wind, cx: &mut App) {
+    update_weather(
+        cx,
+        |w| w.wind = wind,
+        |c, w| c.weather_wind = Some(w.wind.id().to_owned()),
+    );
+}
+
+fn set_weather_avoid_text(enabled: bool, cx: &mut App) {
+    update_weather(
+        cx,
+        |w| w.avoid_text = enabled,
+        |c, w| c.weather_avoid_text = Some(w.avoid_text),
+    );
+}
+
+fn set_weather_lightning(enabled: bool, cx: &mut App) {
+    update_weather(
+        cx,
+        |w| w.lightning = enabled,
+        |c, w| c.weather_lightning = Some(w.lightning),
+    );
 }
 
 fn set_typewriter_mode(enabled: bool, cx: &mut App) {
@@ -2463,6 +2528,105 @@ impl SettingsView {
             )
     }
 
+    /// The weather rows of the Editor tab: what falls, the wind, and two comfort switches.
+    fn weather_rows(cx: &App) -> Vec<gpui::AnyElement> {
+        use diana_core::weather::{Precip, Wind};
+        let t = cx.theme();
+        let cfg = crate::weather::settings(cx);
+
+        let precip_buttons =
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .children(Precip::ALL.into_iter().map(|p| {
+                    Button::new(format!("weather-precip-{}", p.id()))
+                        .ghost()
+                        .xsmall()
+                        .label(tr(match p {
+                            Precip::None => "weather_none",
+                            Precip::Rain => "weather_rain",
+                            Precip::Storm => "weather_storm",
+                            Precip::Snow => "weather_snow",
+                            Precip::Petal => "weather_petal",
+                            Precip::Leaf => "weather_leaf",
+                        }))
+                        .selected(cfg.precip == p)
+                        .on_click(move |_, _, cx| set_weather_precip(p, cx))
+                }));
+        let wind_buttons = Self::segmented_box(cx).children(Wind::ALL.into_iter().map(|w| {
+            Button::new(format!("weather-wind-{}", w.id()))
+                .ghost()
+                .xsmall()
+                .label(tr(match w {
+                    Wind::None => "weather_wind_none",
+                    Wind::Breeze => "weather_wind_breeze",
+                    Wind::Gust => "weather_wind_gust",
+                }))
+                .selected(cfg.wind == w)
+                .on_click(move |_, _, cx| set_weather_wind(w, cx))
+        }));
+        let avoid = Switch::new("weather-avoid-text")
+            .checked(cfg.avoid_text)
+            .accessibility_label(tr("weather_avoid_text"))
+            .on_click(|checked, _, cx| set_weather_avoid_text(*checked, cx));
+        let lightning = Switch::new("weather-lightning")
+            .checked(cfg.lightning)
+            .accessibility_label(tr("weather_lightning"))
+            .on_click(|checked, _, cx| set_weather_lightning(*checked, cx));
+
+        let precip_row = v_flex()
+            .gap_2p5()
+            .py_3p5()
+            .child(
+                v_flex()
+                    .gap_0p5()
+                    .child(div().text_sm().font_medium().child(tr("weather")))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(t.muted_foreground)
+                            .child(tr("weather_hint")),
+                    ),
+            )
+            .child(precip_buttons)
+            .into_any_element();
+
+        let mut rows = vec![
+            precip_row,
+            Self::row(
+                tr("weather_wind"),
+                tr("weather_wind_hint"),
+                wind_buttons,
+                cx,
+            )
+            .into_any_element(),
+        ];
+        if cfg.precip != Precip::None {
+            rows.push(
+                Self::row(
+                    tr("weather_avoid_text"),
+                    tr("weather_avoid_text_hint"),
+                    avoid,
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
+        if cfg.precip == Precip::Storm {
+            rows.push(
+                Self::row(
+                    tr("weather_lightning"),
+                    tr("weather_lightning_hint"),
+                    lightning,
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
+        rows
+    }
+
     fn block_anim_row(cx: &App) -> impl IntoElement {
         let t = cx.theme();
         let active = cx
@@ -3583,6 +3747,9 @@ impl Render for SettingsView {
                                 )
                                 .into_any_element(),
                                 Self::block_anim_row(cx).into_any_element(),
+                            ]);
+                            rows.extend(Self::weather_rows(cx));
+                            rows.extend([
                                 Self::row(
                                     tr("scroll_speed"),
                                     tr("scroll_speed_hint"),

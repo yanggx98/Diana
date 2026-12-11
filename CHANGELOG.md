@@ -7,6 +7,10 @@ may change behaviour).
 
 ## [Unreleased]
 
+### Added
+
+- Add an optional weather canvas behind the note editor with independent precipitation (`Clear`, `Rain`, `Storm`, `Snow`, `Petals`, `Leaves`) and wind (`Still`, `Breeze`, `Gusts`) layers, text-column fade, block-top interactions (rain splashes, snow caps blown into drifting dust by gusts, and resting petals/leaves lifted by gusts), toggleable storm lightning, `0 fps` dormancy when idle or unfocused, and persistence in `config.toml` (`weather_precip`, `weather_wind`, `weather_avoid_text`, `weather_lightning`) under **Settings > Editor**.
+
 ### Changed
 
 - Refactor block drag-and-drop to use a free 2D `0.80×` scaled translucent floating preview card, a global indentation-aware horizontal drop indicator bar, smooth callout container expansion when targeting inside a callout (including its last position or an empty callout), and post-drop settle-in with neighbor FLIP transitions.

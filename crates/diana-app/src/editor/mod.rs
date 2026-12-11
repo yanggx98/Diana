@@ -829,6 +829,13 @@ impl Editor {
         self.scroll.as_ref().map_or(Pixels::ZERO, |s| s.offset().y)
     }
 
+    /// Left and right edge of the text column in window coordinates (from the last paint), so
+    /// decoration behind the text can keep clear of it.
+    pub fn text_column(&self) -> Option<(Pixels, Pixels)> {
+        let b = self.last_bounds?;
+        Some((b.origin.x, b.origin.x + b.size.width))
+    }
+
     /// Returns horizontal block top edges currently laid out in window coordinates (horizontal
     /// rules, code blocks, callouts, link cards, diagrams, and standalone images), excluding the
     /// block containing the caret so overlays never obscure active editing.
