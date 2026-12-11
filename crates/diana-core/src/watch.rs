@@ -47,6 +47,9 @@ impl Changes {
     /// writes do not rescan the vault.
     pub fn tree_is_stale(&self, tree: &Folder) -> bool {
         self.structural.iter().any(|path| {
+            if path.ends_with(crate::icons::PATH) {
+                return false;
+            }
             let exists = path.exists();
             // other files (images, ...) are not in the tree
             if exists && !path.is_dir() && !is_note_path(path) {
@@ -67,6 +70,9 @@ fn is_note_path(path: &Path) -> bool {
 /// not a half-written temporary file of an atomic save.
 fn is_relevant(root: &Path, path: &Path) -> bool {
     let relative = path.strip_prefix(root).unwrap_or(path);
+    if relative == Path::new(crate::icons::PATH) {
+        return true;
+    }
     let hidden = relative
         .components()
         .any(|c| c.as_os_str().to_string_lossy().starts_with('.'));

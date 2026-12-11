@@ -171,7 +171,7 @@ pub fn find_heading_line(text: &str, anchor: &str) -> Option<usize> {
 }
 
 /// Normalizes a path for map/equality comparison (case-insensitive on Windows).
-fn path_key(path: &Path) -> String {
+pub(crate) fn path_key(path: &Path) -> String {
     let s = path.to_string_lossy().replace('\\', "/");
     if cfg!(windows) { s.to_lowercase() } else { s }
 }
@@ -204,6 +204,27 @@ pub struct Backlink {
     pub range: Range<usize>,
     /// Short trimmed excerpt of the line where the link appears.
     pub snippet: String,
+}
+
+impl Backlink {
+    /// Looks up the occurrence in the current source file before jumping to its byte range.
+    pub fn current_range(&self, root: &Path, target: &Path) -> Option<Range<usize>> {
+        let text = read_note_text(&self.source)?;
+        let target = path_key(target);
+        let entries = note_link_entries(root, &self.source, &text);
+        let mut matching = entries
+            .into_iter()
+            .filter(|link| path_key(&link.target) == target && link.anchor == self.anchor);
+        let first = matching.next()?;
+        let Some(second) = matching.next() else {
+            return Some(first.range);
+        };
+        [first, second]
+            .into_iter()
+            .chain(matching)
+            .find(|link| link.range == self.range && link.snippet == self.snippet)
+            .map(|link| link.range)
+    }
 }
 
 /// An outgoing link occurrence from the queried note.
@@ -306,6 +327,10 @@ impl BacklinkIndex {
     /// Updates the outgoing links recorded for `note_path` from its in-memory `text`.
     pub fn set(&mut self, root: &Path, note_path: PathBuf, text: &str) {
         let links = note_link_entries(root, &note_path, text);
+        self.insert_links(note_path, links);
+    }
+
+    pub(crate) fn insert_links(&mut self, note_path: PathBuf, links: Vec<NoteLink>) {
         self.known_keys
             .insert(path_key(&note_path), note_path.clone());
         self.outgoing.insert(note_path, links);

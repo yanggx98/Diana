@@ -1,7 +1,7 @@
 //! Background web metadata fetching, SSRF validation, and local disk caching for link cards.
 //!
 //! All cached binaries live under `<vault>/.diana/cache/cards/` and metadata rows live in
-//! `<vault>/.diana/diana.db`. Neither touches the user's note folder or `assets/`.
+//! `<vault>/.diana/cache/diana.db`.
 
 use std::{
     collections::{HashMap, HashSet},

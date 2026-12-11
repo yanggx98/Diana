@@ -977,7 +977,7 @@ pub struct Workspace {
     delete_folder: Option<PathBuf>,
     vault: Option<Vault>,
     db: Option<VaultDb>,
-    /// Note and folder icons keyed by full path, loaded from `<vault>/.diana/diana.db`.
+    /// Note and folder icons keyed by full path, loaded from `<vault>/.diana/icons.toml`.
     note_icons: HashMap<PathBuf, String>,
     /// Current window DPI scale factor, updated each frame for crisp emoji rasterization.
     display_scale: f32,
@@ -1042,8 +1042,10 @@ pub struct Workspace {
     prop_edit: Option<PropEdit>,
     /// The tags of every note, kept up to date (see `refresh_tag_index`).
     tag_index: TagIndex,
-    /// Outgoing/incoming note links across the vault, refreshed alongside `tag_index`.
-    backlink_index: diana_core::link::BacklinkIndex,
+    /// Cached incoming links for the open note.
+    backlinks: Vec<diana_core::link::Backlink>,
+    backlink_query: Option<gpui::Task<()>>,
+    graph_load: Option<gpui::Task<()>>,
     /// Open link graph overlay, if any.
     graph: Option<OpenGraph>,
     /// What the tag index still has to read (see `queue_tags`), and the task doing it.
@@ -1188,7 +1190,9 @@ impl Workspace {
             props_open: false,
             prop_edit: None,
             tag_index: TagIndex::default(),
-            backlink_index: diana_core::link::BacklinkIndex::default(),
+            backlinks: Vec::new(),
+            backlink_query: None,
+            graph_load: None,
             graph: None,
             tag_sync: false,
             tag_files: Default::default(),
@@ -1379,6 +1383,7 @@ impl Workspace {
         let Some(vault) = self.vault.clone() else {
             return;
         };
+        let root = vault.root().to_path_buf();
         let existing_db = self.db.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -1389,19 +1394,19 @@ impl Workspace {
                         Some(db) => db,
                         None => VaultDb::open(vault.root()).map_err(|e| e.to_string())?,
                     };
-                    let raw_icons = db.load_icons().map_err(|e| e.to_string())?;
-                    let mut icons = HashMap::with_capacity(raw_icons.len());
-                    for (rel, icon) in raw_icons {
-                        let mut full = vault.root().to_path_buf();
-                        for part in rel.split('/') {
-                            full.push(part);
-                        }
-                        icons.insert(full, icon);
-                    }
+                    let icons = db.load_icons().map(|icons| {
+                        icons
+                            .into_iter()
+                            .map(|(rel, icon)| (vault.root().join(rel), icon))
+                            .collect()
+                    });
                     Ok::<_, String>((tree, db, icons))
                 })
                 .await;
             this.update(cx, |this, cx| {
+                if this.vault.as_ref().map(Vault::root) != Some(root.as_path()) {
+                    return;
+                }
                 match result {
                     Ok((tree, db, icons)) => {
                         if this.tree.is_none() {
@@ -1409,8 +1414,14 @@ impl Workspace {
                         }
                         this.tree = Some(tree);
                         this.db = Some(db);
-                        this.note_icons = icons;
-                        this.status = None;
+                        match icons {
+                            Ok(icons) => {
+                                this.note_icons = icons;
+                                this.status = None;
+                            }
+                            Err(error) => this.status = Some(error.to_string().into()),
+                        }
+                        this.refresh_backlinks(cx);
                         this.refresh_tag_index(cx);
                         if let Some(path) = this.restore.take() {
                             this.restore_note(&path, cx);
@@ -1459,6 +1470,8 @@ impl Workspace {
         self.selected = Some(note.clone());
         self.editor = None;
         self.editor_note = None;
+        self.backlinks.clear();
+        self.backlink_query = None;
         self.editor_sub = None;
         self.save = SaveState::Saved;
         self.save_timer = None;
@@ -1667,30 +1680,63 @@ impl Workspace {
     }
 
     fn toggle_graph(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.graph_load.take().is_some() {
+            return;
+        }
         if self.graph.take().is_some() {
             self.focus_editor_or_root(window, cx);
             cx.notify();
             return;
         }
-        let Some(vault) = self.vault.as_ref() else {
+        let (Some(vault), Some(db)) = (self.vault.as_ref(), self.db.clone()) else {
             return;
         };
+        let root = vault.root().to_path_buf();
         let notes = self
             .tree
             .as_ref()
             .map(Folder::all_notes)
             .unwrap_or_default();
-        // Refresh the currently open note's in-memory text into a snapshot of the index so
-        // unsaved edits show up immediately in the graph.
-        let mut index = self.backlink_index.clone();
-        if let (Some(editor), Some(note)) = (&self.editor, &self.editor_note) {
-            index.set(
-                vault.root(),
-                note.path.clone(),
-                editor.read(cx).doc().text(),
-            );
-        }
         let current = self.editor_note.as_ref().map(|n| n.path.clone());
+        let live_text = self
+            .editor
+            .as_ref()
+            .map(|editor| editor.read(cx).doc().text().to_owned());
+        self.graph_load = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut index = db.link_graph_snapshot(&notes)?;
+                    if let (Some(path), Some(text)) = (&current, live_text) {
+                        index.set(&root, path.clone(), &text);
+                    }
+                    Ok::<_, diana_core::DbError>((index, notes, current))
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.graph_load = None;
+                match result {
+                    Ok((index, notes, current)) => {
+                        this.open_graph(index, notes, current, window, cx)
+                    }
+                    Err(e) => {
+                        this.status = Some(e.to_string().into());
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        }));
+    }
+
+    fn open_graph(
+        &mut self,
+        index: diana_core::link::LinkIndex,
+        notes: Vec<Note>,
+        current: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let view = cx.new(|cx| crate::graph_view::GraphView::new(index, notes, current, cx));
         view.read(cx).focus_handle(cx).focus(window, cx);
         let sub = cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
@@ -2385,6 +2431,43 @@ impl Workspace {
         self.select_note(note, cx);
     }
 
+    fn jump_to_backlink(
+        &mut self,
+        source: Note,
+        entry: diana_core::link::Backlink,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(vault), Some(target), Some(editor)) =
+            (&self.vault, &self.editor_note, self.editor.clone())
+        else {
+            return;
+        };
+        let root = vault.root().to_path_buf();
+        let target = target.path.clone();
+        let old_range = entry.range.clone();
+        cx.spawn(async move |this, cx| {
+            let range = cx
+                .background_executor()
+                .spawn(async move { entry.current_range(&root, &target) })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.editor.as_ref() != Some(&editor) {
+                    return;
+                }
+                if range.as_ref() != Some(&old_range) {
+                    this.refresh_tags_of(vec![source.path.clone()], cx);
+                }
+                if let Some(range) = range {
+                    this.jump_to(source, range, cx);
+                } else {
+                    this.select_note(source, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn render_search_panel(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let panel = self.search_panel.as_ref()?;
         Some(crate::popover::backdrop_fade_in(
@@ -2917,6 +3000,7 @@ impl Workspace {
         self.remember(|c| c.last_note = Some(note.path.clone()));
         self.editor_note = Some(note);
         self.save = SaveState::Saved;
+        self.refresh_backlinks(cx);
     }
 
     // ---- slash menu --------------------------------------------------------------------
@@ -3708,6 +3792,27 @@ impl Workspace {
         self.queue_tags(false, paths, cx);
     }
 
+    fn refresh_backlinks(&mut self, cx: &mut Context<Self>) {
+        let (Some(db), Some(note)) = (self.db.clone(), self.editor_note.as_ref()) else {
+            return;
+        };
+        let path = note.path.clone();
+        self.backlink_query = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { db.backlinks_for(&path) })
+                .await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(entries) => this.backlinks = entries,
+                    Err(error) => this.status = Some(error.to_string().into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
     /// Asks for the tag index to be brought up to date: `sync` lists the tree's notes again,
     /// `files` are read again. One background task does the work, in batches, so two requests
     /// never overwrite each other's result.
@@ -3730,40 +3835,42 @@ impl Workspace {
                         .then(|| this.tree.as_ref().map(Folder::all_notes))
                         .flatten();
                     let root = this.vault.as_ref().map(|v| v.root().to_path_buf());
-                    Some((
-                        this.tag_index.clone(),
-                        this.backlink_index.clone(),
-                        root,
-                        notes,
-                        files,
-                    ))
+                    let files: Vec<_> = files.into_iter().collect();
+                    Some((this.tag_index.clone(), this.db.clone(), root, notes, files))
                 });
-                let Ok(Some((mut index, mut backlinks, root, notes, files))) = work else {
+                let Ok(Some((mut index, db, root, notes, files))) = work else {
                     break;
                 };
-                let (index, backlinks) = cx
+                let (index, link_result) = cx
                     .background_executor()
                     .spawn(async move {
-                        if let Some(notes) = notes {
-                            index.sync(&notes);
-                            if let Some(root) = root.as_deref() {
-                                let paths: Vec<PathBuf> =
-                                    notes.iter().map(|n| n.path.clone()).collect();
-                                backlinks.sync(root, &paths);
-                            }
+                        if let Some(notes) = &notes {
+                            index.sync(notes);
                         }
                         for file in &files {
                             index.refresh_file(file);
-                            if let Some(root) = root.as_deref() {
-                                backlinks.refresh_file(root, file);
-                            }
                         }
-                        (index, backlinks)
+                        let link_result = (|| {
+                            if let Some(db) = db {
+                                if let Some(notes) = notes {
+                                    db.sync_note_links(&notes)?;
+                                }
+                                db.refresh_note_links(&files)?;
+                            }
+                            Ok::<_, diana_core::DbError>(())
+                        })();
+                        (index, link_result)
                     })
                     .await;
                 let applied = this.update(cx, |this, cx| {
+                    if this.vault.as_ref().map(Vault::root) != root.as_deref() {
+                        return;
+                    }
                     this.tag_index = index;
-                    this.backlink_index = backlinks;
+                    if let Err(error) = link_result {
+                        this.status = Some(error.to_string().into());
+                    }
+                    this.refresh_backlinks(cx);
                     cx.notify();
                 });
                 if applied.is_err() {
@@ -4269,9 +4376,13 @@ impl Workspace {
             self.check_external(cx);
         }
         if self
-            .tree
+            .vault
             .as_ref()
-            .is_some_and(|tree| changes.tree_is_stale(tree))
+            .is_some_and(|vault| changes.touches(&vault.root().join(".diana/icons.toml")))
+            || self
+                .tree
+                .as_ref()
+                .is_some_and(|tree| changes.tree_is_stale(tree))
         {
             self.reload(cx);
         }
@@ -4280,7 +4391,6 @@ impl Workspace {
             .changed
             .iter()
             .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("md")))
-            .take(200)
             .cloned()
             .collect();
         self.refresh_tags_of(edited, cx);
@@ -4441,7 +4551,12 @@ impl Workspace {
                 self.db = None;
                 self.note_icons.clear();
                 self.tag_index = TagIndex::default();
-                self.backlink_index = diana_core::link::BacklinkIndex::default();
+                self.backlinks.clear();
+                self.backlink_query = None;
+                self.graph_load = None;
+                self.tag_task = None;
+                self.tag_files.clear();
+                self.tag_sync = false;
                 self.sidebar_tab = SidebarTab::Notes;
                 self.sidebar_tab_anim.reset();
                 self.selected_tag = None;
@@ -4477,6 +4592,8 @@ impl Workspace {
         self.find_bar = None;
         self.editor = None;
         self.editor_note = None;
+        self.backlinks.clear();
+        self.backlink_query = None;
         self.editor_sub = None;
         self.selected = None;
         self.remember(|c| c.last_note = None);
@@ -8233,10 +8350,7 @@ impl Workspace {
         let m = self.minimal.eased();
         let rest = 1.0 - m;
         let top_pad = note_top_padding(m);
-        let has_links = self.editor_note.as_ref().is_some_and(|n| {
-            !self.backlink_index.backlink_entries_to(&n.path).is_empty()
-                || !self.outgoing_links().is_empty()
-        });
+        let has_links = !self.backlinks.is_empty() || !self.outgoing_links().is_empty();
         let outline_col = (!heads.is_empty() || has_links).then(|| {
             self.render_outline(
                 &heads,
@@ -8601,11 +8715,7 @@ impl Workspace {
                 }))
         };
 
-        let backlink_entries = self
-            .editor_note
-            .as_ref()
-            .map(|current| self.backlink_index.backlink_entries_to(&current.path))
-            .unwrap_or_default();
+        let backlink_entries = &self.backlinks;
         let outgoing_entries = self.outgoing_links();
         let has_any_links = !backlink_entries.is_empty() || !outgoing_entries.is_empty();
 
@@ -8665,7 +8775,6 @@ impl Workspace {
                         )))
                         .children(entries.into_iter().enumerate().map(|(i, (note, entry))| {
                             let jump_note = note.clone();
-                            let range = entry.range.clone();
                             let title = match &entry.anchor {
                                 Some(anchor) => format!("{} #{anchor}", note.title),
                                 None => note.title.clone(),
@@ -8699,7 +8808,7 @@ impl Workspace {
                                     )
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.jump_to(jump_note.clone(), range.clone(), cx);
+                                    this.jump_to_backlink(jump_note.clone(), entry.clone(), cx);
                                 }))
                         })),
                 )
