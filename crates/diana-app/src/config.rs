@@ -102,6 +102,14 @@ pub struct Config {
     pub pet_style: Option<String>,
     /// Whether desktop pets may jump onto and perch on visible document blocks; `None` means on (`true`).
     pub pet_roam_blocks: Option<bool>,
+    /// What falls behind the note text (`"none"`, `"rain"`, `"storm"`, `"snow"`, `"petal"`, `"leaf"`); `None` means `"none"`.
+    pub weather_precip: Option<String>,
+    /// How windy the weather canvas is (`"none"`, `"breeze"`, `"gust"`); `None` means `"none"`.
+    pub weather_wind: Option<String>,
+    /// Whether the weather fades out right behind the text column; `None` means on.
+    pub weather_avoid_text: Option<bool>,
+    /// Whether a storm flashes lightning; `None` means on.
+    pub weather_lightning: Option<bool>,
 }
 
 /// How many recent emojis are kept.
@@ -248,6 +256,10 @@ mod tests {
             pet_prop: Some("lamp".into()),
             pet_style: Some("chibi".into()),
             pet_roam_blocks: Some(false),
+            weather_precip: Some("snow".into()),
+            weather_wind: Some("gust".into()),
+            weather_avoid_text: Some(false),
+            weather_lightning: Some(false),
         };
         config.save_to(&path).unwrap();
         assert_eq!(Config::load_from(&path), config);

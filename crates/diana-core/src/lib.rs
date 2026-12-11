@@ -32,6 +32,7 @@ pub mod typing;
 pub mod update;
 mod vault;
 pub mod watch;
+pub mod weather;
 
 pub use buffer::{Buffer, Edit, Selection};
 pub use db::{CachedLinkPreview, DbError, VaultDb};

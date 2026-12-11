@@ -10,6 +10,7 @@ may change behaviour).
 ### Added
 
 - Choose Classic, Diamond, or Diamond with guides for unordered lists in Live mode using preview cards in Editor settings.
+- Add an optional weather canvas behind the note editor with independent precipitation (`Clear`, `Rain`, `Storm`, `Snow`, `Petals`, `Leaves`) and wind (`Still`, `Breeze`, `Gusts`) layers, text-column fade, block-top interactions (rain splashes, snow caps blown into drifting dust by gusts, and resting petals/leaves lifted by gusts), toggleable storm lightning, `0 fps` dormancy when idle or unfocused, and persistence in `config.toml` (`weather_precip`, `weather_wind`, `weather_avoid_text`, `weather_lightning`) under **Settings > Editor**.
 
 ### Changed
 
