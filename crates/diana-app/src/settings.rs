@@ -27,7 +27,7 @@ use crate::config::{self, Config};
 use crate::editor::{
     AutoSpace, BlockAnim, BlockAnimStyle, CaretBlink, FOCUS_DIM_OPACITY_DEFAULT,
     FOCUS_DIM_OPACITY_STEP, FOCUS_SHADE_OPACITY_DEFAULT, FOCUS_SHADE_OPACITY_STEP, HighlightColor,
-    HighlightPreview, HighlightStyle, OutlineScroll, OutlineScrollStyle, SmoothCaret,
+    HighlightPreview, HighlightStyle, ListStyle, OutlineScroll, OutlineScrollStyle, SmoothCaret,
     TypewriterDim, TypewriterMode, Typography, clamp_focus_dim_opacity, clamp_focus_shade_opacity,
     default_mono_font_family,
 };
@@ -531,6 +531,7 @@ pub fn init(cx: &mut App) {
         rhythm: Typography {
             paragraph_spacing,
             list_item_spacing,
+            list_style: ListStyle::from_id(config.list_style.as_deref().unwrap_or_default()),
             block_margin,
             heading_spacing,
         },
@@ -1131,6 +1132,134 @@ fn set_list_item_spacing(value: f32, cx: &mut App) {
     );
 }
 
+fn list_style_previews(typography: Typography, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    let marker = theme.muted_foreground;
+    let rows = [
+        (1, "list_preview_parent"),
+        (2, "list_preview_child"),
+        (3, "list_preview_nested"),
+        (1, "list_preview_sibling"),
+    ];
+    let row_height = 16.0;
+    let item_spacing = typography.list_item_spacing;
+    let indent_step = 16.0;
+    let marker_x = 6.0;
+    let cards = ListStyle::ALL.into_iter().map(|style| {
+        let active = typography.list_style == style;
+        let label = tr(match style {
+            ListStyle::Classic => "list_style_classic",
+            ListStyle::Diamond => "list_style_diamond",
+            ListStyle::DiamondGuides => "list_style_diamond_guides",
+        });
+        let mut preview = v_flex()
+            .relative()
+            .text_xs()
+            .gap(px(item_spacing))
+            .children(rows.map(|(depth, key)| {
+                let indent = f32::from(depth - 1) * indent_step;
+                h_flex()
+                    .h(px(row_height))
+                    .pl(px(indent))
+                    .child(
+                        div()
+                            .w(px(16.0))
+                            .flex_shrink_0()
+                            .text_color(marker)
+                            .when(style == ListStyle::Classic, |d| {
+                                d.child(crate::editor::list_gutter_text("•", depth))
+                            }),
+                    )
+                    .child(tr(key))
+            }));
+        if style != ListStyle::Classic {
+            preview = preview.child(
+                gpui::canvas(
+                    |bounds, _, _| bounds,
+                    move |bounds, _, window, _| {
+                        let row_y = |index: usize| {
+                            bounds.origin.y
+                                + px(row_height * 0.5 + index as f32 * (row_height + item_spacing))
+                        };
+                        if style == ListStyle::DiamondGuides {
+                            for (start, end, reaches_sibling) in [(0, 3, true), (1, 2, false)] {
+                                let x = bounds.origin.x + px(marker_x + start as f32 * indent_step);
+                                let top = row_y(start) + px(3.84);
+                                let bottom = row_y(end)
+                                    + if reaches_sibling {
+                                        px(-3.84)
+                                    } else {
+                                        px(row_height * 0.5)
+                                    };
+                                window.paint_quad(gpui::fill(
+                                    Bounds::new(
+                                        gpui::point(x - px(0.5), top),
+                                        size(px(1.0), bottom - top),
+                                    ),
+                                    marker.opacity(0.4),
+                                ));
+                            }
+                        }
+                        for (index, (depth, _)) in rows.into_iter().enumerate() {
+                            let x =
+                                bounds.origin.x + px(marker_x + f32::from(depth - 1) * indent_step);
+                            crate::editor::paint_list_diamond(
+                                gpui::point(x, row_y(index)),
+                                depth,
+                                px(12.0),
+                                marker,
+                                window,
+                            );
+                        }
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .w(px(46.0))
+                .h(px(row_height * 4.0 + item_spacing * 3.0)),
+            );
+        }
+        v_flex()
+            .id(format!("list-style-{}", style.id()))
+            .flex_1()
+            .min_w(px(138.0))
+            .gap_2()
+            .p_3()
+            .items_center()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(if active { theme.primary } else { theme.border })
+            .bg(if active {
+                theme.secondary
+            } else {
+                theme.background
+            })
+            .hover(|d| d.bg(theme.secondary))
+            .cursor_pointer()
+            .child(preview)
+            .child(div().text_xs().font_medium().child(label))
+            .on_click(move |_, _, cx| {
+                update_typography(
+                    cx,
+                    |t| t.rhythm.list_style = style,
+                    |c, _| c.list_style = Some(style.id().into()),
+                );
+            })
+    });
+    v_flex()
+        .gap_2()
+        .px_4()
+        .py_3()
+        .child(h_flex().flex_wrap().gap_2().children(cards))
+        .child(
+            div()
+                .text_xs()
+                .text_color(marker)
+                .child(tr("list_style_hint")),
+        )
+}
+
 fn set_block_margin(value: f32, cx: &mut App) {
     let value = value.round().clamp(BLOCK_MARGIN_MIN, BLOCK_MARGIN_MAX);
     update_typography(
@@ -1302,7 +1431,7 @@ enum SettingsTab {
     #[default]
     General,
     Editor,
-    Highlight,
+    Rendering,
     Emoji,
     Pets,
     Attachments,
@@ -1313,7 +1442,7 @@ impl SettingsTab {
     const ALL: &'static [Self] = &[
         Self::General,
         Self::Editor,
-        Self::Highlight,
+        Self::Rendering,
         Self::Emoji,
         Self::Pets,
         Self::Attachments,
@@ -1324,7 +1453,7 @@ impl SettingsTab {
         match self {
             Self::General => "general",
             Self::Editor => "editor",
-            Self::Highlight => "highlight",
+            Self::Rendering => "rendering",
             Self::Emoji => "emoji",
             Self::Pets => "pets",
             Self::Attachments => "attachments",
@@ -1336,7 +1465,7 @@ impl SettingsTab {
         match self {
             Self::General => "general",
             Self::Editor => "editor",
-            Self::Highlight => "highlight",
+            Self::Rendering => "settings_rendering",
             Self::Emoji => "emoji",
             Self::Pets => "settings_pets",
             Self::Attachments => "attachments",
@@ -1348,7 +1477,7 @@ impl SettingsTab {
         match self {
             Self::General => IconName::Settings,
             Self::Editor => IconName::FileText,
-            Self::Highlight => IconName::Highlighter,
+            Self::Rendering => IconName::Eye,
             Self::Emoji => IconName::Sticker,
             Self::Pets => IconName::Sparkles,
             Self::Attachments => IconName::Image,
@@ -2374,7 +2503,6 @@ impl SettingsView {
     fn link_card_row(cx: &App) -> impl IntoElement {
         let t = cx.theme();
         let active_style = card_style(cx);
-        let fetch_on = card_fetch_enabled(cx);
 
         let style_buttons = div().flex().flex_wrap().gap_1().children(
             diana_core::card::CardStyle::ALL
@@ -2412,55 +2540,41 @@ impl SettingsView {
                     ),
             )
             .child(style_buttons)
+            .child(crate::editor::link_card_preview(
+                active_style,
+                tr("card_preview_title"),
+                tr("card_preview_description"),
+                editor_code_font(cx),
+                crate::workspace::editor_palette(cx),
+            ))
+    }
+
+    fn card_data_row(cx: &App) -> impl IntoElement {
+        let fetch_on = card_fetch_enabled(cx);
+        let controls = h_flex()
+            .items_center()
+            .gap_2()
+            .flex_none()
             .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(t.border)
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .gap_0p5()
-                            .child(div().text_sm().font_medium().child(tr("card_fetch_label")))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(t.muted_foreground)
-                                    .child(tr("card_fetch_hint")),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .flex_none()
-                            .child(
-                                Button::new("card-fetch-toggle")
-                                    .outline()
-                                    .xsmall()
-                                    .selected(fetch_on)
-                                    .label(if fetch_on {
-                                        tr("card_fetch_on")
-                                    } else {
-                                        tr("card_fetch_off")
-                                    })
-                                    .on_click(move |_, _, cx| {
-                                        set_card_fetch_enabled(!fetch_on, cx)
-                                    }),
-                            )
-                            .child(
-                                Button::new("card-clear-cache")
-                                    .ghost()
-                                    .xsmall()
-                                    .label(tr("card_clear_cache"))
-                                    .on_click(|_, _, cx| clear_active_card_cache(cx)),
-                            ),
-                    ),
+                Button::new("card-fetch-toggle")
+                    .outline()
+                    .xsmall()
+                    .selected(fetch_on)
+                    .label(if fetch_on {
+                        tr("card_fetch_on")
+                    } else {
+                        tr("card_fetch_off")
+                    })
+                    .on_click(move |_, _, cx| set_card_fetch_enabled(!fetch_on, cx)),
             )
+            .child(
+                Button::new("card-clear-cache")
+                    .ghost()
+                    .xsmall()
+                    .label(tr("card_clear_cache"))
+                    .on_click(|_, _, cx| clear_active_card_cache(cx)),
+            );
+        Self::row(tr("card_fetch_label"), tr("card_fetch_hint"), controls, cx)
     }
 
     fn block_anim_row(cx: &App) -> impl IntoElement {
@@ -3435,7 +3549,12 @@ impl Render for SettingsView {
                             .text_xs()
                             .text_color(danger)
                             .child(message("save_settings_failed", &[("error", error)]))
-                    }));
+                    }))
+                    .child(Self::section(
+                        Some(tr("card_data_title")),
+                        vec![Self::card_data_row(cx).into_any_element()],
+                        cx,
+                    ));
             }
             SettingsTab::Editor => {
                 let body_font_row = self
@@ -3474,13 +3593,6 @@ impl Render for SettingsView {
                                 tr("paragraph_spacing"),
                                 tr("paragraph_spacing_hint"),
                                 para_spacing_control,
-                                cx,
-                            )
-                            .into_any_element(),
-                            Self::row(
-                                tr("list_item_spacing"),
-                                tr("list_item_spacing_hint"),
-                                list_spacing_control,
                                 cx,
                             )
                             .into_any_element(),
@@ -3623,8 +3735,22 @@ impl Render for SettingsView {
                         cx,
                     ));
             }
-            SettingsTab::Highlight => {
+            SettingsTab::Rendering => {
                 content = content
+                    .child(Self::section(
+                        Some(tr("list_style")),
+                        vec![
+                            list_style_previews(typo.rhythm, cx).into_any_element(),
+                            Self::row(
+                                tr("list_item_spacing"),
+                                tr("list_item_spacing_hint"),
+                                list_spacing_control,
+                                cx,
+                            )
+                            .into_any_element(),
+                        ],
+                        cx,
+                    ))
                     .child(Self::section(
                         None,
                         vec![Self::highlight_row(dark, lh, cx).into_any_element()],

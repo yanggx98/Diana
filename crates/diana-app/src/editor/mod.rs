@@ -15,14 +15,18 @@ mod scroll;
 mod style;
 mod table;
 
+pub(crate) use card_paint::link_card_preview;
 pub use element::HighlightPreview;
+pub(crate) use element::paint_list_diamond;
+pub(crate) use layout::list_gutter_text;
 pub use scroll::{
     FOCUS_DIM_OPACITY_DEFAULT, FOCUS_DIM_OPACITY_STEP, FOCUS_SHADE_OPACITY_DEFAULT,
     FOCUS_SHADE_OPACITY_STEP, OutlineScroll, OutlineScrollStyle, TypewriterDim, bottom_overscroll,
     clamp_focus_dim_opacity, clamp_focus_shade_opacity,
 };
 pub use style::{
-    HighlightColor, HighlightStyle, Palette, Typography, callout_colors, default_mono_font_family,
+    HighlightColor, HighlightStyle, ListStyle, Palette, Typography, callout_colors,
+    default_mono_font_family,
 };
 
 use crate::diagram;
@@ -5432,6 +5436,37 @@ body", cx,
             assert!(line.gutter.is_none());
         });
         assert_eq!(shown(&editor, cx)[0], "- a");
+    }
+
+    #[gpui::test]
+    fn list_guides_reach_the_next_sibling_or_last_child(cx: &mut TestAppContext) {
+        let source = "- parent\n  - child\n    - grandchild\n\n- sibling\n\nplain";
+        let (editor, cx) = setup_live(source, cx);
+        caret_to(&editor, source.len(), cx);
+        editor.read_with(cx, |e, _| {
+            assert!(e.layout.as_ref().unwrap().list_guides.is_empty());
+        });
+
+        editor.update(cx, |e, cx| {
+            e.set_typography(
+                Typography {
+                    list_style: ListStyle::DiamondGuides,
+                    ..Typography::default()
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        editor.read_with(cx, |e, _| {
+            let layout = e.layout.as_ref().unwrap();
+            let guides: Vec<_> = layout
+                .list_guides
+                .iter()
+                .map(|g| (g.first, g.last, g.ends_at_marker))
+                .collect();
+            assert_eq!(guides, [(0, 4, true), (1, 2, false)]);
+        });
+        assert_eq!(text(&editor, cx), source);
     }
 
     #[gpui::test]

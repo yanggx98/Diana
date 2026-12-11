@@ -307,7 +307,7 @@ enum ViewMode {
 
 /// The editor's colors from the app theme. This is the only place the editor meets the UI
 /// component library's theme.
-fn editor_palette(cx: &App) -> Palette {
+pub(crate) fn editor_palette(cx: &App) -> Palette {
     let t = cx.theme();
     // a code block is a faint veil of the text color over the page, so it shows on any theme
     let veil = if t.is_dark() { 0.07 } else { 0.045 };

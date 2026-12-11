@@ -17,8 +17,10 @@ use super::{
     block_controls::Controls,
     drag::{DragMotion, card_offset},
     image::{self, ImageState, ImageStore},
-    layout::{DragGeometry, EditorLayout, LayoutCache, LayoutInput, TextSetup, Visible},
-    style::{BlockMetrics, HighlightColor, HighlightStyle, Palette, run_for},
+    layout::{
+        DragGeometry, EditorLayout, LayoutCache, LayoutInput, LineLayout, TextSetup, Visible,
+    },
+    style::{BlockMetrics, HighlightColor, HighlightStyle, ListStyle, Palette, run_for},
 };
 
 pub(super) const BLOCK_DRAG_SCALE: f32 = 0.80;
@@ -40,7 +42,7 @@ pub(super) fn block_drag_card_origin(mouse: Point<Pixels>, grab: Point<Pixels>) 
 
 /// Cached 0.80x scaled translucent snapshot of the currently dragged block.
 pub(crate) struct DragCardSnapshot {
-    key: (u64, usize, u32),
+    key: (u64, usize, u32, ListStyle),
     layout: Rc<EditorLayout>,
     metrics: BlockMetrics,
     palette: Palette,
@@ -61,7 +63,12 @@ fn drag_card_for(
     let width_bits = f32::from(editor_width).to_bits();
     let (key, snippet, live, images_rc, cards_rc) = {
         let editor = entity.read(cx);
-        let key = (editor.version, from, width_bits);
+        let key = (
+            editor.version,
+            from,
+            width_bits,
+            setup.typography.list_style,
+        );
         if let Some(cached) = editor.drag_card.borrow().as_ref()
             && cached.key == key
         {
@@ -1034,6 +1041,110 @@ fn paint_highlight_segment(window: &mut Window, rect: Bounds<Pixels>, palette: &
             if let Ok(path) = loop_path.build() {
                 window.paint_path(path, accent);
             }
+        }
+    }
+}
+
+fn diamond_radius(indent: u8, em: Pixels) -> Pixels {
+    em * if indent <= 2 { 0.32 } else { 0.21 }
+}
+
+pub(crate) fn paint_list_diamond(
+    center: Point<Pixels>,
+    indent: u8,
+    em: Pixels,
+    color: gpui::Hsla,
+    window: &mut Window,
+) {
+    let hollow = indent == 2;
+    let radius = diamond_radius(indent, em) - if hollow { px(0.5) } else { Pixels::ZERO };
+    let mut diamond = if hollow {
+        PathBuilder::stroke(px(1.0))
+    } else {
+        PathBuilder::fill()
+    };
+    diamond.move_to(point(center.x, center.y - radius));
+    diamond.line_to(point(center.x + radius, center.y));
+    diamond.line_to(point(center.x, center.y + radius));
+    diamond.line_to(point(center.x - radius, center.y));
+    diamond.close();
+    if let Ok(path) = diamond.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn paint_list_marker(
+    line: &LineLayout,
+    origin: Point<Pixels>,
+    metrics: &BlockMetrics,
+    palette: &Palette,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) {
+    if metrics.list_style != ListStyle::Classic
+        && let Some(indent) = line.diamond_indent()
+        && line.shaped.is_some()
+    {
+        paint_list_diamond(
+            point(
+                origin.x + line.x - metrics.gutter_width * 0.4,
+                origin.y + line.line_height * 0.5,
+            ),
+            indent,
+            metrics.gutter_width * 0.5,
+            palette.marker,
+            window,
+        );
+    } else if let Some(gutter) = &line.gutter {
+        let x = origin.x + line.x - gutter.width() - metrics.gutter_width * 0.2;
+        gutter
+            .paint(
+                point(x, origin.y),
+                line.line_height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            )
+            .ok();
+    }
+}
+
+fn paint_list_guides(
+    layout: &EditorLayout,
+    origin: Point<Pixels>,
+    metrics: &BlockMetrics,
+    palette: &Palette,
+    dy: impl Fn(usize) -> Option<Pixels>,
+    window: &mut Window,
+) {
+    let visible = window.content_mask().bounds;
+    let em = metrics.gutter_width * 0.5;
+    for guide in &layout.list_guides {
+        let (Some(first_dy), Some(last_dy)) = (dy(guide.first), dy(guide.last)) else {
+            continue;
+        };
+        let first = &layout.lines[guide.first];
+        let last = &layout.lines[guide.last];
+        let Some(indent) = first.diamond_indent() else {
+            continue;
+        };
+        let radius = diamond_radius(indent, em);
+        let top =
+            (origin.y + first.y + first_dy + first.pad_top + first.line_height * 0.5 + radius)
+                .max(visible.top());
+        let end = if guide.ends_at_marker {
+            last.pad_top + last.line_height * 0.5 - radius
+        } else {
+            last.height - last.pad_bottom
+        };
+        let bottom = (origin.y + last.y + last_dy + end).min(visible.bottom());
+        if bottom > top {
+            let x = origin.x + first.x - metrics.gutter_width * 0.4;
+            window.paint_quad(fill(
+                Bounds::new(point(x - px(0.5), top), size(px(1.0), bottom - top)),
+                palette.marker.opacity(0.4),
+            ));
         }
     }
 }
@@ -3183,6 +3294,14 @@ impl Prepaint {
                 }
             }
         }
+        paint_list_guides(
+            layout,
+            bounds.origin,
+            &metrics,
+            &palette,
+            |line| pass.dy(line),
+            window,
+        );
         // text and list gutters
         for (line_index, line, top) in visible_lines {
             if line.callout_folded {
@@ -3211,19 +3330,14 @@ impl Prepaint {
                     paint_line_emojis(window, line_text, shaped, at, line.line_height, cx);
                 }
             }
-            if let Some(gutter) = &line.gutter {
-                let x = bounds.origin.x + line.x - gutter.width() - metrics.gutter_width * 0.2;
-                gutter
-                    .paint(
-                        point(x, top),
-                        line.line_height,
-                        TextAlign::Left,
-                        None,
-                        window,
-                        cx,
-                    )
-                    .ok();
-            }
+            paint_list_marker(
+                line,
+                point(bounds.origin.x, top),
+                &metrics,
+                &palette,
+                window,
+                cx,
+            );
             if let (Some(shaped), Some(display)) = (&line.shaped, &line.display) {
                 for run in display.runs.iter().filter(|r| r.style.checkbox.is_some()) {
                     let (Some(a), Some(b)) = (
@@ -3287,6 +3401,14 @@ impl Prepaint {
             box_quad.border_color = self.palette.code_block_border;
             window.paint_quad(box_quad);
         }
+        paint_list_guides(
+            layout,
+            bounds.origin,
+            &metrics,
+            &self.palette,
+            |line| lines.contains(&line).then_some(dy),
+            window,
+        );
         for index in lines {
             let Some(line) = layout.lines.get(index) else {
                 break;
@@ -3429,19 +3551,14 @@ impl Prepaint {
                     paint_line_emojis(window, line_text, shaped, at, line.line_height, cx);
                 }
             }
-            if let Some(gutter) = &line.gutter {
-                let x = bounds.origin.x + line.x - gutter.width() - metrics.gutter_width * 0.2;
-                gutter
-                    .paint(
-                        point(x, text_top),
-                        line.line_height,
-                        TextAlign::Left,
-                        None,
-                        window,
-                        cx,
-                    )
-                    .ok();
-            }
+            paint_list_marker(
+                line,
+                point(bounds.origin.x, text_top),
+                &metrics,
+                &self.palette,
+                window,
+                cx,
+            );
             if let (Some(shaped), Some(display)) = (&line.shaped, &line.display) {
                 for run in display.runs.iter().filter(|r| r.style.checkbox.is_some()) {
                     let (Some(a), Some(b)) = (

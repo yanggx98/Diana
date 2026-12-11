@@ -44,6 +44,8 @@ pub struct Config {
     pub paragraph_spacing: Option<f32>,
     /// Extra vertical space between list items in Live mode (px); `None` means default (6.0).
     pub list_item_spacing: Option<f32>,
+    /// Unordered list marker style in Live mode; missing values use the classic style.
+    pub list_style: Option<String>,
     /// Vertical outer margin above and below blocks in Live mode (px); `None` means default (14.0).
     pub block_margin: Option<f32>,
     /// Heading top-padding scale multiplier in Live mode; `None` means default (1.35).
@@ -217,6 +219,7 @@ mod tests {
             editor_width: Some("wide".into()),
             paragraph_spacing: Some(12.0),
             list_item_spacing: Some(6.0),
+            list_style: Some("diamond_guides".into()),
             block_margin: Some(16.0),
             heading_spacing: Some(1.4),
             highlight_style: Some("sketch_brush".into()),

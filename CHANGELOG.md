@@ -7,7 +7,13 @@ may change behaviour).
 
 ## [Unreleased]
 
+### Added
+
+- Choose Classic, Diamond, or Diamond with guides for unordered lists in Live mode using preview cards in Editor settings.
+
 ### Changed
+
+- Group list, highlight, and link card appearance in Rendering Styles, with live list spacing and link card previews with abstract covers. Link card data controls are now in General.
 
 - Refactor block drag-and-drop to use a free 2D `0.80×` scaled translucent floating preview card, a global indentation-aware horizontal drop indicator bar, smooth callout container expansion when targeting inside a callout (including its last position or an empty callout), and post-drop settle-in with neighbor FLIP transitions.
 

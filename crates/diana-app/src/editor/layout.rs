@@ -28,7 +28,8 @@ use gpui::{
 
 use super::image::{ImageState, ImageStore, fit};
 use super::style::{
-    BlockMetrics, CODE_SCALE, Palette, Typography, heading_line_height, heading_scale, run_for,
+    BlockMetrics, CODE_SCALE, ListStyle, Palette, Typography, heading_line_height, heading_scale,
+    run_for,
 };
 use super::table::{MAX_TABLE_ROWS, column_at, column_widths, fit_columns, text_x};
 
@@ -446,8 +447,22 @@ impl DiagramBox {
     }
 }
 
+impl LineLayout {
+    pub(super) fn diamond_indent(&self) -> Option<u8> {
+        let block = &self.display.as_ref()?.block;
+        (block.gutter.as_deref() == Some("•")).then_some(block.indent)
+    }
+}
+
+pub(super) struct ListGuide {
+    pub first: usize,
+    pub last: usize,
+    pub ends_at_marker: bool,
+}
+
 pub struct EditorLayout {
     pub lines: Vec<LineLayout>,
+    pub(super) list_guides: Vec<ListGuide>,
     /// Row height of body text.
     pub line_height: Pixels,
     pub total_height: Pixels,
@@ -1010,6 +1025,7 @@ impl LayoutCache {
         EditorLayout {
             lines,
             line_height: setup.line_height,
+            list_guides: Vec::new(),
             total_height: Pixels::ZERO,
             code_boxes: Vec::new(),
             callout_boxes: Vec::new(),
@@ -1018,13 +1034,7 @@ impl LayoutCache {
             block_boxes: Vec::new(),
             table_boxes: Vec::new(),
         }
-        .arranged(
-            &metrics,
-            &setup.typography,
-            input.spans.is_some(),
-            input.blocks,
-            input.callout_folds,
-        )
+        .arranged(input, &metrics)
     }
 
     /// Lays out every run of table rows: shapes their cells and sizes the columns. A table
@@ -1261,6 +1271,7 @@ impl LayoutCache {
             EditorLayout {
                 lines,
                 line_height: setup.line_height,
+                list_guides: Vec::new(),
                 total_height: Pixels::ZERO,
                 code_boxes: Vec::new(),
                 callout_boxes: Vec::new(),
@@ -1269,13 +1280,7 @@ impl LayoutCache {
                 block_boxes: Vec::new(),
                 table_boxes: Vec::new(),
             }
-            .arranged(
-                &setup.block_metrics(),
-                &setup.typography,
-                input.spans.is_some(),
-                input.blocks,
-                input.callout_folds,
-            ),
+            .arranged(input, &setup.block_metrics()),
         )
     }
 
@@ -1364,7 +1369,7 @@ fn estimate_height(
 }
 
 /// Maps nested unordered list bullets (`•`) to distinct glyphs by indentation level.
-fn list_gutter_text(gutter: &str, indent: u8) -> &str {
+pub(crate) fn list_gutter_text(gutter: &str, indent: u8) -> &str {
     if gutter == "•" {
         match indent {
             0 | 1 => "•",
@@ -1694,14 +1699,11 @@ fn hide_pack_emoji_runs(text: &str, runs: Vec<TextRun>, cx: &gpui::App) -> Vec<T
 impl EditorLayout {
     /// Sets each line's padding (blocks, headings, paragraphs and list items) and heights,
     /// and stacks the lines from the top.
-    fn arranged(
-        mut self,
-        metrics: &BlockMetrics,
-        typography: &Typography,
-        live: bool,
-        blocks: &[diana_core::block_edit::Block],
-        callout_folds: &HashMap<usize, bool>,
-    ) -> EditorLayout {
+    fn arranged(mut self, input: &LayoutInput, metrics: &BlockMetrics) -> EditorLayout {
+        let typography = &input.setup.typography;
+        let live = input.spans.is_some();
+        let blocks = input.blocks;
+        let callout_folds = input.callout_folds;
         // Compute callout fold state per run so folded body lines take zero height.
         let n = self.lines.len();
         let mut callout_starts: Vec<Option<usize>> = Vec::with_capacity(n);
@@ -2022,6 +2024,11 @@ impl EditorLayout {
             }
         }
         self.total_height = y;
+        if typography.list_style == ListStyle::DiamondGuides
+            && let Some(spans) = input.spans
+        {
+            self.list_guides = self.find_list_guides(spans, input.text);
+        }
         self.code_boxes = self.find_code_boxes(metrics);
         self.callout_boxes = self.find_callout_boxes(metrics);
         self.diagram_boxes = self.find_diagram_boxes(metrics);
@@ -2075,6 +2082,66 @@ impl EditorLayout {
             })
             .collect();
         self
+    }
+
+    fn find_list_guides(&self, spans: &[Span], text: &str) -> Vec<ListGuide> {
+        let delimiter = |item: &Span| {
+            text.get(item.markers.first()?.range.clone())?
+                .trim_start()
+                .chars()
+                .next()
+        };
+        let items: Vec<_> = spans
+            .iter()
+            .filter_map(|span| match span.kind {
+                SpanKind::ListItem { ordered, depth } => Some((span, ordered, depth)),
+                _ => None,
+            })
+            .collect();
+        items
+            .windows(2)
+            .filter_map(|pair| {
+                let (parent, ordered, depth) = pair[0];
+                let (child, _, child_depth) = pair[1];
+                if ordered || child_depth <= depth || child.range.start >= parent.range.end {
+                    return None;
+                }
+                let first = self.line_for_index(parent.range.start)?;
+                let first_line = &self.lines[first];
+                let indent = first_line.diamond_indent()?;
+                if first_line.callout_folded {
+                    return None;
+                }
+                let mut last = self.line_for_index(parent.range.end - 1)?;
+                while last > first && self.lines[last].len == 0 {
+                    last -= 1;
+                }
+                let sibling =
+                    items.partition_point(|(item, _, _)| item.range.start < parent.range.end);
+                let next = items
+                    .get(sibling)
+                    .and_then(|(item, ordered, sibling_depth)| {
+                        let index = self.line_for_index(item.range.start)?;
+                        let line = &self.lines[index];
+                        (!ordered
+                            && *sibling_depth == depth
+                            && delimiter(item) == delimiter(parent)
+                            && text
+                                .get(parent.range.end..item.range.start)?
+                                .trim()
+                                .is_empty()
+                            && line.x == first_line.x
+                            && line.diamond_indent() == Some(indent)
+                            && !line.callout_folded)
+                            .then_some(index)
+                    });
+                (last > first).then_some(ListGuide {
+                    first,
+                    last: next.unwrap_or(last),
+                    ends_at_marker: next.is_some(),
+                })
+            })
+            .collect()
     }
 
     pub fn table_at(&self, point: Point<Pixels>) -> Option<&TableBox> {

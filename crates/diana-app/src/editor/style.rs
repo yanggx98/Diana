@@ -406,13 +406,42 @@ impl Palette {
     }
 }
 
-/// Vertical rhythm and spacing parameters for Live mode, independent of the UI theme.
+/// The appearance of unordered list markers in Live mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ListStyle {
+    #[default]
+    Classic,
+    Diamond,
+    DiamondGuides,
+}
+
+impl ListStyle {
+    pub const ALL: [Self; 3] = [Self::Classic, Self::Diamond, Self::DiamondGuides];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Classic => "classic",
+            Self::Diamond => "diamond",
+            Self::DiamondGuides => "diamond_guides",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|style| style.id() == id)
+            .unwrap_or_default()
+    }
+}
+
+/// Typography options for Live mode, independent of the UI theme.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Typography {
     /// Extra vertical space after a non-empty paragraph (px).
     pub paragraph_spacing: f32,
     /// Extra vertical space between items in a list (px).
     pub list_item_spacing: f32,
+    pub list_style: ListStyle,
     /// Vertical breathing room above and below block elements (px).
     pub block_margin: f32,
     /// Multiplier for top spacing above headings (e.g. `1.35`).
@@ -424,6 +453,7 @@ impl Default for Typography {
         Self {
             paragraph_spacing: 10.0,
             list_item_spacing: 6.0,
+            list_style: ListStyle::default(),
             block_margin: 14.0,
             heading_spacing: 1.35,
         }
@@ -432,12 +462,13 @@ impl Default for Typography {
 
 impl Typography {
     /// Stable bit representation for layout cache keys.
-    pub fn bits(&self) -> [u32; 4] {
+    pub fn bits(&self) -> [u32; 5] {
         [
             self.paragraph_spacing.to_bits(),
             self.list_item_spacing.to_bits(),
             self.block_margin.to_bits(),
             self.heading_spacing.to_bits(),
+            self.list_style as u32,
         ]
     }
 }
@@ -454,6 +485,7 @@ pub struct BlockMetrics {
     pub indent_per_level: Pixels,
     /// Room for the bullet or number left of a list item's text.
     pub gutter_width: Pixels,
+    pub list_style: ListStyle,
     /// How far quoted text sits from the left edge (the bar is inside this space).
     pub quote_indent: Pixels,
     pub quote_bar_width: Pixels,
@@ -491,6 +523,7 @@ impl BlockMetrics {
             indent_per_level: font_size * 1.6,
             // wide enough for a two-digit number ("10.") right-aligned against the text
             gutter_width: font_size * 2.0,
+            list_style: ListStyle::default(),
             quote_indent: font_size * 1.0,
             quote_bar_width: px(3.0),
             code_padding_x: font_size * 1.0,
@@ -512,6 +545,7 @@ impl BlockMetrics {
 
     pub fn with_typography(font_size: Pixels, typography: &Typography) -> Self {
         let mut metrics = Self::new(font_size);
+        metrics.list_style = typography.list_style;
         let bm = px(typography.block_margin.max(0.0));
         metrics.code_margin = bm;
         metrics.callout_margin = bm;
