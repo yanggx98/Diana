@@ -924,6 +924,7 @@ struct OpenSlash {
 struct OpenGit {
     view: Entity<GitPanel>,
     _sub: Subscription,
+    _status: Subscription,
 }
 
 /// What the user is told when a name was refused.
@@ -1486,7 +1487,13 @@ impl Workspace {
             let target = note.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { vault.read_bytes(&target) })
+                .spawn(async move {
+                    vault.read_bytes(&target).map(|bytes| {
+                        let op =
+                            diana_core::git::conflict_operation(vault.root(), &target.path, &bytes);
+                        (bytes, op)
+                    })
+                })
                 .await;
             this.update(cx, |this, cx| {
                 // The user may have clicked another note while this one was loading.
@@ -1494,9 +1501,9 @@ impl Workspace {
                     return;
                 }
                 match result {
-                    Ok(bytes) => match Document::from_bytes(&bytes) {
+                    Ok((bytes, op)) => match Document::from_bytes(&bytes) {
                         Ok(doc) => {
-                            this.open_editor(note, doc, cx);
+                            this.open_editor(note, doc, op, cx);
                             this.status = None;
                         }
                         Err(e) => this.status = Some(format!("{}: {e}", note.title).into()),
@@ -2557,7 +2564,10 @@ impl Workspace {
         };
         let view = cx.new(|cx| GitPanel::new(vault.root().to_path_buf(), window, cx));
         let sub = cx.subscribe(&view, |this, _, event: &GitPanelEvent, cx| match event {
-            GitPanelEvent::FlushSave => this.flush_save(cx),
+            GitPanelEvent::FlushSave => {
+                this.flush_save(cx);
+                this.resume_git(cx);
+            }
             GitPanelEvent::VaultChanged => {
                 this.reload(cx);
                 this.check_external(cx);
@@ -2569,7 +2579,12 @@ impl Workspace {
                 cx.notify();
             }
         });
-        self.git_panel = Some(OpenGit { view, _sub: sub });
+        let status = cx.observe(&view, |_, _, cx| cx.notify());
+        self.git_panel = Some(OpenGit {
+            view,
+            _sub: sub,
+            _status: status,
+        });
         self.git_open = true;
         self.git_toggled = true;
         cx.notify();
@@ -2888,7 +2903,13 @@ impl Workspace {
         editor.read(cx).focus_handle(cx).focus(window, cx);
     }
 
-    fn open_editor(&mut self, note: Note, doc: Document, cx: &mut Context<Self>) {
+    fn open_editor(
+        &mut self,
+        note: Note,
+        doc: Document,
+        op: Option<diana_core::conflict::Operation>,
+        cx: &mut Context<Self>,
+    ) {
         self.block_menu = None;
         self.table_handle_menu = None;
         let handle = self.note_scroll.clone();
@@ -2900,6 +2921,7 @@ impl Workspace {
         let card_fetch = crate::settings::card_fetch_enabled(cx);
         let editor = cx.new(|cx| {
             let mut editor = Editor::new(doc, cx);
+            editor.set_conflict_operation(op, cx);
             editor.set_slash_matcher(crate::slash_menu::has_matches, cx);
             cx.observe_global::<i18n::Language>(|editor, cx| editor.refresh_slash(cx))
                 .detach();
@@ -3611,6 +3633,19 @@ impl Workspace {
         self.save_now(cx);
     }
 
+    fn resume_git(&mut self, cx: &mut Context<Self>) {
+        if let Some(panel) = &self.git_panel
+            && self.save != SaveState::Saving
+        {
+            let ok = self.save == SaveState::Saved
+                && self
+                    .editor
+                    .as_ref()
+                    .is_none_or(|e| !e.read(cx).doc().is_modified());
+            panel.view.update(cx, |panel, cx| panel.saved(ok, cx));
+        }
+    }
+
     fn save_now(&mut self, cx: &mut Context<Self>) {
         self.save_timer = None;
         let (Some(editor), Some(note), Some(vault)) = (
@@ -3691,6 +3726,7 @@ impl Workspace {
                 self.status = Some(message.into());
             }
         }
+        self.resume_git(cx);
         cx.notify();
     }
 
@@ -4462,21 +4498,33 @@ impl Workspace {
         ) else {
             return;
         };
+        let version = editor.read(cx).version();
         cx.spawn(async move |this, cx| {
             let target = note.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { vault.read_bytes(&target) })
+                .spawn(async move {
+                    vault.read_bytes(&target).map(|bytes| {
+                        let op =
+                            diana_core::git::conflict_operation(vault.root(), &target.path, &bytes);
+                        (bytes, op)
+                    })
+                })
                 .await;
             this.update(cx, |this, cx| {
-                if this.editor.as_ref() != Some(&editor) {
+                if this.editor.as_ref() != Some(&editor) || editor.read(cx).version() != version {
                     return;
                 }
-                match result.map_err(|e| e.to_string()).and_then(|bytes| {
-                    Document::from_bytes(&bytes).map_err(|e| format!("{}: {e}", note.title))
+                match result.map_err(|e| e.to_string()).and_then(|(bytes, op)| {
+                    Document::from_bytes(&bytes)
+                        .map(|doc| (doc, op))
+                        .map_err(|e| format!("{}: {e}", note.title))
                 }) {
-                    Ok(doc) => {
-                        editor.update(cx, |e, cx| e.set_document(doc, cx));
+                    Ok((doc, op)) => {
+                        editor.update(cx, |e, cx| {
+                            e.set_document(doc, cx);
+                            e.set_conflict_operation(op, cx);
+                        });
                         this.save = SaveState::Saved;
                         this.save_timer = None;
                     }
@@ -7196,6 +7244,21 @@ impl Workspace {
                     .flex_none()
                     .px_3()
                     .items_center()
+                    .justify_between()
+                    .child(
+                        Button::new("sync-status")
+                            .ghost()
+                            .small()
+                            .child(icon(IconName::RefreshCw))
+                            .label(self.git_panel.as_ref().map_or(tr("git_panel"), |panel| {
+                                panel.view.read(cx).status_label()
+                            }))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.toggle_git_panel(window, cx)
+                                }),
+                            ),
+                    )
                     .child(
                         Button::new("open-settings")
                             .ghost()

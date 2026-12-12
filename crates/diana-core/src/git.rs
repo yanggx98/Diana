@@ -69,6 +69,7 @@ pub struct RepoStatus {
     pub ahead: usize,
     pub behind: usize,
     pub rebasing: bool,
+    pub text_conflicts: Vec<String>,
     pub changes: Vec<ChangedFile>,
     pub history: Vec<CommitEntry>,
 }
@@ -150,8 +151,13 @@ pub fn status(repo: &Path) -> Result<RepoState, GitError> {
     let (branch, ahead, behind, changes) = parse_porcelain(&raw);
 
     let (remote, remote_url) = detect_remote(repo);
-    let rebasing =
-        repo.join(".git/rebase-merge").exists() || repo.join(".git/rebase-apply").exists();
+    let rebasing = rebasing(repo);
+    let text_conflicts = raw
+        .lines()
+        .filter_map(|s| s.strip_prefix("UU ").or_else(|| s.strip_prefix("AA ")))
+        .filter(|s| s.to_ascii_lowercase().ends_with(".md"))
+        .map(str::to_owned)
+        .collect();
     let history = read_history(repo);
 
     Ok(RepoState::Ready(RepoStatus {
@@ -161,6 +167,7 @@ pub fn status(repo: &Path) -> Result<RepoState, GitError> {
         ahead,
         behind,
         rebasing,
+        text_conflicts,
         changes,
         history,
     }))
@@ -388,6 +395,11 @@ pub fn set_remote(repo: &Path, url: &str) -> Result<(), GitError> {
 /// Stages all changes and commits them with `message`. Returns `false` when there was nothing
 /// to commit.
 pub fn commit_all(repo: &Path, message: &str) -> Result<bool, GitError> {
+    if rebasing(repo) || !conflict_paths(repo)?.is_empty() {
+        return Err(GitError::CommandFailed(
+            "Resolve the current conflicts first".into(),
+        ));
+    }
     let message = message.trim();
     if message.is_empty() {
         return Err(GitError::CommandFailed(
@@ -408,6 +420,32 @@ fn has_upstream(repo: &Path) -> bool {
     git(repo, &["rev-parse", "--abbrev-ref", "@{u}"])
         .map(|o| o.status.success())
         .unwrap_or(false)
+}
+
+fn rebasing(repo: &Path) -> bool {
+    repo.join(".git/rebase-merge").exists() || repo.join(".git/rebase-apply").exists()
+}
+
+/// Only interpret markers in an actually unmerged file, never in Markdown examples.
+pub fn conflict_operation(
+    repo: &Path,
+    path: &Path,
+    bytes: &[u8],
+) -> Option<crate::conflict::Operation> {
+    use crate::conflict::Operation;
+    if !bytes.windows(7).any(|w| w == b"<<<<<<<") {
+        return None;
+    }
+    let rel = path.strip_prefix(repo).ok()?.to_str()?;
+    let entries = run_ok(repo, &["--literal-pathspecs", "ls-files", "-u", "--", rel]).ok()?;
+    if entries.is_empty() {
+        return None;
+    }
+    Some(if rebasing(repo) {
+        Operation::Rebase
+    } else {
+        Operation::Merge
+    })
 }
 
 fn conflict_paths(repo: &Path) -> Result<Vec<String>, GitError> {
@@ -512,15 +550,41 @@ pub fn resolve_conflict(
         ConflictChoice::Ours => "--ours",
         ConflictChoice::Theirs => "--theirs",
     };
-    run_ok(repo, &["checkout", flag, "--", rel_path])?;
-    run_ok(repo, &["add", "--", rel_path])?;
+    run_ok(
+        repo,
+        &["--literal-pathspecs", "checkout", flag, "--", rel_path],
+    )?;
+    run_ok(repo, &["--literal-pathspecs", "add", "--", rel_path])?;
     Ok(())
 }
 
-/// Stages any remaining resolved files, continues an in-progress rebase, and pushes if clean.
+/// Stage only resolved text conflicts. Deletion and binary conflicts require explicit choices.
 pub fn continue_rebase(repo: &Path) -> Result<SyncOutcome, GitError> {
+    if !rebasing(repo) {
+        return Err(GitError::CommandFailed("No rebase in progress".into()));
+    }
     prepare_local_data(repo)?;
-    run_ok(repo, &["add", "-A"])?;
+    let paths = conflict_paths(repo)?;
+    let mut remaining = Vec::new();
+    for path in &paths {
+        let status = run_ok(
+            repo,
+            &["--literal-pathspecs", "status", "--porcelain", "--", path],
+        )?;
+        if !(status.starts_with("UU ") || status.starts_with("AA "))
+            || !path.to_ascii_lowercase().ends_with(".md")
+            || !fs::read_to_string(repo.join(path))
+                .is_ok_and(|s| !s.contains('\0') && !crate::conflict::has_markers(&s))
+        {
+            remaining.push(path.clone());
+        }
+    }
+    if !remaining.is_empty() {
+        return Ok(SyncOutcome::Conflicts(remaining));
+    }
+    for path in paths {
+        run_ok(repo, &["--literal-pathspecs", "add", "--", &path])?;
+    }
     let mut cmd = base_git();
     cmd.current_dir(repo)
         .args(["-c", "core.editor=true", "rebase", "--continue"]);
@@ -697,6 +761,63 @@ mod tests {
         };
         assert!(st.changes.is_empty());
         assert!(!st.history.is_empty());
+    }
+
+    #[test]
+    fn source_merge_must_finish_before_continuing() {
+        let (_bare, a, b) = setup_pair();
+        fs::write(a.path().join("note.md"), "alice\n").unwrap();
+        sync(a.path(), "alice").unwrap();
+        let repo = b.path();
+        let path = repo.join("note.md");
+        fs::write(&path, "bob\n").unwrap();
+        sync(repo, "bob").unwrap();
+        fs::write(&path, "partial\n>>>>>>> commit\n").unwrap();
+        assert!(matches!(
+            continue_rebase(repo).unwrap(),
+            SyncOutcome::Conflicts(_)
+        ));
+        assert!(commit_all(repo, "unsafe").is_err());
+        let merged = "Heading\n=======\ncombined\n";
+        fs::write(&path, merged).unwrap();
+        assert!(matches!(
+            continue_rebase(repo).unwrap(),
+            SyncOutcome::Synced { pushed: true, .. }
+        ));
+        assert_eq!(run_ok(repo, &["show", "HEAD:note.md"]).unwrap(), merged);
+    }
+
+    #[test]
+    fn resolve_replayed_note_without_staging_other_files() {
+        use crate::conflict::{Choice, Operation, parse};
+        let (_bare, a, b) = setup_pair();
+        fs::write(a.path().join("note.md"), "alice\n").unwrap();
+        sync(a.path(), "alice").unwrap();
+        let repo = b.path();
+        let path = repo.join("note.md");
+        fs::write(&path, "bob\n").unwrap();
+        sync(repo, "bob").unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let op = conflict_operation(repo, &path, text.as_bytes()).unwrap();
+        assert_eq!(op, Operation::Rebase);
+        let block = &parse(&text, op)[0];
+        assert_eq!(block.replacement(&text, Choice::Local), "bob\n");
+        assert_eq!(block.replacement(&text, Choice::Remote), "alice\n");
+        assert!(matches!(
+            continue_rebase(repo).unwrap(),
+            SyncOutcome::Conflicts(_)
+        ));
+        fs::write(repo.join("other.md"), "unrelated").unwrap();
+        fs::write(&path, block.replacement(&text, Choice::Both)).unwrap();
+        assert!(matches!(
+            continue_rebase(repo).unwrap(),
+            SyncOutcome::Synced { pushed: true, .. }
+        ));
+        assert_eq!(
+            run_ok(repo, &["show", "HEAD:note.md"]).unwrap(),
+            "bob\nalice\n"
+        );
+        assert!(run_ok(repo, &["ls-files", "other.md"]).unwrap().is_empty());
     }
 
     #[test]

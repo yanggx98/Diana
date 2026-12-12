@@ -5,6 +5,7 @@ pub mod block_edit;
 mod buffer;
 pub mod callout;
 pub mod card;
+pub mod conflict;
 pub mod db;
 pub mod display;
 mod document;

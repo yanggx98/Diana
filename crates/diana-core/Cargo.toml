@@ -6,6 +6,7 @@ license.workspace = true
 description = "UI-free core of Diana: vault and notes"
 
 [dependencies]
+similar = "2.7"
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true

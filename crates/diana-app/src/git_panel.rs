@@ -41,7 +41,11 @@ pub enum GitPanelEvent {
     Closed,
 }
 
+type AfterSave = Box<dyn FnOnce(&mut GitPanel, &mut Context<GitPanel>)>;
+
 pub struct GitPanel {
+    after_save: Option<AfterSave>,
+    advanced: bool,
     repo: PathBuf,
     pub(crate) state: Option<RepoState>,
     busy: bool,
@@ -63,6 +67,20 @@ impl Focusable for GitPanel {
 }
 
 impl GitPanel {
+    pub fn status_label(&self) -> &'static str {
+        if self.busy {
+            return tr("git_syncing");
+        }
+        if self.error.is_some() {
+            return tr("git_failed");
+        }
+        if matches!(&self.state,Some(RepoState::Ready(st)) if st.rebasing || st.changes.iter().any(|f|f.kind==FileStatusKind::Conflicted))
+        {
+            return tr("git_attention");
+        }
+        tr("git_panel")
+    }
+
     pub fn new(repo: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let commit_input = i18n::input("commit_message", window, cx);
         let remote_input = i18n::input("remote_url_placeholder", window, cx);
@@ -72,6 +90,8 @@ impl GitPanel {
             }
         });
         let mut panel = Self {
+            after_save: None,
+            advanced: false,
             repo,
             state: None,
             busy: false,
@@ -89,6 +109,11 @@ impl GitPanel {
 
     /// Reloads repository status in the background.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.error = None;
+        self.reload_status(cx);
+    }
+
+    fn reload_status(&mut self, cx: &mut Context<Self>) {
         let repo = self.repo.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -99,9 +124,6 @@ impl GitPanel {
                 match res {
                     Ok(state) => {
                         this.state = Some(state);
-                        if matches!(this.state, Some(RepoState::Ready(_))) {
-                            this.error = None;
-                        }
                     }
                     Err(e) => {
                         this.error = Some(git_error(e));
@@ -127,6 +149,18 @@ impl GitPanel {
         }
     }
 
+    pub fn saved(&mut self, ok: bool, cx: &mut Context<Self>) {
+        if let Some(next) = self.after_save.take() {
+            self.busy = false;
+            if ok {
+                next(self, cx)
+            } else {
+                self.error = Some(tr("git_save_blocked").into());
+                cx.notify();
+            }
+        }
+    }
+
     fn run_task<F, T>(&mut self, flush: bool, work: F, done: T, cx: &mut Context<Self>)
     where
         F: FnOnce(PathBuf) -> Result<(Option<SharedString>, bool), git::GitError> + Send + 'static,
@@ -136,7 +170,13 @@ impl GitPanel {
             return;
         }
         if flush {
+            self.busy = true;
+            self.after_save = Some(Box::new(move |panel, cx| {
+                panel.run_task(false, work, done, cx)
+            }));
             cx.emit(GitPanelEvent::FlushSave);
+            cx.notify();
+            return;
         }
         self.busy = true;
         self.error = None;
@@ -166,7 +206,8 @@ impl GitPanel {
                     }
                     Err(e) => {
                         this.error = Some(git_error(e));
-                        this.refresh(cx);
+                        this.reload_status(cx);
+                        cx.emit(GitPanelEvent::VaultChanged);
                     }
                 }
                 cx.notify();
@@ -421,7 +462,12 @@ impl GitPanel {
                 FileStatusKind::Modified | FileStatusKind::Renamed => yellow,
             };
             let open_path = PathBuf::from(&file.path);
-            let is_md = file.path.ends_with(".md");
+            let is_md = file.path.to_ascii_lowercase().ends_with(".md");
+            let (mine, theirs) = if st.rebasing {
+                (ConflictChoice::Theirs, ConflictChoice::Ours)
+            } else {
+                (ConflictChoice::Ours, ConflictChoice::Theirs)
+            };
             let file_for_discard = file.clone();
             let path_for_ours = file.path.clone();
             let path_for_theirs = file.path.clone();
@@ -458,28 +504,32 @@ impl GitPanel {
                         })
                         .child(file.path.clone()),
                 )
-                .when(is_conflict, |d| {
-                    d.child(
-                        Button::new(("git-ours", i))
-                            .ghost()
-                            .xsmall()
-                            .label(tr("mine"))
-                            .disabled(self.busy)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.resolve(path_for_ours.clone(), ConflictChoice::Ours, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new(("git-theirs", i))
-                            .ghost()
-                            .xsmall()
-                            .label(tr("theirs"))
-                            .disabled(self.busy)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.resolve(path_for_theirs.clone(), ConflictChoice::Theirs, cx)
-                            })),
-                    )
-                })
+                .when(
+                    is_conflict
+                        && !(is_md && st.rebasing && st.text_conflicts.contains(&file.path)),
+                    |d| {
+                        d.child(
+                            Button::new(("git-ours", i))
+                                .ghost()
+                                .xsmall()
+                                .label(tr("mine"))
+                                .disabled(self.busy)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.resolve(path_for_ours.clone(), mine, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new(("git-theirs", i))
+                                .ghost()
+                                .xsmall()
+                                .label(tr("theirs"))
+                                .disabled(self.busy)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.resolve(path_for_theirs.clone(), theirs, cx)
+                                })),
+                        )
+                    },
+                )
                 .when(!is_conflict, |d| {
                     d.child(
                         Button::new(("git-discard", i))
@@ -661,33 +711,40 @@ impl GitPanel {
                         )
                     })
                     .when(!st.rebasing, |d| {
+                        d.child(
+                            Button::new("git-sync")
+                                .primary()
+                                .small()
+                                .label(if self.busy {
+                                    tr("git_syncing")
+                                } else {
+                                    tr("git_sync")
+                                })
+                                .disabled(self.busy)
+                                .on_click(cx.listener(|this, _, _, cx| this.sync(cx))),
+                        )
+                        .child(
+                            Button::new("git-more")
+                                .ghost()
+                                .xsmall()
+                                .label(tr("git_advanced"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.advanced = !this.advanced;
+                                    cx.notify()
+                                })),
+                        )
+                    })
+                    .when(!st.rebasing && self.advanced, |d| {
                         d.child(Input::new(&self.commit_input).small())
                             .child(
-                                h_flex()
-                                    .gap_1()
-                                    .child(
-                                        Button::new("git-commit")
-                                            .small()
-                                            .flex_1()
-                                            .label(tr("commit"))
-                                            .disabled(self.busy || st.changes.is_empty())
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| this.commit(cx)),
-                                            ),
-                                    )
-                                    .child(
-                                        Button::new("git-sync")
-                                            .primary()
-                                            .small()
-                                            .flex_1()
-                                            .label(if self.busy {
-                                                "Syncing…"
-                                            } else {
-                                                tr("git_sync")
-                                            })
-                                            .disabled(self.busy)
-                                            .on_click(cx.listener(|this, _, _, cx| this.sync(cx))),
-                                    ),
+                                h_flex().gap_1().child(
+                                    Button::new("git-commit")
+                                        .small()
+                                        .flex_1()
+                                        .label(tr("commit"))
+                                        .disabled(self.busy || st.changes.is_empty())
+                                        .on_click(cx.listener(|this, _, _, cx| this.commit(cx))),
+                                ),
                             )
                             .child(
                                 h_flex()
@@ -804,7 +861,7 @@ impl Render for GitPanel {
                     .justify_between()
                     .border_b_1()
                     .border_color(border)
-                    .child(div().text_xs().font_semibold().child("Git"))
+                    .child(div().text_xs().font_semibold().child(tr("git_panel")))
                     .child(
                         h_flex()
                             .gap_0p5()

@@ -7,6 +7,8 @@ may change behaviour).
 
 ## [Unreleased]
 
+- Sync after pending saves finish. Review Git conflicts in Live mode with word highlights and keep the local, remote or both versions per section. Use Source for manual edits. Continue sync leaves unrelated files unstaged.
+
 - Preview paired deletion in coral in Live mode. Backspace and Delete unwrap inline formatting or remove empty pairs in one undoable step. Toggle it in Settings > Editor.
 
 - Apply automatic CJK spacing only when Enter finishes a line in Live mode, leaving typing and IME commits untouched. Undo restores the line and its spacing together.

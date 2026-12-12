@@ -4,6 +4,7 @@
 mod block_anim;
 mod block_controls;
 mod card_paint;
+mod conflicts;
 mod drag;
 mod element;
 mod image;
@@ -476,6 +477,8 @@ pub struct Editor {
     version: u64,
     /// Live mode: render Markdown in place instead of showing the source.
     live: bool,
+    conflict_operation: Option<diana_core::conflict::Operation>,
+    conflicts: Vec<diana_core::conflict::Conflict>,
     /// Colors for links, code, markers, caret and selection.
     palette: Palette,
     /// Vertical rhythm and spacing parameters for Live mode.
@@ -724,6 +727,8 @@ impl Editor {
             cache: Rc::default(),
             version: 0,
             live: false,
+            conflict_operation: None,
+            conflicts: Vec::new(),
             palette: Palette::default(),
             typography: Typography::default(),
             mono_font: gpui::font(default_mono_font_family()),
@@ -1911,6 +1916,7 @@ impl Editor {
         self.hovered_table = None;
         self.anim.borrow_mut().reset();
         self.doc = doc;
+        self.set_conflict_operation(None, cx);
         let len = self.doc.text().len();
         let mut at = caret.min(len);
         while !self.doc.text().is_char_boundary(at) {
@@ -1942,6 +1948,7 @@ impl Editor {
     }
 
     fn changed_with(&mut self, callout_settings: Option<usize>, cx: &mut Context<Self>) {
+        self.refresh_conflicts();
         self.cancel_block_drag(cx);
         {
             let mut anim = self.anim.borrow_mut();
@@ -4290,6 +4297,9 @@ impl Editor {
 
 impl Render for Editor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.live && !self.conflicts.is_empty() {
+            return self.review(cx);
+        }
         self.queue_diagrams(cx);
         self.queue_card_metadata(cx);
         div()
@@ -4525,6 +4535,7 @@ impl Render for Editor {
             .child(EditorElement {
                 editor: cx.entity(),
             })
+            .into_any_element()
     }
 }
 
@@ -4567,6 +4578,7 @@ mod tests {
         for (name, source) in [
             ("mod.rs", include_str!("mod.rs")),
             ("block_anim.rs", include_str!("block_anim.rs")),
+            ("conflicts.rs", include_str!("conflicts.rs")),
             ("element.rs", include_str!("element.rs")),
             ("drag.rs", include_str!("drag.rs")),
             ("input.rs", include_str!("input.rs")),
@@ -4941,6 +4953,27 @@ mod gpui_tests {
         editor.update(cx, |e, cx| e.set_live(true, cx));
         redraw(cx);
         (editor, cx)
+    }
+
+    #[gpui::test]
+    fn conflict_review_preserves_source_and_undo(cx: &mut TestAppContext) {
+        use diana_core::conflict::{Choice, Operation};
+        let raw = "before\n<<<<<<< HEAD\nupstream\n=======\nlocal\n>>>>>>> commit\nafter";
+        let (editor, cx) = setup_live(raw, cx);
+        editor.update(cx, |e, cx| {
+            e.set_conflict_operation(Some(Operation::Rebase), cx)
+        });
+        redraw(cx);
+        editor.update(cx, |e, cx| {
+            e.set_live(false, cx);
+            e.resolve_section(0, e.version(), Choice::Local, cx);
+            assert_eq!(e.doc.text(), raw);
+            e.set_live(true, cx);
+            e.resolve_section(0, e.version(), Choice::Both, cx);
+        });
+        assert_eq!(text(&editor, cx), "before\nlocal\nupstream\nafter");
+        cx.dispatch_action(Undo);
+        assert_eq!(text(&editor, cx), raw);
     }
 
     /// What each line shows: its display text, or the source line when it is plain.
