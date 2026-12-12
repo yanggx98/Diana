@@ -152,6 +152,10 @@ pub struct AutoSpace(pub bool);
 
 impl Global for AutoSpace {}
 
+#[derive(Clone, Copy)]
+pub struct SmartDelete(pub bool);
+impl Global for SmartDelete {}
+
 /// Whether the active line stays gently centered in the viewport while editing (typewriter mode).
 /// The app sets it (see [`init`] for the default, off).
 #[derive(Clone, Copy)]
@@ -2206,6 +2210,27 @@ impl Editor {
             text.to_mut().insert(0, ' ');
         }
         (text, usize::from(needs_separator))
+    }
+
+    fn delete_pair(&self, backward: bool, cx: &App) -> Option<diana_core::typing::DeletePair> {
+        let sel = self.doc.selection();
+        if !self.live
+            || !sel.is_empty()
+            || self.marked_range.is_some()
+            || cx.try_global::<SmartDelete>().is_some_and(|v| !v.0)
+        {
+            return None;
+        }
+        diana_core::typing::delete_pair(self.doc.text(), &self.spans()?, sel.head, backward)
+    }
+
+    fn try_delete_pair(&mut self, backward: bool, cx: &mut Context<Self>) -> bool {
+        let Some(pair) = self.delete_pair(backward, cx) else {
+            return false;
+        };
+        let edit = pair.edit(self.doc.text(), self.doc.selection().head);
+        self.edit(cx, |doc, now| doc.apply_edit(edit, now));
+        true
     }
 
     fn delete_in_callout_title(
@@ -4297,7 +4322,8 @@ impl Render for Editor {
                     return;
                 }
                 let before = t.version();
-                if !t.delete_in_callout_title(motion::prev_grapheme, true, cx)
+                if !t.try_delete_pair(true, cx)
+                    && !t.delete_in_callout_title(motion::prev_grapheme, true, cx)
                     && !t.backspace_empty_code_block(cx)
                     && !t.backspace_list_or_code(cx)
                     && !t.backspace_quote_prefix(cx)
@@ -4327,7 +4353,8 @@ impl Render for Editor {
             .on_action(cx.listener(|t, _: &Delete, _, cx| {
                 let sel = t.doc.selection();
                 let before = t.version();
-                if !t.delete_in_callout_title(motion::next_grapheme, false, cx)
+                if !t.try_delete_pair(false, cx)
+                    && !t.delete_in_callout_title(motion::next_grapheme, false, cx)
                     && !t.delete_picture(cx)
                     && !t.delete_selected_card(cx)
                 {
@@ -5360,6 +5387,74 @@ body", cx,
             shaped > 0 && shaped < total / 4,
             "shaped {shaped} of {total}"
         );
+    }
+
+    #[gpui::test]
+    fn smart_delete_skips_source_composition_and_selection(cx: &mut TestAppContext) {
+        let (editor, cx) = setup("（）尾", cx);
+        caret_to(&editor, 3, cx);
+        cx.dispatch_action(Backspace);
+        assert_eq!(text(&editor, cx), "）尾");
+        cx.dispatch_action(Undo);
+        editor.update(cx, |e, cx| {
+            e.set_live(true, cx);
+            e.marked_range = Some(0..3);
+            assert!(e.delete_pair(true, cx).is_none());
+            e.unmark();
+            e.doc_mut().set_selection(Selection { anchor: 0, head: 3 });
+            assert!(e.delete_pair(true, cx).is_none());
+        });
+        caret_to(&editor, 3, cx);
+        editor.read_with(cx, |e, _| {
+            let line = &e.layout.as_ref().unwrap().lines[0];
+            let runs = &line.display.as_ref().unwrap().runs;
+            assert!(runs[0].style.delete_hint);
+            assert_eq!(runs[0].range, 0..6);
+            assert!(!runs[1].style.delete_hint);
+        });
+        cx.dispatch_action(Delete);
+        assert_eq!(text(&editor, cx), "尾");
+    }
+
+    #[gpui::test]
+    fn smart_delete_preview_tracks_caret_and_undo(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("**你好**", cx);
+        let hints = |cx: &VisualTestContext| {
+            editor.read_with(cx, |e, _| {
+                let display = e.layout.as_ref().unwrap().lines[0]
+                    .display
+                    .as_ref()
+                    .unwrap();
+                display
+                    .runs
+                    .iter()
+                    .filter(|r| r.style.delete_hint)
+                    .map(|r| r.range.clone())
+                    .collect::<Vec<_>>()
+            })
+        };
+        caret_to(&editor, 2, cx);
+        assert_eq!(hints(cx), [0..2, 8..10]);
+        caret_to(&editor, 5, cx);
+        assert!(hints(cx).is_empty());
+        caret_to(&editor, 2, cx);
+        cx.dispatch_action(Backspace);
+        assert_eq!(text(&editor, cx), "你好");
+        cx.dispatch_action(Undo);
+        assert_eq!(text(&editor, cx), "**你好**");
+        assert_eq!(
+            editor.read_with(cx, |e, _| e.doc.selection()),
+            Selection::caret(2)
+        );
+        caret_to(&editor, 8, cx);
+        cx.dispatch_action(Delete);
+        assert_eq!(text(&editor, cx), "你好");
+        cx.dispatch_action(Undo);
+        cx.update(|_, app| app.set_global(SmartDelete(false)));
+        caret_to(&editor, 2, cx);
+        assert!(hints(cx).is_empty());
+        cx.dispatch_action(Backspace);
+        assert_eq!(text(&editor, cx), "*你好**");
     }
 
     #[gpui::test]

@@ -18,7 +18,7 @@ use std::{
 
 use diana_core::{
     card::{self, CardData, CardStyle},
-    display::{CodeLine, LineBlock, LineDisplay, RunStyle, display_line_for},
+    display::{CodeLine, LineBlock, LineDisplay, RunStyle, display_line_with_hints},
     markdown::{Align, Span, SpanKind, table_alignments},
 };
 use gpui::{
@@ -583,6 +583,7 @@ pub struct LayoutInput<'a> {
     pub selection: Range<usize>,
     /// `reveal_signature` of the spans and selection (0 in Source mode).
     pub reveal: u64,
+    pub delete_hints: Vec<Range<usize>>,
     /// What is known about the images of the note.
     pub images: Option<&'a ImageStore>,
     pub diagrams: &'a super::diagram::Diagrams,
@@ -664,6 +665,7 @@ impl LayoutCache {
         input.version.hash(&mut h);
         input.spans.is_some().hash(&mut h);
         input.reveal.hash(&mut h);
+        input.delete_hints.hash(&mut h);
         input.marked.hash(&mut h);
         input.diagrams.revision.hash(&mut h);
         input.callout_fold_rev.hash(&mut h);
@@ -799,7 +801,11 @@ impl LayoutCache {
                     None
                 }
             });
-            let display = if !active.is_empty()
+            let has_delete_hint = input
+                .delete_hints
+                .iter()
+                .any(|r| start <= r.start && r.end <= end);
+            let display = if (!active.is_empty() || has_delete_hint)
                 && !front_matter_hidden
                 && diagram_start.is_none()
                 && !diagram_hidden
@@ -835,7 +841,13 @@ impl LayoutCache {
                         Rc::new(d)
                     })
                 } else {
-                    let mut display = display_line_for(raw, start, &active, &input.selection);
+                    let mut display = display_line_with_hints(
+                        raw,
+                        start,
+                        &active,
+                        &input.selection,
+                        &input.delete_hints,
+                    );
                     if let Some((_, at, _, _, Some(failure))) = diagram
                         && at >= start
                         && display.block.code_label.is_some()

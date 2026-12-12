@@ -34,6 +34,8 @@
 "smooth_caret_hint" = "打字或移动光标时让光标平滑滑行。"
 "auto_space" = "中英文自动空格"
 "auto_space_hint" = "在实时预览模式下按 Enter 换行时，自动为上一行的中英文、数字和行内代码补空格。按 Alt+Shift+F 可格式化选区或全文。"
+"smart_delete" = "智能成对删除"
+"smart_delete_hint" = "实时模式下，按退格键或 Delete 可同时移除珊瑚红标记，保留正文。空括号和空引号也可成对删除。"
 "typewriter_mode" = "打字机滚动"
 "typewriter_mode_hint" = "编辑时将当前行平滑保持在视口中央。"
 "typewriter_dim" = "专注淡化非当前块"

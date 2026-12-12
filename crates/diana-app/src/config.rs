@@ -72,6 +72,8 @@ pub struct Config {
     pub smooth_caret: Option<bool>,
     /// Whether Enter formats CJK spacing on the completed line in Live mode; `None` means on.
     pub auto_space: Option<bool>,
+    /// Paired deletion and coral hints in Live mode. Defaults to on.
+    pub smart_delete: Option<bool>,
     /// Whether the active line stays centered in the viewport while editing; `None` means off.
     pub typewriter_mode: Option<bool>,
     /// Whether unfocused blocks are gently dimmed while typewriter mode is active; `None` means on.
@@ -241,6 +243,7 @@ mod tests {
             minimal_mode: Some(true),
             smooth_caret: Some(false),
             auto_space: Some(false),
+            smart_delete: Some(false),
             typewriter_mode: Some(true),
             typewriter_dim: Some(false),
             typewriter_dim_opacity: Some(0.4),

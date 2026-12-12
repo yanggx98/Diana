@@ -56,6 +56,153 @@ fn wrap_pair(typed: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
+/// The same source ranges drive the preview and the eventual undoable edit.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct DeletePair {
+    pub open: Range<usize>,
+    pub close: Range<usize>,
+}
+
+impl DeletePair {
+    pub fn edit(&self, text: &str, caret: usize) -> FormatEdit {
+        let replacement = text[self.open.end..self.close.start].to_owned();
+        let pos = if caret <= self.open.end {
+            self.open.start
+        } else {
+            self.open.start + replacement.len()
+        };
+        FormatEdit {
+            range: self.open.start..self.close.end,
+            replacement,
+            selection: Selection::caret(pos),
+        }
+    }
+}
+
+/// Only unwrap recognized Markdown. Literal punctuation must be empty.
+pub fn delete_pair(text: &str, spans: &[Span], caret: usize, backward: bool) -> Option<DeletePair> {
+    let before = text.get(..caret)?;
+    let after = &text[caret..];
+    let adjacent = if backward {
+        before.chars().next_back()?
+    } else {
+        after.chars().next()?
+    };
+    if !adjacent.is_ascii_punctuation() && !"（）【】「」『』《》“”‘’".contains(adjacent)
+    {
+        return None;
+    }
+    if in_code_block_or_front_matter(spans, caret)
+        || spans.iter().any(|s| {
+            s.range.start <= caret
+                && caret <= s.range.end
+                && match s.kind {
+                    SpanKind::Image | SpanKind::Task { .. } | SpanKind::TableDelimiter => true,
+                    SpanKind::Link => s.markers.iter().any(|m| m.range.contains(&caret)),
+                    _ => false,
+                }
+        })
+    {
+        return None;
+    }
+
+    for span in spans
+        .iter()
+        .filter(|s| s.range.start <= caret && caret <= s.range.end)
+    {
+        if !matches!(
+            span.kind,
+            SpanKind::Strong
+                | SpanKind::Emphasis
+                | SpanKind::Strikethrough
+                | SpanKind::Highlight
+                | SpanKind::Code
+        ) {
+            continue;
+        }
+        let [left, right] = span.markers.as_slice() else {
+            continue;
+        };
+        let (a, b) = (&left.range, &right.range);
+        if !(if backward {
+            caret == a.end || caret == b.end
+        } else {
+            caret == a.start || caret == b.start
+        }) {
+            continue;
+        }
+        // CommonMark nests strong inside emphasis for triple stars. Peel one star
+        // at the inner edge first, leaving the bold pair intact.
+        let triple = span.kind == SpanKind::Strong
+            && a.len() == 2
+            && b.len() == 2
+            && spans.iter().any(|s| {
+                s.kind == SpanKind::Emphasis
+                    && s.range.start + 1 == a.start
+                    && s.range.end == b.end + 1
+            })
+            && text.as_bytes()[a.start - 1] == text.as_bytes()[a.start]
+            && text.as_bytes()[b.end] == text.as_bytes()[b.start];
+        if triple && (caret == a.end || caret == b.start) {
+            return Some(DeletePair {
+                open: a.end - 1..a.end,
+                close: b.start..b.start + 1,
+            });
+        }
+        return Some(DeletePair {
+            open: a.clone(),
+            close: b.clone(),
+        });
+    }
+
+    // Empty delimiters have no inline span. Don't mistake the middle of a
+    // non-empty marker, an escaped opener or a code literal for an empty pair.
+    if in_literal_span(spans, caret)
+        || spans.iter().any(|s| {
+            s.markers
+                .iter()
+                .any(|m| m.range.start < caret && caret < m.range.end)
+        })
+    {
+        return None;
+    }
+    let left = before.chars().next_back()?;
+    let (open, close) = match left {
+        '‘' => ("‘", "’"),
+        '*' | '_' | '~' | '=' | '`' => {
+            let count = before.chars().rev().take_while(|&c| c == left).count();
+            if count != after.chars().take_while(|&c| c == left).count() {
+                return None;
+            }
+            let n = match (left, count) {
+                ('*' | '_', 1 | 2) | ('~' | '=', 2) | ('`', 1) => count,
+                ('*' | '_', 3) => 1,
+                _ => return None,
+            };
+            let mark = &before[caret - n..];
+            (mark, mark)
+        }
+        _ => wrap_pair(&before[caret - left.len_utf8()..])?,
+    };
+    let start = caret - open.len();
+    if open == "$"
+        || !after.starts_with(close)
+        || text[..start]
+            .bytes()
+            .rev()
+            .take_while(|&c| c == b'\\')
+            .count()
+            % 2
+            == 1
+    {
+        return None;
+    }
+    Some(DeletePair {
+        open: start..caret,
+        close: caret..caret + close.len(),
+    })
+}
+
 /// When the user has a single-line selection and types a pairing delimiter (like `*`, `` ` ``,
 /// `=`, `(`, `[`, `「`), wraps the selected text instead of overwriting it.
 ///
@@ -405,6 +552,62 @@ pub fn cjk_trigger(
 mod tests {
     use super::*;
     use crate::markdown;
+
+    #[test]
+    fn delete_pairs_at_format_edges() {
+        for (src, expected) in [
+            ("**|你好**", "|你好"),
+            ("**你好|**", "你好|"),
+            ("|**你好**", "|你好"),
+            ("**你好**|", "你好|"),
+            ("***|你好***", "**|你好**"),
+            ("==|你好==", "|你好"),
+            ("~~|你好~~", "|你好"),
+            ("_|你好_", "|你好"),
+            ("`|Rust`", "|Rust"),
+            ("（|）", "|"),
+            ("“|”", "|"),
+            ("a(|)", "a|"),
+            ("**|**", "|"),
+            ("==|==", "|"),
+            ("空~~|~~", "空|"),
+            ("`|`", "|"),
+            ("【|】", "|"),
+        ] {
+            let p = src.find('|').unwrap();
+            let text = src.replace('|', "");
+            let spans = markdown::parse(&text);
+            let back = !src.starts_with('|') && src != "**你好|**";
+            let edit = delete_pair(&text, &spans, p, back)
+                .unwrap_or_else(|| panic!("{src}: {spans:?}"))
+                .edit(&text, p);
+            let mut result = text;
+            result.replace_range(edit.range, &edit.replacement);
+            result.insert(edit.selection.head, '|');
+            assert_eq!(result, expected, "{src}");
+        }
+    }
+
+    #[test]
+    fn normal_delete_inside_content_and_protected_regions() {
+        for src in [
+            "**文本|**",
+            "（|文本）",
+            "*|*bold**",
+            "\\(|)",
+            "`(|)`",
+            "[x](|)",
+            "```rust\n(|)\n```",
+            "---\nx: (|)\n---\n",
+        ] {
+            let p = src.find('|').unwrap();
+            let text = src.replace('|', "");
+            assert!(
+                delete_pair(&text, &markdown::parse(&text), p, true).is_none(),
+                "{src}"
+            );
+        }
+    }
 
     #[test]
     fn wrap_selection_keeps_inner_selected_for_double_tap() {

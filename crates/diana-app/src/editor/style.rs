@@ -688,6 +688,9 @@ pub fn run_for(
     if style.front_matter || style.marker {
         color = palette.marker;
     }
+    if style.delete_hint {
+        color = gpui::rgb(0xe06c75).into();
+    }
     // a task checkbox is drawn by the editor over its placeholder text
     if style.checkbox.is_some() {
         color = hsla(0.0, 0.0, 0.0, 0.0);

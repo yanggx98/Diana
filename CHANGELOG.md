@@ -7,6 +7,8 @@ may change behaviour).
 
 ## [Unreleased]
 
+- Preview paired deletion in coral in Live mode. Backspace and Delete unwrap inline formatting or remove empty pairs in one undoable step. Toggle it in Settings > Editor.
+
 - Apply automatic CJK spacing only when Enter finishes a line in Live mode, leaving typing and IME commits untouched. Undo restores the line and its spacing together.
 
 - Keep note and folder icons in a Git-friendly `.diana/icons.toml` file, and migrate existing SQLite icons with a local backup.

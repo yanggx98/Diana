@@ -27,6 +27,7 @@ pub struct RunStyle {
     pub front_matter: bool,
     /// A marker that is shown because the caret is in its element (drawn dimmed).
     pub marker: bool,
+    pub delete_hint: bool,
     /// The run is a task checkbox standing in for `[ ]` / `[x]`; `Some(true)` when checked. The
     /// text of the run is only a placeholder of the right width, the UI draws the box itself.
     pub checkbox: Option<bool>,
@@ -359,9 +360,20 @@ pub fn display_line_for(
     relevant: &[&Span],
     selection: &Range<usize>,
 ) -> LineDisplay {
+    display_line_with_hints(line, line_start, relevant, selection, &[])
+}
+
+pub fn display_line_with_hints(
+    line: &str,
+    line_start: usize,
+    relevant: &[&Span],
+    selection: &Range<usize>,
+    hints: &[Range<usize>],
+) -> LineDisplay {
     let len = line.len();
     let line_end = line_start + len;
-    if relevant.is_empty() {
+    let on_line = |r: &Range<usize>| line_start <= r.start && r.end <= line_end;
+    if relevant.is_empty() && !hints.iter().any(on_line) {
         return LineDisplay::plain(line);
     }
 
@@ -402,6 +414,9 @@ pub fn display_line_for(
         .collect();
 
     let mut cuts: BTreeSet<usize> = BTreeSet::from([0, len]);
+    for r in hints.iter().filter(|r| on_line(r)) {
+        cuts.extend([r.start - line_start, r.end - line_start]);
+    }
     for l in &locals {
         cuts.extend([l.range.start, l.range.end]);
         for (r, _) in &l.tokens {
@@ -553,7 +568,13 @@ pub fn display_line_for(
                 let cells = ranges
                     .iter()
                     .map(|r| {
-                        display_line_for(&line[r.clone()], line_start + r.start, &inline, selection)
+                        display_line_with_hints(
+                            &line[r.clone()],
+                            line_start + r.start,
+                            &inline,
+                            selection,
+                            hints,
+                        )
                     })
                     .collect();
                 block.table = Some(TableLine {
@@ -703,6 +724,7 @@ pub fn display_line_for(
             }
         }
         let start = text.len();
+        style.delete_hint = hints.iter().any(|r| r.contains(&(line_start + a)));
         text.push_str(&line[a..b]);
         runs.push(StyledRun {
             range: start..text.len(),

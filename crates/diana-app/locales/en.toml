@@ -34,6 +34,8 @@
 "smooth_caret_hint" = "Glide the text cursor smoothly as you type or move."
 "auto_space" = "Auto CJK spacing"
 "auto_space_hint" = "Press Enter in Live mode to add spaces between CJK text and Latin letters, digits or inline code on the completed line. Alt+Shift+F formats the selection or entire note."
+"smart_delete" = "Smart paired deletion"
+"smart_delete_hint" = "In Live mode, Backspace or Delete removes both coral markers and keeps the text. Empty brackets and quotes are deleted in pairs."
 "typewriter_mode" = "Typewriter scrolling"
 "typewriter_mode_hint" = "Keep the active line gently centered while writing."
 "typewriter_dim" = "Dim unfocused blocks"

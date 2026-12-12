@@ -27,9 +27,9 @@ use crate::config::{self, Config};
 use crate::editor::{
     AutoSpace, BlockAnim, BlockAnimStyle, CaretBlink, FOCUS_DIM_OPACITY_DEFAULT,
     FOCUS_DIM_OPACITY_STEP, FOCUS_SHADE_OPACITY_DEFAULT, FOCUS_SHADE_OPACITY_STEP, HighlightColor,
-    HighlightPreview, HighlightStyle, ListStyle, OutlineScroll, OutlineScrollStyle, SmoothCaret,
-    TypewriterDim, TypewriterMode, Typography, clamp_focus_dim_opacity, clamp_focus_shade_opacity,
-    default_mono_font_family,
+    HighlightPreview, HighlightStyle, ListStyle, OutlineScroll, OutlineScrollStyle, SmartDelete,
+    SmoothCaret, TypewriterDim, TypewriterMode, Typography, clamp_focus_dim_opacity,
+    clamp_focus_shade_opacity, default_mono_font_family,
 };
 use crate::emoji_packs::{self, DownloadState};
 use crate::sound::{
@@ -568,6 +568,8 @@ pub fn init(cx: &mut App) {
     });
     cx.set_global(SmoothCaret(config.smooth_caret.unwrap_or(true)));
     cx.set_global(AutoSpace(config.auto_space.unwrap_or(true)));
+
+    cx.set_global(SmartDelete(config.smart_delete.unwrap_or(true)));
     cx.set_global(TypewriterMode(config.typewriter_mode.unwrap_or(false)));
     cx.set_global(TypewriterDim {
         enabled: config.typewriter_dim.unwrap_or(true),
@@ -751,6 +753,18 @@ fn set_auto_space(enabled: bool, cx: &mut App) {
         saved.auto_space = Some(enabled);
         if let Err(e) = saved.save_to(&path) {
             eprintln!("cannot save auto_space: {e}");
+        }
+    }
+    cx.refresh_windows();
+}
+
+fn set_smart_delete(enabled: bool, cx: &mut App) {
+    cx.set_global(SmartDelete(enabled));
+    if let Some(path) = config::default_path() {
+        let mut saved = Config::load_from(&path);
+        saved.smart_delete = Some(enabled);
+        if let Err(e) = saved.save_to(&path) {
+            eprintln!("cannot save smart_delete: {e}");
         }
     }
     cx.refresh_windows();
@@ -3206,6 +3220,8 @@ impl Render for SettingsView {
         let blink = cx.try_global::<CaretBlink>().is_none_or(|b| b.0);
         let smooth_caret = cx.try_global::<SmoothCaret>().is_none_or(|s| s.0);
         let auto_space = cx.try_global::<AutoSpace>().is_none_or(|a| a.0);
+
+        let smart_delete = cx.try_global::<SmartDelete>().is_none_or(|a| a.0);
         let typewriter_mode = cx.try_global::<TypewriterMode>().is_some_and(|t| t.0);
         let typewriter_dim = cx
             .try_global::<TypewriterDim>()
@@ -3274,6 +3290,13 @@ impl Render for SettingsView {
             .accessibility_label(tr("auto_space"))
             .on_click(|checked, _, cx| {
                 set_auto_space(*checked, cx);
+            });
+
+        let smart_delete_control = Switch::new("smart-delete")
+            .checked(smart_delete)
+            .accessibility_label(tr("smart_delete"))
+            .on_click(|checked, _, cx| {
+                set_smart_delete(*checked, cx);
             });
 
         let typewriter_mode_control = Switch::new("typewriter-mode")
@@ -3799,6 +3822,13 @@ impl Render for SettingsView {
                                     tr("auto_space"),
                                     tr("auto_space_hint"),
                                     auto_space_control,
+                                    cx,
+                                )
+                                .into_any_element(),
+                                Self::row(
+                                    tr("smart_delete"),
+                                    tr("smart_delete_hint"),
+                                    smart_delete_control,
                                     cx,
                                 )
                                 .into_any_element(),

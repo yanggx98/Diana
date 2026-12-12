@@ -145,6 +145,7 @@ fn drag_card_for(
         width: scaled_width,
         setup: &scaled_setup,
         reveal: 0,
+        delete_hints: vec![],
         images: Some(&images),
         diagrams: &empty_diagrams,
         callout_folds: &empty_folds,
@@ -1283,6 +1284,11 @@ fn layout_for(
         blocks: blocks.as_deref().map_or(&[], Vec::as_slice),
         selection,
         reveal,
+        delete_hints: [true, false]
+            .into_iter()
+            .filter_map(|back| editor.delete_pair(back, cx))
+            .flat_map(|p| [p.open, p.close])
+            .collect(),
         images: Some(&images),
         diagrams: &editor.diagrams,
         callout_folds: &editor.callout_folds,
