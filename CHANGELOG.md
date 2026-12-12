@@ -7,6 +7,8 @@ may change behaviour).
 
 ## [Unreleased]
 
+- Apply automatic CJK spacing only when Enter finishes a line in Live mode, leaving typing and IME commits untouched. Undo restores the line and its spacing together.
+
 - Keep note and folder icons in a Git-friendly `.diana/icons.toml` file, and migrate existing SQLite icons with a local backup.
 - Keep Diana's SQLite database and link-card caches local, removing previously tracked cache files from Git while preserving the local copies.
 - Reuse a local SQLite link index when opening a vault, updating modified notes in the background and loading backlinks when needed.

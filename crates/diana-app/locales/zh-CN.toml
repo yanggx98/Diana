@@ -33,7 +33,7 @@
 "smooth_caret" = "光标平滑移动"
 "smooth_caret_hint" = "打字或移动光标时让光标平滑滑行。"
 "auto_space" = "中英文自动空格"
-"auto_space_hint" = "输入时自动在中英文及数字之间加空格，跳过代码、链接与标签（Alt+Shift+F 可格式化已有内容）。"
+"auto_space_hint" = "在实时预览模式下按 Enter 换行时，自动为上一行的中英文、数字和行内代码补空格。按 Alt+Shift+F 可格式化选区或全文。"
 "typewriter_mode" = "打字机滚动"
 "typewriter_mode_hint" = "编辑时将当前行平滑保持在视口中央。"
 "typewriter_dim" = "专注淡化非当前块"

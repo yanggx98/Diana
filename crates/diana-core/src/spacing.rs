@@ -1,8 +1,6 @@
 //! Automatic spacing between CJK characters and ASCII letters/digits ("Pangu spacing").
 //!
-//! Pure text logic with no UI dependencies. Supports both input-time spacing adjustment
-//! ([`adjust_input`]) and whole-document / selection formatting ([`format_spacing`]), while
-//! skipping Markdown syntax regions where inserting spaces would break meaning (front matter,
+//! Formats a line, selection or document while skipping Markdown syntax regions where inserting spaces would break meaning (front matter,
 //! code blocks, inline code, URLs, images, tags, math, HTML tags, rules, table delimiters).
 
 use std::ops::Range;
@@ -58,141 +56,12 @@ pub fn needs_space(left: char, right: char) -> bool {
     )
 }
 
-/// Result of [`adjust_input`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InputAdjustment {
-    /// Text to insert in place of `replace_range`.
-    pub text: String,
-    /// Byte offset inside `text` where the caret should land after insertion.
-    pub caret_offset: usize,
-    /// Whether at least one space was inserted.
-    pub spaced: bool,
-}
-
 /// Result of [`format_spacing`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FormatSpacingResult {
     pub edit: FormatEdit,
     /// Number of spaces inserted.
     pub insertions: usize,
-}
-
-/// Adjusts `new_text` about to replace `replace_range` in `doc_text`, inserting spaces at
-/// CJK ↔ ASCII letter/digit boundaries (inside `new_text` and at its left/right edges) unless
-/// the edit falls inside an excluded Markdown region.
-pub fn adjust_input(
-    doc_text: &str,
-    spans: &[Span],
-    replace_range: Range<usize>,
-    new_text: &str,
-) -> InputAdjustment {
-    let unchanged = || InputAdjustment {
-        text: new_text.to_owned(),
-        caret_offset: new_text.len(),
-        spaced: false,
-    };
-
-    if new_text.is_empty()
-        || new_text.contains('\n')
-        || new_text.contains('\r')
-        || replace_range.start > doc_text.len()
-        || replace_range.end > doc_text.len()
-        || !doc_text.is_char_boundary(replace_range.start)
-        || !doc_text.is_char_boundary(replace_range.end)
-    {
-        return unchanged();
-    }
-
-    let excluded = excluded_ranges(doc_text, spans);
-    if is_excluded_for_input(&excluded, spans, replace_range.start) {
-        return unchanged();
-    }
-
-    let prev_char = doc_text[..replace_range.start].chars().next_back();
-    let next_char = doc_text[replace_range.end..].chars().next();
-
-    if in_unclosed_syntax_before(doc_text, replace_range.start) {
-        // When closing an unclosed inline code span right before a CJK character (e.g.
-        // `` `rust|语言 `` + `` ` ``), insert a trailing space after the closing backtick.
-        if new_text == "`"
-            && unclosed_backticks_before(doc_text, replace_range.start)
-            && next_char.is_some_and(is_cjk)
-            && !is_excluded_point(&excluded, replace_range.end)
-        {
-            return InputAdjustment {
-                text: "` ".to_owned(),
-                caret_offset: 1,
-                spaced: true,
-            };
-        }
-        return unchanged();
-    }
-
-    let mut out = String::with_capacity(new_text.len() + 2);
-    let mut spaced = false;
-
-    let mut chars = new_text.chars();
-    let Some(first) = chars.next() else {
-        return unchanged();
-    };
-
-    let prev_ends_inline_code = spans
-        .iter()
-        .any(|s| s.kind == SpanKind::Code && s.range.end == replace_range.start);
-    let need_left_space = prev_char.is_some_and(|p| {
-        needs_space(p, first)
-            || (is_cjk(p) && first == '`')
-            || (prev_ends_inline_code && is_cjk(first))
-    });
-    if need_left_space {
-        out.push(' ');
-        spaced = true;
-    }
-    out.push(first);
-
-    let mut last = first;
-    let mut in_code_chunk = first == '`';
-    for ch in chars {
-        if ch == '`' {
-            if !in_code_chunk && is_cjk(last) {
-                out.push(' ');
-                spaced = true;
-            }
-            in_code_chunk = !in_code_chunk;
-            out.push(ch);
-            last = ch;
-            continue;
-        }
-        if !in_code_chunk && (needs_space(last, ch) || (last == '`' && is_cjk(ch))) {
-            out.push(' ');
-            spaced = true;
-        }
-        out.push(ch);
-        last = ch;
-    }
-
-    let caret_offset = out.len();
-    let next_starts_inline_code = spans
-        .iter()
-        .any(|s| s.kind == SpanKind::Code && s.range.start == replace_range.end);
-    let need_right_space = next_char.is_some_and(|n| {
-        (needs_space(last, n) && !is_excluded_point(&excluded, replace_range.end))
-            || (!in_code_chunk
-                && last == '`'
-                && is_cjk(n)
-                && !is_excluded_point(&excluded, replace_range.end))
-            || (is_cjk(last) && next_starts_inline_code)
-    });
-    if need_right_space {
-        out.push(' ');
-        spaced = true;
-    }
-
-    InputAdjustment {
-        text: out,
-        caret_offset,
-        spaced,
-    }
 }
 
 /// Formats CJK ↔ ASCII letter/digit spacing in `selection` (when non-empty) or the whole
@@ -372,95 +241,6 @@ fn is_excluded_point(excluded: &[Range<usize>], offset: usize) -> bool {
         .is_some_and(|r| r.start <= offset && offset < r.end)
 }
 
-fn is_excluded_for_input(excluded: &[Range<usize>], spans: &[Span], offset: usize) -> bool {
-    if is_excluded_point(excluded, offset) {
-        return true;
-    }
-    // Typing right at the end of a `#tag` (e.g. `#Rust` + `笔记`) must not break the tag.
-    spans
-        .iter()
-        .any(|s| s.kind == SpanKind::Tag && s.range.start <= offset && offset <= s.range.end)
-}
-
-fn unclosed_backticks_before(text: &str, offset: usize) -> bool {
-    let line_start = text[..offset].rfind('\n').map_or(0, |i| i + 1);
-    let prefix = &text[line_start..offset];
-    let mut backticks = 0usize;
-    let mut escaped = false;
-    for ch in prefix.chars() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' => escaped = true,
-            '`' => backticks += 1,
-            _ => {}
-        }
-    }
-    backticks % 2 == 1
-}
-
-/// Catches unclosed inline syntax right before `offset` on the same line (while the user is
-/// still typing, before `pulldown_cmark` can see a closing delimiter):
-/// - unclosed inline code backtick (odd number of unescaped `` ` `` on the line)
-/// - unclosed math `$` (odd number of unescaped `$` on the line)
-/// - active `#tag` prefix (e.g. `#Rust` before `offset`)
-/// - active link destination `](...` without closing `)`
-/// - active bare URL (`http://...` / `https://...`)
-/// - active slash command (`/query` at line start or after whitespace)
-fn in_unclosed_syntax_before(text: &str, offset: usize) -> bool {
-    let line_start = text[..offset].rfind('\n').map_or(0, |i| i + 1);
-    let prefix = &text[line_start..offset];
-
-    // Odd count of unescaped backticks => inside unclosed inline code.
-    let mut backticks = 0usize;
-    let mut dollars = 0usize;
-    let mut escaped = false;
-    for ch in prefix.chars() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' => escaped = true,
-            '`' => backticks += 1,
-            '$' => dollars += 1,
-            _ => {}
-        }
-    }
-    if backticks % 2 == 1 || dollars % 2 == 1 {
-        return true;
-    }
-
-    // Active `#tag`, `/slash`, or bare URL token immediately before the caret.
-    let token_start = prefix
-        .rfind(|c: char| c.is_whitespace() || matches!(c, '(' | '[' | '{' | '<' | '"' | '\''))
-        .map_or(0, |i| {
-            i + prefix[i..].chars().next().map_or(1, char::len_utf8)
-        });
-    let token = &prefix[token_start..];
-    if token.starts_with('#') && token.len() > 1 {
-        return true;
-    }
-    if token.starts_with('/') && token.len() > 1 {
-        return true;
-    }
-    if token.starts_with("http://") || token.starts_with("https://") || token.starts_with("mailto:")
-    {
-        return true;
-    }
-
-    // Inside an unclosed Markdown link destination `](...`
-    if let Some(open) = prefix.rfind("](")
-        && !prefix[open + 2..].contains(')')
-    {
-        return true;
-    }
-
-    false
-}
-
 /// Scans `$...$` and `$$...$$` math regions outside `base_excluded`.
 fn scan_math(text: &str, base_excluded: &[Range<usize>], out: &mut Vec<Range<usize>>) {
     let bytes = text.as_bytes();
@@ -601,74 +381,6 @@ mod tests {
     }
 
     #[test]
-    fn adjust_input_inserts_spaces_while_typing() {
-        // Typing `R` after `使用`
-        let doc = "使用";
-        let spans = parse(doc);
-        let adj = adjust_input(doc, &spans, doc.len()..doc.len(), "R");
-        assert_eq!(adj.text, " R");
-        assert_eq!(adj.caret_offset, 2);
-        assert!(adj.spaced);
-
-        // Typing `Rust` in the middle of `使用|语言`
-        let doc = "使用语言";
-        let spans = parse(doc);
-        let mid = "使用".len();
-        let adj = adjust_input(doc, &spans, mid..mid, "R");
-        assert_eq!(adj.text, " R ");
-        // Caret stays right after `R`, before the trailing space.
-        assert_eq!(adj.caret_offset, 2);
-
-        // Next keystroke `u` in `使用 R| 语言` adds no extra space
-        let doc2 = "使用 R 语言";
-        let spans2 = parse(doc2);
-        let pos = "使用 R".len();
-        let adj2 = adjust_input(doc2, &spans2, pos..pos, "u");
-        assert_eq!(adj2.text, "u");
-        assert_eq!(adj2.caret_offset, 1);
-        assert!(!adj2.spaced);
-    }
-
-    #[test]
-    fn adjust_input_handles_ime_phrase_commit() {
-        let doc = "";
-        let spans = parse(doc);
-        let adj = adjust_input(doc, &spans, 0..0, "用Rust写第1个程序");
-        assert_eq!(adj.text, "用 Rust 写第 1 个程序");
-        assert_eq!(adj.caret_offset, adj.text.len());
-        assert!(adj.spaced);
-    }
-
-    #[test]
-    fn adjust_input_skips_code_tags_and_urls() {
-        // Inside fenced code block
-        let doc = "```rs\nlet x = \"中文\";\n```";
-        let spans = parse(doc);
-        let pos = doc.find("中文").unwrap();
-        let adj = adjust_input(doc, &spans, pos..pos, "a");
-        assert!(!adj.spaced);
-
-        // Extending a `#tag`
-        let doc = "#Rust";
-        let spans = parse(doc);
-        let adj = adjust_input(doc, &spans, doc.len()..doc.len(), "笔记");
-        assert!(!adj.spaced);
-        assert_eq!(adj.text, "笔记");
-
-        // Inside unclosed inline code
-        let doc = "`Rust";
-        let spans = parse(doc);
-        let adj = adjust_input(doc, &spans, doc.len()..doc.len(), "笔记");
-        assert!(!adj.spaced);
-
-        // Inside link destination
-        let doc = "[链接](https://example.com/";
-        let spans = parse(doc);
-        let adj = adjust_input(doc, &spans, doc.len()..doc.len(), "中文");
-        assert!(!adj.spaced);
-    }
-
-    #[test]
     fn format_spacing_whole_document_skips_protected_regions() {
         let doc = "\
 ---
@@ -729,26 +441,7 @@ let msg = \"Rust中文123\";
     }
 
     #[test]
-    fn inline_code_gets_spaces_around_cjk_on_typing_and_format() {
-        // Typing opening backtick after CJK inserts leading space
-        let doc = "使用";
-        let adj = adjust_input(doc, &parse(doc), doc.len()..doc.len(), "`");
-        assert_eq!(adj.text, " `");
-        assert_eq!(adj.caret_offset, 2);
-
-        // Typing CJK right after closed inline code inserts leading space
-        let doc = "使用 `rust`";
-        let adj = adjust_input(doc, &parse(doc), doc.len()..doc.len(), "语言");
-        assert_eq!(adj.text, " 语言");
-        assert_eq!(adj.caret_offset, adj.text.len());
-
-        // Typing closing backtick right before CJK inserts trailing space
-        let doc = "使用 `rust语言";
-        let pos = "使用 `rust".len();
-        let adj = adjust_input(doc, &parse(doc), pos..pos, "`");
-        assert_eq!(adj.text, "` ");
-        assert_eq!(adj.caret_offset, 1);
-
+    fn inline_code_gets_spaces_around_cjk() {
         // Formatting wraps inline code with spaces around CJK, leaving inner code untouched
         let doc = "使用`rust中文`语言，很好";
         let res = format_spacing(doc, &parse(doc), Selection::caret(0)).unwrap();

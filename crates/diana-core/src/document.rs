@@ -270,13 +270,41 @@ impl Document {
 
     /// Enter: continues a list or quote, otherwise inserts a newline (one undo step).
     pub fn enter(&mut self, now: Instant) {
-        match crate::list_edit::enter_edit(self.text(), self.selection) {
-            Some(edit) => {
-                self.replace(edit.range, &edit.replacement, EditKind::Other, now);
-                self.selection = edit.selection;
-            }
-            None => self.insert("\n", now),
+        self.enter_with_spacing(now, false);
+    }
+
+    /// Format only the text left on the completed line, together with the newline in one edit.
+    pub fn enter_with_spacing(&mut self, now: Instant, auto_space: bool) {
+        let text = self.text();
+        let spans = crate::markdown::parse(text);
+        let range = self.selection.range();
+        let mut edit = crate::list_edit::enter_edit_with_spans(text, self.selection, &spans)
+            .unwrap_or_else(|| crate::FormatEdit {
+                selection: Selection::caret(range.start + 1),
+                range,
+                replacement: "\n".into(),
+            });
+        let end = edit.range.start;
+        let start = motion::line_range(text, end).start;
+        // Empty selections mean "whole note" to format_spacing. Exiting an empty list
+        // or quote can also consume Enter without creating a new line.
+        if auto_space
+            && start < end
+            && edit.replacement.starts_with('\n')
+            && let Some(spaced) = crate::spacing::format_spacing(
+                text,
+                &spans,
+                Selection {
+                    anchor: start,
+                    head: end,
+                },
+            )
+        {
+            edit.range.start = start;
+            edit.replacement.insert_str(0, &spaced.edit.replacement);
+            edit.selection = Selection::caret(start + edit.replacement.len());
         }
+        self.apply_edit(edit, now);
     }
 
     /// Tab or Shift+Tab (`outdent`) on list lines. Returns whether anything changed; when it

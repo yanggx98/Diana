@@ -145,7 +145,7 @@ pub struct SmoothCaret(pub bool);
 
 impl Global for SmoothCaret {}
 
-/// Whether typing automatically inserts spaces between CJK characters and ASCII letters/digits.
+/// Whether Enter formats CJK spacing on the completed line in Live mode.
 /// The app sets it (see [`init`] for the default, on).
 #[derive(Clone, Copy)]
 pub struct AutoSpace(pub bool);
@@ -4390,7 +4390,10 @@ impl Render for Editor {
                 if t.open_line_below_picture() || t.open_line_below_card() {
                     t.changed(cx);
                 } else if !t.table_enter(cx) {
-                    t.edit(cx, |d, n| d.enter(n));
+                    let auto_space = t.live
+                        && t.marked_range.is_none()
+                        && cx.try_global::<AutoSpace>().is_none_or(|a| a.0);
+                    t.edit(cx, |d, n| d.enter_with_spacing(n, auto_space));
                 }
                 cx.emit(EditorEvent::TypeSound(TypeSoundKind::Enter));
             }))
@@ -5256,29 +5259,52 @@ body", cx,
         }
         assert_eq!(offsets, [1, 2, 5, 8]);
         cx.simulate_input("x");
-        assert_eq!(text(&editor, cx), "**你好 x😀** t");
+        assert_eq!(text(&editor, cx), "**你好x😀** t");
         redraw(cx);
-        assert_eq!(shown(&editor, cx), ["**你好 x😀** t"]);
-        caret_to(&editor, 18, cx);
-        assert_eq!(shown(&editor, cx), ["你好 x😀 t"]);
+        assert_eq!(shown(&editor, cx), ["**你好x😀** t"]);
+        caret_to(&editor, "**你好x😀** t".len(), cx);
+        assert_eq!(shown(&editor, cx), ["你好x😀 t"]);
     }
 
     #[gpui::test]
-    fn auto_space_on_typing_and_respects_toggle(cx: &mut TestAppContext) {
-        let (editor, cx) = setup_live("使用语言", cx);
-        caret_to(&editor, "使用".len(), cx);
-        cx.simulate_input("R");
-        cx.simulate_input("u");
-        cx.simulate_input("s");
-        cx.simulate_input("t");
-        assert_eq!(text(&editor, cx), "使用 Rust 语言");
+    fn ime_commit_waits_for_a_real_line_break(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("Rust", cx);
+        caret_to(&editor, 4, cx);
+        editor.update_in(cx, |e, window, cx| {
+            e.replace_and_mark_text_in_range(None, "yu", None, window, cx);
+            e.replace_text_in_range(None, "语言2", window, cx);
+        });
+        assert_eq!(text(&editor, cx), "Rust语言2");
+        cx.dispatch_action(Enter);
+        assert_eq!(text(&editor, cx), "Rust 语言 2\n");
+        cx.dispatch_action(Undo);
+        assert_eq!(text(&editor, cx), "Rust语言2");
+        cx.dispatch_action(Undo);
+        assert_eq!(text(&editor, cx), "Rust");
+    }
 
-        // Turning AutoSpace off inserts raw text without spacing.
+    #[gpui::test]
+    fn enter_at_line_start_does_not_format_the_note(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("第1章", cx);
+        caret_to(&editor, 0, cx);
+        cx.dispatch_action(Enter);
+        assert_eq!(text(&editor, cx), "\n第1章");
+    }
+
+    #[gpui::test]
+    fn auto_space_only_on_enter(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("第1章\n- 使用语言2", cx);
+        caret_to(&editor, "第1章\n- 使用".len(), cx);
+        cx.simulate_input("Rust");
+        assert_eq!(text(&editor, cx), "第1章\n- 使用Rust语言2");
+        cx.dispatch_action(Enter);
+        assert_eq!(text(&editor, cx), "第1章\n- 使用 Rust\n- 语言2");
+        cx.dispatch_action(Undo);
+        assert_eq!(text(&editor, cx), "第1章\n- 使用Rust语言2");
+
         cx.update(|_, app| app.set_global(AutoSpace(false)));
-        let (editor2, cx) = setup_live("第章", cx);
-        caret_to(&editor2, "第".len(), cx);
-        cx.simulate_input("1");
-        assert_eq!(text(&editor2, cx), "第1章");
+        cx.dispatch_action(Enter);
+        assert_eq!(text(&editor, cx), "第1章\n- 使用Rust\n- 语言2");
     }
 
     #[gpui::test]

@@ -70,7 +70,7 @@ pub struct Config {
     pub minimal_mode: Option<bool>,
     /// Whether the text cursor glides smoothly between positions; `None` means on.
     pub smooth_caret: Option<bool>,
-    /// Whether typing automatically inserts spaces between CJK characters and ASCII letters/digits; `None` means on.
+    /// Whether Enter formats CJK spacing on the completed line in Live mode; `None` means on.
     pub auto_space: Option<bool>,
     /// Whether the active line stays centered in the viewport while editing; `None` means off.
     pub typewriter_mode: Option<bool>,

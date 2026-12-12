@@ -115,10 +115,18 @@ fn indent_width(indent: &str) -> usize {
 /// continues the quote, and on an empty quoted line leaves it. A non-empty selection is
 /// replaced first.
 pub fn enter_edit(text: &str, selection: Selection) -> Option<FormatEdit> {
+    enter_edit_with_spans(text, selection, &markdown::parse(text))
+}
+
+pub(crate) fn enter_edit_with_spans(
+    text: &str,
+    selection: Selection,
+    spans: &[Span],
+) -> Option<FormatEdit> {
     let range = selection.range();
     let line_range = motion::line_range(text, range.start);
     let line = &text[line_range.clone()];
-    let spans = markdown::parse(text);
+
     if let Some(code_span) = spans
         .iter()
         .find(|s| s.kind == SpanKind::CodeBlock && covers(s, &line_range))
