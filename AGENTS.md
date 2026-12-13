@@ -40,7 +40,10 @@ Diana/
 │   │                     #   list_edit (Enter/Tab/Shift+Tab in lists and quotes),
 │   │                     #   block_edit (top-level block ranges and structural edits)
 │   └── diana-app/        # gpui app: windows, views, actions, theme, key bindings
-│                         #   editor/ (Editor entity, layout cache, element, IME input, style, table, image), save.rs, workspace/
+│                         #   editor/mod.rs (Editor entity, document lifecycle, caches, shared state)
+│                         #   editor/{actions,events,animation,commands,selection,pointer,clipboard,suggestions}.rs
+│                         #   editor/{blocks,callouts,cards,pictures}.rs, layout, element, IME input, style, table, image
+│                         #   save.rs, workspace/
 │                         #   workspace/mod.rs (Workspace state, initialization, event routing, root render)
 │                         #   workspace/{navigation,file_ops,attachments,indexes,persistence,watching}.rs
 │                         #   workspace/{sidebar,menus,tests}/ and focused view modules
@@ -78,6 +81,8 @@ Before declaring work done: `cargo fmt --all`, clippy clean, tests pass. If you 
 - **Commit messages**: a short imperative summary line (what changed for the user, not which file), a body when the why is not obvious.
 
 ## Architecture guidelines
+
+- **Editor modules**: Keep the public editor API in `editor/mod.rs` via re-exports. `actions.rs` registers key bindings and connects actions to the editor in `Render`; `events.rs` defines notifications for the host. Keep document operations in core and group editor methods by interaction in sibling modules. `editor/tests.rs` holds pure tests and recursively checks every Rust source under `src/editor` for UI component dependencies. `editor/gpui_tests.rs` holds the headless interaction tests.
 
 - **Note session**: `workspace/session.rs` owns `NoteSession`. Use `selected()` for navigation (including loading and failed targets), `loaded()` for the open note and editor together, or `snapshot()` for owned handles across async work. Only the current load request may attach an editor and its subscription. Replacing a session drops its pending load and autosave timer. An in-flight write stays in `SaveState::Saving` through further edits; `finish_save` checks the editor identity and saves newer edits before honoring the last requested note switch. Keep scroll handles local to each session.
 
