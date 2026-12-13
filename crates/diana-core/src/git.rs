@@ -586,8 +586,12 @@ pub fn continue_rebase(repo: &Path) -> Result<SyncOutcome, GitError> {
         run_ok(repo, &["--literal-pathspecs", "add", "--", &path])?;
     }
     let mut cmd = base_git();
-    cmd.current_dir(repo)
-        .args(["-c", "core.editor=true", "rebase", "--continue"]);
+    cmd.current_dir(repo).env("GIT_EDITOR", "true").args([
+        "-c",
+        "core.editor=true",
+        "rebase",
+        "--continue",
+    ]);
     let out = cmd.output()?;
     if out.status.success() {
         let pushed = push(repo)?;
@@ -712,6 +716,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path();
         git_with_identity(repo, &["init", "-b", "main"]);
+        git_with_identity(repo, &["config", "user.name", "Test"]);
+        git_with_identity(repo, &["config", "user.email", "test@example.com"]);
         write_legacy_icon(repo, "base.md", "📚");
         git_with_identity(repo, &["add", "."]);
         git_with_identity(repo, &["commit", "-m", "base"]);
@@ -722,6 +728,7 @@ mod tests {
         write_legacy_icon(repo, "main.md", "🧳");
         git_with_identity(repo, &["commit", "-am", "main"]);
         assert!(!git(repo, &["merge", "other"]).unwrap().status.success());
+        assert_eq!(conflict_paths(repo).unwrap(), vec![crate::icons::LEGACY_DB]);
 
         prepare_local_data(repo).unwrap();
         let icons = crate::VaultDb::open(repo).unwrap().load_icons().unwrap();
