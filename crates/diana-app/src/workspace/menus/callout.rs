@@ -7,7 +7,7 @@ impl Workspace {
         update: CalloutUpdate,
         cx: &mut Context<Self>,
     ) {
-        if let (Some((index, _)), Some(editor)) = (self.block_menu, self.editor.clone()) {
+        if let (Some((index, _)), Some(editor)) = (self.overlays.block_menu, self.editor.clone()) {
             editor.update(cx, |editor, cx| {
                 if editor
                     .callout_for_block(index)
@@ -64,7 +64,7 @@ impl Workspace {
                     .child(icon(IconName::ChevronLeft).size(px(13.0)))
                     .child(tr("block_menu_back"))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.block_menu_page = back;
+                        this.overlays.block_menu_page = back;
                         cx.notify();
                     })),
             )
@@ -120,7 +120,7 @@ impl Workspace {
                                     )
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.block_menu_page = BlockMenuPage::Callout;
+                                    this.overlays.block_menu_page = BlockMenuPage::Callout;
                                     this.apply_callout_settings(
                                         start,
                                         CalloutUpdate {
@@ -154,7 +154,7 @@ impl Workspace {
                             row.child(icon(IconName::Check).size(px(14.0)))
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.block_menu_page = BlockMenuPage::Callout;
+                            this.overlays.block_menu_page = BlockMenuPage::Callout;
                             this.apply_callout_settings(
                                 start,
                                 CalloutUpdate {
@@ -276,7 +276,7 @@ impl Workspace {
                                 .text_color(muted),
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.block_menu_page = BlockMenuPage::CalloutType;
+                            this.overlays.block_menu_page = BlockMenuPage::CalloutType;
                             cx.notify();
                         }));
                 let fold_row = block_menu_row(
@@ -299,7 +299,7 @@ impl Workspace {
                         .text_color(muted),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.block_menu_page = BlockMenuPage::CalloutFold;
+                    this.overlays.block_menu_page = BlockMenuPage::CalloutFold;
                     cx.notify();
                 }));
                 let emoji_row = block_menu_row(
@@ -325,7 +325,7 @@ impl Workspace {
                         .text_color(muted),
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.block_menu = None;
+                    this.overlays.block_menu = None;
                     this.open_emoji_picker_at(
                         PickerTarget::CalloutIcon(start),
                         Some(at),

@@ -107,7 +107,7 @@ impl Workspace {
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                            this.folder_menu = Some((menu_path.clone(), e.position));
+                            this.overlays.folder_menu = Some((menu_path.clone(), e.position));
                             cx.notify();
                         }),
                     )

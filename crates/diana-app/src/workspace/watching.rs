@@ -116,12 +116,12 @@ impl Workspace {
             ExternalAction::Conflict => {
                 self.save = SaveState::Conflict;
                 self.save_timer = None;
-                self.dialog = Some(ConflictDialog::Changed);
+                self.overlays.dialog = Some(ConflictDialog::Changed);
             }
             ExternalAction::Missing => {
                 self.save = SaveState::Conflict;
                 self.save_timer = None;
-                self.dialog = Some(ConflictDialog::Removed);
+                self.overlays.dialog = Some(ConflictDialog::Removed);
             }
         }
         cx.notify();
@@ -129,9 +129,8 @@ impl Workspace {
 
     /// Replaces the editor's contents with what is on disk, discarding unsaved edits.
     pub(super) fn reload_from_disk(&mut self, cx: &mut Context<Self>) {
-        self.block_menu = None;
-        self.table_handle_menu = None;
-        self.dialog = None;
+        self.overlays.dismiss_handle_menus();
+        self.overlays.dialog = None;
         let (Some(editor), Some(note), Some(vault)) = (
             self.editor.clone(),
             self.editor_note.clone(),

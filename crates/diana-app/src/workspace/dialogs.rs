@@ -35,7 +35,7 @@ impl Workspace {
     }
 
     pub(super) fn render_dialog(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let dialog = self.dialog?;
+        let dialog = self.overlays.dialog?;
         let (title, body) = match dialog {
             ConflictDialog::Removed => (tr("file_removed"), tr("file_removed_hint")),
             ConflictDialog::Changed => (tr("file_changed"), tr("file_changed_hint")),
@@ -65,7 +65,7 @@ impl Workspace {
                             .ghost()
                             .label(tr("keep_editing"))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.dialog = None;
+                                this.overlays.dialog = None;
                                 cx.notify();
                             })),
                     )
@@ -76,7 +76,7 @@ impl Workspace {
 
     /// The right-click menu of a note, over a backdrop that closes it when clicked.
     pub(super) fn render_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let (note, at) = self.menu.clone()?;
+        let (note, at) = self.overlays.menu.clone()?;
         let t = cx.theme();
         let hover = t.list_hover;
         let item = |id: &'static str, name: IconName, label: &'static str| {
@@ -96,7 +96,7 @@ impl Workspace {
         let (rename_note, icon_note, delete_note) = (note.clone(), note.clone(), note);
         let close =
             |this: &mut Self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
-                this.menu = None;
+                this.overlays.menu = None;
                 cx.notify();
             };
         Some(
@@ -134,8 +134,8 @@ impl Workspace {
                     .child(
                         item("menu-delete", IconName::Trash, tr("move_to_trash")).on_click(
                             cx.listener(move |this, _, _, cx| {
-                                this.menu = None;
-                                this.delete = Some(delete_note.clone());
+                                this.overlays.menu = None;
+                                this.overlays.delete = Some(delete_note.clone());
                                 cx.notify();
                             }),
                         ),
@@ -175,7 +175,7 @@ impl Workspace {
         &self,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
-        let (folder, at) = self.folder_menu.clone()?;
+        let (folder, at) = self.overlays.folder_menu.clone()?;
         let t = cx.theme();
         let hover = t.list_hover;
         let item = |id: &'static str, name: IconName, label: &'static str| {
@@ -201,7 +201,7 @@ impl Workspace {
         );
         let close =
             |this: &mut Self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
-                this.folder_menu = None;
+                this.overlays.folder_menu = None;
                 cx.notify();
             };
         Some(
@@ -253,8 +253,8 @@ impl Workspace {
                     .child(
                         item("fmenu-delete", IconName::Trash, tr("move_to_trash")).on_click(
                             cx.listener(move |this, _, _, cx| {
-                                this.folder_menu = None;
-                                this.delete_folder = Some(delete_folder.clone());
+                                this.overlays.folder_menu = None;
+                                this.overlays.delete_folder = Some(delete_folder.clone());
                                 cx.notify();
                             }),
                         ),
@@ -272,7 +272,7 @@ impl Workspace {
         &self,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
-        let folder = self.delete_folder.as_ref()?;
+        let folder = self.overlays.delete_folder.as_ref()?;
         let name = folder
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -305,7 +305,7 @@ impl Workspace {
                             .ghost()
                             .label(tr("cancel"))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.delete_folder = None;
+                                this.overlays.delete_folder = None;
                                 cx.notify();
                             })),
                     )
@@ -320,7 +320,7 @@ impl Workspace {
     }
 
     pub(super) fn render_delete(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let note = self.delete.as_ref()?;
+        let note = self.overlays.delete.as_ref()?;
         let muted = cx.theme().muted_foreground;
         let content = v_flex()
             .gap_3()
@@ -344,7 +344,7 @@ impl Workspace {
                             .ghost()
                             .label(tr("cancel"))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.delete = None;
+                                this.overlays.delete = None;
                                 cx.notify();
                             })),
                     )

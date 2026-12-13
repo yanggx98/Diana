@@ -8,11 +8,11 @@ impl Workspace {
             .as_ref()
             .and_then(|e| e.read(cx).slash().cloned());
         let Some(state) = state else {
-            self.slash_menu = None;
+            self.overlays.slash_menu = None;
             cx.notify();
             return;
         };
-        if self.slash_menu.is_none()
+        if self.overlays.slash_menu.is_none()
             && let Some(editor) = &self.editor
         {
             let focus = editor.focus_handle(cx);
@@ -21,9 +21,9 @@ impl Workspace {
                 let SlashMenuEvent::Picked(action) = event;
                 this.on_slash_picked(*action, cx)
             });
-            self.slash_menu = Some(OpenSlash { view, _sub: sub });
+            self.overlays.slash_menu = Some(OpenSlash { view, _sub: sub });
         }
-        if let Some(menu) = &self.slash_menu {
+        if let Some(menu) = &self.overlays.slash_menu {
             menu.view.update(cx, |v, cx| v.set(&state, cx));
         }
         cx.notify();
@@ -31,7 +31,7 @@ impl Workspace {
 
     /// A key the open menu took from the editor.
     pub(in crate::workspace) fn on_slash_key(&mut self, key: SlashKey, cx: &mut Context<Self>) {
-        let Some(menu) = &self.slash_menu else {
+        let Some(menu) = &self.overlays.slash_menu else {
             return;
         };
         match key {
@@ -54,7 +54,7 @@ impl Workspace {
         let done = editor.update(cx, |e, cx| e.run_slash(action, cx));
         if done {
             match action {
-                SlashAction::Emoji => self.pending_emoji = true,
+                SlashAction::Emoji => self.overlays.pending_emoji = true,
                 SlashAction::Properties => self.pending_properties = true,
                 SlashAction::Attachment => self.pending_attachment = true,
                 _ => {}
@@ -73,9 +73,9 @@ impl Workspace {
     ) -> Option<impl IntoElement + use<>> {
         const GAP: f32 = 4.0;
         const MARGIN: f32 = 8.0;
-        let open = self.slash_menu.as_ref()?;
+        let open = self.overlays.slash_menu.as_ref()?;
         let editor = self.editor.as_ref()?;
-        if self.overlay_open() || !editor.focus_handle(cx).is_focused(window) {
+        if self.overlays.is_covering() || !editor.focus_handle(cx).is_focused(window) {
             return None;
         }
         let anchor = editor.read(cx).slash_anchor()?;

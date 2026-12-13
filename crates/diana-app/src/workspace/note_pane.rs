@@ -13,7 +13,7 @@ impl Workspace {
     /// Height of the title block at this point of the transition.
     pub(super) fn title_block_height(&self, cx: &App) -> f32 {
         if self.selected.is_some() && !self.title_duplicates(cx) {
-            TITLE_BLOCK_HEIGHT * self.minimal.eased()
+            TITLE_BLOCK_HEIGHT * self.animation.minimal.eased()
         } else {
             0.0
         }
@@ -22,13 +22,13 @@ impl Workspace {
     /// The space above the note's text inside the scroll container: its top padding and the title
     /// block.
     pub(super) fn lead_height(&self, cx: &App) -> f32 {
-        note_top_padding(self.minimal.eased()) + self.title_block_height(cx)
+        note_top_padding(self.animation.minimal.eased()) + self.title_block_height(cx)
     }
 
     /// Distance from the top of the window to the top of the note's text (ignoring scroll): the
     /// visible part of the header chrome plus the padding and title block inside the scroll area.
     pub(super) fn note_top_in_window(&self, cx: &App) -> f32 {
-        HEADER_HEIGHT * (1.0 - self.minimal.eased()) + self.lead_height(cx)
+        HEADER_HEIGHT * (1.0 - self.animation.minimal.eased()) + self.lead_height(cx)
     }
 
     // ---- the note pane -----------------------------------------------------------------
@@ -48,23 +48,14 @@ impl Workspace {
             0.0
         } else {
             let target_y = active_heading as f32 * OUTLINE_ROW_HEIGHT;
-            match self.outline_indicator_y {
-                None => {
-                    self.outline_indicator_y = Some(target_y);
-                    self.outline_indicator_target = target_y;
-                    target_y
-                }
-                Some(cur) => {
-                    self.outline_indicator_target = target_y;
-                    if (cur - target_y).abs() > 0.25 {
-                        self.schedule_animation(window, cx);
-                    }
-                    cur
-                }
+            let current = self.animation.target_indicator(target_y);
+            if (current - target_y).abs() > 0.25 {
+                self.schedule_animation(window, cx);
             }
+            current
         };
         // how far into minimal mode the transition is: 0 normal, 1 minimal
-        let m = self.minimal.eased();
+        let m = self.animation.minimal.eased();
         let rest = 1.0 - m;
         let top_pad = note_top_padding(m);
         let has_links = !self.backlinks.is_empty() || !self.outgoing_links().is_empty();
@@ -73,7 +64,7 @@ impl Workspace {
                 &heads,
                 active_heading,
                 indicator_y,
-                self.outline_anim.eased(),
+                self.animation.outline.eased(),
                 top_pad,
                 cx,
             )
@@ -191,8 +182,8 @@ impl Workspace {
         // the peek: the title bar and toolbar over the note, from the top edge (it is shown and
         // hidden by `on_pointer_move`, from where the mouse is, not from hover: a hover is lost
         // over the draggable title and over buttons, and the peek would flicker)
-        let minimal_on = self.minimal.target_on() && m >= 1.0;
-        let shown = self.peek.eased();
+        let minimal_on = self.animation.minimal.target_on() && m >= 1.0;
+        let shown = self.animation.peek.eased();
         let peek = (minimal_on && shown > 0.0).then(|| {
             let left_pad = top_bar_left_pad(cfg!(target_os = "macos"), fullscreen, 0.0);
             div()
@@ -358,7 +349,8 @@ impl Workspace {
                                             && bounds.contains(&event.position)
                                             && {
                                                 let ws = wheel.read(cx);
-                                                !ws.overlay_open() && ws.slash_menu.is_none()
+                                                !ws.overlays.is_covering()
+                                                    && ws.overlays.slash_menu.is_none()
                                             }
                                         {
                                             if event.delta.precise() {

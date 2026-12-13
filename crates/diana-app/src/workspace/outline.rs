@@ -317,7 +317,7 @@ impl Workspace {
                             .text_color(muted)
                             .child(icon(IconName::Link).xsmall())
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.outline_anim.set_target(true);
+                                this.animation.outline.set_target(true);
                                 this.kick_animation(window, cx);
                             })),
                     )

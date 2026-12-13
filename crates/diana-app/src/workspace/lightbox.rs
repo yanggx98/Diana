@@ -101,7 +101,7 @@ impl Workspace {
                 Some(idx) => (gallery, idx),
                 None => (vec![image], 0),
             };
-            self.lightbox = Some(Lightbox {
+            self.overlays.lightbox = Some(Lightbox {
                 images,
                 index,
                 zoom: 1.0,
@@ -113,13 +113,13 @@ impl Workspace {
                 drag: None,
                 focus: cx.focus_handle(),
             });
-            self.pending_lightbox_focus = true;
+            self.overlays.pending_lightbox_focus = true;
             cx.notify();
         }
     }
 
     fn close_lightbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.lightbox.take().is_some() {
+        if self.overlays.lightbox.take().is_some() {
             self.focus_editor_or_root(window, cx);
             cx.notify();
         }
@@ -132,7 +132,7 @@ impl Workspace {
         window: &Window,
         cx: &Context<Self>,
     ) -> Option<impl IntoElement> {
-        let lightbox = self.lightbox.as_ref()?;
+        let lightbox = self.overlays.lightbox.as_ref()?;
         let current = lightbox.current();
         let view = window.viewport_size();
         let (w, h) = current.size;
@@ -198,7 +198,7 @@ impl Workspace {
                 cx.listener(|this, e: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     let mut animate = false;
-                    if let Some(lb) = &mut this.lightbox {
+                    if let Some(lb) = &mut this.overlays.lightbox {
                         if e.click_count >= 2 {
                             lb.reset_view();
                             animate = true;
@@ -231,7 +231,7 @@ impl Workspace {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    if let Some(lb) = &mut this.lightbox {
+                    if let Some(lb) = &mut this.overlays.lightbox {
                         lb.step(delta);
                         cx.notify();
                     }
@@ -257,7 +257,7 @@ impl Workspace {
                     .icon(IconName::Minus)
                     .text_color(gpui::white().opacity(0.9))
                     .on_click(cx.listener(|this, _, window, cx| {
-                        if let Some(lb) = &mut this.lightbox {
+                        if let Some(lb) = &mut this.overlays.lightbox {
                             lb.zoom_by(1.0 / 1.25);
                             this.kick_animation(window, cx);
                         }
@@ -270,7 +270,7 @@ impl Workspace {
                     .label(format!("{zoom_pct}%"))
                     .text_color(gpui::white().opacity(0.9))
                     .on_click(cx.listener(|this, _, window, cx| {
-                        if let Some(lb) = &mut this.lightbox {
+                        if let Some(lb) = &mut this.overlays.lightbox {
                             lb.reset_view();
                             this.kick_animation(window, cx);
                         }
@@ -283,7 +283,7 @@ impl Workspace {
                     .icon(IconName::Plus)
                     .text_color(gpui::white().opacity(0.9))
                     .on_click(cx.listener(|this, _, window, cx| {
-                        if let Some(lb) = &mut this.lightbox {
+                        if let Some(lb) = &mut this.overlays.lightbox {
                             lb.zoom_by(1.25);
                             this.kick_animation(window, cx);
                         }
@@ -322,31 +322,31 @@ impl Workspace {
                     match e.keystroke.key.as_str() {
                         "escape" => this.close_lightbox(window, cx),
                         "left" => {
-                            if let Some(lb) = &mut this.lightbox {
+                            if let Some(lb) = &mut this.overlays.lightbox {
                                 lb.step(-1);
                                 cx.notify();
                             }
                         }
                         "right" => {
-                            if let Some(lb) = &mut this.lightbox {
+                            if let Some(lb) = &mut this.overlays.lightbox {
                                 lb.step(1);
                                 cx.notify();
                             }
                         }
                         "+" | "=" => {
-                            if let Some(lb) = &mut this.lightbox {
+                            if let Some(lb) = &mut this.overlays.lightbox {
                                 lb.zoom_by(1.25);
                                 this.kick_animation(window, cx);
                             }
                         }
                         "-" => {
-                            if let Some(lb) = &mut this.lightbox {
+                            if let Some(lb) = &mut this.overlays.lightbox {
                                 lb.zoom_by(1.0 / 1.25);
                                 this.kick_animation(window, cx);
                             }
                         }
                         "0" => {
-                            if let Some(lb) = &mut this.lightbox {
+                            if let Some(lb) = &mut this.overlays.lightbox {
                                 lb.reset_view();
                                 this.kick_animation(window, cx);
                             }
@@ -361,7 +361,7 @@ impl Workspace {
                         gpui::ScrollDelta::Pixels(p) => f32::from(p.y) / 40.0,
                     };
                     if dy.abs() > f32::EPSILON
-                        && let Some(lb) = &mut this.lightbox
+                        && let Some(lb) = &mut this.overlays.lightbox
                     {
                         let factor = if dy > 0.0 { 1.12 } else { 1.0 / 1.12 };
                         lb.zoom_by(factor);
@@ -369,7 +369,7 @@ impl Workspace {
                     }
                 }))
                 .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, _, cx| {
-                    if let Some(lb) = &mut this.lightbox
+                    if let Some(lb) = &mut this.overlays.lightbox
                         && let Some((start, origin)) = lb.drag
                     {
                         let dx = f32::from(e.position.x - start.x);
@@ -383,7 +383,7 @@ impl Workspace {
                 .on_mouse_up(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
-                        if let Some(lb) = &mut this.lightbox
+                        if let Some(lb) = &mut this.overlays.lightbox
                             && lb.drag.take().is_some()
                         {
                             cx.notify();

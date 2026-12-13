@@ -15,7 +15,7 @@ impl Workspace {
         let Some(vault) = self.vault.clone() else {
             return;
         };
-        self.folder_menu = None;
+        self.overlays.folder_menu = None;
         cx.spawn(async move |this, cx| {
             let (v, f) = (vault.clone(), folder.clone());
             let result = cx
@@ -120,8 +120,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.menu = None;
-        self.folder_menu = None;
+        self.overlays.menu = None;
+        self.overlays.folder_menu = None;
         let is_new_folder = matches!(target, RenameTarget::NewFolder(_));
         let input = cx.new(|cx| {
             let state = InputState::new(window, cx);
@@ -332,7 +332,8 @@ impl Workspace {
 
     /// Moves the confirmed folder to the system trash; the open note, if inside it, is closed.
     pub(super) fn commit_delete_folder(&mut self, cx: &mut Context<Self>) {
-        let (Some(vault), Some(folder)) = (self.vault.clone(), self.delete_folder.take()) else {
+        let (Some(vault), Some(folder)) = (self.vault.clone(), self.overlays.delete_folder.take())
+        else {
             return;
         };
         let open = self
@@ -748,7 +749,7 @@ impl Workspace {
     // ---- searching the vault -----------------------------------------------------------
 
     pub(super) fn commit_delete(&mut self, cx: &mut Context<Self>) {
-        let (Some(vault), Some(note)) = (self.vault.clone(), self.delete.take()) else {
+        let (Some(vault), Some(note)) = (self.vault.clone(), self.overlays.delete.take()) else {
             return;
         };
         let open = self.is_open(&note);

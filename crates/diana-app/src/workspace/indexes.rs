@@ -5,7 +5,7 @@ impl Workspace {
         if self.graph_load.take().is_some() {
             return;
         }
-        if self.graph.take().is_some() {
+        if self.overlays.graph.take().is_some() {
             self.focus_editor_or_root(window, cx);
             cx.notify();
             return;
@@ -63,22 +63,22 @@ impl Workspace {
         view.read(cx).focus_handle(cx).focus(window, cx);
         let sub = cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
             crate::graph_view::GraphEvent::OpenNote(path) => {
-                this.graph = None;
+                this.overlays.graph = None;
                 this.restore_note(path, cx);
                 cx.notify();
             }
             crate::graph_view::GraphEvent::Close => {
-                this.graph = None;
+                this.overlays.graph = None;
                 this.focus_editor_or_root(window, cx);
                 cx.notify();
             }
         });
-        self.graph = Some(OpenGraph { view, _sub: sub });
+        self.overlays.graph = Some(OpenGraph { view, _sub: sub });
         cx.notify();
     }
 
     pub(super) fn render_graph(&self) -> Option<impl IntoElement + use<>> {
-        self.graph.as_ref().map(|g| g.view.clone())
+        self.overlays.graph.as_ref().map(|g| g.view.clone())
     }
 
     /// Brings the tag index in line with the notes in the tree: the notes it has not read yet are

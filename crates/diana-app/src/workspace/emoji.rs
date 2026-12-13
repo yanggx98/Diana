@@ -24,18 +24,20 @@ impl Workspace {
         let anchor = at
             .map(|p| gpui::Bounds::new(p, gpui::size(px(1.0), px(1.0))))
             .or_else(|| {
-                self.menu
+                self.overlays
+                    .menu
                     .as_ref()
                     .map(|(_, p)| gpui::Bounds::new(*p, gpui::size(px(1.0), px(1.0))))
             })
             .or_else(|| {
-                self.folder_menu
+                self.overlays
+                    .folder_menu
                     .as_ref()
                     .map(|(_, p)| gpui::Bounds::new(*p, gpui::size(px(1.0), px(1.0))))
             })
             .or_else(|| self.editor.as_ref().and_then(|e| e.read(cx).caret_anchor()));
-        self.menu = None;
-        self.folder_menu = None;
+        self.overlays.menu = None;
+        self.overlays.folder_menu = None;
         let recent = self
             .config_path
             .as_deref()
@@ -55,7 +57,7 @@ impl Workspace {
         let sub = cx.subscribe_in(&view, window, |this, _, event: &PickerEvent, window, cx| {
             this.on_picker_event(event, window, cx)
         });
-        self.emoji_picker = Some(OpenPicker {
+        self.overlays.emoji_picker = Some(OpenPicker {
             view,
             target,
             anchor,
@@ -70,7 +72,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(picker) = self.emoji_picker.take() else {
+        let Some(picker) = self.overlays.emoji_picker.take() else {
             return;
         };
         let chosen = match event {
@@ -174,7 +176,7 @@ impl Workspace {
     ) -> Option<impl IntoElement + use<>> {
         const GAP: f32 = 4.0;
         const MARGIN: f32 = 8.0;
-        let picker = self.emoji_picker.as_ref()?;
+        let picker = self.overlays.emoji_picker.as_ref()?;
         let view = window.viewport_size();
         let (view_w, view_h) = (f32::from(view.width), f32::from(view.height));
         let (x, y, dy) = if let Some(anchor) = picker.anchor {
@@ -203,7 +205,7 @@ impl Workspace {
         };
         let close =
             |this: &mut Self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
-                this.emoji_picker = None;
+                this.overlays.emoji_picker = None;
                 cx.notify();
             };
         Some(

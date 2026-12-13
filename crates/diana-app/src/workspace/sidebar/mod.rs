@@ -141,7 +141,7 @@ impl Workspace {
     }
 
     pub(super) fn open_menu(&mut self, note: Note, at: Point<Pixels>, cx: &mut Context<Self>) {
-        self.menu = Some((note, at));
+        self.overlays.menu = Some((note, at));
         cx.notify();
     }
 

@@ -95,7 +95,7 @@ impl Workspace {
                 self.pending_select = None;
                 if current {
                     self.save = SaveState::Conflict;
-                    self.dialog = Some(ConflictDialog::Changed);
+                    self.overlays.dialog = Some(ConflictDialog::Changed);
                 }
             }
             Err(e) => {
@@ -145,7 +145,7 @@ impl Workspace {
                 self.close_warned = true;
                 self.save = match e {
                     VaultError::Conflict(_) => {
-                        self.dialog = Some(ConflictDialog::Changed);
+                        self.overlays.dialog = Some(ConflictDialog::Changed);
                         SaveState::Conflict
                     }
                     _ => SaveState::Failed(e.to_string()),

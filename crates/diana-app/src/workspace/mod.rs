@@ -10,6 +10,7 @@ mod menus;
 mod navigation;
 mod note_pane;
 mod outline;
+mod overlays;
 mod persistence;
 mod properties;
 mod search;
@@ -17,9 +18,11 @@ mod sidebar;
 mod theme;
 mod watching;
 
+use animation::WorkspaceAnimation;
 use lightbox::Lightbox;
 #[cfg(test)]
 use menus::{BlockMenuY, place_block_menu};
+use overlays::OverlayState;
 use sidebar::{DraggedTreeItem, SidebarState, SidebarTab};
 pub(crate) use theme::editor_palette;
 
@@ -512,19 +515,11 @@ fn rename_error(e: &VaultError) -> SharedString {
 
 /// The main window: the note list in a sidebar and the selected note.
 pub struct Workspace {
-    /// The right-click menu of a note and where it was opened.
-    menu: Option<(Note, Point<Pixels>)>,
-    emoji_picker: Option<OpenPicker>,
-    search_panel: Option<OpenSearch>,
+    overlays: OverlayState,
+    animation: WorkspaceAnimation,
     find_bar: Option<OpenFind>,
-    slash_menu: Option<OpenSlash>,
-    link_menu: Option<OpenLinkMenu>,
-    /// The slash menu's Emoji command ran: open the picker at the next frame (it needs the
-    /// window, which the editor's events do not carry).
-    pending_emoji: bool,
     pending_properties: bool,
     pending_attachment: bool,
-    pending_callout_icon: Option<usize>,
     /// Last seen `settings::card_cache_rev` so clearing cache in Settings resets the open editor.
     card_cache_rev: u64,
     git_panel: Option<OpenGit>,
@@ -535,21 +530,6 @@ pub struct Workspace {
     /// A heading anchor to jump to once a linked note finishes loading.
     pending_anchor: Option<(PathBuf, String)>,
     rename: Option<Rename>,
-    /// The note the user is asked to confirm moving to the trash.
-    delete: Option<Note>,
-    /// The right-click menu of a folder and where it was opened.
-    folder_menu: Option<(PathBuf, Point<Pixels>)>,
-    /// Where the table menu is open (the caret is in the cell that was right-clicked).
-    table_menu: Option<Point<Pixels>>,
-    block_menu: Option<(usize, Point<Pixels>)>,
-    block_menu_page: BlockMenuPage,
-    /// Highlighted row index inside the open block menu (for Up / Down / Enter navigation).
-    block_menu_selected: usize,
-    /// Bumped each time `block_menu` opens so its pop-out animation replays cleanly.
-    block_menu_seq: usize,
-    table_handle_menu: Option<(usize, TableHandle, Point<Pixels>)>,
-    /// The folder the user is asked to confirm moving to the trash.
-    delete_folder: Option<PathBuf>,
     vault: Option<Vault>,
     db: Option<VaultDb>,
     /// Note and folder icons keyed by full path, loaded from `<vault>/.diana/icons.toml`.
@@ -583,7 +563,6 @@ pub struct Workspace {
     save_timer: Option<Task<()>>,
     /// A note to open once the current one has been saved.
     pending_select: Option<Note>,
-    dialog: Option<ConflictDialog>,
     /// A close was refused because saving failed; a second close discards the edits.
     close_warned: bool,
     /// Focus the editor as soon as it exists.
@@ -597,13 +576,6 @@ pub struct Workspace {
     /// The last error to show to the user.
     status: Option<SharedString>,
     view: ViewMode,
-    /// Bumped each time `view` changes so the Source/Live segmented pill slides smoothly.
-    view_seq: usize,
-    /// Outline expand/collapse transition (1 = expanded, 0 = collapsed).
-    outline_anim: Anim,
-    /// Smoothed vertical offset (in px) of the active-heading indicator bar in the outline.
-    outline_indicator_y: Option<f32>,
-    outline_indicator_target: f32,
     /// The properties block above the note is open (it shows a row of tags when closed).
     props_open: bool,
     /// Active inline edit inside the properties block, if any.
@@ -614,26 +586,10 @@ pub struct Workspace {
     backlinks: Vec<diana_core::link::Backlink>,
     backlink_query: Option<gpui::Task<()>>,
     graph_load: Option<gpui::Task<()>>,
-    /// Open link graph overlay, if any.
-    graph: Option<OpenGraph>,
     /// What the tag index still has to read (see `queue_tags`), and the task doing it.
     tag_sync: bool,
     tag_files: std::collections::BTreeSet<PathBuf>,
     tag_task: Option<Task<()>>,
-    /// A picture shown large over the note (clicked in the text), and whether it still has to
-    /// take the focus (that needs the window, so it is done at the next frame).
-    lightbox: Option<Lightbox>,
-    pending_lightbox_focus: bool,
-    /// Minimal mode: 1 is on. The title bar, toolbar, status bar, sidebar and Git panel fold away
-    /// with it (see `set_minimal`).
-    minimal: Anim,
-    /// The title bar, toolbar and status shown over the note while minimal.
-    peek: Anim,
-    /// Waiting to hide the peek after the mouse left it.
-    peek_close: Option<Task<()>>,
-    /// The frame loop of the transitions is running, and when it last stepped.
-    animating: bool,
-    animation_last: Instant,
     /// The window title last set (the open note's name).
     window_title: String,
     /// Watching the vault folder for outside changes (off in tests, see `enable_watching`).
@@ -659,16 +615,11 @@ impl Workspace {
             .detach();
         let sidebar = SidebarState::new(window, cx);
         let mut this = Self {
-            menu: None,
-            emoji_picker: None,
-            search_panel: None,
+            overlays: OverlayState::default(),
+            animation: WorkspaceAnimation::new(),
             find_bar: None,
-            slash_menu: None,
-            link_menu: None,
-            pending_emoji: false,
             pending_properties: false,
             pending_attachment: false,
-            pending_callout_icon: None,
             card_cache_rev: crate::settings::card_cache_rev(cx),
             git_panel: None,
             git_open: false,
@@ -676,15 +627,6 @@ impl Workspace {
             pending_jump: None,
             pending_anchor: None,
             rename: None,
-            delete: None,
-            folder_menu: None,
-            table_menu: None,
-            block_menu: None,
-            block_menu_page: BlockMenuPage::Actions,
-            block_menu_selected: 0,
-            block_menu_seq: 0,
-            table_handle_menu: None,
-            delete_folder: None,
             vault: None,
             db: None,
             note_icons: HashMap::new(),
@@ -705,7 +647,6 @@ impl Workspace {
             save: SaveState::Saved,
             save_timer: None,
             pending_select: None,
-            dialog: None,
             close_warned: false,
             pending_focus: false,
             pending_rename: None,
@@ -713,31 +654,15 @@ impl Workspace {
             root_focus: cx.focus_handle(),
             status: None,
             view: ViewMode::Live,
-            view_seq: 0,
-            outline_anim: {
-                let mut a = Anim::new(OUTLINE_SECONDS);
-                a.snap(true);
-                a
-            },
-            outline_indicator_y: None,
-            outline_indicator_target: 0.0,
             props_open: false,
             prop_edit: None,
             tag_index: TagIndex::default(),
             backlinks: Vec::new(),
             backlink_query: None,
             graph_load: None,
-            graph: None,
             tag_sync: false,
             tag_files: Default::default(),
             tag_task: None,
-            lightbox: None,
-            pending_lightbox_focus: false,
-            minimal: Anim::new(MINIMAL_SECONDS),
-            peek: Anim::new(PEEK_SECONDS),
-            peek_close: None,
-            animating: false,
-            animation_last: Instant::now(),
             window_title: String::new(),
             watching: false,
             watcher: None,
@@ -779,22 +704,6 @@ impl Workspace {
             me.update(cx, |this, cx| this.can_close(cx)).unwrap_or(true)
         });
         this
-    }
-
-    /// Whether a menu, picker or dialog is covering the window.
-    fn overlay_open(&self) -> bool {
-        self.menu.is_some()
-            || self.folder_menu.is_some()
-            || self.table_menu.is_some()
-            || self.block_menu.is_some()
-            || self.table_handle_menu.is_some()
-            || self.emoji_picker.is_some()
-            || self.search_panel.is_some()
-            || self.graph.is_some()
-            || self.delete.is_some()
-            || self.delete_folder.is_some()
-            || self.lightbox.is_some()
-            || self.dialog.is_some()
     }
 
     /// Whether `note` is the one in the editor (or being loaded into it).
@@ -871,8 +780,7 @@ impl Workspace {
         op: Option<diana_core::conflict::Operation>,
         cx: &mut Context<Self>,
     ) {
-        self.block_menu = None;
-        self.table_handle_menu = None;
+        self.overlays.dismiss_handle_menus();
         let handle = self.note_scroll.clone();
         let live = self.view == ViewMode::Live;
         let palette = editor_palette(cx);
@@ -896,8 +804,8 @@ impl Workspace {
             editor.set_card_vault(vault_root, vault_db, cx);
             editor
         });
-        self.slash_menu = None;
-        self.link_menu = None;
+        self.overlays.slash_menu = None;
+        self.overlays.link_menu = None;
         self.editor_sub =
             Some(
                 cx.subscribe(&editor, |this, _, event: &EditorEvent, cx| match *event {
@@ -914,24 +822,20 @@ impl Workspace {
                     EditorEvent::ImageClick => this.on_image_click(cx),
                     EditorEvent::TableMenu => this.on_table_menu(cx),
                     EditorEvent::TableHandleMenu => {
-                        this.table_handle_menu = this.editor.as_ref().and_then(|editor| {
+                        this.overlays.table_handle_menu = this.editor.as_ref().and_then(|editor| {
                             editor.update(cx, |e, _| e.take_table_handle_menu())
                         });
                         cx.notify();
                     }
                     EditorEvent::BlockMenu => {
-                        this.block_menu = this
+                        let menu = this
                             .editor
                             .as_ref()
                             .and_then(|editor| editor.update(cx, |e, _| e.take_block_menu()));
-                        this.block_menu_page = BlockMenuPage::Actions;
-                        this.block_menu_selected = 0;
+                        this.overlays.set_block_menu(menu);
                         if let Some(editor) = this.editor.as_ref() {
-                            let highlighted = this.block_menu.map(|(i, _)| i);
+                            let highlighted = this.overlays.block_menu.map(|(i, _)| i);
                             editor.update(cx, |e, cx| e.set_highlighted_block(highlighted, cx));
-                        }
-                        if this.block_menu.is_some() {
-                            this.block_menu_seq = this.block_menu_seq.wrapping_add(1);
                         }
                         cx.notify();
                     }
@@ -943,7 +847,7 @@ impl Workspace {
                             BlockMenuKey::Right => "right",
                             BlockMenuKey::Accept => "enter",
                             BlockMenuKey::Close => {
-                                this.block_menu = None;
+                                this.overlays.block_menu = None;
                                 if let Some(editor) = this.editor.as_ref() {
                                     editor.update(cx, |e, cx| e.set_highlighted_block(None, cx));
                                 }
@@ -954,7 +858,7 @@ impl Workspace {
                         this.handle_block_menu_key(key_str, None, cx);
                     }
                     EditorEvent::CalloutIcon => {
-                        this.pending_callout_icon = this
+                        this.overlays.pending_callout_icon = this
                             .editor
                             .as_ref()
                             .and_then(|editor| editor.update(cx, |e, _| e.take_callout_icon()));
@@ -989,16 +893,17 @@ impl Workspace {
     // ---- slash menu --------------------------------------------------------------------
 
     fn on_editor_changed(&mut self, callout_settings: Option<usize>, cx: &mut Context<Self>) {
-        let keep_settings_open = self.block_menu_page == BlockMenuPage::Callout
+        let keep_settings_open = self.overlays.block_menu_page == BlockMenuPage::Callout
             && callout_settings.is_some_and(|start| {
-                self.block_menu
+                self.overlays
+                    .block_menu
                     .and_then(|(index, _)| self.editor.as_ref()?.read(cx).callout_for_block(index))
                     .is_some_and(|(current, _)| current == start)
             });
         if !keep_settings_open {
-            self.block_menu = None;
+            self.overlays.block_menu = None;
         }
-        self.table_handle_menu = None;
+        self.overlays.table_handle_menu = None;
         self.save = self.save.after_change();
         self.close_warned = false;
         if let Some(fb) = &self.find_bar {
@@ -1029,7 +934,7 @@ impl Render for Workspace {
             return self.render_welcome(cx).into_any_element();
         }
         let palette = editor_palette(cx);
-        let highlighted_block = self.block_menu.map(|(index, _)| index);
+        let highlighted_block = self.overlays.block_menu.map(|(index, _)| index);
         if let Some(editor) = &self.editor {
             let typography = crate::settings::typography(cx);
             let mono_font = crate::settings::editor_code_font(cx);
@@ -1050,15 +955,15 @@ impl Render for Workspace {
                 }
             });
         }
-        if self.pending_lightbox_focus {
-            self.pending_lightbox_focus = false;
-            if let Some(lightbox) = &self.lightbox {
+        if self.overlays.pending_lightbox_focus {
+            self.overlays.pending_lightbox_focus = false;
+            if let Some(lightbox) = &self.overlays.lightbox {
                 window.focus(&lightbox.focus, cx);
             }
         }
         if self.sidebar.apply_pending_tag() {
             // the sidebar is folded away in minimal mode: bring it back to show the tag
-            if self.minimal.target_on() {
+            if self.animation.minimal.target_on() {
                 self.set_minimal(false, window, cx);
             }
         }
@@ -1081,8 +986,8 @@ impl Render for Workspace {
             editor.read(cx).focus_handle(cx).focus(window, cx);
             self.pending_focus = false;
         }
-        if self.pending_emoji {
-            self.pending_emoji = false;
+        if self.overlays.pending_emoji {
+            self.overlays.pending_emoji = false;
             self.open_emoji_picker(PickerTarget::Insert, window, cx);
         }
         if self.pending_properties {
@@ -1093,12 +998,12 @@ impl Render for Workspace {
             self.pending_attachment = false;
             self.pick_attachments(window, cx);
         }
-        if let Some(start) = self.pending_callout_icon.take() {
+        if let Some(start) = self.overlays.pending_callout_icon.take() {
             self.open_emoji_picker(PickerTarget::CalloutIcon(start), window, cx);
         }
         // The sidebar keeps its width and is squeezed out by its slot, which narrows to nothing as
         // minimal mode comes in.
-        let kept = 1.0 - self.minimal.eased();
+        let kept = 1.0 - self.animation.minimal.eased();
         let sidebar = div()
             .h_full()
             .flex_none()
@@ -1145,8 +1050,8 @@ impl Render for Workspace {
                         this.focus_editor_or_root(window, cx);
                         cx.stop_propagation();
                         cx.notify();
-                    } else if this.block_menu.take().is_some()
-                        || this.table_handle_menu.take().is_some()
+                    } else if this.overlays.block_menu.take().is_some()
+                        || this.overlays.table_handle_menu.take().is_some()
                     {
                         cx.stop_propagation();
                         cx.notify();

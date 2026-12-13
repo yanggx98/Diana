@@ -9,7 +9,7 @@ impl Workspace {
         if let Some(path) = &self.config_path
             && Config::load_from(path).minimal_mode.unwrap_or(false)
         {
-            self.minimal.snap(true);
+            self.animation.minimal.snap(true);
         }
     }
 
@@ -204,9 +204,9 @@ impl Workspace {
         self.editor_sub = None;
         self.save = SaveState::Saved;
         self.save_timer = None;
-        self.dialog = None;
+        self.overlays.dialog = None;
         self.close_warned = false;
-        self.outline_indicator_y = None;
+        self.animation.reset_indicator();
         cx.notify();
         let Some(vault) = self.vault.clone() else {
             return;
@@ -371,18 +371,18 @@ impl Workspace {
             Ok(vault) => {
                 self.close_warned = false;
                 self.pending_select = None;
-                self.menu = None;
-                self.emoji_picker = None;
-                self.search_panel = None;
+                self.overlays.menu = None;
+                self.overlays.emoji_picker = None;
+                self.overlays.search_panel = None;
                 self.git_panel = None;
                 self.git_open = false;
                 self.git_toggled = false;
                 self.pending_jump = None;
                 self.pending_anchor = None;
                 self.rename = None;
-                self.delete = None;
-                self.folder_menu = None;
-                self.delete_folder = None;
+                self.overlays.delete = None;
+                self.overlays.folder_menu = None;
+                self.overlays.delete_folder = None;
                 self.vault = Some(vault);
                 if self.watching {
                     self.start_watching(cx);
@@ -416,12 +416,11 @@ impl Workspace {
     }
 
     pub(super) fn close_note(&mut self, cx: &mut Context<Self>) {
-        self.block_menu = None;
-        self.table_handle_menu = None;
+        self.overlays.dismiss_handle_menus();
         self.prop_edit = None;
-        self.lightbox = None;
-        self.outline_indicator_y = None;
-        self.dialog = None;
+        self.overlays.lightbox = None;
+        self.animation.reset_indicator();
+        self.overlays.dialog = None;
         self.find_bar = None;
         self.editor = None;
         self.editor_note = None;

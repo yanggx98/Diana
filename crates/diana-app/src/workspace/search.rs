@@ -3,7 +3,7 @@ use super::*;
 impl Workspace {
     /// Opens the search panel, or closes it when it is already open (the shortcut toggles).
     pub(super) fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.search_panel.take().is_some() {
+        if self.overlays.search_panel.take().is_some() {
             self.focus_editor_or_root(window, cx);
             cx.notify();
         } else {
@@ -15,9 +15,9 @@ impl Workspace {
         let Some(vault) = self.vault.clone() else {
             return;
         };
-        self.menu = None;
-        self.folder_menu = None;
-        self.emoji_picker = None;
+        self.overlays.menu = None;
+        self.overlays.folder_menu = None;
+        self.overlays.emoji_picker = None;
         // an open note with edits that are not on disk yet is searched as it is in the editor
         let mut unsaved = HashMap::new();
         if let (Some(editor), Some(note)) = (&self.editor, &self.editor_note) {
@@ -30,7 +30,7 @@ impl Workspace {
         let sub = cx.subscribe_in(&view, window, |this, _, event: &SearchEvent, window, cx| {
             this.on_search_event(event, window, cx)
         });
-        self.search_panel = Some(OpenSearch { view, _sub: sub });
+        self.overlays.search_panel = Some(OpenSearch { view, _sub: sub });
         cx.notify();
     }
 
@@ -40,7 +40,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.search_panel = None;
+        self.overlays.search_panel = None;
         match event {
             SearchEvent::Open { note, range } => self.jump_to(note.clone(), range.clone(), cx),
             SearchEvent::Closed => self.focus_editor_or_root(window, cx),
@@ -52,7 +52,7 @@ impl Workspace {
         &self,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
-        let panel = self.search_panel.as_ref()?;
+        let panel = self.overlays.search_panel.as_ref()?;
         Some(crate::popover::backdrop_fade_in(
             div()
                 .absolute()
@@ -65,7 +65,7 @@ impl Workspace {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
-                        this.search_panel = None;
+                        this.overlays.search_panel = None;
                         cx.notify();
                     }),
                 )

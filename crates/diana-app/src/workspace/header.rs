@@ -24,7 +24,7 @@ impl Workspace {
         let view = self.view;
         let t = cx.theme();
 
-        let view_seq = self.view_seq;
+        let view_seq = self.animation.view_seq;
         let seg_w = px(58.0);
         let seg_h = px(22.0);
         let seg_pad = px(2.0);
@@ -188,7 +188,7 @@ impl Workspace {
                     div().occlude().child(
                         icon_button("toggle-graph", IconName::Link)
                             .tooltip(tr("graph_title"))
-                            .selected(self.graph.is_some())
+                            .selected(self.overlays.graph.is_some())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.toggle_graph(window, cx);
                             })),
@@ -198,10 +198,10 @@ impl Workspace {
                     div().occlude().child(
                         icon_button("toggle-outline", IconName::List)
                             .tooltip(tr("outline"))
-                            .selected(self.outline_anim.target_on())
+                            .selected(self.animation.outline.target_on())
                             .on_click(cx.listener(|this, _, window, cx| {
-                                let next = !this.outline_anim.target_on();
-                                this.outline_anim.set_target(next);
+                                let next = !this.animation.outline.target_on();
+                                this.animation.outline.set_target(next);
                                 this.kick_animation(window, cx);
                             })),
                     ),

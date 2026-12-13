@@ -7,7 +7,7 @@ impl Workspace {
             return;
         };
         if let Some(at) = editor.update(cx, |e, _| e.take_table_menu()) {
-            self.table_menu = Some(at);
+            self.overlays.table_menu = Some(at);
             cx.notify();
         }
     }
@@ -16,7 +16,7 @@ impl Workspace {
         &self,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
-        self.render_table_menu_at(self.table_menu?, None, cx)
+        self.render_table_menu_at(self.overlays.table_menu?, None, cx)
     }
 
     pub(in crate::workspace) fn render_table_handle_menu(
@@ -24,7 +24,7 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
-        let (start, handle, mut at) = self.table_handle_menu?;
+        let (start, handle, mut at) = self.overlays.table_handle_menu?;
         let view = window.viewport_size();
         let height = match handle {
             TableHandle::Row(_) => px(104.0),
@@ -149,8 +149,7 @@ impl Workspace {
                             .child(icon(icon_name))
                             .child(label)
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.table_menu = None;
-                                this.table_handle_menu = None;
+                                this.overlays.dismiss_table_menus();
                                 if let Some(editor) = this.editor.clone() {
                                     editor.update(cx, |e, cx| {
                                         if let Some((start, handle)) = target {
@@ -167,8 +166,7 @@ impl Workspace {
             });
         let close =
             |this: &mut Self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
-                this.table_menu = None;
-                this.table_handle_menu = None;
+                this.overlays.dismiss_table_menus();
                 cx.notify();
             };
         Some(

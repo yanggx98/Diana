@@ -1,5 +1,69 @@
 use super::*;
 
+pub(super) struct WorkspaceAnimation {
+    /// Bumped each time `view` changes so the Source/Live segmented pill slides smoothly.
+    pub(super) view_seq: usize,
+    /// Outline expand/collapse transition (1 = expanded, 0 = collapsed).
+    pub(super) outline: Anim,
+    /// Smoothed vertical offset (in px) of the active-heading indicator bar in the outline.
+    outline_indicator_y: Option<f32>,
+    outline_indicator_target: f32,
+    /// Minimal mode: 1 is on. The title bar, toolbar, status bar, sidebar and Git panel fold away
+    /// with it (see `set_minimal`).
+    pub(super) minimal: Anim,
+    /// The title bar, toolbar and status shown over the note while minimal.
+    pub(super) peek: Anim,
+    /// Waiting to hide the peek after the mouse left it.
+    pub(super) peek_close: Option<Task<()>>,
+    last_frame: Option<Instant>,
+}
+
+impl WorkspaceAnimation {
+    pub(super) fn new() -> Self {
+        let mut outline = Anim::new(OUTLINE_SECONDS);
+        outline.snap(true);
+        Self {
+            view_seq: 0,
+            outline,
+            outline_indicator_y: None,
+            outline_indicator_target: 0.0,
+            minimal: Anim::new(MINIMAL_SECONDS),
+            peek: Anim::new(PEEK_SECONDS),
+            peek_close: None,
+            last_frame: None,
+        }
+    }
+
+    pub(super) fn reset_indicator(&mut self) {
+        self.outline_indicator_y = None;
+    }
+
+    pub(super) fn target_indicator(&mut self, target: f32) -> f32 {
+        self.outline_indicator_target = target;
+        *self.outline_indicator_y.get_or_insert(target)
+    }
+
+    fn advance(&mut self, dt: f32) -> bool {
+        let moving_minimal = self.minimal.step(dt);
+        let moving_peek = self.peek.step(dt);
+        let moving_outline = self.outline.step(dt);
+        let moving_indicator = if let Some(cur) = self.outline_indicator_y.as_mut() {
+            let diff = self.outline_indicator_target - *cur;
+            if diff.abs() < 0.25 {
+                *cur = self.outline_indicator_target;
+                false
+            } else {
+                let factor = 1.0 - (-18.0 * dt).exp();
+                *cur += diff * factor;
+                true
+            }
+        } else {
+            false
+        };
+        moving_minimal || moving_peek || moving_outline || moving_indicator
+    }
+}
+
 impl Workspace {
     /// Adds a mouse wheel step to the smooth scroll. The step becomes speed, so several steps in
     /// a row add up, and friction then slows the note down to a stop.
@@ -68,27 +132,27 @@ impl Workspace {
     /// sidebar, the title bar, the toolbar and the Git panel (each keeps its own open or
     /// closed state for when it ends) and shows the note's name above its text.
     pub(super) fn set_minimal(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.minimal.target_on() == on {
+        if self.animation.minimal.target_on() == on {
             return;
         }
-        self.minimal.set_target(on);
+        self.animation.minimal.set_target(on);
         self.remember(|c| c.minimal_mode = Some(on));
         // the peek is part of minimal mode only; it starts over each time
-        self.peek.reset();
-        self.peek_close = None;
+        self.animation.peek.reset();
+        self.animation.peek_close = None;
         self.kick_animation(window, cx);
         self.focus_editor_or_root(window, cx);
         cx.notify();
     }
 
     pub(super) fn toggle_minimal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.set_minimal(!self.minimal.target_on(), window, cx);
+        self.set_minimal(!self.animation.minimal.target_on(), window, cx);
     }
 
     pub(super) fn set_view(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
         if self.view != mode {
             self.view = mode;
-            self.view_seq = self.view_seq.wrapping_add(1);
+            self.animation.view_seq = self.animation.view_seq.wrapping_add(1);
         }
         let live = mode == ViewMode::Live;
         if let Some(editor) = &self.editor {
@@ -98,8 +162,7 @@ impl Workspace {
     }
 
     pub(super) fn toggle_view(&mut self, cx: &mut Context<Self>) {
-        self.block_menu = None;
-        self.table_handle_menu = None;
+        self.overlays.dismiss_handle_menus();
         self.prop_edit = None;
         let mode = match self.view {
             ViewMode::Source => ViewMode::Live,
@@ -110,9 +173,9 @@ impl Workspace {
 
     /// The mouse is at the top edge or over the peek: show it, and keep it.
     pub(super) fn open_peek(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.peek_close = None;
-        if self.minimal.target_on() && !self.peek.target_on() {
-            self.peek.set_target(true);
+        self.animation.peek_close = None;
+        if self.animation.minimal.target_on() && !self.animation.peek.target_on() {
+            self.animation.peek.set_target(true);
             self.kick_animation(window, cx);
         }
     }
@@ -127,16 +190,16 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.minimal.target_on() || self.minimal.eased() < 1.0 {
+        if !self.animation.minimal.target_on() || self.animation.minimal.eased() < 1.0 {
             return;
         }
         let y = f32::from(y);
         if y <= PEEK_ZONE_HEIGHT {
             self.open_peek(window, cx);
-        } else if self.peek.target_on() {
+        } else if self.animation.peek.target_on() {
             if y <= PEEK_HEIGHT + PEEK_SLACK {
-                self.peek_close = None;
-            } else if self.peek_close.is_none() {
+                self.animation.peek_close = None;
+            } else if self.animation.peek_close.is_none() {
                 self.schedule_peek_close(window, cx);
             }
         }
@@ -145,12 +208,12 @@ impl Workspace {
     /// The mouse left the peek: hide it after a short wait, unless it comes back (or a menu or
     /// dialog opened from it is still up).
     pub(super) fn schedule_peek_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.peek_close = Some(cx.spawn_in(window, async move |this, cx| {
+        self.animation.peek_close = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(PEEK_CLOSE_DELAY).await;
             this.update_in(cx, |this, window, cx| {
-                this.peek_close = None;
-                if !this.overlay_open() {
-                    this.peek.set_target(false);
+                this.animation.peek_close = None;
+                if !this.overlays.is_covering() {
+                    this.animation.peek.set_target(false);
                     this.kick_animation(window, cx);
                 }
             })
@@ -161,11 +224,10 @@ impl Workspace {
     /// Starts the frame loop on the next frame without notifying synchronously (safe to call from
     /// `render`).
     pub(super) fn schedule_animation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.animating {
+        if self.animation.last_frame.is_some() {
             return;
         }
-        self.animating = true;
-        self.animation_last = Instant::now();
+        self.animation.last_frame = Some(Instant::now());
         let this = cx.entity();
         window.on_next_frame(move |window, cx| {
             this.update(cx, |this, cx| this.tick_animation(window, cx));
@@ -174,23 +236,22 @@ impl Workspace {
 
     /// Starts the frame loop that moves the transitions along (if it is not running).
     pub(super) fn kick_animation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.animating {
+        if self.animation.last_frame.is_some() {
             return;
         }
-        self.animating = true;
         // start with one frame's worth of time so the first step moves at once
-        self.animation_last = Instant::now() - Duration::from_millis(16);
+        self.animation.last_frame = Some(Instant::now() - Duration::from_millis(16));
         self.tick_animation(window, cx);
     }
 
     /// One frame of the transitions, advanced by the real time since the last one.
     fn tick_animation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let now = Instant::now();
-        let dt = now
-            .duration_since(self.animation_last)
-            .as_secs_f32()
-            .min(0.05);
-        self.animation_last = now;
+        let Some(previous) = self.animation.last_frame.as_mut() else {
+            return;
+        };
+        let dt = now.duration_since(*previous).as_secs_f32().min(0.05);
+        *previous = now;
         if self.advance_animations(dt, cx) {
             window.refresh();
             let this = cx.entity();
@@ -198,31 +259,20 @@ impl Workspace {
                 this.update(cx, |this, cx| this.tick_animation(window, cx));
             });
         } else {
-            self.animating = false;
+            self.animation.last_frame = None;
         }
     }
 
     /// Moves the transitions on by `dt` seconds. Returns whether any is still going.
     pub(super) fn advance_animations(&mut self, dt: f32, cx: &mut Context<Self>) -> bool {
         let before = self.note_top_in_window(cx);
-        let moving_minimal = self.minimal.step(dt);
-        let moving_peek = self.peek.step(dt);
-        let moving_outline = self.outline_anim.step(dt);
+        let moving_workspace = self.animation.advance(dt);
         let moving_sidebar = self.sidebar.advance_animations(dt);
-        let moving_lightbox = self.lightbox.as_mut().is_some_and(|lb| lb.advance(dt));
-        let moving_indicator = if let Some(cur) = self.outline_indicator_y.as_mut() {
-            let diff = self.outline_indicator_target - *cur;
-            if diff.abs() < 0.25 {
-                *cur = self.outline_indicator_target;
-                false
-            } else {
-                let factor = 1.0 - (-18.0 * dt).exp();
-                *cur += diff * factor;
-                true
-            }
-        } else {
-            false
-        };
+        let moving_lightbox = self
+            .overlays
+            .lightbox
+            .as_mut()
+            .is_some_and(|lb| lb.advance(dt));
         // a note scrolled down keeps its text at the same screen Y while chrome, padding and the
         // title block above it change height
         let shift = self.note_top_in_window(cx) - before;
@@ -235,11 +285,6 @@ impl Workspace {
             }
         }
         cx.notify();
-        moving_minimal
-            || moving_peek
-            || moving_outline
-            || moving_sidebar
-            || moving_lightbox
-            || moving_indicator
+        moving_workspace || moving_sidebar || moving_lightbox
     }
 }

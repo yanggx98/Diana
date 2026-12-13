@@ -103,7 +103,7 @@ fn new_note_starts_inline_rename_and_escape_cancels(cx: &mut TestAppContext) {
             .as_ref()
             .expect("new note should start inline rename");
         assert!(rename.target.is_note_path(&created));
-        assert!(!w.overlay_open());
+        assert!(!w.overlays.is_covering());
         assert_eq!(rename.input.read(cx).value().as_ref(), "Untitled");
     });
     // Escape cancels inline rename without deleting or renaming the note
@@ -162,7 +162,7 @@ fn deleting_the_open_note_closes_it(cx: &mut TestAppContext) {
     open_note(&f, "a.md", cx);
     let n = note(&f, "a.md");
     f.ws.update(cx, |w, cx| {
-        w.delete = Some(n);
+        w.overlays.delete = Some(n);
         w.commit_delete(cx)
     });
     cx.run_until_parked();
@@ -206,7 +206,7 @@ fn a_new_folder_is_created_and_shown(cx: &mut TestAppContext) {
     confirm_name(&f, "Projects", cx);
     f.ws.read_with(cx, |w, _| {
         assert!(w.rename.as_ref().unwrap().error.is_some());
-        assert!(!w.overlay_open());
+        assert!(!w.overlays.is_covering());
     });
 }
 
@@ -227,7 +227,7 @@ fn creating_nested_folder_expands_parents_inline_and_switches_to_notes_tab(
     f.ws.read_with(cx, |w, _| {
         assert!(w.sidebar.tab == SidebarTab::Notes);
         assert!(w.sidebar.expanded.contains(&work));
-        assert!(!w.overlay_open());
+        assert!(!w.overlays.is_covering());
         let rows = visible_rows(w.tree.as_ref().unwrap(), &w.sidebar.expanded);
         assert_eq!(new_folder_insert_pos(&rows, &root, Some(&root)), (0, 0));
         assert_eq!(new_folder_insert_pos(&rows, &work, Some(&root)), (1, 1));
@@ -349,7 +349,7 @@ fn deleting_a_folder_closes_the_open_note_inside_it(cx: &mut TestAppContext) {
     open_note(&f, "Work/x.md", cx);
     let work = f.dir.path().join("Work");
     f.ws.update(cx, |w, cx| {
-        w.delete_folder = Some(work.clone());
+        w.overlays.delete_folder = Some(work.clone());
         w.commit_delete_folder(cx)
     });
     cx.run_until_parked();
@@ -565,7 +565,7 @@ fn clicking_a_tag_shows_its_notes_in_the_sidebar(cx: &mut TestAppContext) {
         assert!(w.sidebar.tab == SidebarTab::Tags);
         assert_eq!(w.sidebar.selected_tag.as_deref(), Some("rust"));
         // the sidebar was folded away: it comes back to show them
-        assert!(!w.minimal.target_on());
+        assert!(!w.animation.minimal.target_on());
         let rows = w.side_rows();
         assert!(matches!(&rows[0], SideRow::Back(t, 2) if t == "rust"));
         let titles: Vec<_> = rows[1..]
@@ -683,22 +683,22 @@ fn a_clicked_picture_opens_in_a_lightbox_that_escape_closes(cx: &mut TestAppCont
     assert!(editor.update(cx, |e, cx| e.enlarge_picture_at_local(middle, cx)));
     cx.run_until_parked();
     f.ws.read_with(cx, |w, _| {
-        assert!(w.lightbox.is_some());
+        assert!(w.overlays.lightbox.is_some());
         assert!(
-            w.overlay_open(),
+            w.overlays.is_covering(),
             "the wheel and the menus see it as an overlay"
         );
-        assert_eq!(w.lightbox.as_ref().unwrap().current().alt, "pic");
+        assert_eq!(w.overlays.lightbox.as_ref().unwrap().current().alt, "pic");
     });
     // Escape closes it
     cx.simulate_keystrokes("escape");
-    f.ws.read_with(cx, |w, _| assert!(w.lightbox.is_none()));
+    f.ws.read_with(cx, |w, _| assert!(w.overlays.lightbox.is_none()));
     // and so does opening another note while it is up
     assert!(editor.update(cx, |e, cx| e.enlarge_picture_at_local(middle, cx)));
     cx.run_until_parked();
-    f.ws.read_with(cx, |w, _| assert!(w.lightbox.is_some()));
+    f.ws.read_with(cx, |w, _| assert!(w.overlays.lightbox.is_some()));
     f.ws.update(cx, |w, cx| w.close_note(cx));
-    f.ws.read_with(cx, |w, _| assert!(w.lightbox.is_none()));
+    f.ws.read_with(cx, |w, _| assert!(w.overlays.lightbox.is_none()));
 }
 
 #[gpui::test]
@@ -773,8 +773,8 @@ fn card_settings_follow_the_handle_block_instead_of_the_caret(cx: &mut TestAppCo
     let caret = source.find("Second").unwrap() + 3;
     editor.update(cx, |e, cx| e.select_range(caret..caret, cx));
     f.ws.update(cx, |w, cx| {
-        w.block_menu = Some((0, gpui::point(px(100.0), px(150.0))));
-        w.block_menu_page = BlockMenuPage::Callout;
+        w.overlays.block_menu = Some((0, gpui::point(px(100.0), px(150.0))));
+        w.overlays.block_menu_page = BlockMenuPage::Callout;
         w.apply_callout_settings(
             0,
             CalloutUpdate {
@@ -794,7 +794,9 @@ fn card_settings_follow_the_handle_block_instead_of_the_caret(cx: &mut TestAppCo
         assert_eq!(e.doc().selection().head, text.find("Second").unwrap() + 3);
     });
     f.ws.read_with(cx, |w, _| {
-        assert!(w.block_menu_page == BlockMenuPage::Callout && w.block_menu.is_some())
+        assert!(
+            w.overlays.block_menu_page == BlockMenuPage::Callout && w.overlays.block_menu.is_some()
+        )
     });
     editor.update(cx, |e, cx| {
         e.edit(cx, |doc, _| {
@@ -829,8 +831,8 @@ fn a_right_click_in_a_table_cell_opens_the_table_menu(cx: &mut TestAppContext) {
     cx.update(|window, cx| editor.update(cx, |e, cx| e.on_right_mouse_down(&event, window, cx)));
     cx.run_until_parked();
     f.ws.read_with(cx, |w, _| {
-        assert_eq!(w.table_menu, Some(inside));
-        assert!(w.overlay_open());
+        assert_eq!(w.overlays.table_menu, Some(inside));
+        assert!(w.overlays.is_covering());
     });
     // one of its entries edits the table and closes the menu
     editor.update(cx, |e, cx| e.table_op(TableOp::InsertRowBelow, cx));
@@ -856,7 +858,7 @@ fn minimal_mode_shows_the_note_name_unless_the_text_has_it(cx: &mut TestAppConte
     assert_eq!(height(&f, cx).0, 0.0);
     minimal(&f, false, cx);
     assert_eq!(height(&f, cx), (0.0, NOTE_TOP));
-    f.ws.read_with(cx, |w, _| assert!(!w.minimal.target_on()));
+    f.ws.read_with(cx, |w, _| assert!(!w.animation.minimal.target_on()));
 }
 
 #[gpui::test]
@@ -938,23 +940,23 @@ fn the_peek_comes_and_goes_and_starts_over_with_minimal_mode(cx: &mut TestAppCon
     open_note(&f, "a.md", cx);
     // there is no peek outside minimal mode
     cx.update(|window, cx| f.ws.update(cx, |w, cx| w.open_peek(window, cx)));
-    f.ws.read_with(cx, |w, _| assert!(!w.peek.target_on()));
+    f.ws.read_with(cx, |w, _| assert!(!w.animation.peek.target_on()));
     minimal(&f, true, cx);
     cx.update(|window, cx| f.ws.update(cx, |w, cx| w.open_peek(window, cx)));
     f.ws.update(cx, |w, cx| w.advance_animations(10.0, cx));
-    f.ws.read_with(cx, |w, _| assert_eq!(w.peek.eased(), 1.0));
+    f.ws.read_with(cx, |w, _| assert_eq!(w.animation.peek.eased(), 1.0));
     // the mouse leaves: it waits, then goes
     cx.update(|window, cx| f.ws.update(cx, |w, cx| w.schedule_peek_close(window, cx)));
     cx.executor().advance_clock(PEEK_CLOSE_DELAY * 2);
     cx.run_until_parked();
     f.ws.update(cx, |w, cx| w.advance_animations(10.0, cx));
-    f.ws.read_with(cx, |w, _| assert_eq!(w.peek.eased(), 0.0));
+    f.ws.read_with(cx, |w, _| assert_eq!(w.animation.peek.eased(), 0.0));
     // leaving minimal mode drops an open peek at once
     cx.update(|window, cx| f.ws.update(cx, |w, cx| w.open_peek(window, cx)));
     f.ws.update(cx, |w, cx| w.advance_animations(10.0, cx));
     minimal(&f, false, cx);
     f.ws.read_with(cx, |w, _| {
-        assert!(!w.peek.target_on() && w.peek.eased() == 0.0)
+        assert!(!w.animation.peek.target_on() && w.animation.peek.eased() == 0.0)
     });
 }
 
@@ -971,7 +973,7 @@ fn the_peek_follows_where_the_mouse_is(cx: &mut TestAppContext) {
     open_note(&f, "a.md", cx);
     let shown = |f: &Fixture, cx: &mut VisualTestContext| {
         f.ws.update(cx, |w, cx| w.advance_animations(10.0, cx));
-        f.ws.read_with(cx, |w, _| w.peek.eased() == 1.0)
+        f.ws.read_with(cx, |w, _| w.animation.peek.eased() == 1.0)
     };
     // not in normal mode, and not while the transition is still going
     pointer(&f, 2.0, cx);
@@ -985,10 +987,10 @@ fn the_peek_follows_where_the_mouse_is(cx: &mut TestAppContext) {
     assert!(shown(&f, cx));
     pointer(&f, HEADER_HEIGHT, cx);
     pointer(&f, PEEK_HEIGHT, cx);
-    f.ws.read_with(cx, |w, _| assert!(w.peek_close.is_none()));
+    f.ws.read_with(cx, |w, _| assert!(w.animation.peek_close.is_none()));
     // well below it: it goes after the wait
     pointer(&f, 300.0, cx);
-    f.ws.read_with(cx, |w, _| assert!(w.peek_close.is_some()));
+    f.ws.read_with(cx, |w, _| assert!(w.animation.peek_close.is_some()));
     cx.executor().advance_clock(PEEK_CLOSE_DELAY * 2);
     cx.run_until_parked();
     assert!(!shown(&f, cx));
@@ -1000,6 +1002,31 @@ fn the_peek_follows_where_the_mouse_is(cx: &mut TestAppContext) {
     cx.executor().advance_clock(PEEK_CLOSE_DELAY * 2);
     cx.run_until_parked();
     assert!(shown(&f, cx));
+}
+
+#[gpui::test]
+fn a_covering_menu_keeps_the_peek_open_until_dismissed(cx: &mut TestAppContext) {
+    let (fixture, cx) = open_vault(&[("a.md", b"text")], cx);
+    open_note(&fixture, "a.md", cx);
+    minimal(&fixture, true, cx);
+    pointer(&fixture, 2.0, cx);
+    pointer(&fixture, 300.0, cx);
+    fixture.ws.update(cx, |workspace, cx| {
+        workspace.open_menu(note(&fixture, "a.md"), gpui::point(px(50.0), px(50.0)), cx);
+    });
+    cx.executor().advance_clock(PEEK_CLOSE_DELAY * 2);
+    cx.run_until_parked();
+    fixture.ws.update(cx, |workspace, _| {
+        assert!(workspace.animation.peek.target_on());
+        assert!(workspace.animation.peek_close.is_none());
+        workspace.overlays.menu = None;
+    });
+    pointer(&fixture, 300.0, cx);
+    cx.executor().advance_clock(PEEK_CLOSE_DELAY * 2);
+    cx.run_until_parked();
+    fixture.ws.read_with(cx, |workspace, _| {
+        assert!(!workspace.animation.peek.target_on());
+    });
 }
 
 #[gpui::test]
@@ -1019,18 +1046,21 @@ fn pick(f: &Fixture, target: PickerTarget, event: PickerEvent, cx: &mut VisualTe
     cx.update(|window, cx| {
         f.ws.update(cx, |w, cx| w.open_emoji_picker(target, window, cx))
     });
-    let view =
-        f.ws.read_with(cx, |w, _| w.emoji_picker.as_ref().map(|p| p.view.clone()));
+    let view = f.ws.read_with(cx, |w, _| {
+        w.overlays.emoji_picker.as_ref().map(|p| p.view.clone())
+    });
     let view = view.expect("the picker opened");
     view.update(cx, |_, cx| cx.emit(event));
     cx.run_until_parked();
-    assert!(f.ws.read_with(cx, |w, _| w.emoji_picker.is_none()));
+    assert!(f.ws.read_with(cx, |w, _| w.overlays.emoji_picker.is_none()));
 }
 
 fn search_panel(f: &Fixture, cx: &mut VisualTestContext) -> Entity<SearchPanel> {
     cx.update(|window, cx| f.ws.update(cx, |w, cx| w.open_search(window, cx)));
-    f.ws.read_with(cx, |w, _| w.search_panel.as_ref().map(|p| p.view.clone()))
-        .expect("the panel opened")
+    f.ws.read_with(cx, |w, _| {
+        w.overlays.search_panel.as_ref().map(|p| p.view.clone())
+    })
+    .expect("the panel opened")
 }
 
 fn selection_text(f: &Fixture, cx: &mut VisualTestContext) -> String {
@@ -1114,7 +1144,7 @@ fn escape_closes_the_search_panel(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
-    assert!(f.ws.read_with(cx, |w, _| w.search_panel.is_none()));
+    assert!(f.ws.read_with(cx, |w, _| w.overlays.search_panel.is_none()));
 }
 
 #[gpui::test]
@@ -1126,10 +1156,10 @@ fn the_search_shortcut_opens_and_closes_the_panel(cx: &mut TestAppContext) {
     cx.update(|window, cx| editor.read(cx).focus_handle(cx).focus(window, cx));
     cx.dispatch_action(FindInVault);
     cx.run_until_parked();
-    assert!(f.ws.read_with(cx, |w, _| w.search_panel.is_some()));
+    assert!(f.ws.read_with(cx, |w, _| w.overlays.search_panel.is_some()));
     cx.dispatch_action(FindInVault);
     cx.run_until_parked();
-    assert!(f.ws.read_with(cx, |w, _| w.search_panel.is_none()));
+    assert!(f.ws.read_with(cx, |w, _| w.overlays.search_panel.is_none()));
 }
 
 #[gpui::test]
@@ -1139,10 +1169,10 @@ fn ctrl_space_opens_and_closes_the_search_panel(cx: &mut TestAppContext) {
     // no click, no focus: this is the app right after start
     cx.simulate_keystrokes("ctrl-space");
     cx.run_until_parked();
-    assert!(f.ws.read_with(cx, |w, _| w.search_panel.is_some()));
+    assert!(f.ws.read_with(cx, |w, _| w.overlays.search_panel.is_some()));
     cx.simulate_keystrokes("ctrl-space");
     cx.run_until_parked();
-    assert!(f.ws.read_with(cx, |w, _| w.search_panel.is_none()));
+    assert!(f.ws.read_with(cx, |w, _| w.overlays.search_panel.is_none()));
 }
 
 #[gpui::test]
@@ -1161,14 +1191,14 @@ fn shift_f_and_p_open_search_while_editor_has_focus(cx: &mut TestAppContext) {
 
     cx.simulate_keystrokes(command!("shift-f"));
     cx.run_until_parked();
-    assert!(f.ws.read_with(cx, |w, _| w.search_panel.is_some()));
+    assert!(f.ws.read_with(cx, |w, _| w.overlays.search_panel.is_some()));
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
-    assert!(f.ws.read_with(cx, |w, _| w.search_panel.is_none()));
+    assert!(f.ws.read_with(cx, |w, _| w.overlays.search_panel.is_none()));
 
     cx.simulate_keystrokes(command!("p"));
     cx.run_until_parked();
-    assert!(f.ws.read_with(cx, |w, _| w.search_panel.is_some()));
+    assert!(f.ws.read_with(cx, |w, _| w.overlays.search_panel.is_some()));
 }
 
 #[gpui::test]
@@ -1182,7 +1212,7 @@ fn a_click_outside_closes_the_search_panel(cx: &mut TestAppContext) {
         gpui::Modifiers::default(),
     );
     cx.run_until_parked();
-    assert!(f.ws.read_with(cx, |w, _| w.search_panel.is_none()));
+    assert!(f.ws.read_with(cx, |w, _| w.overlays.search_panel.is_none()));
 }
 
 #[gpui::test]
@@ -1198,7 +1228,7 @@ fn choosing_a_match_opens_the_note_and_selects_it(cx: &mut TestAppContext) {
         })
     });
     cx.run_until_parked();
-    assert!(f.ws.read_with(cx, |w, _| w.search_panel.is_none()));
+    assert!(f.ws.read_with(cx, |w, _| w.overlays.search_panel.is_none()));
     assert_eq!(
         f.ws.read_with(cx, |w, _| w.selected.clone()).unwrap().title,
         "b"
@@ -1253,7 +1283,7 @@ fn the_emoji_picker_needs_an_open_note_to_insert_into(cx: &mut TestAppContext) {
             w.open_emoji_picker(PickerTarget::Insert, window, cx)
         })
     });
-    assert!(f.ws.read_with(cx, |w, _| w.emoji_picker.is_none()));
+    assert!(f.ws.read_with(cx, |w, _| w.overlays.emoji_picker.is_none()));
 }
 
 #[gpui::test]
@@ -1652,7 +1682,7 @@ fn a_save_never_overwrites_an_outside_change(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(fs::read(f.dir.path().join("n.md")).unwrap(), b"theirs\n");
     assert_eq!(save_state(&f, cx), SaveState::Conflict);
-    assert!(f.ws.read_with(cx, |w, _| w.dialog.is_some()));
+    assert!(f.ws.read_with(cx, |w, _| w.overlays.dialog.is_some()));
     // the edit is still in the editor, and autosave stays paused
     type_text(&f, "Y", cx);
     cx.executor()
@@ -1688,7 +1718,7 @@ fn watched_changes_reload_the_open_note_or_raise_the_conflict(cx: &mut TestAppCo
     });
     cx.run_until_parked();
     assert_eq!(text(&f, cx), "new\n");
-    assert!(f.ws.read_with(cx, |w, _| w.dialog.is_none()));
+    assert!(f.ws.read_with(cx, |w, _| w.overlays.dialog.is_none()));
     // a change to another note does not touch the open one
     fs::write(f.dir.path().join("other.md"), b"changed\n").unwrap();
     f.ws.update(cx, |w, cx| {
@@ -1704,7 +1734,7 @@ fn watched_changes_reload_the_open_note_or_raise_the_conflict(cx: &mut TestAppCo
     });
     cx.run_until_parked();
     assert_eq!(save_state(&f, cx), SaveState::Conflict);
-    assert!(f.ws.read_with(cx, |w, _| w.dialog.is_some()));
+    assert!(f.ws.read_with(cx, |w, _| w.overlays.dialog.is_some()));
     assert_eq!(fs::read(&path).unwrap(), b"theirs\n");
 }
 
@@ -1753,7 +1783,7 @@ fn an_outside_change_without_edits_reloads_silently(cx: &mut TestAppContext) {
         editor.read_with(cx, |e, _| e.doc().text().to_owned()),
         "new\n"
     );
-    assert!(f.ws.read_with(cx, |w, _| w.dialog.is_none()));
+    assert!(f.ws.read_with(cx, |w, _| w.overlays.dialog.is_none()));
     assert_eq!(save_state(&f, cx), SaveState::Saved);
 }
 
@@ -1855,13 +1885,16 @@ fn editor_text(editor: &Entity<Editor>, cx: &VisualTestContext) -> String {
 }
 
 fn slash_open(f: &Fixture, cx: &VisualTestContext) -> bool {
-    f.ws.read_with(cx, |w, _| w.slash_menu.is_some())
+    f.ws.read_with(cx, |w, _| w.overlays.slash_menu.is_some())
 }
 
 #[gpui::test]
 fn typing_a_slash_shows_the_menu_and_enter_runs_the_command(cx: &mut TestAppContext) {
     let (f, editor, cx) = open_and_type("x\n\n", "/tab", cx);
     assert!(slash_open(&f, cx));
+    f.ws.read_with(cx, |workspace, _| {
+        assert!(!workspace.overlays.is_covering())
+    });
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert!(editor_text(&editor, cx).starts_with("x\n\n| Column 1 |"));
@@ -1896,7 +1929,7 @@ fn the_emoji_command_opens_the_picker(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert_eq!(editor_text(&editor, cx), "x ");
-    assert!(f.ws.read_with(cx, |w, _| w.emoji_picker.is_some()));
+    assert!(f.ws.read_with(cx, |w, _| w.overlays.emoji_picker.is_some()));
     assert!(!slash_open(&f, cx));
 }
 
@@ -2135,9 +2168,9 @@ fn block_menu_supports_arrow_navigation_and_enter_confirm(cx: &mut TestAppContex
         window.focus(&focus, cx);
     });
     f.ws.update(cx, |w, cx| {
-        w.block_menu = Some((0, gpui::point(px(40.0), px(80.0))));
-        w.block_menu_page = BlockMenuPage::Actions;
-        w.block_menu_selected = 0;
+        w.overlays.block_menu = Some((0, gpui::point(px(40.0), px(80.0))));
+        w.overlays.block_menu_page = BlockMenuPage::Actions;
+        w.overlays.block_menu_selected = 0;
         cx.notify();
     });
     cx.run_until_parked();
@@ -2154,20 +2187,20 @@ fn block_menu_supports_arrow_navigation_and_enter_confirm(cx: &mut TestAppContex
     // First row on a convertible block is "Turn into": Right/Enter opens the Convert submenu.
     cx.simulate_keystrokes("right");
     assert!(f.ws.read_with(cx, |w, _| {
-        w.block_menu_page == BlockMenuPage::Convert && w.block_menu_selected == 1
+        w.overlays.block_menu_page == BlockMenuPage::Convert && w.overlays.block_menu_selected == 1
     }));
 
     // Left returns to Actions.
     cx.simulate_keystrokes("left");
     assert!(f.ws.read_with(cx, |w, _| {
-        w.block_menu_page == BlockMenuPage::Actions && w.block_menu_selected == 0
+        w.overlays.block_menu_page == BlockMenuPage::Actions && w.overlays.block_menu_selected == 0
     }));
 
     // Enter opens Convert (selected = 1 = Paragraph), Down moves to Heading 1, Enter converts
     // without also inserting a newline into the editor.
     cx.simulate_keystrokes("enter down enter");
     cx.run_until_parked();
-    assert!(f.ws.read_with(cx, |w, _| w.block_menu.is_none()));
+    assert!(f.ws.read_with(cx, |w, _| w.overlays.block_menu.is_none()));
     let text = editor.read_with(cx, |e, _| e.doc().text().to_owned());
     assert_eq!(text, "# First paragraph\n\nSecond paragraph\n");
 }

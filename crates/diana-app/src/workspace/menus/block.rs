@@ -128,8 +128,8 @@ impl Workspace {
                     .child(icon(IconName::ChevronLeft).size(px(13.0)))
                     .child(tr("block_menu_back"))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.block_menu_page = BlockMenuPage::Actions;
-                        this.block_menu_selected = 0;
+                        this.overlays.block_menu_page = BlockMenuPage::Actions;
+                        this.overlays.block_menu_selected = 0;
                         cx.notify();
                     })),
             )
@@ -142,7 +142,7 @@ impl Workspace {
                     .truncate()
                     .child(tr("card_menu_style")),
             );
-        let selected_row = self.block_menu_selected;
+        let selected_row = self.overlays.block_menu_selected;
         v_flex()
             .child(head)
             .child(div().my_1().h(px(1.0)).bg(border))
@@ -165,7 +165,7 @@ impl Workspace {
                         })
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
-                                this.block_menu = None;
+                                this.overlays.block_menu = None;
                                 if let Some(editor) = this.editor.clone() {
                                     editor.update(cx, |e, cx| e.set_card_style(start, choice, cx));
                                 }
@@ -180,7 +180,7 @@ impl Workspace {
 
     /// Returns the ordered keyboard-selectable items for the currently open block menu page.
     fn block_menu_items(&self, cx: &App) -> Vec<BlockMenuItem> {
-        let Some((index, _)) = self.block_menu else {
+        let Some((index, _)) = self.overlays.block_menu else {
             return Vec::new();
         };
         let Some(editor) = self.editor.as_ref().map(|e| e.read(cx)) else {
@@ -190,7 +190,7 @@ impl Workspace {
         let convertible = editor.block_can_turn_into(index);
         let callout = editor.callout_for_block(index);
         let card = editor.card_for_block(index);
-        match self.block_menu_page {
+        match self.overlays.block_menu_page {
             BlockMenuPage::Convert if convertible => {
                 let mut items = vec![BlockMenuItem::Back(BlockMenuPage::Actions)];
                 items.extend(
@@ -253,17 +253,17 @@ impl Workspace {
         let mut closed = false;
         match item {
             BlockMenuItem::CardOpen(url) => {
-                self.block_menu = None;
+                self.overlays.block_menu = None;
                 closed = true;
                 cx.open_url(&url);
             }
             BlockMenuItem::CardCopy(url) => {
-                self.block_menu = None;
+                self.overlays.block_menu = None;
                 closed = true;
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(url));
             }
             BlockMenuItem::CardEdit(start) => {
-                self.block_menu = None;
+                self.overlays.block_menu = None;
                 closed = true;
                 if let Some(editor) = self.editor.clone() {
                     editor.update(cx, |e, cx| e.edit_card_source(start, cx));
@@ -273,18 +273,18 @@ impl Workspace {
                 }
             }
             BlockMenuItem::CardRefresh(start) => {
-                self.block_menu = None;
+                self.overlays.block_menu = None;
                 closed = true;
                 if let Some(editor) = self.editor.clone() {
                     editor.update(cx, |e, cx| e.refresh_card(start, cx));
                 }
             }
             BlockMenuItem::CardStyleMenu => {
-                self.block_menu_page = BlockMenuPage::CardStyle;
-                self.block_menu_selected = 0;
+                self.overlays.block_menu_page = BlockMenuPage::CardStyle;
+                self.overlays.block_menu_selected = 0;
             }
             BlockMenuItem::CardToLink(start) => {
-                self.block_menu = None;
+                self.overlays.block_menu = None;
                 closed = true;
                 if let Some(editor) = self.editor.clone() {
                     editor.update(cx, |e, cx| e.convert_card_to_link(start, cx));
@@ -294,15 +294,15 @@ impl Workspace {
                 }
             }
             BlockMenuItem::CalloutSettings => {
-                self.block_menu_page = BlockMenuPage::Callout;
-                self.block_menu_selected = 0;
+                self.overlays.block_menu_page = BlockMenuPage::Callout;
+                self.overlays.block_menu_selected = 0;
             }
             BlockMenuItem::TurnIntoMenu => {
-                self.block_menu_page = BlockMenuPage::Convert;
-                self.block_menu_selected = 1;
+                self.overlays.block_menu_page = BlockMenuPage::Convert;
+                self.overlays.block_menu_selected = 1;
             }
             BlockMenuItem::MoveUp(index) => {
-                self.block_menu = None;
+                self.overlays.block_menu = None;
                 closed = true;
                 if let Some(editor) = self.editor.clone() {
                     editor.update(cx, |e, cx| e.move_block(index, index.saturating_sub(1), cx));
@@ -312,7 +312,7 @@ impl Workspace {
                 }
             }
             BlockMenuItem::MoveDown(index) => {
-                self.block_menu = None;
+                self.overlays.block_menu = None;
                 closed = true;
                 if let Some(editor) = self.editor.clone() {
                     editor.update(cx, |e, cx| e.move_block(index, index + 2, cx));
@@ -322,7 +322,7 @@ impl Workspace {
                 }
             }
             BlockMenuItem::CopyBlock(index) => {
-                self.block_menu = None;
+                self.overlays.block_menu = None;
                 closed = true;
                 if let Some(editor) = self.editor.clone() {
                     editor.update(cx, |e, cx| {
@@ -334,7 +334,7 @@ impl Workspace {
                 }
             }
             BlockMenuItem::DeleteBlock(index) => {
-                self.block_menu = None;
+                self.overlays.block_menu = None;
                 closed = true;
                 if let Some(editor) = self.editor.clone() {
                     editor.update(cx, |e, cx| e.delete_block(index, cx));
@@ -344,11 +344,11 @@ impl Workspace {
                 }
             }
             BlockMenuItem::Back(page) => {
-                self.block_menu_page = page;
-                self.block_menu_selected = 0;
+                self.overlays.block_menu_page = page;
+                self.overlays.block_menu_selected = 0;
             }
             BlockMenuItem::TurnInto(index, target) => {
-                self.block_menu = None;
+                self.overlays.block_menu = None;
                 closed = true;
                 if let Some(editor) = self.editor.clone() {
                     editor.update(cx, |e, cx| e.turn_block_into(index, target, cx));
@@ -358,7 +358,7 @@ impl Workspace {
                 }
             }
             BlockMenuItem::SetCardStyle(start, choice) => {
-                self.block_menu = None;
+                self.overlays.block_menu = None;
                 closed = true;
                 if let Some(editor) = self.editor.clone() {
                     editor.update(cx, |e, cx| e.set_card_style(start, choice, cx));
@@ -380,7 +380,7 @@ impl Workspace {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.block_menu.is_none() {
+        if self.overlays.block_menu.is_none() {
             return false;
         }
         match key {
@@ -390,8 +390,8 @@ impl Workspace {
                     return false;
                 }
                 let len = items.len();
-                let cur = self.block_menu_selected.min(len - 1);
-                self.block_menu_selected = if key == "up" {
+                let cur = self.overlays.block_menu_selected.min(len - 1);
+                self.overlays.block_menu_selected = if key == "up" {
                     (cur + len - 1) % len
                 } else {
                     (cur + 1) % len
@@ -402,7 +402,11 @@ impl Workspace {
             "enter" => {
                 let items = self.block_menu_items(cx);
                 if let Some(item) = items
-                    .get(self.block_menu_selected.min(items.len().saturating_sub(1)))
+                    .get(
+                        self.overlays
+                            .block_menu_selected
+                            .min(items.len().saturating_sub(1)),
+                    )
                     .cloned()
                 {
                     self.run_block_menu_item(item, window, cx);
@@ -417,7 +421,11 @@ impl Workspace {
                     | BlockMenuItem::CardStyleMenu
                     | BlockMenuItem::CalloutSettings),
                 ) = items
-                    .get(self.block_menu_selected.min(items.len().saturating_sub(1)))
+                    .get(
+                        self.overlays
+                            .block_menu_selected
+                            .min(items.len().saturating_sub(1)),
+                    )
                     .cloned()
                 {
                     self.run_block_menu_item(item, window, cx);
@@ -426,7 +434,7 @@ impl Workspace {
                 false
             }
             "left" => {
-                let back = match self.block_menu_page {
+                let back = match self.overlays.block_menu_page {
                     BlockMenuPage::Actions => return false,
                     BlockMenuPage::Convert | BlockMenuPage::CardStyle | BlockMenuPage::Callout => {
                         BlockMenuPage::Actions
@@ -435,8 +443,8 @@ impl Workspace {
                         BlockMenuPage::Callout
                     }
                 };
-                self.block_menu_page = back;
-                self.block_menu_selected = 0;
+                self.overlays.block_menu_page = back;
+                self.overlays.block_menu_selected = 0;
                 cx.notify();
                 true
             }
@@ -449,7 +457,7 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
-        let (index, at) = self.block_menu?;
+        let (index, at) = self.overlays.block_menu?;
         let editor = self.editor.as_ref()?.read(cx);
         let (up, down) = editor.block_moves(index);
         let convertible = editor.block_can_turn_into(index);
@@ -457,12 +465,12 @@ impl Workspace {
         let card = editor.card_for_block(index);
         let t = cx.theme();
         let (border, muted, hover) = (t.border, t.muted_foreground, t.list_hover);
-        let selected_row = self.block_menu_selected;
+        let selected_row = self.overlays.block_menu_selected;
         let action_row = |id, icon_name, label, focused: bool, cx: &mut Context<Self>| {
             block_menu_row(id, icon_name, label, cx)
                 .when(focused, |row| row.bg(hover))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.block_menu = None;
+                    this.overlays.block_menu = None;
                     if let Some(editor) = this.editor.clone() {
                         editor.update(cx, |editor, cx| match id {
                             "block-clip" => {
@@ -505,7 +513,7 @@ impl Workspace {
                         )
                         .when(f_open, |row| row.bg(hover))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.block_menu = None;
+                            this.overlays.block_menu = None;
                             cx.open_url(&url_open);
                             cx.notify();
                         })),
@@ -514,7 +522,7 @@ impl Workspace {
                         block_menu_row("block-card-copy", IconName::Copy, tr("card_menu_copy"), cx)
                             .when(f_copy, |row| row.bg(hover))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.block_menu = None;
+                                this.overlays.block_menu = None;
                                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(
                                     url_copy.clone(),
                                 ));
@@ -525,7 +533,7 @@ impl Workspace {
                         block_menu_row("block-card-edit", IconName::Code, tr("card_menu_edit"), cx)
                             .when(f_edit, |row| row.bg(hover))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.block_menu = None;
+                                this.overlays.block_menu = None;
                                 if let Some(editor) = this.editor.clone() {
                                     editor.update(cx, |e, cx| e.edit_card_source(start, cx));
                                 }
@@ -542,7 +550,7 @@ impl Workspace {
                         )
                         .when(f_refresh, |row| row.bg(hover))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.block_menu = None;
+                            this.overlays.block_menu = None;
                             if let Some(editor) = this.editor.clone() {
                                 editor.update(cx, |e, cx| e.refresh_card(start, cx));
                             }
@@ -571,8 +579,8 @@ impl Workspace {
                                 .text_color(muted),
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.block_menu_page = BlockMenuPage::CardStyle;
-                            this.block_menu_selected = 0;
+                            this.overlays.block_menu_page = BlockMenuPage::CardStyle;
+                            this.overlays.block_menu_selected = 0;
                             cx.notify();
                         })),
                     )
@@ -586,7 +594,7 @@ impl Workspace {
                         .when(f_link, |row| row.bg(hover))
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
-                                this.block_menu = None;
+                                this.overlays.block_menu = None;
                                 if let Some(editor) = this.editor.clone() {
                                     editor.update(cx, |e, cx| e.convert_card_to_link(start, cx));
                                 }
@@ -608,8 +616,8 @@ impl Workspace {
                         .when(focused, |row| row.bg(hover))
                         .child(icon(IconName::ChevronRight))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.block_menu_page = BlockMenuPage::Callout;
-                            this.block_menu_selected = 0;
+                            this.overlays.block_menu_page = BlockMenuPage::Callout;
+                            this.overlays.block_menu_selected = 0;
                             cx.notify();
                         })),
                     )
@@ -621,8 +629,8 @@ impl Workspace {
                             .when(focused, |row| row.bg(hover))
                             .child(icon(IconName::ChevronRight))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.block_menu_page = BlockMenuPage::Convert;
-                                this.block_menu_selected = 1;
+                                this.overlays.block_menu_page = BlockMenuPage::Convert;
+                                this.overlays.block_menu_selected = 1;
                                 cx.notify();
                             })),
                     )
@@ -667,7 +675,7 @@ impl Workspace {
                 })
                 .into_any_element()
         };
-        let page = self.block_menu_page;
+        let page = self.overlays.block_menu_page;
         let content = if page == BlockMenuPage::Convert && convertible {
             v_flex()
                 .child(
@@ -680,8 +688,8 @@ impl Workspace {
                     .when(selected_row == 0, |row| row.bg(hover))
                     .child(div().text_sm().child(tr("turn_into")))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.block_menu_page = BlockMenuPage::Actions;
-                        this.block_menu_selected = 0;
+                        this.overlays.block_menu_page = BlockMenuPage::Actions;
+                        this.overlays.block_menu_selected = 0;
                         cx.notify();
                     })),
                 )
@@ -690,7 +698,7 @@ impl Workspace {
                         block_menu_row(id, icon_name, tr(label_key), cx)
                             .when(selected_row == idx + 1, |row| row.bg(hover))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.block_menu = None;
+                                this.overlays.block_menu = None;
                                 if let Some(editor) = this.editor.clone() {
                                     editor.update(cx, |e, cx| e.turn_block_into(index, target, cx));
                                 }
@@ -739,7 +747,7 @@ impl Workspace {
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .child(content)
         .with_animation(
-            ("block-menu-pop", self.block_menu_seq),
+            ("block-menu-pop", self.overlays.block_menu_seq),
             Animation::new(crate::popover::POP_DURATION)
                 .with_easing(crate::popover::ease_out_cubic),
             move |menu, delta| {
@@ -755,7 +763,7 @@ impl Workspace {
         );
         let close =
             |this: &mut Self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
-                this.block_menu = None;
+                this.overlays.block_menu = None;
                 cx.notify();
             };
         Some(

@@ -14,8 +14,8 @@ impl Workspace {
         const MARGIN: f32 = 8.0;
         let editor = self.editor.as_ref()?;
         if self.view != ViewMode::Live
-            || self.overlay_open()
-            || self.slash_menu.is_some()
+            || self.overlays.is_covering()
+            || self.overlays.slash_menu.is_some()
             || !editor.focus_handle(cx).is_focused(window)
         {
             return None;

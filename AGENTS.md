@@ -79,6 +79,8 @@ Before declaring work done: `cargo fmt --all`, clippy clean, tests pass. If you 
 
 ## Architecture guidelines
 
+- **Overlays and transitions**: `workspace/overlays.rs` owns transient menus, pickers and dialogs. `OverlayState::is_covering` excludes slash and link suggestions so they do not suppress themselves. Inline rename, properties editing and find-in-note remain separate. `workspace/animation.rs` owns `WorkspaceAnimation` (minimal mode, peek, outline and frame timing); smooth wheel scrolling keeps its own frame loop. Advance sidebar and lightbox animations even when another transition is active.
+
 - **Sidebar state**: `workspace/sidebar/mod.rs` owns `SidebarState` (search input and subscription, expanded folders, tags navigation, scroll handles and sidebar animations). Keep the vault tree, selected note and tag index on the workspace side. Delegate the sidebar part of vault switches and frame updates to `reset_for_vault` and `advance_animations`.
 
 - **Workspace modules**: Keep a single `Workspace` entity in `workspace/mod.rs`. Group related methods in child modules with `impl Workspace`, keeping helpers private and cross-module methods scoped to the workspace. `workspace/persistence.rs` coordinates saves and pending Git operations; `save.rs` makes UI-free save decisions. `workspace/watching.rs` handles external changes. Keep regression tests in `workspace/tests/mod.rs`.

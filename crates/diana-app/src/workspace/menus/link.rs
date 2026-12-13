@@ -3,12 +3,12 @@ use super::*;
 impl Workspace {
     pub(in crate::workspace) fn on_link_suggest_changed(&mut self, cx: &mut Context<Self>) {
         let Some(editor) = self.editor.clone() else {
-            self.link_menu = None;
+            self.overlays.link_menu = None;
             return;
         };
         let trigger = editor.read(cx).link_trigger().cloned();
         let Some(trigger) = trigger else {
-            self.link_menu = None;
+            self.overlays.link_menu = None;
             editor.update(cx, |e, _| e.set_link_suggest_active(false));
             cx.notify();
             return;
@@ -121,14 +121,15 @@ impl Workspace {
         };
 
         if matches.is_empty() {
-            self.link_menu = None;
+            self.overlays.link_menu = None;
             editor.update(cx, |e, _| e.set_link_suggest_active(false));
         } else {
             let selected = self
+                .overlays
                 .link_menu
                 .as_ref()
                 .map_or(0, |m| m.selected.min(matches.len() - 1));
-            self.link_menu = Some(OpenLinkMenu { matches, selected });
+            self.overlays.link_menu = Some(OpenLinkMenu { matches, selected });
             editor.update(cx, |e, _| e.set_link_suggest_active(true));
         }
         cx.notify();
@@ -139,7 +140,7 @@ impl Workspace {
         key: SlashKey,
         cx: &mut Context<Self>,
     ) {
-        let Some(menu) = &mut self.link_menu else {
+        let Some(menu) = &mut self.overlays.link_menu else {
             return;
         };
         if menu.matches.is_empty() {
@@ -164,7 +165,7 @@ impl Workspace {
                 self.accept_link_completion(idx, cx);
             }
             SlashKey::Close => {
-                self.link_menu = None;
+                self.overlays.link_menu = None;
                 cx.notify();
             }
         }
@@ -172,6 +173,7 @@ impl Workspace {
 
     fn accept_link_completion(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(candidate) = self
+            .overlays
             .link_menu
             .as_ref()
             .and_then(|m| m.matches.get(index))
@@ -185,7 +187,7 @@ impl Workspace {
         let Some(from_dir) = current.path.parent() else {
             return;
         };
-        self.link_menu = None;
+        self.overlays.link_menu = None;
         match candidate {
             LinkCandidate::Note(target) => {
                 let Some(rel_path) = diana_core::link::relative_note_link(from_dir, &target.path)
@@ -250,8 +252,8 @@ impl Workspace {
         const GAP: f32 = 4.0;
         const MARGIN: f32 = 8.0;
 
-        let menu = self.link_menu.as_ref()?;
-        if menu.matches.is_empty() || self.overlay_open() {
+        let menu = self.overlays.link_menu.as_ref()?;
+        if menu.matches.is_empty() || self.overlays.is_covering() {
             return None;
         }
         let editor = self.editor.as_ref()?;
