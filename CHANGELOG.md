@@ -7,6 +7,8 @@ may change behaviour).
 
 ## [Unreleased]
 
+- Unify Live mode spacing between paragraphs, headings, lists, quotes and rendered blocks. Adjacent cards and code blocks share a margin, and explicit blank lines keep their full height.
+
 - Sync after pending saves finish. Review Git conflicts in Live mode with word highlights and keep the local, remote or both versions per section. Use Source for manual edits. Continue sync leaves unrelated files unstaged.
 
 - Preview paired deletion in coral in Live mode. Backspace and Delete unwrap inline formatting or remove empty pairs in one undoable step. Toggle it in Settings > Editor.

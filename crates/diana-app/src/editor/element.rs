@@ -3053,7 +3053,7 @@ impl Prepaint {
                 ));
             }
             if line.rule {
-                let y = top + (line.height - metrics.rule_thickness) * 0.5;
+                let y = top + line.pad_top + (line.line_height - metrics.rule_thickness) * 0.5;
                 window.paint_quad(fill(
                     Bounds::new(
                         point(bounds.origin.x + line.x, y),
@@ -3441,7 +3441,7 @@ impl Prepaint {
                 ));
             }
             if line.rule {
-                let y = top + (line.height - metrics.rule_thickness) * 0.5;
+                let y = top + line.pad_top + (line.line_height - metrics.rule_thickness) * 0.5;
                 window.paint_quad(fill(
                     Bounds::new(
                         point(bounds.origin.x + line.x, y),

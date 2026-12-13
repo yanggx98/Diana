@@ -137,6 +137,7 @@ pub struct LineLayout {
     pub wrap_width: Pixels,
     /// Space above the first and below the last line of a code block.
     pub pad_top: Pixels,
+    outer_top: Pixels,
     pub pad_bottom: Pixels,
     /// Quote depth, code block membership and rule flag, for painting.
     pub quote: u8,
@@ -1013,6 +1014,7 @@ impl LayoutCache {
                 x,
                 wrap_width,
                 pad_top: Pixels::ZERO,
+                outer_top: Pixels::ZERO,
                 pad_bottom: Pixels::ZERO,
                 quote: block.map_or(0, |b| b.quote),
                 code,
@@ -1708,6 +1710,47 @@ fn hide_pack_emoji_runs(text: &str, runs: Vec<TextRun>, cx: &gpui::App) -> Vec<T
     out
 }
 
+#[derive(Clone, Copy)]
+enum Flow {
+    Break,
+    Body,
+    Heading(u8),
+    List,
+    Quote,
+    Rule,
+    Table,
+    Frame(Pixels),
+}
+
+impl Flow {
+    fn gap_after(
+        self,
+        previous: Self,
+        typography: &Typography,
+        em: Pixels,
+        new_item: bool,
+    ) -> Pixels {
+        use Flow::*;
+        let block = px(typography.block_margin.max(0.0));
+        let heading = |level| super::style::heading_padding(level, em, typography.heading_spacing);
+        match (previous, self) {
+            (Frame(bottom), Frame(top)) => (top - bottom).max(Pixels::ZERO),
+            (_, Frame(top)) => top,
+            (Break, _) | (_, Break | Table) => Pixels::ZERO,
+            (Frame(bottom), Heading(level)) => (heading(level).0 - bottom).max(Pixels::ZERO),
+            (Frame(_), _) => Pixels::ZERO,
+            (_, Heading(level)) => heading(level).0,
+            (Heading(level), _) => heading(level).1,
+            (List, List) if new_item => px(typography.list_item_spacing.max(0.0)),
+            (List, List) | (Quote, Quote) => Pixels::ZERO,
+            (Body, Body) => px(typography.paragraph_spacing.max(0.0)),
+            (Body, List | Quote) => block * 0.5,
+            (Table, _) => block,
+            _ => block * 0.6,
+        }
+    }
+}
+
 impl EditorLayout {
     /// Sets each line's padding (blocks, headings, paragraphs and list items) and heights,
     /// and stacks the lines from the top.
@@ -1783,82 +1826,8 @@ impl EditorLayout {
             .iter()
             .map(|l| l.display.as_ref().is_some_and(|d| d.block.code_start))
             .collect();
-        let is_list: Vec<bool> = self
-            .lines
-            .iter()
-            .enumerate()
-            .map(|(idx, l)| {
-                !codes[idx]
-                    && !callout_is_header[idx]
-                    && l.display.as_ref().is_some_and(|d| d.block.indent > 0)
-            })
-            .collect();
-        let list_item_start: Vec<bool> = self
-            .lines
-            .iter()
-            .enumerate()
-            .map(|(idx, l)| {
-                is_list[idx] && l.display.as_ref().is_some_and(|d| d.block.gutter.is_some())
-            })
-            .collect();
-        let is_quote: Vec<bool> = self
-            .lines
-            .iter()
-            .enumerate()
-            .map(|(idx, l)| l.quote > 0 && !codes[idx] && !callout_is_header[idx])
-            .collect();
-        let is_hidden: Vec<bool> = self
-            .lines
-            .iter()
-            .map(|l| {
-                l.front_matter_hidden
-                    || l.diagram_hidden
-                    || l.card_hidden
-                    || l.callout_folded
-                    || l.code == CodeLine::HiddenFence
-                    || l.table.as_ref().is_some_and(|t| t.delimiter)
-            })
-            .collect();
-        let is_empty: Vec<bool> = self
-            .lines
-            .iter()
-            .enumerate()
-            .map(|(idx, l)| {
-                l.len == 0
-                    && !is_hidden[idx]
-                    && !l.rule
-                    && l.image.is_none()
-                    && l.card.is_none()
-                    && l.table.is_none()
-                    && !codes[idx]
-                    && callout_starts[idx].is_none()
-                    && !is_quote[idx]
-                    && !is_list[idx]
-            })
-            .collect();
-        let is_plain_para: Vec<bool> = self
-            .lines
-            .iter()
-            .enumerate()
-            .map(|(idx, l)| {
-                !is_hidden[idx]
-                    && !is_empty[idx]
-                    && !codes[idx]
-                    && callout_starts[idx].is_none()
-                    && !is_list[idx]
-                    && !is_quote[idx]
-                    && l.table.is_none()
-                    && l.image.is_none()
-                    && l.card.is_none()
-                    && !l.rule
-                    && l.display.as_ref().is_none_or(|d| d.heading == 0)
-            })
-            .collect();
-        let bm = px(typography.block_margin.max(0.0));
-        let para_gap = px(typography.paragraph_spacing.max(0.0));
-        let list_gap = px(typography.list_item_spacing.max(0.0));
         let mut y = Pixels::ZERO;
-        let mut seen_content = false;
+        let mut previous = Flow::Break;
         let mut previous_diagram = None;
         for (i, line) in self.lines.iter_mut().enumerate() {
             let diagram = line.diagram_block.map(|(start, _)| start);
@@ -1900,17 +1869,54 @@ impl EditorLayout {
                 _ => Pixels::ZERO,
             };
             let heading_level = line.display.as_ref().map_or(0, |d| d.heading);
-            let (heading_top, heading_bottom) = super::style::heading_padding(
-                heading_level,
-                metrics.code_padding_x,
-                typography.heading_spacing,
-            );
+            let is_code_end = codes[i] && (i + 1 == n || !codes[i + 1] || starts[i + 1]);
+            let block = line.display.as_ref().map(|display| &display.block);
+            let flow = if !live || line.callout_folded {
+                Flow::Break
+            } else if callout_is_header[i] {
+                Flow::Frame(metrics.callout_margin)
+            } else if image_height.is_some() || card_height.is_some() {
+                Flow::Frame(metrics.image_padding)
+            } else if table.is_some() {
+                Flow::Table
+            } else if code_start {
+                Flow::Frame(metrics.code_margin)
+            } else if codes[i]
+                || line.front_matter_hidden
+                || line.diagram_hidden
+                || line.card_hidden
+            {
+                Flow::Break
+            } else if heading_level > 0 {
+                Flow::Heading(heading_level)
+            } else if line.rule {
+                Flow::Rule
+            } else if block.is_some_and(|block| block.indent > 0) {
+                Flow::List
+            } else if line.quote > 0 {
+                Flow::Quote
+            } else if line.len == 0 || callout_starts[i].is_some() {
+                Flow::Break
+            } else {
+                Flow::Body
+            };
+            let new_item = block.is_some_and(|block| block.gutter.is_some());
+            line.outer_top = flow.gap_after(previous, typography, metrics.code_padding_x, new_item);
+            if !line.callout_folded && !line.diagram_hidden && !line.card_hidden {
+                previous = if callout_last_visible[i] {
+                    Flow::Frame(metrics.callout_margin)
+                } else if callout_is_header[i] {
+                    Flow::Break
+                } else if is_code_end {
+                    Flow::Frame(metrics.code_margin)
+                } else {
+                    flow
+                };
+            }
             line.pad_top = if line.callout_folded {
                 Pixels::ZERO
             } else if callout_is_header[i] {
-                metrics.callout_margin + metrics.callout_padding_y
-            } else if image_height.is_some() || card_height.is_some() {
-                metrics.image_padding
+                line.outer_top + metrics.callout_padding_y
             } else if table.is_some() {
                 table_pad
             } else if code_start {
@@ -1918,27 +1924,16 @@ impl EditorLayout {
                     .display
                     .as_ref()
                     .is_some_and(|d| d.block.code_label.is_some());
-                metrics.code_margin
+                line.outer_top
                     + metrics.code_padding_y
                     + if label {
                         metrics.code_label_band
                     } else {
                         Pixels::ZERO
                     }
-            } else if heading_level > 0 && seen_content {
-                heading_top
-            } else if live && line.rule && seen_content {
-                bm * 0.6
-            } else if live
-                && y > Pixels::ZERO
-                && ((is_list[i] && (i == 0 || (!is_list[i - 1] && !is_empty[i - 1])))
-                    || (is_quote[i] && (i == 0 || (!is_quote[i - 1] && !is_empty[i - 1]))))
-            {
-                bm * 0.5
             } else {
-                Pixels::ZERO
+                line.outer_top
             };
-            let is_code_end = codes[i] && (i + 1 == codes.len() || !codes[i + 1] || starts[i + 1]);
             line.pad_bottom = if line.callout_folded {
                 Pixels::ZERO
             } else if callout_last_visible[i] {
@@ -1961,32 +1956,6 @@ impl EditorLayout {
                 table_pad
             } else if is_code_end {
                 metrics.code_margin + metrics.code_padding_y
-            } else if heading_level > 0 {
-                heading_bottom
-            } else if live && line.rule {
-                bm * 0.6
-            } else if live && is_list[i] {
-                if i + 1 < n && list_item_start[i + 1] {
-                    if line.len > 0 { list_gap } else { Pixels::ZERO }
-                } else if i + 1 < n && is_list[i + 1] {
-                    Pixels::ZERO
-                } else if i + 1 < n && !is_empty[i + 1] {
-                    bm * 0.6
-                } else {
-                    Pixels::ZERO
-                }
-            } else if live && is_quote[i] {
-                if i + 1 < n && !is_quote[i + 1] && !is_empty[i + 1] {
-                    bm * 0.6
-                } else {
-                    Pixels::ZERO
-                }
-            } else if live && is_plain_para[i] {
-                if i + 1 < n && !is_empty[i + 1] && !is_hidden[i + 1] {
-                    para_gap
-                } else {
-                    Pixels::ZERO
-                }
             } else {
                 Pixels::ZERO
             };
@@ -2013,7 +1982,7 @@ impl EditorLayout {
                 // The hidden opening fence carries the language label and copy control.
                 line.pad_top = line
                     .pad_top
-                    .max(metrics.code_margin + px(BLOCK_CONTROL_INSET + BLOCK_CONTROL_SIZE));
+                    .max(line.outer_top + px(BLOCK_CONTROL_INSET + BLOCK_CONTROL_SIZE));
             }
             if let Some(slot) = &line.diagram_preview {
                 line.pad_bottom += slot.height + metrics.image_padding * 2.0;
@@ -2021,7 +1990,7 @@ impl EditorLayout {
             let control_row_height = if callout_is_header[i] {
                 px(BLOCK_CONTROL_SIZE)
             } else if code_start && line.code != CodeLine::HiddenFence {
-                metrics.code_margin + px(BLOCK_CONTROL_INSET + BLOCK_CONTROL_SIZE) - line.pad_top
+                line.outer_top + px(BLOCK_CONTROL_INSET + BLOCK_CONTROL_SIZE) - line.pad_top
             } else if diagram_start && line.diagram_start.is_none() && !code_start {
                 px(DIAGRAM_SWITCHER_INSET + DIAGRAM_SWITCHER_HEIGHT) - line.pad_top
             } else {
@@ -2031,9 +2000,6 @@ impl EditorLayout {
             line.height = rows_height + line.pad_top + line.pad_bottom;
             line.y = y;
             y += line.height;
-            if !is_hidden[i] && !is_empty[i] {
-                seen_content = true;
-            }
         }
         self.total_height = y;
         if typography.list_style == ListStyle::DiamondGuides
@@ -2043,7 +2009,7 @@ impl EditorLayout {
         }
         self.code_boxes = self.find_code_boxes(metrics);
         self.callout_boxes = self.find_callout_boxes(metrics);
-        self.diagram_boxes = self.find_diagram_boxes(metrics);
+        self.diagram_boxes = self.find_diagram_boxes();
         self.card_boxes = self.find_card_boxes();
         self.block_boxes = blocks
             .iter()
@@ -2567,7 +2533,7 @@ impl EditorLayout {
                         } else {
                             Pixels::ZERO
                         },
-                        top: line.y + metrics.code_margin,
+                        top: line.y + line.outer_top,
                         bottom,
                         first: i,
                         last: i,
@@ -2584,7 +2550,7 @@ impl EditorLayout {
     }
 
     /// One box per Mermaid / PlantUML / Math block (regardless of `Source` / `Both` / `Rendered`).
-    fn find_diagram_boxes(&self, metrics: &BlockMetrics) -> Vec<DiagramBox> {
+    fn find_diagram_boxes(&self) -> Vec<DiagramBox> {
         let mut boxes: Vec<DiagramBox> = Vec::new();
         for (i, line) in self.lines.iter().enumerate() {
             let Some((start, mode)) = line.diagram_block else {
@@ -2606,7 +2572,7 @@ impl EditorLayout {
                     mode,
                     controls_top: top
                         + if line.code != CodeLine::None {
-                            metrics.code_margin
+                            line.outer_top
                         } else {
                             Pixels::ZERO
                         },
@@ -2739,7 +2705,7 @@ impl EditorLayout {
             };
             boxes.push(CalloutBox {
                 start,
-                top: header_line.y + metrics.callout_margin,
+                top: header_line.y + header_line.outer_top,
                 bottom: bottom_line.y + bottom_line.height - metrics.callout_margin,
                 header_top: header_line.y + header_line.pad_top,
                 header_bottom: header_line.y + header_line.height - header_line.pad_bottom,

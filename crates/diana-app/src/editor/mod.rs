@@ -5259,9 +5259,48 @@ body", cx,
         editor.read_with(cx, |e, _| {
             let lines = &e.layout.as_ref().unwrap().lines;
             let t = Typography::default();
-            assert_eq!(lines[0].pad_bottom, px(t.paragraph_spacing));
-            assert_eq!(lines[2].pad_bottom, px(t.list_item_spacing));
-            assert_eq!(lines[2].pad_top, px(t.block_margin) * 0.5);
+            assert_eq!(
+                lines[0].pad_bottom + lines[1].pad_top,
+                px(t.paragraph_spacing)
+            );
+            assert_eq!(
+                lines[1].pad_bottom + lines[2].pad_top,
+                px(t.block_margin) * 0.5
+            );
+            assert_eq!(
+                lines[2].pad_bottom + lines[3].pad_top,
+                px(t.list_item_spacing)
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn rhythm_keeps_headings_close_to_body_and_respects_blank_lines(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("intro\n## Title\nbody\n\n## Next\ntext", cx);
+        editor.read_with(cx, |editor, _| {
+            let lines = &editor.layout.as_ref().unwrap().lines;
+            assert_eq!(lines[0].pad_bottom, Pixels::ZERO);
+            assert!(lines[1].pad_top > lines[2].pad_top);
+            assert!(lines[2].pad_top > Pixels::ZERO);
+            assert_eq!(lines[2].pad_bottom, Pixels::ZERO);
+            assert_eq!(lines[3].height, lines[3].line_height);
+            assert_eq!(lines[4].pad_top, Pixels::ZERO);
+        });
+    }
+
+    #[gpui::test]
+    fn adjacent_code_boxes_share_one_margin(cx: &mut TestAppContext) {
+        let (editor, cx) = setup_live("intro\n```\na\n```\n```\nb\n```\nend", cx);
+        editor.read_with(cx, |editor, _| {
+            let layout = editor.layout.as_ref().unwrap();
+            let boxes = &layout.code_boxes;
+            assert_eq!(boxes.len(), 2);
+            let margin = px(Typography::default().block_margin);
+            assert_eq!(boxes[1].top - boxes[0].bottom, margin);
+            assert_eq!(
+                layout.lines[7].y + layout.lines[7].pad_top - boxes[1].bottom,
+                margin
+            );
         });
     }
 
