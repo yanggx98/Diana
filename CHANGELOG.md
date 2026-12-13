@@ -7,36 +7,30 @@ may change behaviour).
 
 ## [Unreleased]
 
-- Keep unsaved edits when retrying a vault switch, renaming or moving a note, and keep autosave running when other files change. Avoid false conflicts after a failed vault switch.
-
-- Unify Live mode spacing between paragraphs, headings, lists, quotes and rendered blocks. Adjacent cards and code blocks share a margin, and explicit blank lines keep their full height.
-
-- Sync after pending saves finish. Review Git conflicts in Live mode with word highlights and keep the local, remote or both versions per section. Use Source for manual edits. Continue sync leaves unrelated files unstaged.
-
-- Preview paired deletion in coral in Live mode. Backspace and Delete unwrap inline formatting or remove empty pairs in one undoable step. Toggle it in Settings > Editor.
-
-- Apply automatic CJK spacing only when Enter finishes a line in Live mode, leaving typing and IME commits untouched. Undo restores the line and its spacing together.
-
-- Keep note and folder icons in a Git-friendly `.diana/icons.toml` file, and migrate existing SQLite icons with a local backup.
-- Keep Diana's SQLite database and link-card caches local, removing previously tracked cache files from Git while preserving the local copies.
-- Reuse a local SQLite link index when opening a vault, updating modified notes in the background and loading backlinks when needed.
-- Restore Windows sidebar icons when their saved paths use different capitalization from the vault.
+## [0.11.0] - 2026-12-13
 
 ### Added
 
+- Sync after pending saves finish. Review Git conflicts in Live mode with word highlights and keep the local, remote or both versions per section. Use Source for manual edits. Continue sync leaves unrelated files unstaged.
+- Preview paired deletion in coral in Live mode. Backspace and Delete unwrap inline formatting or remove empty pairs in one undoable step. Toggle it in Settings > Editor.
 - Choose Classic, Diamond, or Diamond with guides for unordered lists in Live mode using preview cards in Editor settings.
 - Add an optional weather canvas behind the note editor with independent precipitation (`Clear`, `Rain`, `Storm`, `Snow`, `Petals`, `Leaves`) and wind (`Still`, `Breeze`, `Gusts`) layers, text-column fade, block-top interactions (rain splashes, snow caps blown into drifting dust by gusts, and resting petals/leaves lifted by gusts), toggleable storm lightning, `0 fps` dormancy when idle or unfocused, and persistence in `config.toml` (`weather_precip`, `weather_wind`, `weather_avoid_text`, `weather_lightning`) under **Settings > Editor**.
 
 ### Changed
 
+- Unify Live mode spacing between paragraphs, headings, lists, quotes and rendered blocks. Adjacent cards and code blocks share a margin, and explicit blank lines keep their full height.
+- Apply automatic CJK spacing only when Enter finishes a line in Live mode, leaving typing and IME commits untouched. Undo restores the line and its spacing together.
+- Keep note and folder icons in a Git-friendly `.diana/icons.toml` file, and migrate existing SQLite icons with a local backup.
+- Keep Diana's SQLite database and link-card caches local, removing previously tracked cache files from Git while preserving the local copies.
+- Reuse a local SQLite link index when opening a vault, updating modified notes in the background and loading backlinks when needed.
 - Group list, highlight, and link card appearance in Rendering Styles, with live list spacing and link card previews with abstract covers. Link card data controls are now in General.
-
 - Refactor block drag-and-drop to use a free 2D `0.80×` scaled translucent floating preview card, a global indentation-aware horizontal drop indicator bar, smooth callout container expansion when targeting inside a callout (including its last position or an empty callout), and post-drop settle-in with neighbor FLIP transitions.
 
 ### Fixed
 
+- Keep unsaved edits when retrying a vault switch, renaming or moving a note, and keep autosave running when other files change. Avoid false conflicts after a failed vault switch.
+- Restore Windows sidebar icons when their saved paths use different capitalization from the vault.
 - Wait for an in-progress save and any newer edits before switching notes, so rapid switches cannot start overlapping writes.
-
 - Expand callout header selection lift, block menu bounds, and delete animation to cover the entire callout card rather than only its header line, and inset lifted child cards cleanly inside callouts.
 - Avoid inserting spurious blank lines when dragging blocks into or out of callouts in tight single-newline notes, and clamp selection highlight rectangles inside nested code blocks.
 
@@ -295,7 +289,8 @@ built on gpui and gpui-kit.
 - Two fenced code blocks with nothing between them are drawn as two boxes.
 - The border and shadow of a picture as wide as the editor are no longer clipped at its edges.
 
-[Unreleased]: https://github.com/yanggx98/Diana/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/yanggx98/Diana/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/yanggx98/Diana/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/yanggx98/Diana/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/yanggx98/Diana/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/yanggx98/Diana/compare/v0.7.0...v0.8.0
