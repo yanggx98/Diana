@@ -148,8 +148,8 @@ impl Workspace {
     /// The line under the note's title: its folder and whether it is saved.
     pub(super) fn subtitle(&self) -> String {
         let folder = self.folder_label();
-        if self.editor.is_some() {
-            format!("{folder} · {}", tr(self.save.label_key()))
+        if self.session.editor().is_some() {
+            format!("{folder} · {}", tr(self.session.save.label_key()))
         } else {
             folder
         }
@@ -163,7 +163,7 @@ impl Workspace {
             .and_then(|v| v.root().file_name())
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let (Some(note), Some(vault)) = (&self.selected, &self.vault) else {
+        let (Some(note), Some(vault)) = (self.session.selected(), &self.vault) else {
             return vault_name;
         };
         vault
@@ -269,14 +269,14 @@ impl Workspace {
         let row_count = rows.len();
         let folder_tint_range = show_notes
             .then(|| {
-                let sel = self.selected.as_ref()?;
+                let sel = self.session.selected()?;
                 let root = self.vault.as_ref()?.root();
                 active_folder_range(&rows, &sel.path, root)
             })
             .flatten();
         let selected_idx = show_notes
             .then(|| {
-                let sel = self.selected.as_ref()?;
+                let sel = self.session.selected()?;
                 rows.iter().position(|r| {
                     matches!(
                         r,
@@ -430,7 +430,7 @@ impl Workspace {
                                                     return;
                                                 };
                                                 let parent = target_folder(
-                                                    this.selected.as_ref(),
+                                                    this.session.selected(),
                                                     vault.root(),
                                                 );
                                                 this.start_new_folder(parent, window, cx)

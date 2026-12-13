@@ -12,7 +12,7 @@ impl Workspace {
         const MENU_EST_WIDTH: f32 = 312.0;
         const GAP: f32 = 8.0;
         const MARGIN: f32 = 8.0;
-        let editor = self.editor.as_ref()?;
+        let editor = self.session.editor()?;
         if self.view != ViewMode::Live
             || self.overlays.is_covering()
             || self.overlays.slash_menu.is_some()

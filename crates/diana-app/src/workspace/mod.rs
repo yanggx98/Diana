@@ -14,6 +14,7 @@ mod overlays;
 mod persistence;
 mod properties;
 mod search;
+mod session;
 mod sidebar;
 mod theme;
 mod watching;
@@ -24,6 +25,7 @@ use lightbox::Lightbox;
 #[cfg(test)]
 use menus::{BlockMenuY, place_block_menu};
 use overlays::OverlayState;
+use session::NoteSession;
 use sidebar::{DraggedTreeItem, SidebarState, SidebarTab};
 pub(crate) use theme::editor_palette;
 
@@ -546,26 +548,12 @@ pub struct Workspace {
     config_path: Option<PathBuf>,
     /// A note to open as soon as the first scan has finished.
     restore: Option<PathBuf>,
-    selected: Option<Note>,
-    /// The editor for the selected note, once it has been read.
-    editor: Option<Entity<Editor>>,
-    /// The note the editor was loaded from (differs from `selected` while loading).
-    editor_note: Option<Note>,
-    editor_sub: Option<Subscription>,
-    /// The note area's scroll container, which the editor keeps the caret inside.
-    note_scroll: ScrollHandle,
+    session: NoteSession,
     /// The speed of the smooth scroll started by the mouse wheel, in px per second (positive
     /// moves the note down the page's top), when it last advanced, and whether it is running.
     scroll_velocity: f32,
     scroll_last: Instant,
     scroll_animating: bool,
-    save: SaveState,
-    /// Pending autosave; dropping it cancels the wait.
-    save_timer: Option<Task<()>>,
-    /// A note to open once the current one has been saved.
-    pending_select: Option<Note>,
-    /// A close was refused because saving failed; a second close discards the edits.
-    close_warned: bool,
     /// Focus the editor as soon as it exists.
     pending_focus: bool,
     /// Start an inline rename for this newly created note on the next frame (needs the window).
@@ -628,18 +616,10 @@ impl Workspace {
             outline_cache: RefCell::new(None),
             config_path: None,
             restore: None,
-            selected: None,
-            editor: None,
-            editor_note: None,
-            editor_sub: None,
-            note_scroll: ScrollHandle::new(),
+            session: NoteSession::default(),
             scroll_velocity: 0.0,
             scroll_last: Instant::now(),
             scroll_animating: false,
-            save: SaveState::Saved,
-            save_timer: None,
-            pending_select: None,
-            close_warned: false,
             pending_focus: false,
             pending_rename: None,
             _activation: None,
@@ -675,7 +655,7 @@ impl Workspace {
                 this.check_external(cx);
             } else {
                 // a menu left open would still be there, floating, when the user comes back
-                if let Some(editor) = this.editor.clone() {
+                if let Some(editor) = this.session.editor().cloned() {
                     editor.update(cx, |e, cx| {
                         e.close_slash(cx);
                         e.close_link_suggest(cx);
@@ -694,12 +674,12 @@ impl Workspace {
 
     /// Whether `note` is the one in the editor (or being loaded into it).
     fn is_open(&self, note: &Note) -> bool {
-        self.selected.as_ref().is_some_and(|n| n.path == note.path)
+        self.session.selected().is_some_and(|n| n.path == note.path)
     }
 
     /// Gives the focus back to the editor, or to the window itself when no note is open.
     fn focus_editor_or_root(&self, window: &mut Window, cx: &mut Context<Self>) {
-        match &self.editor {
+        match self.session.editor() {
             Some(editor) => editor.read(cx).focus_handle(cx).focus(window, cx),
             None => self.root_focus.focus(window, cx),
         }
@@ -752,7 +732,7 @@ impl Workspace {
 
     /// Applies a toolbar format to the open note and puts the focus back in the editor.
     fn apply_format(&mut self, format: Format, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(editor) = self.editor.clone() else {
+        let Some(editor) = self.session.editor().cloned() else {
             return;
         };
         editor.update(cx, |e, cx| e.apply_format(format, cx));
@@ -767,7 +747,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.overlays.dismiss_handle_menus();
-        let handle = self.note_scroll.clone();
+        let handle = self.session.scroll.clone();
         let live = self.view == ViewMode::Live;
         let palette = editor_palette(cx);
         let base_dir = note.path.parent().map(Path::to_path_buf);
@@ -792,68 +772,66 @@ impl Workspace {
         });
         self.overlays.slash_menu = None;
         self.overlays.link_menu = None;
-        self.editor_sub =
-            Some(
-                cx.subscribe(&editor, |this, _, event: &EditorEvent, cx| match *event {
-                    EditorEvent::Changed { callout_settings } => {
-                        this.on_editor_changed(callout_settings, cx)
-                    }
-                    EditorEvent::Slash => this.on_slash_changed(cx),
-                    EditorEvent::SlashKey(key) => this.on_slash_key(key, cx),
-                    EditorEvent::LinkSuggest => this.on_link_suggest_changed(cx),
-                    EditorEvent::LinkSuggestKey(key) => this.on_link_suggest_key(key, cx),
-                    EditorEvent::NoteLink => this.open_note_link(cx),
-                    EditorEvent::TagClick => this.on_tag_click(cx),
-                    EditorEvent::Images => this.on_images(cx),
-                    EditorEvent::ImageClick => this.on_image_click(cx),
-                    EditorEvent::TableMenu => this.on_table_menu(cx),
-                    EditorEvent::TableHandleMenu => {
-                        this.overlays.table_handle_menu = this.editor.as_ref().and_then(|editor| {
-                            editor.update(cx, |e, _| e.take_table_handle_menu())
-                        });
-                        cx.notify();
-                    }
-                    EditorEvent::BlockMenu => {
-                        let menu = this
-                            .editor
-                            .as_ref()
-                            .and_then(|editor| editor.update(cx, |e, _| e.take_block_menu()));
-                        this.overlays.set_block_menu(menu);
-                        if let Some(editor) = this.editor.as_ref() {
-                            let highlighted = this.overlays.block_menu.map(|(i, _)| i);
-                            editor.update(cx, |e, cx| e.set_highlighted_block(highlighted, cx));
+        let subscription = cx.subscribe(&editor, |this, _, event: &EditorEvent, cx| match *event {
+            EditorEvent::Changed { callout_settings } => {
+                this.on_editor_changed(callout_settings, cx)
+            }
+            EditorEvent::Slash => this.on_slash_changed(cx),
+            EditorEvent::SlashKey(key) => this.on_slash_key(key, cx),
+            EditorEvent::LinkSuggest => this.on_link_suggest_changed(cx),
+            EditorEvent::LinkSuggestKey(key) => this.on_link_suggest_key(key, cx),
+            EditorEvent::NoteLink => this.open_note_link(cx),
+            EditorEvent::TagClick => this.on_tag_click(cx),
+            EditorEvent::Images => this.on_images(cx),
+            EditorEvent::ImageClick => this.on_image_click(cx),
+            EditorEvent::TableMenu => this.on_table_menu(cx),
+            EditorEvent::TableHandleMenu => {
+                this.overlays.table_handle_menu = this
+                    .session
+                    .editor()
+                    .and_then(|editor| editor.update(cx, |e, _| e.take_table_handle_menu()));
+                cx.notify();
+            }
+            EditorEvent::BlockMenu => {
+                let menu = this
+                    .session
+                    .editor()
+                    .and_then(|editor| editor.update(cx, |e, _| e.take_block_menu()));
+                this.overlays.set_block_menu(menu);
+                if let Some(editor) = this.session.editor() {
+                    let highlighted = this.overlays.block_menu.map(|(i, _)| i);
+                    editor.update(cx, |e, cx| e.set_highlighted_block(highlighted, cx));
+                }
+                cx.notify();
+            }
+            EditorEvent::BlockMenuKey(key) => {
+                let key_str = match key {
+                    BlockMenuKey::Up => "up",
+                    BlockMenuKey::Down => "down",
+                    BlockMenuKey::Left => "left",
+                    BlockMenuKey::Right => "right",
+                    BlockMenuKey::Accept => "enter",
+                    BlockMenuKey::Close => {
+                        this.overlays.block_menu = None;
+                        if let Some(editor) = this.session.editor() {
+                            editor.update(cx, |e, cx| e.set_highlighted_block(None, cx));
                         }
                         cx.notify();
+                        return;
                     }
-                    EditorEvent::BlockMenuKey(key) => {
-                        let key_str = match key {
-                            BlockMenuKey::Up => "up",
-                            BlockMenuKey::Down => "down",
-                            BlockMenuKey::Left => "left",
-                            BlockMenuKey::Right => "right",
-                            BlockMenuKey::Accept => "enter",
-                            BlockMenuKey::Close => {
-                                this.overlays.block_menu = None;
-                                if let Some(editor) = this.editor.as_ref() {
-                                    editor.update(cx, |e, cx| e.set_highlighted_block(None, cx));
-                                }
-                                cx.notify();
-                                return;
-                            }
-                        };
-                        this.handle_block_menu_key(key_str, None, cx);
-                    }
-                    EditorEvent::CalloutIcon => {
-                        this.overlays.pending_callout_icon = this
-                            .editor
-                            .as_ref()
-                            .and_then(|editor| editor.update(cx, |e, _| e.take_callout_icon()));
-                        cx.notify();
-                    }
-                    EditorEvent::SelectionChanged => cx.notify(),
-                    EditorEvent::TypeSound(kind) => crate::sound::play(cx, kind),
-                }),
-            );
+                };
+                this.handle_block_menu_key(key_str, None, cx);
+            }
+            EditorEvent::CalloutIcon => {
+                this.overlays.pending_callout_icon = this
+                    .session
+                    .editor()
+                    .and_then(|editor| editor.update(cx, |e, _| e.take_callout_icon()));
+                cx.notify();
+            }
+            EditorEvent::SelectionChanged => cx.notify(),
+            EditorEvent::TypeSound(kind) => crate::sound::play(cx, kind),
+        });
         // a search result was chosen: show the match
         if let Some((path, range)) = self.pending_jump.take()
             && path == note.path
@@ -869,10 +847,8 @@ impl Workspace {
         if let Some(fb) = &self.find_bar {
             fb.view.update(cx, |v, cx| v.set_editor(editor.clone(), cx));
         }
-        self.editor = Some(editor);
         self.remember(|c| c.last_note = Some(note.path.clone()));
-        self.editor_note = Some(note);
-        self.save = SaveState::Saved;
+        self.session.attach(note, editor, subscription);
         self.refresh_backlinks(cx);
     }
 
@@ -883,19 +859,19 @@ impl Workspace {
             && callout_settings.is_some_and(|start| {
                 self.overlays
                     .block_menu
-                    .and_then(|(index, _)| self.editor.as_ref()?.read(cx).callout_for_block(index))
+                    .and_then(|(index, _)| self.session.editor()?.read(cx).callout_for_block(index))
                     .is_some_and(|(current, _)| current == start)
             });
         if !keep_settings_open {
             self.overlays.block_menu = None;
         }
         self.overlays.table_handle_menu = None;
-        self.save = self.save.after_change();
-        self.close_warned = false;
+        self.session.save = self.session.save.after_change();
+        self.session.close_warned = false;
         if let Some(fb) = &self.find_bar {
             fb.view.update(cx, |v, cx| v.refresh(false, cx));
         }
-        if self.save != SaveState::Conflict {
+        if self.session.save == SaveState::Dirty {
             self.schedule_save(cx);
         }
         self.pet.update(cx, |p, cx| p.on_typing(cx));
@@ -907,7 +883,7 @@ impl Workspace {
     fn sync_settings_vault(&self, cx: &mut Context<Self>) {
         let root = self.vault.as_ref().map(|v| v.root().to_path_buf());
         let mut unsaved = std::collections::HashMap::new();
-        if let (Some(note), Some(editor)) = (&self.editor_note, &self.editor) {
+        if let Some((note, editor)) = self.session.loaded() {
             unsaved.insert(note.path.clone(), editor.read(cx).doc.text().to_owned());
         }
         crate::settings::set_active_vault(root, unsaved, cx);
@@ -921,7 +897,7 @@ impl Render for Workspace {
         }
         let palette = editor_palette(cx);
         let highlighted_block = self.overlays.block_menu.map(|(index, _)| index);
-        if let Some(editor) = &self.editor {
+        if let Some(editor) = self.session.editor() {
             let typography = crate::settings::typography(cx);
             let mono_font = crate::settings::editor_code_font(cx);
             let card_fetch = crate::settings::card_fetch_enabled(cx);
@@ -956,8 +932,8 @@ impl Render for Workspace {
         self.display_scale = window.scale_factor();
         // the window (and its taskbar entry) is named after the note, whatever is on screen
         let window_title = self
-            .selected
-            .as_ref()
+            .session
+            .selected()
             .map_or_else(|| "Diana".to_owned(), |n| format!("{} — Diana", n.title));
         if window_title != self.window_title {
             window.set_window_title(&window_title);
@@ -967,7 +943,7 @@ impl Render for Workspace {
             self.start_rename_new_note(note, window, cx);
         }
         if self.pending_focus
-            && let Some(editor) = &self.editor
+            && let Some(editor) = self.session.editor()
         {
             editor.read(cx).focus_handle(cx).focus(window, cx);
             self.pending_focus = false;
@@ -1048,8 +1024,8 @@ impl Render for Workspace {
                     && !e.keystroke.modifiers.platform
                     && !e.keystroke.modifiers.shift
                     && !this
-                        .editor
-                        .as_ref()
+                        .session
+                        .editor()
                         .is_some_and(|ed| ed.read(cx).focus_handle(cx).is_focused(window))
                     && this.handle_block_menu_key(e.keystroke.key.as_str(), Some(window), cx)
                 {

@@ -7,7 +7,9 @@ impl Workspace {
         update: CalloutUpdate,
         cx: &mut Context<Self>,
     ) {
-        if let (Some((index, _)), Some(editor)) = (self.overlays.block_menu, self.editor.clone()) {
+        if let (Some((index, _)), Some(editor)) =
+            (self.overlays.block_menu, self.session.editor().cloned())
+        {
             editor.update(cx, |editor, cx| {
                 if editor
                     .callout_for_block(index)

@@ -28,11 +28,8 @@ impl Workspace {
     /// Opens the note (and optional `#heading` anchor) that a clicked link points to, or jumps to
     /// an in-note `#heading` anchor. Missing targets are reported in the status line.
     pub(super) fn open_note_link(&mut self, cx: &mut Context<Self>) {
-        let (Some(editor), Some(note), Some(vault)) = (
-            self.editor.clone(),
-            self.editor_note.clone(),
-            self.vault.clone(),
-        ) else {
+        let (Some((note, editor)), Some(vault)) = (self.session.snapshot(), self.vault.clone())
+        else {
             return;
         };
         let Some(address) = editor.update(cx, |e, _| e.take_note_link()) else {
@@ -179,69 +176,36 @@ impl Workspace {
     }
 
     pub(super) fn select_note(&mut self, note: Note, cx: &mut Context<Self>) {
-        if self.selected.as_ref() == Some(&note) && self.editor.is_some() {
+        if self.session.note() == Some(&note) {
+            self.session.pending_select = None;
             return;
         }
-        if let Some(editor) = &self.editor
+        if self.session.save == SaveState::Saving {
+            self.session.pending_select = Some(note);
+            return;
+        }
+        if let Some(editor) = self.session.editor()
             && editor.read(cx).doc().is_modified()
         {
-            if self.save.blocks_switching() {
+            if self.session.save.blocks_switching() {
                 self.status = Some(tr("unsaved_switch").into());
                 cx.notify();
                 return;
             }
             // save first; the switch happens when the write has finished
-            self.pending_select = Some(note);
+            self.session.pending_select = Some(note);
             self.flush_save(cx);
             return;
         }
-        self.pending_select = None;
-        self.selected = Some(note.clone());
-        self.editor = None;
-        self.editor_note = None;
-        self.indexes.clear_backlinks();
-        self.editor_sub = None;
-        self.save = SaveState::Saved;
-        self.save_timer = None;
-        self.overlays.dialog = None;
-        self.close_warned = false;
-        self.animation.reset_indicator();
-        cx.notify();
         let Some(vault) = self.vault.clone() else {
             return;
         };
-        cx.spawn(async move |this, cx| {
-            let target = note.clone();
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    vault.read_bytes(&target).map(|bytes| {
-                        let op =
-                            diana_core::git::conflict_operation(vault.root(), &target.path, &bytes);
-                        (bytes, op)
-                    })
-                })
-                .await;
-            this.update(cx, |this, cx| {
-                // The user may have clicked another note while this one was loading.
-                if this.selected.as_ref() != Some(&note) {
-                    return;
-                }
-                match result {
-                    Ok((bytes, op)) => match Document::from_bytes(&bytes) {
-                        Ok(doc) => {
-                            this.open_editor(note, doc, op, cx);
-                            this.status = None;
-                        }
-                        Err(e) => this.status = Some(format!("{}: {e}", note.title).into()),
-                    },
-                    Err(e) => this.status = Some(e.to_string().into()),
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        self.session = NoteSession::load(note, vault, cx);
+        self.scroll_velocity = 0.0;
+        self.indexes.clear_backlinks();
+        self.overlays.dialog = None;
+        self.animation.reset_indicator();
+        cx.notify();
     }
 
     pub(super) fn expand_ancestors(&mut self, path: &Path) {
@@ -261,11 +225,8 @@ impl Workspace {
         for dir in note.path.ancestors().skip(1) {
             self.sidebar.expanded.insert(dir.to_path_buf());
         }
-        if self
-            .editor_note
-            .as_ref()
-            .is_some_and(|n| n.path == note.path)
-            && let Some(editor) = self.editor.clone()
+        if self.session.note().is_some_and(|n| n.path == note.path)
+            && let Some(editor) = self.session.editor().cloned()
         {
             editor.update(cx, |e, cx| e.select_range(range, cx));
             self.pending_focus = true;
@@ -282,9 +243,11 @@ impl Workspace {
         entry: diana_core::link::Backlink,
         cx: &mut Context<Self>,
     ) {
-        let (Some(vault), Some(target), Some(editor)) =
-            (&self.vault, &self.editor_note, self.editor.clone())
-        else {
+        let (Some(vault), Some(target), Some(editor)) = (
+            &self.vault,
+            self.session.note(),
+            self.session.editor().cloned(),
+        ) else {
             return;
         };
         let root = vault.root().to_path_buf();
@@ -296,7 +259,7 @@ impl Workspace {
                 .spawn(async move { entry.current_range(&root, &target) })
                 .await;
             this.update(cx, |this, cx| {
-                if this.editor.as_ref() != Some(&editor) {
+                if this.session.editor() != Some(&editor) {
                     return;
                 }
                 if range.as_ref() != Some(&old_range) {
@@ -368,8 +331,6 @@ impl Workspace {
         }
         match Vault::open(&root) {
             Ok(vault) => {
-                self.close_warned = false;
-                self.pending_select = None;
                 self.overlays.menu = None;
                 self.overlays.emoji_picker = None;
                 self.overlays.search_panel = None;
@@ -415,14 +376,10 @@ impl Workspace {
         self.animation.reset_indicator();
         self.overlays.dialog = None;
         self.find_bar = None;
-        self.editor = None;
-        self.editor_note = None;
+        self.session = NoteSession::default();
+        self.scroll_velocity = 0.0;
         self.indexes.clear_backlinks();
-        self.editor_sub = None;
-        self.selected = None;
         self.remember(|c| c.last_note = None);
-        self.save = SaveState::Saved;
-        self.save_timer = None;
         self.reload(cx);
         cx.notify();
     }

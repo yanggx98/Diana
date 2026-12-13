@@ -57,10 +57,10 @@ impl Workspace {
             .as_ref()
             .map(Folder::all_notes)
             .unwrap_or_default();
-        let current = self.editor_note.as_ref().map(|n| n.path.clone());
+        let current = self.session.note().map(|n| n.path.clone());
         let live_text = self
-            .editor
-            .as_ref()
+            .session
+            .editor()
             .map(|editor| editor.read(cx).doc().text().to_owned());
         self.indexes.graph_load = Some(cx.spawn_in(window, async move |this, cx| {
             let result = cx
@@ -131,7 +131,7 @@ impl Workspace {
     }
 
     pub(super) fn refresh_backlinks(&mut self, cx: &mut Context<Self>) {
-        let (Some(db), Some(note)) = (self.db.clone(), self.editor_note.as_ref()) else {
+        let (Some(db), Some(note)) = (self.db.clone(), self.session.note()) else {
             return;
         };
         let path = note.path.clone();

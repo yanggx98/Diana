@@ -3,7 +3,7 @@ use super::*;
 impl Workspace {
     /// A tag was clicked in the open note: the sidebar shows its notes (on the next frame).
     pub(in crate::workspace) fn on_tag_click(&mut self, cx: &mut Context<Self>) {
-        let Some(editor) = self.editor.clone() else {
+        let Some(editor) = self.session.editor().cloned() else {
             return;
         };
         if let Some(name) = editor.update(cx, |e, _| e.take_tag()) {
@@ -240,7 +240,7 @@ impl Workspace {
                 .child(div().text_xs().text_color(muted).child(count.to_string()))
                 .into_any_element(),
             SideRow::Note(note, folder) => {
-                let selected = self.selected.as_ref().is_some_and(|n| n.path == note.path);
+                let selected = self.session.selected().is_some_and(|n| n.path == note.path);
                 let path = note.path.clone();
                 let note_icon = self.note_icons.get(&note.path).cloned();
                 base(SharedString::from(format!(

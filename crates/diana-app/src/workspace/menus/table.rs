@@ -3,7 +3,7 @@ use super::*;
 impl Workspace {
     /// A table cell was right-clicked in the open note: the table menu opens there.
     pub(in crate::workspace) fn on_table_menu(&mut self, cx: &mut Context<Self>) {
-        let Some(editor) = self.editor.clone() else {
+        let Some(editor) = self.session.editor().cloned() else {
             return;
         };
         if let Some(at) = editor.update(cx, |e, _| e.take_table_menu()) {
@@ -150,7 +150,7 @@ impl Workspace {
                             .child(label)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.overlays.dismiss_table_menus();
-                                if let Some(editor) = this.editor.clone() {
+                                if let Some(editor) = this.session.editor().cloned() {
                                     editor.update(cx, |e, cx| {
                                         if let Some((start, handle)) = target {
                                             e.table_handle_op(start, handle, op, cx);

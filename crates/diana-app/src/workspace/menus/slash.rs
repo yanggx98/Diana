@@ -4,8 +4,8 @@ impl Workspace {
     /// The editor says the menu opened, changed its query or closed.
     pub(in crate::workspace) fn on_slash_changed(&mut self, cx: &mut Context<Self>) {
         let state = self
-            .editor
-            .as_ref()
+            .session
+            .editor()
             .and_then(|e| e.read(cx).slash().cloned());
         let Some(state) = state else {
             self.overlays.slash_menu = None;
@@ -13,7 +13,7 @@ impl Workspace {
             return;
         };
         if self.overlays.slash_menu.is_none()
-            && let Some(editor) = &self.editor
+            && let Some(editor) = self.session.editor()
         {
             let focus = editor.focus_handle(cx);
             let view = cx.new(|cx| SlashMenu::new(focus, cx));
@@ -48,7 +48,7 @@ impl Workspace {
         action: SlashAction,
         cx: &mut Context<Self>,
     ) {
-        let Some(editor) = self.editor.clone() else {
+        let Some(editor) = self.session.editor().cloned() else {
             return;
         };
         let done = editor.update(cx, |e, cx| e.run_slash(action, cx));
@@ -74,7 +74,7 @@ impl Workspace {
         const GAP: f32 = 4.0;
         const MARGIN: f32 = 8.0;
         let open = self.overlays.slash_menu.as_ref()?;
-        let editor = self.editor.as_ref()?;
+        let editor = self.session.editor()?;
         if self.overlays.is_covering() || !editor.focus_handle(cx).is_focused(window) {
             return None;
         }

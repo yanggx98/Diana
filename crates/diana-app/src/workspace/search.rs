@@ -20,7 +20,7 @@ impl Workspace {
         self.overlays.emoji_picker = None;
         // an open note with edits that are not on disk yet is searched as it is in the editor
         let mut unsaved = HashMap::new();
-        if let (Some(editor), Some(note)) = (&self.editor, &self.editor_note) {
+        if let Some((note, editor)) = self.session.loaded() {
             let doc = editor.read(cx).doc();
             if doc.is_modified() {
                 unsaved.insert(note.path.clone(), doc.text().to_owned());
@@ -85,7 +85,7 @@ impl Workspace {
     // ---- finding in the open note ------------------------------------------------------
 
     pub(super) fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(editor) = self.editor.clone() else {
+        let Some(editor) = self.session.editor().cloned() else {
             return;
         };
         if let Some(fb) = &self.find_bar {
@@ -111,7 +111,7 @@ impl Workspace {
 
     pub(super) fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.find_bar.take().is_some() {
-            if let Some(editor) = &self.editor {
+            if let Some(editor) = self.session.editor() {
                 editor.update(cx, |e, cx| e.clear_search_matches(cx));
             }
             self.focus_editor_or_root(window, cx);

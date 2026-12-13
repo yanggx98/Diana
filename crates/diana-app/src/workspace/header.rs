@@ -12,12 +12,12 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> gpui::AnyElement {
         let title = self
-            .selected
-            .as_ref()
+            .session
+            .selected()
             .map_or_else(|| "Diana".to_owned(), |n| n.title.clone());
         let title_icon = self
-            .selected
-            .as_ref()
+            .session
+            .selected()
             .and_then(|n| self.note_icons.get(&n.path))
             .cloned();
         let subtitle = self.subtitle();
@@ -287,7 +287,7 @@ impl Workspace {
     /// The note's emoji and name, large: shown above the text in minimal mode, where the title
     /// bar that normally carries them is hidden.
     pub(super) fn render_title_block(&self, cx: &Context<Self>) -> gpui::AnyElement {
-        let Some(note) = &self.selected else {
+        let Some(note) = self.session.selected() else {
             return div().into_any_element();
         };
         let icon = self.note_icons.get(&note.path).cloned();

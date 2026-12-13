@@ -89,7 +89,7 @@ impl Workspace {
     /// A picture was clicked in the open note: it is shown large over the window, with all loaded
     /// pictures of the note available for previous/next navigation.
     pub(super) fn on_image_click(&mut self, cx: &mut Context<Self>) {
-        let Some(editor) = self.editor.clone() else {
+        let Some(editor) = self.session.editor().cloned() else {
             return;
         };
         if let Some(image) = editor.update(cx, |e, _| e.take_enlarged()) {

@@ -4,7 +4,7 @@ impl Workspace {
     /// Images or attachments were pasted or dropped on the open note: store them in the `assets`
     /// folder next to it (off the UI thread) and insert their Markdown at the caret.
     pub(super) fn on_images(&mut self, cx: &mut Context<Self>) {
-        let Some(editor) = self.editor.clone() else {
+        let Some(editor) = self.session.editor().cloned() else {
             return;
         };
         let sources = editor.update(cx, |e, _| e.take_images());
@@ -16,11 +16,8 @@ impl Workspace {
         sources: Vec<attachment::ImageSource>,
         cx: &mut Context<Self>,
     ) {
-        let (Some(editor), Some(note), Some(vault)) = (
-            self.editor.clone(),
-            self.editor_note.clone(),
-            self.vault.clone(),
-        ) else {
+        let (Some((note, editor)), Some(vault)) = (self.session.snapshot(), self.vault.clone())
+        else {
             return;
         };
         let Some(dir) = note.path.parent().map(Path::to_path_buf) else {
@@ -45,7 +42,7 @@ impl Workspace {
                     }
                 }
                 if !lines.is_empty() {
-                    if this.editor.as_ref() == Some(&editor) {
+                    if this.session.editor() == Some(&editor) {
                         editor.update(cx, |e, cx| e.insert_attachments(&lines, cx));
                     } else {
                         problems.push(tr("note_closed_before_insert").to_owned());
@@ -64,7 +61,7 @@ impl Workspace {
     /// Opens a file picker to copy one or more attachments into `assets/` and insert links at
     /// the caret (`![alt](...)` for images, `[name](...)` for other files).
     pub(super) fn pick_attachments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor.is_none() {
+        if self.session.editor().is_none() {
             self.status = Some(tr("drop_open_note").into());
             cx.notify();
             return;
@@ -104,8 +101,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let regular = files.paths().iter().filter(|p| !p.is_dir()).count();
-        let Some(editor) = self.editor.clone().filter(|_| regular > 0) else {
-            self.status = Some(if self.editor.is_none() {
+        let Some(editor) = self.session.editor().cloned().filter(|_| regular > 0) else {
+            self.status = Some(if self.session.editor().is_none() {
                 tr("drop_open_note").into()
             } else {
                 tr("drop_types").into()

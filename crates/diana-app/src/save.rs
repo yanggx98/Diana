@@ -35,6 +35,7 @@ impl SaveState {
     /// The state after the text was edited.
     pub fn after_change(&self) -> SaveState {
         match self {
+            SaveState::Saving => SaveState::Saving,
             SaveState::Conflict => SaveState::Conflict,
             _ => SaveState::Dirty,
         }
@@ -85,8 +86,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_change_while_saving_ends_dirty() {
-        assert_eq!(SaveState::Saving.after_change(), SaveState::Dirty);
+    fn a_change_while_saving_waits_for_the_write_then_ends_dirty() {
+        assert_eq!(SaveState::Saving.after_change(), SaveState::Saving);
         assert_eq!(SaveState::after_write(true), SaveState::Dirty);
         assert_eq!(SaveState::after_write(false), SaveState::Saved);
     }

@@ -4,7 +4,7 @@ impl Workspace {
     /// The note's name is not shown above its text when its first line is a heading with the
     /// same words.
     fn title_duplicates(&self, cx: &App) -> bool {
-        let (Some(note), Some(editor)) = (&self.selected, &self.editor) else {
+        let Some((note, editor)) = self.session.loaded() else {
             return false;
         };
         duplicates_title(editor.read(cx).doc().text(), &note.title)
@@ -12,7 +12,7 @@ impl Workspace {
 
     /// Height of the title block at this point of the transition.
     pub(super) fn title_block_height(&self, cx: &App) -> f32 {
-        if self.selected.is_some() && !self.title_duplicates(cx) {
+        if self.session.selected().is_some() && !self.title_duplicates(cx) {
             TITLE_BLOCK_HEIGHT * self.animation.minimal.eased()
         } else {
             0.0
@@ -42,7 +42,7 @@ impl Workspace {
         // the heading the top of the view is under (or the first one before any)
         let active_heading = active_heading(
             &heads,
-            self.editor.as_ref().and_then(|e| e.read(cx).top_line()),
+            self.session.editor().and_then(|e| e.read(cx).top_line()),
         );
         let indicator_y = if heads.is_empty() {
             0.0
@@ -69,15 +69,15 @@ impl Workspace {
                 cx,
             )
         });
-        let show_title = m > 0.0 && self.selected.is_some() && !self.title_duplicates(cx);
+        let show_title = m > 0.0 && self.session.selected().is_some() && !self.title_duplicates(cx);
         // the front matter was read with the outline just above; Source mode shows it as text
         let front = self.visible_properties();
         let wheel = cx.entity();
         let pointer = cx.entity();
         let t = cx.theme();
 
-        let bottom_pad = if self.selected.is_some() {
-            let scroll_h = self.note_scroll.bounds().size.height;
+        let bottom_pad = if self.session.selected().is_some() {
+            let scroll_h = self.session.scroll.bounds().size.height;
             let vh = if scroll_h > px(1.0) {
                 scroll_h
             } else {
@@ -93,7 +93,7 @@ impl Workspace {
 
         let body = div()
             .id("note-scroll")
-            .track_scroll(&self.note_scroll)
+            .track_scroll(&self.session.scroll)
             // pictures can be dropped anywhere on the note, not just on its text
             .on_drop(cx.listener(|this, files: &ExternalPaths, window, cx| {
                 this.on_files_dropped(files, window, cx)
@@ -124,7 +124,7 @@ impl Workspace {
                     .when_some(self.status.clone(), |d, status| {
                         d.child(div().mb_3().text_sm().text_color(t.danger).child(status))
                     })
-                    .when(self.selected.is_none(), |d| {
+                    .when(self.session.selected().is_none(), |d| {
                         d.child(
                             div()
                                 .text_color(t.muted_foreground)
@@ -134,7 +134,7 @@ impl Workspace {
                     .when_some(front.clone(), |d, front| {
                         d.child(self.render_properties(&front, cx))
                     })
-                    .when_some(self.editor.clone(), |d, editor| {
+                    .when_some(self.session.editor().cloned(), |d, editor| {
                         let lh = crate::settings::line_height(cx);
                         let body_size = crate::settings::font_size(cx);
                         let source_size = (body_size - 2.0).max(11.0);
@@ -201,7 +201,7 @@ impl Workspace {
                 .child(self.render_header(true, left_pad, words, cx))
         });
 
-        let scroll_shadow_handle = self.note_scroll.clone();
+        let scroll_shadow_handle = self.session.scroll.clone();
         let dark_theme = t.is_dark();
         let scroll_shadow = (rest > 0.0).then(|| {
             canvas(
@@ -243,7 +243,7 @@ impl Workspace {
         let pet_cfg = crate::pet::settings(cx);
         let show_pet = pet_cfg.enabled && !pet_cfg.species.is_empty();
         let (perches, scroll_y) = if show_pet && pet_cfg.roam_blocks {
-            self.editor.as_ref().map_or_else(
+            self.session.editor().map_or_else(
                 || (Vec::new(), Pixels::ZERO),
                 |ed| {
                     let e = ed.read(cx);
@@ -271,7 +271,7 @@ impl Workspace {
             || weather_cfg.wind != diana_core::weather::Wind::None
             || self.weather.read(cx).is_active()
         {
-            let (perches, column) = self.editor.as_ref().map_or_else(
+            let (perches, column) = self.session.editor().map_or_else(
                 || (Vec::new(), None),
                 |ed| {
                     let e = ed.read(cx);
@@ -354,7 +354,9 @@ impl Workspace {
                                             }
                                         {
                                             if event.delta.precise() {
-                                                if let Some(editor) = &wheel.read(cx).editor {
+                                                if let Some(editor) =
+                                                    wheel.read(cx).session.editor()
+                                                {
                                                     editor.read(cx).on_manual_scroll();
                                                 }
                                             } else {

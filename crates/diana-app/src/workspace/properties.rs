@@ -27,13 +27,14 @@ impl Workspace {
     /// block at the top and focuses a new property input; in Source mode inserts or jumps to the
     /// YAML front matter.
     pub(super) fn open_quick_properties(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(editor) = self.editor.clone() else {
+        let Some(editor) = self.session.editor().cloned() else {
             return;
         };
         if self.view == ViewMode::Live {
             self.props_open = true;
             self.scroll_velocity = 0.0;
-            self.note_scroll
+            self.session
+                .scroll
                 .set_offset(gpui::point(Pixels::ZERO, Pixels::ZERO));
             self.start_add_property(window, cx);
             return;
@@ -60,7 +61,7 @@ impl Workspace {
         let Some((range, replacement)) = edit else {
             return;
         };
-        let Some(editor) = self.editor.clone() else {
+        let Some(editor) = self.session.editor().cloned() else {
             return;
         };
         editor.update(cx, |e, cx| e.replace_raw_range(range, &replacement, cx));
@@ -145,7 +146,7 @@ impl Workspace {
         let Some(edit) = self.prop_edit.take() else {
             return;
         };
-        let Some(editor) = self.editor.clone() else {
+        let Some(editor) = self.session.editor().cloned() else {
             return;
         };
         let text = editor.read(cx).doc.text().to_owned();
@@ -185,7 +186,7 @@ impl Workspace {
 
     pub(super) fn remove_frontmatter_property(&mut self, key: &str, cx: &mut Context<Self>) {
         self.prop_edit = None;
-        let Some(editor) = self.editor.clone() else {
+        let Some(editor) = self.session.editor().cloned() else {
             return;
         };
         let text = editor.read(cx).doc.text().to_owned();
@@ -194,7 +195,7 @@ impl Workspace {
     }
 
     pub(super) fn remove_frontmatter_tag(&mut self, tag: &str, cx: &mut Context<Self>) {
-        let Some(editor) = self.editor.clone() else {
+        let Some(editor) = self.session.editor().cloned() else {
             return;
         };
         let text = editor.read(cx).doc.text().to_owned();

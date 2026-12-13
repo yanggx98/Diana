@@ -73,7 +73,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(editor) = &self.editor {
+        if let Some(editor) = self.session.editor() {
             editor.read(cx).on_manual_scroll();
         }
         let speed = crate::settings::scroll_speed(cx);
@@ -90,8 +90,8 @@ impl Workspace {
     /// One frame of the smooth scroll, advanced by the real time since the last one.
     fn step_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self
-            .editor
-            .as_ref()
+            .session
+            .editor()
             .is_some_and(|e| e.read(cx).is_caret_scrolling())
         {
             self.scroll_velocity = 0.0;
@@ -105,15 +105,15 @@ impl Workspace {
         let travel = self.scroll_velocity * (1.0 - decay) / SCROLL_FRICTION;
         self.scroll_velocity *= decay;
 
-        let mut offset = self.note_scroll.offset();
-        let furthest = -self.note_scroll.max_offset().y;
+        let mut offset = self.session.scroll.offset();
+        let furthest = -self.session.scroll.max_offset().y;
         let wanted = offset.y + px(travel);
         offset.y = wanted.min(Pixels::ZERO).max(furthest);
         if offset.y != wanted {
             // reached the top or the bottom
             self.scroll_velocity = 0.0;
         }
-        self.note_scroll.set_offset(offset);
+        self.session.scroll.set_offset(offset);
         window.refresh();
         cx.notify();
 
@@ -155,7 +155,7 @@ impl Workspace {
             self.animation.view_seq = self.animation.view_seq.wrapping_add(1);
         }
         let live = mode == ViewMode::Live;
-        if let Some(editor) = &self.editor {
+        if let Some(editor) = self.session.editor() {
             editor.update(cx, |e, cx| e.set_live(live, cx));
         }
         cx.notify();
@@ -276,11 +276,11 @@ impl Workspace {
         // a note scrolled down keeps its text at the same screen Y while chrome, padding and the
         // title block above it change height
         let shift = self.note_top_in_window(cx) - before;
-        let mut offset = self.note_scroll.offset();
+        let mut offset = self.session.scroll.offset();
         if shift != 0.0 && offset.y < Pixels::ZERO {
             offset.y = (offset.y - px(shift)).min(Pixels::ZERO);
-            self.note_scroll.set_offset(offset);
-            if let Some(editor) = &self.editor {
+            self.session.scroll.set_offset(offset);
+            if let Some(editor) = self.session.editor() {
                 editor.update(cx, |e, _| e.sync_scroll_y(offset.y));
             }
         }

@@ -18,7 +18,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(target, PickerTarget::Insert) && self.editor.is_none() {
+        if matches!(target, PickerTarget::Insert) && self.session.editor().is_none() {
             return;
         }
         let anchor = at
@@ -35,7 +35,11 @@ impl Workspace {
                     .as_ref()
                     .map(|(_, p)| gpui::Bounds::new(*p, gpui::size(px(1.0), px(1.0))))
             })
-            .or_else(|| self.editor.as_ref().and_then(|e| e.read(cx).caret_anchor()));
+            .or_else(|| {
+                self.session
+                    .editor()
+                    .and_then(|e| e.read(cx).caret_anchor())
+            });
         self.overlays.menu = None;
         self.overlays.folder_menu = None;
         let recent = self
@@ -47,8 +51,8 @@ impl Workspace {
             PickerTarget::Icon(note) => self.note_icons.contains_key(&note.path),
             PickerTarget::FolderIcon(folder) => self.note_icons.contains_key(folder),
             PickerTarget::CalloutIcon(start) => self
-                .editor
-                .as_ref()
+                .session
+                .editor()
                 .and_then(|e| e.read(cx).callout_header_at(*start))
                 .is_some_and(|h| h.icon.is_some()),
             PickerTarget::Insert => false,
@@ -83,7 +87,7 @@ impl Workspace {
         match (picker.target, chosen) {
             (PickerTarget::Insert, Some(Some(emoji))) => {
                 self.remember(|c| c.push_recent_emoji(&emoji));
-                if let Some(editor) = self.editor.clone() {
+                if let Some(editor) = self.session.editor().cloned() {
                     editor.update(cx, |e, cx| e.insert_text(&emoji, cx));
                 }
             }
@@ -103,7 +107,7 @@ impl Workspace {
                 if let Some(emoji) = &icon {
                     self.remember(|c| c.push_recent_emoji(emoji));
                 }
-                if let Some(editor) = self.editor.clone() {
+                if let Some(editor) = self.session.editor().cloned() {
                     editor.update(cx, |e, cx| {
                         e.update_callout(
                             start,
@@ -119,7 +123,7 @@ impl Workspace {
             _ => {}
         }
         // the focus goes back to the note
-        if let Some(editor) = &self.editor {
+        if let Some(editor) = self.session.editor() {
             editor.read(cx).focus_handle(cx).focus(window, cx);
         }
         cx.notify();

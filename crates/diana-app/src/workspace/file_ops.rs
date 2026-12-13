@@ -6,7 +6,7 @@ impl Workspace {
         let Some(vault) = self.vault.clone() else {
             return;
         };
-        let folder = target_folder(self.selected.as_ref(), vault.root());
+        let folder = target_folder(self.session.selected(), vault.root());
         self.create_note_in(folder, cx);
     }
 
@@ -226,19 +226,20 @@ impl Workspace {
             return;
         }
         let open = self
-            .selected
-            .clone()
+            .session
+            .selected()
+            .cloned()
             .filter(|n| n.path.starts_with(&folder));
-        if open.is_some() && self.save == SaveState::Saving {
+        if open.is_some() && self.session.save == SaveState::Saving {
             self.fail_rename(tr("saving_retry").into(), cx);
             return;
         }
         if open.is_some() && !self.can_close(cx) {
-            self.close_warned = false;
+            self.session.close_warned = false;
             self.fail_rename(tr("save_before_action").into(), cx);
             return;
         }
-        self.save_timer = None;
+        self.session.save_timer = None;
         let db = self.db.clone();
         let old_notes_in_folder: Vec<PathBuf> = self
             .tree
@@ -250,8 +251,8 @@ impl Workspace {
             .map(|n| n.path)
             .collect();
         let open_other_path = self
-            .editor_note
-            .as_ref()
+            .session
+            .note()
             .filter(|n| !n.path.starts_with(&folder))
             .map(|n| n.path.clone());
         cx.spawn(async move |this, cx| {
@@ -337,16 +338,16 @@ impl Workspace {
             return;
         };
         let open = self
-            .selected
-            .as_ref()
+            .session
+            .selected()
             .is_some_and(|n| n.path.starts_with(&folder));
-        if open && self.save == SaveState::Saving {
+        if open && self.session.save == SaveState::Saving {
             self.status = Some(tr("saving_delete").into());
             cx.notify();
             return;
         }
         // an autosave must not recreate the folder's files while it is being removed
-        self.save_timer = None;
+        self.session.save_timer = None;
         let db = self.db.clone();
         cx.spawn(async move |this, cx| {
             let target = folder.clone();
@@ -376,8 +377,8 @@ impl Workspace {
                         this.status = Some(message("trash_folder_failed", &[("error", &e)]).into());
                         if open
                             && this
-                                .editor
-                                .as_ref()
+                                .session
+                                .editor()
                                 .is_some_and(|e| e.read(cx).doc().is_modified())
                         {
                             this.schedule_save(cx);
@@ -407,21 +408,21 @@ impl Workspace {
             return;
         }
         let open = self.is_open(&note);
-        if open && self.save == SaveState::Saving {
+        if open && self.session.save == SaveState::Saving {
             self.fail_rename(tr("saving_retry").into(), cx);
             return;
         }
         // the open note is written first, so the rename carries every edit with it
         if open && !self.can_close(cx) {
-            self.close_warned = false;
+            self.session.close_warned = false;
             self.fail_rename(tr("save_before_action").into(), cx);
             return;
         }
-        self.save_timer = None;
+        self.session.save_timer = None;
         let db = self.db.clone();
         let open_other_path = self
-            .editor_note
-            .as_ref()
+            .session
+            .note()
             .filter(|n| n.path != note.path)
             .map(|n| n.path.clone());
         cx.spawn(async move |this, cx| {
@@ -491,8 +492,8 @@ impl Workspace {
     ) -> (usize, usize) {
         let (Some(vault), Some(editor), Some(note)) = (
             self.vault.as_ref(),
-            self.editor.clone(),
-            self.editor_note.as_ref(),
+            self.session.editor().cloned(),
+            self.session.note(),
         ) else {
             return (0, 0);
         };
@@ -533,22 +534,22 @@ impl Workspace {
             return;
         };
         let open = self.is_open(&note);
-        if open && self.save == SaveState::Saving {
+        if open && self.session.save == SaveState::Saving {
             self.status = Some(tr("saving_retry").into());
             cx.notify();
             return;
         }
         if open && !self.can_close(cx) {
-            self.close_warned = false;
+            self.session.close_warned = false;
             self.status = Some(tr("save_before_action").into());
             cx.notify();
             return;
         }
-        self.save_timer = None;
+        self.session.save_timer = None;
         let db = self.db.clone();
         let open_other_path = self
-            .editor_note
-            .as_ref()
+            .session
+            .note()
             .filter(|n| n.path != note.path)
             .map(|n| n.path.clone());
         let dest = dest_folder.clone();
@@ -624,21 +625,22 @@ impl Workspace {
             return;
         };
         let open = self
-            .selected
-            .clone()
+            .session
+            .selected()
+            .cloned()
             .filter(|n| n.path.starts_with(&folder));
-        if open.is_some() && self.save == SaveState::Saving {
+        if open.is_some() && self.session.save == SaveState::Saving {
             self.status = Some(tr("saving_retry").into());
             cx.notify();
             return;
         }
         if open.is_some() && !self.can_close(cx) {
-            self.close_warned = false;
+            self.session.close_warned = false;
             self.status = Some(tr("save_before_action").into());
             cx.notify();
             return;
         }
-        self.save_timer = None;
+        self.session.save_timer = None;
         let db = self.db.clone();
         let old_notes_in_folder: Vec<PathBuf> = self
             .tree
@@ -650,8 +652,8 @@ impl Workspace {
             .map(|n| n.path)
             .collect();
         let open_other_path = self
-            .editor_note
-            .as_ref()
+            .session
+            .note()
             .filter(|n| !n.path.starts_with(&folder))
             .map(|n| n.path.clone());
         let dest = dest_parent.clone();
@@ -753,13 +755,13 @@ impl Workspace {
             return;
         };
         let open = self.is_open(&note);
-        if open && self.save == SaveState::Saving {
+        if open && self.session.save == SaveState::Saving {
             self.status = Some(tr("saving_delete").into());
             cx.notify();
             return;
         }
         // an autosave must not recreate or trip over the file while it is being removed
-        self.save_timer = None;
+        self.session.save_timer = None;
         let db = self.db.clone();
         cx.spawn(async move |this, cx| {
             let target = note.clone();
@@ -792,8 +794,8 @@ impl Workspace {
                         );
                         if open
                             && this
-                                .editor
-                                .as_ref()
+                                .session
+                                .editor()
                                 .is_some_and(|e| e.read(cx).doc().is_modified())
                         {
                             this.schedule_save(cx);

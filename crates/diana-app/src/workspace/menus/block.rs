@@ -166,7 +166,7 @@ impl Workspace {
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
                                 this.overlays.block_menu = None;
-                                if let Some(editor) = this.editor.clone() {
+                                if let Some(editor) = this.session.editor().cloned() {
                                     editor.update(cx, |e, cx| e.set_card_style(start, choice, cx));
                                 }
                                 this.focus_editor_or_root(window, cx);
@@ -183,7 +183,7 @@ impl Workspace {
         let Some((index, _)) = self.overlays.block_menu else {
             return Vec::new();
         };
-        let Some(editor) = self.editor.as_ref().map(|e| e.read(cx)) else {
+        let Some(editor) = self.session.editor().map(|e| e.read(cx)) else {
             return Vec::new();
         };
         let (up, down) = editor.block_moves(index);
@@ -265,7 +265,7 @@ impl Workspace {
             BlockMenuItem::CardEdit(start) => {
                 self.overlays.block_menu = None;
                 closed = true;
-                if let Some(editor) = self.editor.clone() {
+                if let Some(editor) = self.session.editor().cloned() {
                     editor.update(cx, |e, cx| e.edit_card_source(start, cx));
                 }
                 if let Some(window) = window {
@@ -275,7 +275,7 @@ impl Workspace {
             BlockMenuItem::CardRefresh(start) => {
                 self.overlays.block_menu = None;
                 closed = true;
-                if let Some(editor) = self.editor.clone() {
+                if let Some(editor) = self.session.editor().cloned() {
                     editor.update(cx, |e, cx| e.refresh_card(start, cx));
                 }
             }
@@ -286,7 +286,7 @@ impl Workspace {
             BlockMenuItem::CardToLink(start) => {
                 self.overlays.block_menu = None;
                 closed = true;
-                if let Some(editor) = self.editor.clone() {
+                if let Some(editor) = self.session.editor().cloned() {
                     editor.update(cx, |e, cx| e.convert_card_to_link(start, cx));
                 }
                 if let Some(window) = window {
@@ -304,7 +304,7 @@ impl Workspace {
             BlockMenuItem::MoveUp(index) => {
                 self.overlays.block_menu = None;
                 closed = true;
-                if let Some(editor) = self.editor.clone() {
+                if let Some(editor) = self.session.editor().cloned() {
                     editor.update(cx, |e, cx| e.move_block(index, index.saturating_sub(1), cx));
                 }
                 if let Some(window) = window {
@@ -314,7 +314,7 @@ impl Workspace {
             BlockMenuItem::MoveDown(index) => {
                 self.overlays.block_menu = None;
                 closed = true;
-                if let Some(editor) = self.editor.clone() {
+                if let Some(editor) = self.session.editor().cloned() {
                     editor.update(cx, |e, cx| e.move_block(index, index + 2, cx));
                 }
                 if let Some(window) = window {
@@ -324,7 +324,7 @@ impl Workspace {
             BlockMenuItem::CopyBlock(index) => {
                 self.overlays.block_menu = None;
                 closed = true;
-                if let Some(editor) = self.editor.clone() {
+                if let Some(editor) = self.session.editor().cloned() {
                     editor.update(cx, |e, cx| {
                         e.copy_block(index, cx);
                     });
@@ -336,7 +336,7 @@ impl Workspace {
             BlockMenuItem::DeleteBlock(index) => {
                 self.overlays.block_menu = None;
                 closed = true;
-                if let Some(editor) = self.editor.clone() {
+                if let Some(editor) = self.session.editor().cloned() {
                     editor.update(cx, |e, cx| e.delete_block(index, cx));
                 }
                 if let Some(window) = window {
@@ -350,7 +350,7 @@ impl Workspace {
             BlockMenuItem::TurnInto(index, target) => {
                 self.overlays.block_menu = None;
                 closed = true;
-                if let Some(editor) = self.editor.clone() {
+                if let Some(editor) = self.session.editor().cloned() {
                     editor.update(cx, |e, cx| e.turn_block_into(index, target, cx));
                 }
                 if let Some(window) = window {
@@ -360,7 +360,7 @@ impl Workspace {
             BlockMenuItem::SetCardStyle(start, choice) => {
                 self.overlays.block_menu = None;
                 closed = true;
-                if let Some(editor) = self.editor.clone() {
+                if let Some(editor) = self.session.editor().cloned() {
                     editor.update(cx, |e, cx| e.set_card_style(start, choice, cx));
                 }
                 if let Some(window) = window {
@@ -368,7 +368,7 @@ impl Workspace {
                 }
             }
         }
-        if closed && let Some(editor) = self.editor.as_ref() {
+        if closed && let Some(editor) = self.session.editor() {
             editor.update(cx, |e, cx| e.set_highlighted_block(None, cx));
         }
         cx.notify();
@@ -458,7 +458,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let (index, at) = self.overlays.block_menu?;
-        let editor = self.editor.as_ref()?.read(cx);
+        let editor = self.session.editor()?.read(cx);
         let (up, down) = editor.block_moves(index);
         let convertible = editor.block_can_turn_into(index);
         let callout = editor.callout_for_block(index);
@@ -471,7 +471,7 @@ impl Workspace {
                 .when(focused, |row| row.bg(hover))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.overlays.block_menu = None;
-                    if let Some(editor) = this.editor.clone() {
+                    if let Some(editor) = this.session.editor().cloned() {
                         editor.update(cx, |editor, cx| match id {
                             "block-clip" => {
                                 editor.copy_block(index, cx);
@@ -534,7 +534,7 @@ impl Workspace {
                             .when(f_edit, |row| row.bg(hover))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.overlays.block_menu = None;
-                                if let Some(editor) = this.editor.clone() {
+                                if let Some(editor) = this.session.editor().cloned() {
                                     editor.update(cx, |e, cx| e.edit_card_source(start, cx));
                                 }
                                 this.focus_editor_or_root(window, cx);
@@ -551,7 +551,7 @@ impl Workspace {
                         .when(f_refresh, |row| row.bg(hover))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.overlays.block_menu = None;
-                            if let Some(editor) = this.editor.clone() {
+                            if let Some(editor) = this.session.editor().cloned() {
                                 editor.update(cx, |e, cx| e.refresh_card(start, cx));
                             }
                             cx.notify();
@@ -595,7 +595,7 @@ impl Workspace {
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
                                 this.overlays.block_menu = None;
-                                if let Some(editor) = this.editor.clone() {
+                                if let Some(editor) = this.session.editor().cloned() {
                                     editor.update(cx, |e, cx| e.convert_card_to_link(start, cx));
                                 }
                                 this.focus_editor_or_root(window, cx);
@@ -699,7 +699,7 @@ impl Workspace {
                             .when(selected_row == idx + 1, |row| row.bg(hover))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.overlays.block_menu = None;
-                                if let Some(editor) = this.editor.clone() {
+                                if let Some(editor) = this.session.editor().cloned() {
                                     editor.update(cx, |e, cx| e.turn_block_into(index, target, cx));
                                 }
                                 this.focus_editor_or_root(window, cx);
@@ -724,8 +724,8 @@ impl Workspace {
         let view = window.viewport_size();
         let width = px(252.0).min((view.width - px(16.0)).max(px(0.0)));
         let block_bounds = self
-            .editor
-            .as_ref()
+            .session
+            .editor()
             .and_then(|e| e.read(cx).block_vertical_bounds(index));
         let placement = place_block_menu(at, block_bounds, view, width);
         let menu = crate::popover::surface(

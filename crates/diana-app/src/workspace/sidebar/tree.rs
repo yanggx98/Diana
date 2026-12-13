@@ -137,7 +137,7 @@ impl Workspace {
                 }
             }
             TreeRowKind::Note => {
-                let selected = self.selected.as_ref().is_some_and(|n| n.path == row.path);
+                let selected = self.session.selected().is_some_and(|n| n.path == row.path);
                 let editing = self
                     .rename
                     .as_ref()

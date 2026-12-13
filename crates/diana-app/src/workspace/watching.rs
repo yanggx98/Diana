@@ -46,8 +46,8 @@ impl Workspace {
     /// went or moved.
     pub(super) fn apply_changes(&mut self, changes: Changes, cx: &mut Context<Self>) {
         if self
-            .editor_note
-            .as_ref()
+            .session
+            .note()
             .is_some_and(|n| changes.touches(&n.path))
         {
             self.check_external(cx);
@@ -74,14 +74,11 @@ impl Workspace {
     }
 
     pub(super) fn check_external(&mut self, cx: &mut Context<Self>) {
-        let (Some(editor), Some(note), Some(vault)) = (
-            self.editor.clone(),
-            self.editor_note.clone(),
-            self.vault.clone(),
-        ) else {
+        let (Some((note, editor)), Some(vault)) = (self.session.snapshot(), self.vault.clone())
+        else {
             return;
         };
-        if self.save == SaveState::Saving {
+        if self.session.save == SaveState::Saving {
             return;
         }
         cx.spawn(async move |this, cx| {
@@ -101,7 +98,7 @@ impl Workspace {
         result: Result<u64, VaultError>,
         cx: &mut Context<Self>,
     ) {
-        if self.editor.as_ref() != Some(&editor) || self.save == SaveState::Saving {
+        if self.session.editor() != Some(&editor) || self.session.save == SaveState::Saving {
             return;
         }
         let doc = editor.read(cx).doc();
@@ -114,13 +111,13 @@ impl Workspace {
             ExternalAction::Nothing => {}
             ExternalAction::Reload => self.reload_from_disk(cx),
             ExternalAction::Conflict => {
-                self.save = SaveState::Conflict;
-                self.save_timer = None;
+                self.session.save = SaveState::Conflict;
+                self.session.save_timer = None;
                 self.overlays.dialog = Some(ConflictDialog::Changed);
             }
             ExternalAction::Missing => {
-                self.save = SaveState::Conflict;
-                self.save_timer = None;
+                self.session.save = SaveState::Conflict;
+                self.session.save_timer = None;
                 self.overlays.dialog = Some(ConflictDialog::Removed);
             }
         }
@@ -131,11 +128,8 @@ impl Workspace {
     pub(super) fn reload_from_disk(&mut self, cx: &mut Context<Self>) {
         self.overlays.dismiss_handle_menus();
         self.overlays.dialog = None;
-        let (Some(editor), Some(note), Some(vault)) = (
-            self.editor.clone(),
-            self.editor_note.clone(),
-            self.vault.clone(),
-        ) else {
+        let (Some((note, editor)), Some(vault)) = (self.session.snapshot(), self.vault.clone())
+        else {
             return;
         };
         let version = editor.read(cx).version();
@@ -152,7 +146,7 @@ impl Workspace {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                if this.editor.as_ref() != Some(&editor) || editor.read(cx).version() != version {
+                if this.session.editor() != Some(&editor) || editor.read(cx).version() != version {
                     return;
                 }
                 match result.map_err(|e| e.to_string()).and_then(|(bytes, op)| {
@@ -165,8 +159,8 @@ impl Workspace {
                             e.set_document(doc, cx);
                             e.set_conflict_operation(op, cx);
                         });
-                        this.save = SaveState::Saved;
-                        this.save_timer = None;
+                        this.session.save = SaveState::Saved;
+                        this.session.save_timer = None;
                     }
                     Err(message) => this.status = Some(message.into()),
                 }

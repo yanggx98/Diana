@@ -4,7 +4,7 @@ impl Workspace {
     /// The headings and the word count of the open note. They are rebuilt only when its text
     /// changed: scrolling and hovering redraw this view many times a second.
     pub(super) fn outline_and_words(&self, cx: &App) -> (Rc<Vec<Heading>>, Option<usize>) {
-        let Some(editor) = &self.editor else {
+        let Some(editor) = self.session.editor() else {
             return (Rc::default(), None);
         };
         let (id, version) = (editor.entity_id(), editor.read(cx).version());
@@ -14,7 +14,7 @@ impl Workspace {
             .is_some_and(|c| c.editor == id && c.version == version);
         if !fresh {
             let text = editor.read(cx).doc().text();
-            let outgoing = match (self.vault.as_ref(), self.editor_note.as_ref()) {
+            let outgoing = match (self.vault.as_ref(), self.session.note()) {
                 (Some(vault), Some(note)) => {
                     diana_core::link::note_link_entries(vault.root(), &note.path, text)
                 }
@@ -82,7 +82,7 @@ impl Workspace {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.scroll_velocity = 0.0;
                     this.scroll_animating = false;
-                    if let Some(editor) = &this.editor {
+                    if let Some(editor) = this.session.editor() {
                         editor.update(cx, |e, cx| e.go_to_line_smooth(heading_line, cx));
                         editor.read(cx).focus_handle(cx).focus(window, cx);
                     }
@@ -263,7 +263,7 @@ impl Workspace {
                                         this.pending_anchor =
                                             anchor.clone().map(|a| (path.clone(), a));
                                         this.restore_note(path, cx);
-                                    } else if let Some(editor) = &this.editor {
+                                    } else if let Some(editor) = this.session.editor() {
                                         this.scroll_velocity = 0.0;
                                         this.scroll_animating = false;
                                         editor.update(cx, |e, cx| e.go_to_line_smooth(line_no, cx));

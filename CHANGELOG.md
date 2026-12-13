@@ -33,6 +33,8 @@ may change behaviour).
 
 ### Fixed
 
+- Wait for an in-progress save and any newer edits before switching notes, so rapid switches cannot start overlapping writes.
+
 - Expand callout header selection lift, block menu bounds, and delete animation to cover the entire callout card rather than only its header line, and inset lifted child cards cleanly inside callouts.
 - Avoid inserting spurious blank lines when dragging blocks into or out of callouts in tight single-newline notes, and clamp selection highlight rectangles inside nested code blocks.
 

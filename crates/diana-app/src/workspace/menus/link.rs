@@ -2,7 +2,7 @@ use super::*;
 
 impl Workspace {
     pub(in crate::workspace) fn on_link_suggest_changed(&mut self, cx: &mut Context<Self>) {
-        let Some(editor) = self.editor.clone() else {
+        let Some(editor) = self.session.editor().cloned() else {
             self.overlays.link_menu = None;
             return;
         };
@@ -16,7 +16,7 @@ impl Workspace {
         let (note_q_raw, anchor_q_raw, _) = trigger.parsed_query();
         let note_q = note_q_raw.trim().to_lowercase();
         let anchor_q = anchor_q_raw.map(|a| a.trim().to_lowercase());
-        let current_path = self.editor_note.as_ref().map(|n| n.path.as_path());
+        let current_path = self.session.note().map(|n| n.path.as_path());
         let root = self.vault.as_ref().map(|v| v.root());
         let notes = self
             .tree
@@ -181,7 +181,7 @@ impl Workspace {
         else {
             return;
         };
-        let (Some(editor), Some(current)) = (self.editor.clone(), self.editor_note.clone()) else {
+        let Some((current, editor)) = self.session.snapshot() else {
             return;
         };
         let Some(from_dir) = current.path.parent() else {
@@ -256,7 +256,7 @@ impl Workspace {
         if menu.matches.is_empty() || self.overlays.is_covering() {
             return None;
         }
-        let editor = self.editor.as_ref()?;
+        let editor = self.session.editor()?;
         if !editor.read(cx).focus_handle(cx).is_focused(window) {
             return None;
         }

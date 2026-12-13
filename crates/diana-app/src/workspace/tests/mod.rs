@@ -47,12 +47,14 @@ fn open_note(f: &Fixture, name: &str, cx: &mut VisualTestContext) {
 }
 
 fn type_text(f: &Fixture, text: &str, cx: &mut VisualTestContext) {
-    let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+    let editor =
+        f.ws.read_with(cx, |w, _| w.session.editor().cloned())
+            .unwrap();
     editor.update(cx, |e, cx| e.edit(cx, |d, now| d.insert(text, now)));
 }
 
 fn save_state(f: &Fixture, cx: &VisualTestContext) -> SaveState {
-    f.ws.read_with(cx, |w, _| w.save.clone())
+    f.ws.read_with(cx, |w, _| w.session.save.clone())
 }
 
 #[test]
@@ -78,13 +80,14 @@ fn new_note_is_created_opened_and_never_overwrites(cx: &mut TestAppContext) {
     let created = f.dir.path().join("Work").join("Untitled.md");
     assert!(created.exists());
     assert_eq!(fs::read(f.dir.path().join("Untitled.md")).unwrap(), b"mine");
-    let selected = f.ws.read_with(cx, |w, _| w.selected.clone()).unwrap();
+    let selected =
+        f.ws.read_with(cx, |w, _| w.session.selected().cloned())
+            .unwrap();
     assert_eq!(selected.path, created);
-    assert!(f.ws.read_with(cx, |w, _| w.editor.is_some()));
+    assert!(f.ws.read_with(cx, |w, _| w.session.editor().is_some()));
     // from the root, with the first name taken
     f.ws.update(cx, |w, cx| {
-        w.selected = None;
-        w.editor = None;
+        w.session = NoteSession::default();
         w.new_note(cx)
     });
     cx.run_until_parked();
@@ -139,8 +142,8 @@ fn renaming_the_open_note_saves_it_first_and_reopens_it(cx: &mut TestAppContext)
     assert_eq!(fs::read(f.dir.path().join("b.md")).unwrap(), b"!a");
     f.ws.read_with(cx, |w, _| {
         assert!(w.rename.is_none());
-        assert_eq!(w.selected.as_ref().unwrap().title, "b");
-        assert!(w.editor.is_some());
+        assert_eq!(w.session.selected().unwrap().title, "b");
+        assert!(w.session.editor().is_some());
         assert_eq!(w.tree.as_ref().unwrap().notes[0].title, "b");
     });
 }
@@ -168,7 +171,7 @@ fn deleting_the_open_note_closes_it(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(!f.dir.path().join("a.md").exists());
     f.ws.read_with(cx, |w, _| {
-        assert!(w.selected.is_none() && w.editor.is_none());
+        assert!(w.session.selected().is_none() && w.session.editor().is_none());
         assert_eq!(w.tree.as_ref().unwrap().notes.len(), 1);
     });
 }
@@ -330,10 +333,10 @@ fn renaming_a_folder_reopens_the_open_note_inside_it(cx: &mut TestAppContext) {
     );
     f.ws.read_with(cx, |w, _| {
         assert_eq!(
-            w.selected.as_ref().unwrap().path,
+            w.session.selected().unwrap().path,
             f.dir.path().join("Job").join("x.md")
         );
-        assert!(w.editor.is_some());
+        assert!(w.session.editor().is_some());
         assert!(
             w.sidebar
                 .expanded
@@ -356,7 +359,7 @@ fn deleting_a_folder_closes_the_open_note_inside_it(cx: &mut TestAppContext) {
     assert!(!work.exists());
     assert!(f.dir.path().join("keep.md").exists());
     f.ws.read_with(cx, |w, _| {
-        assert!(w.selected.is_none() && w.editor.is_none());
+        assert!(w.session.selected().is_none() && w.session.editor().is_none());
         assert!(w.tree.as_ref().unwrap().folders.is_empty());
     });
 }
@@ -374,7 +377,9 @@ fn a_note_link_opens_the_note_and_a_broken_one_says_so(cx: &mut TestAppContext) 
     // Ctrl-click inside the first link, then inside the second
     for at in [1, 21] {
         // reopening the note made a new editor
-        let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+        let editor =
+            f.ws.read_with(cx, |w, _| w.session.editor().cloned())
+                .unwrap();
         // what the mouse handler does with the press
         editor.update(cx, |e, cx| {
             if let crate::editor::Press::NoteLink(address) = e.press(at, 1, false, true, cx) {
@@ -385,7 +390,7 @@ fn a_note_link_opens_the_note_and_a_broken_one_says_so(cx: &mut TestAppContext) 
         if at == 1 {
             f.ws.read_with(cx, |w, _| {
                 assert_eq!(
-                    w.selected.as_ref().unwrap().path,
+                    w.session.selected().unwrap().path,
                     f.dir.path().join("b c.md")
                 );
             });
@@ -393,7 +398,7 @@ fn a_note_link_opens_the_note_and_a_broken_one_says_so(cx: &mut TestAppContext) 
         }
     }
     f.ws.read_with(cx, |w, _| {
-        let open = w.selected.as_ref().unwrap();
+        let open = w.session.selected().unwrap();
         assert_eq!(open.path, f.dir.path().join("Work").join("x.md"));
         assert!(w.status.as_ref().unwrap().contains("nope.md"));
     });
@@ -444,7 +449,9 @@ fn a_notes_properties_are_read_from_its_front_matter_and_follow_edits(cx: &mut T
     });
     cx.run_until_parked();
     // the block follows the text: the key typed in the note shows up
-    let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+    let editor =
+        f.ws.read_with(cx, |w, _| w.session.editor().cloned())
+            .unwrap();
     editor.update(cx, |e, cx| e.select_range(4..4, cx));
     type_text(&f, "tags: [z]\n", cx);
     cx.run_until_parked();
@@ -468,12 +475,12 @@ fn inline_property_edits_update_front_matter_and_preserve_body(cx: &mut TestAppC
     );
     open_note(&f, "a.md", cx);
     f.ws.update(cx, |w, cx| {
-        let text = w.editor.as_ref().unwrap().read(cx).doc.text().to_owned();
+        let text = w.session.editor().unwrap().read(cx).doc.text().to_owned();
         w.apply_frontmatter_edit(frontmatter::add_tag(&text, "gpui"), cx);
     });
     cx.run_until_parked();
     let text = f.ws.read_with(cx, |w, cx| {
-        w.editor.as_ref().unwrap().read(cx).doc.text().to_owned()
+        w.session.editor().unwrap().read(cx).doc.text().to_owned()
     });
     assert_eq!(
         text,
@@ -487,7 +494,7 @@ fn inline_property_edits_update_front_matter_and_preserve_body(cx: &mut TestAppC
     });
     cx.run_until_parked();
     let text = f.ws.read_with(cx, |w, cx| {
-        w.editor.as_ref().unwrap().read(cx).doc.text().to_owned()
+        w.session.editor().unwrap().read(cx).doc.text().to_owned()
     });
     assert_eq!(text, "---\ntags: [gpui]\n---\nHello body");
 }
@@ -616,7 +623,9 @@ fn clicking_a_tag_shows_its_notes_in_the_sidebar(cx: &mut TestAppContext) {
     );
     open_note(&f, "a.md", cx);
     minimal(&f, true, cx);
-    let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+    let editor =
+        f.ws.read_with(cx, |w, _| w.session.editor().cloned())
+            .unwrap();
     editor.update(cx, |e, cx| e.request_tag("rust".to_owned(), cx));
     cx.run_until_parked();
     f.ws.read_with(cx, |w, _| {
@@ -662,7 +671,9 @@ fn pasted_and_dropped_images_are_stored_beside_the_note_and_linked(cx: &mut Test
     let photo = outside.path().join("my photo.PNG");
     fs::write(&photo, b"photo").unwrap();
     open_note(&f, "Work/n.md", cx);
-    let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+    let editor =
+        f.ws.read_with(cx, |w, _| w.session.editor().cloned())
+            .unwrap();
     editor.update(cx, |e, cx| e.select_range(7..7, cx));
     editor.update(cx, |e, cx| {
         e.request_images(
@@ -729,7 +740,9 @@ fn a_clicked_picture_opens_in_a_lightbox_that_escape_closes(cx: &mut TestAppCont
     ];
     let (f, cx) = open_vault(&[("n.md", b"![pic](p.png)\n\nbelow"), ("p.png", PNG)], cx);
     open_note(&f, "n.md", cx);
-    let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+    let editor =
+        f.ws.read_with(cx, |w, _| w.session.editor().cloned())
+            .unwrap();
     // the caret is below the picture, so it is drawn; let it load
     editor.update(cx, |e, cx| e.select_range(15..15, cx));
     for _ in 0..5 {
@@ -796,7 +809,9 @@ fn files_dropped_on_the_note_are_added_or_refused_with_a_message(cx: &mut TestAp
     drop(&f, &[&picture, &other], cx);
     assert!(f.dir.path().join("assets").join("p.png").exists());
     assert!(f.dir.path().join("assets").join("a.pdf").exists());
-    let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+    let editor =
+        f.ws.read_with(cx, |w, _| w.session.editor().cloned())
+            .unwrap();
     let text = editor.read_with(cx, |e, _| e.doc().text().to_owned());
     assert!(text.contains("![p](assets/p.png)"), "{text}");
     assert!(text.contains("[a.pdf](assets/a.pdf)"), "{text}");
@@ -807,7 +822,9 @@ fn files_dropped_on_the_note_are_added_or_refused_with_a_message(cx: &mut TestAp
 fn slash_properties_opens_quick_property_editor(cx: &mut TestAppContext) {
     let (f, cx) = open_vault(&[("n.md", b"hello")], cx);
     open_note(&f, "n.md", cx);
-    let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+    let editor =
+        f.ws.read_with(cx, |w, _| w.session.editor().cloned())
+            .unwrap();
     editor.update(cx, |e, cx| e.insert_text("\n/prop", cx));
     cx.run_until_parked();
     f.ws.update(cx, |w, cx| w.on_slash_picked(SlashAction::Properties, cx));
@@ -827,7 +844,9 @@ fn card_settings_follow_the_handle_block_instead_of_the_caret(cx: &mut TestAppCo
     let source = "> [!note] First\n> One\n\n> [!tip] Second\n> Two";
     let (f, cx) = open_vault(&[("n.md", source.as_bytes())], cx);
     open_note(&f, "n.md", cx);
-    let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+    let editor =
+        f.ws.read_with(cx, |w, _| w.session.editor().cloned())
+            .unwrap();
     let caret = source.find("Second").unwrap() + 3;
     editor.update(cx, |e, cx| e.select_range(caret..caret, cx));
     f.ws.update(cx, |w, cx| {
@@ -871,7 +890,9 @@ fn card_settings_follow_the_handle_block_instead_of_the_caret(cx: &mut TestAppCo
 fn a_right_click_in_a_table_cell_opens_the_table_menu(cx: &mut TestAppContext) {
     let (f, cx) = open_vault(&[("n.md", b"intro\n\n| a | b |\n|---|---|\n| 1 | 2 |")], cx);
     open_note(&f, "n.md", cx);
-    let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+    let editor =
+        f.ws.read_with(cx, |w, _| w.session.editor().cloned())
+            .unwrap();
     editor.update(cx, |e, cx| e.select_range(0..0, cx));
     for _ in 0..3 {
         cx.run_until_parked();
@@ -932,7 +953,8 @@ fn the_transition_keeps_a_scrolled_note_where_it_is(cx: &mut TestAppContext) {
     let editor_y = |f: &Fixture, cx: &mut VisualTestContext| -> Pixels {
         cx.run_until_parked();
         f.ws.read_with(cx, |w, cx| {
-            w.editor
+            w.session
+                .editor()
                 .as_ref()
                 .unwrap()
                 .read(cx)
@@ -943,7 +965,9 @@ fn the_transition_keeps_a_scrolled_note_where_it_is(cx: &mut TestAppContext) {
         })
     };
     f.ws.update(cx, |w, cx| {
-        w.note_scroll.set_offset(gpui::point(px(0.0), px(-200.0)));
+        w.session
+            .scroll
+            .set_offset(gpui::point(px(0.0), px(-200.0)));
         cx.notify();
     });
     let y_normal = editor_y(&f, cx);
@@ -956,7 +980,7 @@ fn the_transition_keeps_a_scrolled_note_where_it_is(cx: &mut TestAppContext) {
         "midway jump: y_normal={y_normal:?}, y_mid={y_mid:?}"
     );
     f.ws.update(cx, |w, cx| w.advance_animations(10.0, cx));
-    let offset = f.ws.read_with(cx, |w, _| w.note_scroll.offset().y);
+    let offset = f.ws.read_with(cx, |w, _| w.session.scroll.offset().y);
     // chrome shrank by HEADER_HEIGHT while top_pad + title_block grew; net screen shift is
     // TITLE_BLOCK_HEIGHT + (NOTE_TOP_MINIMAL - NOTE_TOP - HEADER_HEIGHT) = TITLE_BLOCK_HEIGHT
     let grown = TITLE_BLOCK_HEIGHT + NOTE_TOP_MINIMAL - NOTE_TOP - HEADER_HEIGHT;
@@ -968,7 +992,7 @@ fn the_transition_keeps_a_scrolled_note_where_it_is(cx: &mut TestAppContext) {
     );
     minimal(&f, false, cx);
     assert_eq!(
-        f.ws.read_with(cx, |w, _| w.note_scroll.offset().y),
+        f.ws.read_with(cx, |w, _| w.session.scroll.offset().y),
         px(-200.0)
     );
     let y_back = editor_y(&f, cx);
@@ -978,10 +1002,13 @@ fn the_transition_keeps_a_scrolled_note_where_it_is(cx: &mut TestAppContext) {
     );
     // a note at the top stays at the top
     f.ws.update(cx, |w, _| {
-        w.note_scroll.set_offset(gpui::point(px(0.0), px(0.0)))
+        w.session.scroll.set_offset(gpui::point(px(0.0), px(0.0)))
     });
     minimal(&f, true, cx);
-    assert_eq!(f.ws.read_with(cx, |w, _| w.note_scroll.offset().y), px(0.0));
+    assert_eq!(
+        f.ws.read_with(cx, |w, _| w.session.scroll.offset().y),
+        px(0.0)
+    );
     minimal(&f, false, cx);
     // a note whose first heading duplicates its title does not move vertically even at y = 0
     open_note(&f, "b.md", cx);
@@ -1122,7 +1149,9 @@ fn search_panel(f: &Fixture, cx: &mut VisualTestContext) -> Entity<SearchPanel> 
 }
 
 fn selection_text(f: &Fixture, cx: &mut VisualTestContext) -> String {
-    let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+    let editor =
+        f.ws.read_with(cx, |w, _| w.session.editor().cloned())
+            .unwrap();
     editor.read_with(cx, |e, _| {
         let range = e.doc().selection().range();
         e.doc().text()[range].to_owned()
@@ -1210,7 +1239,9 @@ fn the_search_shortcut_opens_and_closes_the_panel(cx: &mut TestAppContext) {
     let (f, cx) = open_vault(&[("a.md", b"one")], cx);
     open_note(&f, "a.md", cx);
     // the shortcut reaches the window from wherever the focus is; here, the editor
-    let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+    let editor =
+        f.ws.read_with(cx, |w, _| w.session.editor().cloned())
+            .unwrap();
     cx.update(|window, cx| editor.read(cx).focus_handle(cx).focus(window, cx));
     cx.dispatch_action(FindInVault);
     cx.run_until_parked();
@@ -1242,7 +1273,7 @@ fn shift_f_and_p_open_search_while_editor_has_focus(cx: &mut TestAppContext) {
     });
     open_note(&f, "a.md", cx);
     let editor_focus = f.ws.read_with(cx, |w, cx| {
-        w.editor.as_ref().unwrap().read(cx).focus_handle(cx)
+        w.session.editor().unwrap().read(cx).focus_handle(cx)
     });
     cx.update(|window, cx| editor_focus.focus(window, cx));
     cx.run_until_parked();
@@ -1288,7 +1319,9 @@ fn choosing_a_match_opens_the_note_and_selects_it(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(f.ws.read_with(cx, |w, _| w.overlays.search_panel.is_none()));
     assert_eq!(
-        f.ws.read_with(cx, |w, _| w.selected.clone()).unwrap().title,
+        f.ws.read_with(cx, |w, _| w.session.selected().cloned())
+            .unwrap()
+            .title,
         "b"
     );
     assert_eq!(selection_text(&f, cx), "needle");
@@ -1320,7 +1353,9 @@ fn a_picked_emoji_is_inserted_at_the_caret_as_its_own_undo_step(cx: &mut TestApp
         PickerEvent::Picked("🚀".into()),
         cx,
     );
-    let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+    let editor =
+        f.ws.read_with(cx, |w, _| w.session.editor().cloned())
+            .unwrap();
     assert_eq!(
         editor.read_with(cx, |e, _| e.doc().text().to_owned()),
         "🚀a"
@@ -1517,7 +1552,9 @@ fn jumping_to_a_heading_puts_it_at_the_top_of_the_view(cx: &mut TestAppContext) 
     }
     let (f, cx) = open_vault(&[("a.md", text.as_bytes())], cx);
     open_note(&f, "a.md", cx);
-    let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+    let editor =
+        f.ws.read_with(cx, |w, _| w.session.editor().cloned())
+            .unwrap();
     let line = 2 + 300 * 2;
     editor.update(cx, |e, cx| e.go_to_line(line, cx));
     for _ in 0..12 {
@@ -1551,7 +1588,7 @@ fn switching_vault_replaces_the_tree_and_closes_the_note(cx: &mut TestAppContext
     cx.run_until_parked();
     assert!(switched);
     f.ws.read_with(cx, |w, _| {
-        assert!(w.selected.is_none() && w.editor.is_none());
+        assert!(w.session.selected().is_none() && w.session.editor().is_none());
         assert!(w.sidebar.tab == SidebarTab::Notes);
         assert!(w.sidebar.selected_tag.is_none());
         assert!(w.sidebar.search_collapsed.is_empty());
@@ -1572,7 +1609,7 @@ fn the_remembered_note_is_reopened_and_its_folders_unfolded(cx: &mut TestAppCont
     });
     cx.run_until_parked();
     f.ws.read_with(cx, |w, _| {
-        assert_eq!(w.selected.as_ref().map(|n| n.title.as_str()), Some("x"));
+        assert_eq!(w.session.selected().map(|n| n.title.as_str()), Some("x"));
         assert!(w.sidebar.expanded.contains(&f.dir.path().join("Work")));
         assert!(
             w.sidebar
@@ -1592,7 +1629,7 @@ fn a_remembered_note_that_is_gone_is_ignored(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     f.ws.read_with(cx, |w, _| {
-        assert!(w.selected.is_none() && w.restore.is_none())
+        assert!(w.session.selected().is_none() && w.restore.is_none())
     });
 }
 
@@ -1611,7 +1648,9 @@ fn switching_to_a_missing_folder_changes_nothing(cx: &mut TestAppContext) {
 fn toolbar_bold_wraps_the_selection(cx: &mut TestAppContext) {
     let (f, cx) = open_vault(&[("a.md", b"a word b")], cx);
     open_note(&f, "a.md", cx);
-    let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+    let editor =
+        f.ws.read_with(cx, |w, _| w.session.editor().cloned())
+            .unwrap();
     editor.update(cx, |e, _| {
         e.doc_mut()
             .set_selection(diana_core::Selection { anchor: 2, head: 6 });
@@ -1630,7 +1669,86 @@ fn format_buttons_do_nothing_without_a_note(cx: &mut TestAppContext) {
     f.ws.update_in(cx, |w, window, cx| {
         w.apply_format(diana_core::Format::Bold, window, cx)
     });
-    assert!(f.ws.read_with(cx, |w, _| w.editor.is_none() && w.status.is_none()));
+    assert!(f.ws.read_with(cx, |w, _| w.session.editor().is_none()
+        && w.status.is_none()));
+}
+
+#[gpui::test]
+fn only_the_last_load_can_attach_an_editor(cx: &mut TestAppContext) {
+    let (fixture, cx) = open_vault(&[("a.md", b"A"), ("b.md", b"B")], cx);
+    fixture.ws.update(cx, |workspace, cx| {
+        for name in ["a.md", "b.md", "a.md"] {
+            workspace.select_note(note(&fixture, name), cx);
+            assert_eq!(workspace.session.selected(), Some(&note(&fixture, name)));
+            assert!(workspace.session.loaded().is_none());
+        }
+    });
+    cx.run_until_parked();
+    let old_editor = fixture.ws.read_with(cx, |workspace, cx| {
+        let (current, editor) = workspace.session.loaded().unwrap();
+        assert_eq!(current, &note(&fixture, "a.md"));
+        assert_eq!(editor.read(cx).doc().text(), "A");
+        editor.clone()
+    });
+    open_note(&fixture, "b.md", cx);
+    old_editor.update(cx, |editor, cx| {
+        editor.edit(cx, |doc, now| doc.insert("old", now))
+    });
+    cx.run_until_parked();
+    assert_eq!(save_state(&fixture, cx), SaveState::Saved);
+    fixture.ws.update(cx, |workspace, cx| {
+        workspace.select_note(note(&fixture, "a.md"), cx);
+        workspace.close_note(cx);
+    });
+    cx.run_until_parked();
+    fixture.ws.read_with(cx, |workspace, _| {
+        assert!(workspace.session.selected().is_none())
+    });
+}
+
+#[gpui::test]
+fn a_failed_load_keeps_the_selection_and_allows_retry(cx: &mut TestAppContext) {
+    let (fixture, cx) = open_vault(&[("a.md", b"\xff")], cx);
+    open_note(&fixture, "a.md", cx);
+    fixture.ws.read_with(cx, |workspace, _| {
+        assert_eq!(workspace.session.selected(), Some(&note(&fixture, "a.md")));
+        assert!(workspace.session.loaded().is_none());
+        assert!(workspace.status.is_some());
+    });
+    fs::write(fixture.dir.path().join("a.md"), b"valid").unwrap();
+    open_note(&fixture, "a.md", cx);
+    fixture.ws.read_with(cx, |workspace, cx| {
+        let (_, editor) = workspace.session.loaded().unwrap();
+        assert_eq!(editor.read(cx).doc().text(), "valid");
+        assert!(workspace.status.is_none());
+    });
+}
+
+#[gpui::test]
+fn edits_during_a_write_are_saved_before_the_last_requested_switch(cx: &mut TestAppContext) {
+    let (fixture, cx) = open_vault(&[("a.md", b"A"), ("b.md", b"B"), ("c.md", b"C")], cx);
+    let other = tempfile::tempdir().unwrap();
+    open_note(&fixture, "a.md", cx);
+    type_text(&fixture, "X", cx);
+    fixture
+        .ws
+        .update(cx, |workspace, cx| workspace.flush_save(cx));
+    type_text(&fixture, "Y", cx);
+    fixture.ws.update(cx, |workspace, cx| {
+        assert_eq!(workspace.session.save, SaveState::Saving);
+        assert!(!workspace.can_close(cx));
+        assert!(!workspace.switch_vault(other.path().to_path_buf(), cx));
+        workspace.select_note(note(&fixture, "b.md"), cx);
+        workspace.select_note(note(&fixture, "c.md"), cx);
+        assert_eq!(workspace.session.note(), Some(&note(&fixture, "a.md")));
+    });
+    cx.run_until_parked();
+    assert_eq!(fs::read(fixture.dir.path().join("a.md")).unwrap(), b"XYA");
+    fixture.ws.read_with(cx, |workspace, _| {
+        assert_eq!(workspace.session.note(), Some(&note(&fixture, "c.md")));
+        assert_eq!(workspace.session.save, SaveState::Saved);
+        assert!(workspace.session.pending_select.is_none());
+    });
 }
 
 #[gpui::test]
@@ -1642,7 +1760,9 @@ fn switching_notes_saves_the_edit_to_the_old_note(cx: &mut TestAppContext) {
     open_note(&f, "b.md", cx);
     assert_eq!(fs::read(f.dir.path().join("a.md")).unwrap(), b"XA\n");
     assert_eq!(fs::read(f.dir.path().join("b.md")).unwrap(), b"B\n");
-    let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+    let editor =
+        f.ws.read_with(cx, |w, _| w.session.editor().cloned())
+            .unwrap();
     assert_eq!(
         editor.read_with(cx, |e, _| e.doc().text().to_owned()),
         "B\n"
@@ -1697,9 +1817,9 @@ fn failed_save_cancels_the_pending_note_switch(cx: &mut TestAppContext) {
 
     assert!(matches!(save_state(&fixture, cx), SaveState::Failed(_)));
     fixture.ws.read_with(cx, |workspace, cx| {
-        assert!(workspace.pending_select.is_none());
-        assert_eq!(workspace.editor_note.as_ref(), Some(&original));
-        let editor = workspace.editor.as_ref().unwrap().read(cx);
+        assert!(workspace.session.pending_select.is_none());
+        assert_eq!(workspace.session.note(), Some(&original));
+        let editor = workspace.session.editor().unwrap().read(cx);
         assert_eq!(editor.doc().text(), "XA");
         assert!(editor.doc().is_modified());
     });
@@ -1766,7 +1886,9 @@ fn watched_changes_reload_the_open_note_or_raise_the_conflict(cx: &mut TestAppCo
     open_note(&f, "n.md", cx);
     let path = f.dir.path().join("n.md");
     let text = |f: &Fixture, cx: &VisualTestContext| {
-        let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+        let editor =
+            f.ws.read_with(cx, |w, _| w.session.editor().cloned())
+                .unwrap();
         editor.read_with(cx, |e, _| e.doc().text().to_owned())
     };
     // another editor saved it, and we have no edits: it just shows the new text
@@ -1836,7 +1958,9 @@ fn an_outside_change_without_edits_reloads_silently(cx: &mut TestAppContext) {
     fs::write(f.dir.path().join("n.md"), b"new\n").unwrap();
     f.ws.update(cx, |w, cx| w.check_external(cx));
     cx.run_until_parked();
-    let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+    let editor =
+        f.ws.read_with(cx, |w, _| w.session.editor().cloned())
+            .unwrap();
     assert_eq!(
         editor.read_with(cx, |e, _| e.doc().text().to_owned()),
         "new\n"
@@ -1849,7 +1973,9 @@ fn an_outside_change_without_edits_reloads_silently(cx: &mut TestAppContext) {
 fn find_in_note_highlights_steps_and_closes(cx: &mut TestAppContext) {
     let (f, cx) = open_vault(&[("a.md", b"alpha beta\nAlpha gamma\ndelta")], cx);
     open_note(&f, "a.md", cx);
-    let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+    let editor =
+        f.ws.read_with(cx, |w, _| w.session.editor().cloned())
+            .unwrap();
     cx.update(|window, cx| editor.read(cx).focus_handle(cx).focus(window, cx));
     cx.dispatch_action(FindInNote);
     cx.run_until_parked();
@@ -1891,7 +2017,9 @@ fn find_in_note_highlights_steps_and_closes(cx: &mut TestAppContext) {
 fn opening_find_in_note_prefills_selection(cx: &mut TestAppContext) {
     let (f, cx) = open_vault(&[("a.md", b"hello world hello")], cx);
     open_note(&f, "a.md", cx);
-    let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+    let editor =
+        f.ws.read_with(cx, |w, _| w.session.editor().cloned())
+            .unwrap();
     editor.update(cx, |e, cx| e.select_range(0..5, cx));
     cx.update(|window, cx| editor.read(cx).focus_handle(cx).focus(window, cx));
     cx.run_until_parked();
@@ -1927,7 +2055,9 @@ fn open_and_type<'a>(
 ) -> (Fixture, Entity<Editor>, &'a mut VisualTestContext) {
     let (f, cx) = open_vault(&[("a.md", text.as_bytes())], cx);
     open_note(&f, "a.md", cx);
-    let editor = f.ws.read_with(cx, |w, _| w.editor.clone()).unwrap();
+    let editor =
+        f.ws.read_with(cx, |w, _| w.session.editor().cloned())
+            .unwrap();
     cx.update(|window, cx| editor.read(cx).focus_handle(cx).focus(window, cx));
     editor.update(cx, |e, cx| {
         let end = e.doc().text().len();
@@ -2065,7 +2195,8 @@ fn newline_at_end_scrolls_into_comfort_zone_with_overscroll(cx: &mut TestAppCont
     let long = "paragraph line\n".repeat(60);
     let (f, cx) = open_vault(&[("a.md", long.as_bytes())], cx);
     open_note(&f, "a.md", cx);
-    let editor = f.ws.read_with(cx, |w, _| w.editor.clone().unwrap());
+    let editor =
+        f.ws.read_with(cx, |w, _| w.session.editor().cloned().unwrap());
 
     // Jump to the end of the note and let layout settle.
     let end = editor.read_with(cx, |e, _| e.doc().text().len());
@@ -2082,8 +2213,8 @@ fn newline_at_end_scrolls_into_comfort_zone_with_overscroll(cx: &mut TestAppCont
     // Scroll so the last line sits right at the bottom edge of the viewport (above the
     // bottom overscroll padding), then press Enter.
     let before_y = f.ws.update(cx, |w, _| {
-        let max_y = w.note_scroll.max_offset().y;
-        let view_h = w.note_scroll.bounds().size.height;
+        let max_y = w.session.scroll.max_offset().y;
+        let view_h = w.session.scroll.bounds().size.height;
         let overscroll = crate::editor::bottom_overscroll(view_h, false);
         assert!(
             max_y > overscroll,
@@ -2091,7 +2222,7 @@ fn newline_at_end_scrolls_into_comfort_zone_with_overscroll(cx: &mut TestAppCont
         );
         // Offset where the end of text is ~10px above the viewport's bottom edge.
         let start_y = -(max_y - overscroll + px(10.0)).max(Pixels::ZERO);
-        w.note_scroll.set_offset(gpui::point(px(0.0), start_y));
+        w.session.scroll.set_offset(gpui::point(px(0.0), start_y));
         start_y
     });
     cx.run_until_parked();
@@ -2099,7 +2230,7 @@ fn newline_at_end_scrolls_into_comfort_zone_with_overscroll(cx: &mut TestAppCont
     cx.dispatch_action(crate::editor::Enter);
     cx.run_until_parked();
 
-    let after_y = f.ws.read_with(cx, |w, _| w.note_scroll.offset().y);
+    let after_y = f.ws.read_with(cx, |w, _| w.session.scroll.offset().y);
     assert!(
         after_y < before_y,
         "pressing Enter near the bottom should scroll down into the comfort zone: before={before_y:?}, after={after_y:?}"
@@ -2111,7 +2242,8 @@ fn typewriter_mode_scrolls_and_yields_to_manual_scroll(cx: &mut TestAppContext) 
     let long = "typewriter line\n".repeat(120);
     let (f, cx) = open_vault(&[("a.md", long.as_bytes())], cx);
     open_note(&f, "a.md", cx);
-    let editor = f.ws.read_with(cx, |w, _| w.editor.clone().unwrap());
+    let editor =
+        f.ws.read_with(cx, |w, _| w.session.editor().cloned().unwrap());
 
     cx.update(|window, cx| {
         cx.set_global(crate::editor::TypewriterMode(true));
@@ -2131,7 +2263,7 @@ fn typewriter_mode_scrolls_and_yields_to_manual_scroll(cx: &mut TestAppContext) 
     cx.dispatch_action(crate::editor::Enter);
     cx.run_until_parked();
 
-    let scrolled_y = f.ws.read_with(cx, |w, _| w.note_scroll.offset().y);
+    let scrolled_y = f.ws.read_with(cx, |w, _| w.session.scroll.offset().y);
     assert!(
         scrolled_y < px(-100.0),
         "typewriter mode should scroll to keep the edited middle line centered, got {scrolled_y:?}"
@@ -2162,7 +2294,8 @@ fn smooth_outline_jump_flashes_target_and_respects_typewriter_mode(cx: &mut Test
     }
     let (f, cx) = open_vault(&[("a.md", text.as_bytes())], cx);
     open_note(&f, "a.md", cx);
-    let editor = f.ws.read_with(cx, |w, _| w.editor.clone().unwrap());
+    let editor =
+        f.ws.read_with(cx, |w, _| w.session.editor().cloned().unwrap());
     let heading_line = 2 + 80 * 2;
 
     // Smart outline jump scrolls downward and arms the destination flash.
@@ -2182,7 +2315,7 @@ fn smooth_outline_jump_flashes_target_and_respects_typewriter_mode(cx: &mut Test
         "outline jump should arm destination heading flash"
     );
     cx.run_until_parked();
-    let smart_pre_y = f.ws.read_with(cx, |w, _| w.note_scroll.offset().y);
+    let smart_pre_y = f.ws.read_with(cx, |w, _| w.session.scroll.offset().y);
     assert!(
         smart_pre_y < px(-200.0),
         "smart outline jump should scroll toward heading, got {smart_pre_y:?}"
@@ -2199,7 +2332,7 @@ fn smooth_outline_jump_flashes_target_and_respects_typewriter_mode(cx: &mut Test
     for _ in 0..4 {
         cx.run_until_parked();
     }
-    let top_aligned_y = f.ws.read_with(cx, |w, _| w.note_scroll.offset().y);
+    let top_aligned_y = f.ws.read_with(cx, |w, _| w.session.scroll.offset().y);
 
     // In typewriter mode, jumping to the same heading lands closer to the viewport center
     // (i.e. less negative scroll offset than aligning the heading to the top edge).
@@ -2208,7 +2341,7 @@ fn smooth_outline_jump_flashes_target_and_respects_typewriter_mode(cx: &mut Test
     });
     editor.update(cx, |e, cx| e.go_to_line_smooth(heading_line, cx));
     cx.run_until_parked();
-    let centered_y = f.ws.read_with(cx, |w, _| w.note_scroll.offset().y);
+    let centered_y = f.ws.read_with(cx, |w, _| w.session.scroll.offset().y);
     assert!(
         centered_y > top_aligned_y + px(80.0),
         "typewriter mode should center the heading lower in the viewport: top={top_aligned_y:?}, centered={centered_y:?}"
@@ -2219,7 +2352,8 @@ fn smooth_outline_jump_flashes_target_and_respects_typewriter_mode(cx: &mut Test
 fn block_menu_supports_arrow_navigation_and_enter_confirm(cx: &mut TestAppContext) {
     let (f, cx) = open_vault(&[("Note.md", b"First paragraph\n\nSecond paragraph\n")], cx);
     open_note(&f, "Note.md", cx);
-    let editor = f.ws.read_with(cx, |w, _| w.editor.clone().unwrap());
+    let editor =
+        f.ws.read_with(cx, |w, _| w.session.editor().cloned().unwrap());
     // Focus the editor (the real state when opening the menu via double-Ctrl) and open the menu.
     cx.update(|window, cx| {
         let focus = editor.read(cx).focus_handle(cx);
