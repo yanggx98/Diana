@@ -18,7 +18,8 @@ impl Workspace {
         if let Some(panel) = &self.git_panel
             && self.session.save != SaveState::Saving
         {
-            let ok = self.session.save == SaveState::Saved
+            let ok = self.file_change.is_none()
+                && self.session.save == SaveState::Saved
                 && self
                     .session
                     .editor()
@@ -29,6 +30,9 @@ impl Workspace {
 
     fn save_now(&mut self, cx: &mut Context<Self>) {
         self.session.save_timer = None;
+        if self.changing_current_path() {
+            return;
+        }
         let (Some((note, editor)), Some(vault)) = (self.session.snapshot(), self.vault.clone())
         else {
             return;
@@ -104,48 +108,50 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Called when the window is asked to close. Saves first (a single small write on the UI
-    /// thread is acceptable while quitting). When that fails the first close is refused with a
-    /// message; closing again discards the edits.
     pub(super) fn can_close(&mut self, cx: &mut Context<Self>) -> bool {
-        let (Some((note, editor)), Some(vault)) = (self.session.snapshot(), self.vault.clone())
-        else {
-            return true;
-        };
-        if self.session.save == SaveState::Saving {
-            // the autosave in flight changes the file under our feet; a second write now would
-            // look like an outside change. It finishes in moments: close again then.
+        if self.file_change.is_some() || self.session.save == SaveState::Saving {
             self.status = Some(tr("saving_close").into());
             cx.notify();
             return false;
         }
-        let (bytes, hash) = {
-            let doc = editor.read(cx).doc();
-            if !doc.is_modified() {
-                return true;
-            }
-            (doc.to_bytes(), doc.disk_hash())
-        };
-        if self.session.close_warned {
+        if self.session.close_warned || self.save_before_action(cx) {
             return true;
         }
-        match vault.write_checked(&note, &bytes, hash) {
-            Ok(_) => true,
-            Err(e) => {
-                self.session.close_warned = true;
-                self.session.save = match e {
-                    VaultError::Conflict(_) => {
-                        self.overlays.dialog = Some(ConflictDialog::Changed);
-                        SaveState::Conflict
-                    }
-                    _ => SaveState::Failed(e.to_string()),
-                };
-                self.status = Some(message("close_unsaved", &[("name", &note.title)]).into());
-                cx.notify();
-                false
-            }
+        if let Some(note) = self.session.note() {
+            self.status = Some(message("close_unsaved", &[("name", &note.title)]).into());
+            self.session.close_warned = true;
+            cx.notify();
         }
+        false
     }
 
-    // ---- changes made outside Diana ----------------------------------------------------
+    /// Only a second window-close request may discard edits. A failed action
+    /// leaves the session alive, so even a synchronous write must update its hash.
+    pub(super) fn save_before_action(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.file_change.is_some() || self.session.save == SaveState::Saving {
+            self.status = Some(tr("saving_retry").into());
+            cx.notify();
+            return false;
+        }
+        let (Some((note, editor)), Some(vault)) = (self.session.snapshot(), self.vault.as_ref())
+        else {
+            return true;
+        };
+        let doc = editor.read(cx).doc();
+        if !doc.is_modified() {
+            return true;
+        }
+        if self.session.save == SaveState::Conflict {
+            self.status = Some(tr("save_before_action").into());
+            cx.notify();
+            return false;
+        }
+        let text = doc.text().to_owned();
+        let bytes = doc.to_bytes();
+        let result = vault.write_checked(&note, &bytes, doc.disk_hash());
+        let saved = result.is_ok();
+        self.session.save_timer = None;
+        self.finish_save(editor, note, text, bytes, result, cx);
+        saved
+    }
 }

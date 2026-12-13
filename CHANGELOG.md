@@ -7,6 +7,8 @@ may change behaviour).
 
 ## [Unreleased]
 
+- Keep unsaved edits when retrying a vault switch, renaming or moving a note, and keep autosave running when other files change. Avoid false conflicts after a failed vault switch.
+
 - Unify Live mode spacing between paragraphs, headings, lists, quotes and rendered blocks. Adjacent cards and code blocks share a margin, and explicit blank lines keep their full height.
 
 - Sync after pending saves finish. Review Git conflicts in Live mode with word highlights and keep the local, remote or both versions per section. Use Source for manual edits. Continue sync leaves unrelated files unstaged.

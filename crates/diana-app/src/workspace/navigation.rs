@@ -176,6 +176,10 @@ impl Workspace {
     }
 
     pub(super) fn select_note(&mut self, note: Note, cx: &mut Context<Self>) {
+        if let Some(change) = &mut self.file_change {
+            change.next = Some(note);
+            return;
+        }
         if self.session.note() == Some(&note) {
             self.session.pending_select = None;
             return;
@@ -326,7 +330,7 @@ impl Workspace {
     /// Opens `root` as the vault in place of the current one. The open note is saved first; when
     /// that fails nothing changes. Returns whether the vault was switched.
     pub(super) fn switch_vault(&mut self, root: PathBuf, cx: &mut Context<Self>) -> bool {
-        if !self.can_close(cx) {
+        if !self.save_before_action(cx) {
             return false;
         }
         match Vault::open(&root) {

@@ -549,6 +549,7 @@ pub struct Workspace {
     /// A note to open as soon as the first scan has finished.
     restore: Option<PathBuf>,
     session: NoteSession,
+    file_change: Option<file_ops::FileChange>,
     /// The speed of the smooth scroll started by the mouse wheel, in px per second (positive
     /// moves the note down the page's top), when it last advanced, and whether it is running.
     scroll_velocity: f32,
@@ -617,6 +618,7 @@ impl Workspace {
             config_path: None,
             restore: None,
             session: NoteSession::default(),
+            file_change: None,
             scroll_velocity: 0.0,
             scroll_last: Instant::now(),
             scroll_animating: false,

@@ -78,16 +78,24 @@ impl Workspace {
         else {
             return;
         };
-        if self.session.save == SaveState::Saving {
+        if self.changing_current_path() || self.session.save == SaveState::Saving {
             return;
         }
+        let path = note.path.clone();
+        let hash = editor.read(cx).doc().disk_hash();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { vault.current_hash(&note) })
                 .await;
-            this.update(cx, |this, cx| this.apply_external(editor, result, cx))
-                .ok();
+            this.update(cx, |this, cx| {
+                if this.session.note().is_some_and(|n| n.path == path)
+                    && editor.read(cx).doc().disk_hash() == hash
+                {
+                    this.apply_external(editor, result, cx);
+                }
+            })
+            .ok();
         })
         .detach();
     }
@@ -98,7 +106,10 @@ impl Workspace {
         result: Result<u64, VaultError>,
         cx: &mut Context<Self>,
     ) {
-        if self.session.editor() != Some(&editor) || self.session.save == SaveState::Saving {
+        if self.changing_current_path()
+            || self.session.editor() != Some(&editor)
+            || self.session.save == SaveState::Saving
+        {
             return;
         }
         let doc = editor.read(cx).doc();
@@ -133,6 +144,7 @@ impl Workspace {
             return;
         };
         let version = editor.read(cx).version();
+        let hash = editor.read(cx).doc().disk_hash();
         cx.spawn(async move |this, cx| {
             let target = note.clone();
             let result = cx
@@ -146,7 +158,12 @@ impl Workspace {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                if this.session.editor() != Some(&editor) || editor.read(cx).version() != version {
+                if this.changing_current_path()
+                    || this.session.save == SaveState::Saving
+                    || this.session.editor() != Some(&editor)
+                    || editor.read(cx).version() != version
+                    || editor.read(cx).doc().disk_hash() != hash
+                {
                     return;
                 }
                 match result.map_err(|e| e.to_string()).and_then(|(bytes, op)| {

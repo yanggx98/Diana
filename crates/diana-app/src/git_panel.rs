@@ -161,6 +161,23 @@ impl GitPanel {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_after_save(
+        &mut self,
+        read: impl FnOnce(PathBuf) + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_task(
+            true,
+            move |root| {
+                read(root);
+                Ok((None, false))
+            },
+            |_, _| {},
+            cx,
+        );
+    }
+
     fn run_task<F, T>(&mut self, flush: bool, work: F, done: T, cx: &mut Context<Self>)
     where
         F: FnOnce(PathBuf) -> Result<(Option<SharedString>, bool), git::GitError> + Send + 'static,

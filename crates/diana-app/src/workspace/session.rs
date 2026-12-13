@@ -37,6 +37,10 @@ impl Default for NoteSession {
 }
 
 impl NoteSession {
+    pub(super) fn is_loading(&self) -> bool {
+        matches!(self.phase, NotePhase::Loading { .. })
+    }
+
     pub(super) fn selected(&self) -> Option<&Note> {
         match &self.phase {
             NotePhase::Closed => None,
@@ -63,6 +67,14 @@ impl NoteSession {
 
     pub(super) fn editor(&self) -> Option<&Entity<Editor>> {
         self.loaded().map(|(_, editor)| editor)
+    }
+
+    pub(super) fn relocate(&mut self, target: Note, cx: &mut Context<Workspace>) {
+        if let NotePhase::Open { note, editor, .. } = &mut self.phase {
+            *note = target;
+            let dir = note.path.parent().map(Path::to_path_buf);
+            editor.update(cx, |editor, cx| editor.set_base_dir(dir, cx));
+        }
     }
 
     pub(super) fn load(note: Note, vault: Vault, cx: &mut Context<Workspace>) -> Self {
