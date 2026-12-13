@@ -158,6 +158,9 @@ pub struct Editor {
     pressed_control: Option<BlockAction>,
     /// Input-method composition range (bytes).
     marked_range: Option<Range<usize>>,
+    /// 0-based line index most recently edited by typing, pending auto-spacing when the caret
+    /// leaves that line (or table cell).
+    auto_space_line: Option<usize>,
     /// The outer scroll container this editor sits in.
     scroll: Option<ScrollHandle>,
     /// Scroll the caret into view on the next paint.
@@ -282,6 +285,7 @@ impl Editor {
             block_control_clip: None,
             pressed_control: None,
             marked_range: None,
+            auto_space_line: None,
             scroll: None,
             reveal_caret: false,
             align_top: Cell::new(0),
@@ -588,6 +592,7 @@ impl Editor {
         self.doc.set_selection(Selection::caret(at));
         self.clamp_selection_to_visible();
         self.marked_range = None;
+        self.auto_space_line = None;
         self.images.borrow_mut().clear();
         self.version += 1;
         self.reveal_caret = true;
@@ -635,6 +640,9 @@ impl Editor {
     }
 
     fn moved(&mut self, cx: &mut Context<Self>) {
+        if self.flush_auto_space_if_left(cx) {
+            return;
+        }
         self.clamp_callout_selection();
         self.anim.borrow_mut().focus_dim.wake();
         self.reveal_caret = true;

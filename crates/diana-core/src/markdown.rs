@@ -409,6 +409,7 @@ fn parse_once(text: &str) -> Vec<Span> {
     let mut stack: Vec<Open> = Vec::new();
     let mut lists: Vec<bool> = Vec::new();
     let mut quote_depth = 0usize;
+    let mut table_broken = false;
 
     for (event, range) in Parser::new_ext(body, options).into_offset_iter() {
         match event {
@@ -450,6 +451,7 @@ fn parse_once(text: &str) -> Vec<Span> {
                             }
                         }
                     }
+                    Tag::Table(_) => table_broken = false,
                     Tag::TableHead => open.kind = Some(SpanKind::TableRow { header: true }),
                     Tag::TableRow => open.kind = Some(SpanKind::TableRow { header: false }),
                     Tag::TableCell => open.is_cell = true,
@@ -463,6 +465,7 @@ fn parse_once(text: &str) -> Vec<Span> {
                         lists.pop();
                     }
                     TagEnd::BlockQuote(_) => quote_depth = quote_depth.saturating_sub(1),
+                    TagEnd::Table => table_broken = false,
                     _ => {}
                 }
                 let Some(open) = stack.pop() else { continue };
@@ -473,6 +476,16 @@ fn parse_once(text: &str) -> Vec<Span> {
                     continue;
                 }
                 if let Some(kind) = open.kind {
+                    if matches!(kind, SpanKind::TableRow { header: false }) {
+                        let (start, end) = (
+                            line_start(body, open.range.start),
+                            line_end(body, open.range.start),
+                        );
+                        if table_broken || !has_unescaped_pipe(&body[start..end]) {
+                            table_broken = true;
+                            continue;
+                        }
+                    }
                     finish(body, kind, &open, &mut spans);
                 }
             }
@@ -861,6 +874,20 @@ fn finish(body: &str, kind: SpanKind, open: &Open, out: &mut Vec<Span>) {
         }
         _ => {}
     }
+}
+
+/// Whether a table body line contains an unescaped `|` pipe outside its quote prefix.
+/// Plain lines immediately below a GFM table have no pipe and should stay paragraphs.
+fn has_unescaped_pipe(line: &str) -> bool {
+    let (q_len, _) = quote_prefix(line);
+    let mut backslashes = 0usize;
+    for c in line[q_len..].chars() {
+        if c == '|' && backslashes.is_multiple_of(2) {
+            return true;
+        }
+        backslashes = if c == '\\' { backslashes + 1 } else { 0 };
+    }
+    false
 }
 
 /// Whether `line` is a code fence (three or more backticks or tildes, nothing else).
@@ -1285,6 +1312,15 @@ mod block_tests {
         let text = "| `x\\|y` | c |\n|---|---|";
         let spans = parse(text);
         assert_eq!(&text[spans[0].cells[0].clone()], "`x\\|y`");
+        // A plain line immediately below a table (no unescaped `|`) must not become a table row.
+        let adjacent = "| a | b |\n|---|---|\n| 1 | 2 |\nplain text\n| 3 | 4 |";
+        let adj_spans = parse(adjacent);
+        let table_rows: Vec<&str> = adj_spans
+            .iter()
+            .filter(|s| matches!(s.kind, SpanKind::TableRow { .. }))
+            .map(|s| &adjacent[s.range.clone()])
+            .collect();
+        assert_eq!(table_rows, ["| a | b |", "| 1 | 2 |"]);
     }
 
     fn code_blocks(text: &str) -> Vec<(usize, usize)> {

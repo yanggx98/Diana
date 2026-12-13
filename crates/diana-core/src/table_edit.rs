@@ -260,6 +260,17 @@ fn move_entry<T>(entries: &mut Vec<T>, from: usize, to: usize) {
     entries.insert(to, entry);
 }
 
+/// Outcome of an in-table keyboard command (`Enter` or `Backspace`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TableAction {
+    /// Move the caret to this byte offset without editing the text.
+    Move(usize),
+    /// Apply a document edit (and place the caret at `edit.selection`).
+    Edit(FormatEdit),
+    /// Consume the key without moving or editing (e.g. Backspace at the start of the first cell).
+    Stay,
+}
+
 /// Where the caret goes for "the cell below" (Enter): the start of the text of the cell in the
 /// same column of the next row. `None` when the caret is not in a table or is in its last row.
 pub fn cell_below(text: &str, spans: &[Span], caret: usize) -> Option<usize> {
@@ -269,6 +280,145 @@ pub fn cell_below(text: &str, spans: &[Span], caret: usize) -> Option<usize> {
     let here = &lines[caret_line];
     let column = column_at(&text[here.clone()], caret.saturating_sub(here.start));
     Some(next.start + cell_start(&text[next.clone()], column))
+}
+
+/// Enter in a table cell:
+/// - Moves to the same column of the next row when there is a row below.
+/// - In the last cell of the last row, exits the table onto a new line below.
+/// - In any earlier column of the last row, inserts a new row below.
+pub fn enter(text: &str, spans: &[Span], caret: usize) -> Option<TableAction> {
+    let (lines, caret_line) = table_lines(text, spans, caret)?;
+    let here = &lines[caret_line];
+    let column = column_at(&text[here.clone()], caret.saturating_sub(here.start));
+    if let Some(next) = lines.get(if caret_line < 2 { 2 } else { caret_line + 1 }) {
+        return Some(TableAction::Move(
+            next.start + cell_start(&text[next.clone()], column),
+        ));
+    }
+    let table = read_table(text, &lines)?;
+    let columns = table.columns();
+    if column.min(columns - 1) + 1 == columns {
+        let table_end = lines.last()?.end;
+        return Some(exit_table_below(text, &text[lines[0].clone()], table_end));
+    }
+    apply_to_table(
+        text,
+        &lines,
+        caret_line,
+        caret,
+        None,
+        TableOp::InsertRowBelow,
+    )
+    .map(TableAction::Edit)
+}
+
+/// Backspace with an empty selection in a table cell:
+/// - Inside non-empty cell text (past its first byte), returns `None` so normal backspace deletes
+///   a character in place.
+/// - On an empty body row (all cells empty), deletes the row in one step and moves the caret to
+///   the end of the last cell of the previous row.
+/// - At the start of a cell (or in an empty cell) on a non-empty row or header row, moves the
+///   caret to the end of the previous cell without breaking table pipe syntax.
+pub fn backspace(text: &str, spans: &[Span], caret: usize) -> Option<TableAction> {
+    let (lines, caret_line) = table_lines(text, spans, caret)?;
+    if caret_line == 1 {
+        return None;
+    }
+    let here = &lines[caret_line];
+    let row_cells = row_cells_for(spans, here)?;
+    if row_cells.is_empty() {
+        return None;
+    }
+    let col =
+        column_at(&text[here.clone()], caret.saturating_sub(here.start)).min(row_cells.len() - 1);
+    let cell = &row_cells[col];
+    if !cell.is_empty() && caret > cell.start {
+        return None;
+    }
+    if caret_line >= 2
+        && split_cells(&text[here.clone()])
+            .iter()
+            .all(String::is_empty)
+    {
+        let prev_line = &lines[if caret_line == 2 { 0 } else { caret_line - 1 }];
+        let target = last_cell_end(text, spans, prev_line);
+        let start = here.start.saturating_sub(1);
+        return Some(TableAction::Edit(FormatEdit {
+            range: start..here.end,
+            replacement: String::new(),
+            selection: Selection::caret(target),
+        }));
+    }
+    if col > 0 {
+        return Some(TableAction::Move(row_cells[col - 1].end));
+    }
+    if caret_line >= 2 {
+        let prev_line = &lines[if caret_line == 2 { 0 } else { caret_line - 1 }];
+        return Some(TableAction::Move(last_cell_end(text, spans, prev_line)));
+    }
+    Some(TableAction::Stay)
+}
+
+fn exit_table_below(text: &str, header_line: &str, table_end: usize) -> TableAction {
+    let (q_len, q_depth) = crate::markdown::quote_prefix(header_line);
+    if q_depth > 0 {
+        let prefix = &header_line[..q_len];
+        let blank = prefix.trim_end();
+        let replacement = format!("\n{blank}\n{prefix}");
+        let caret = table_end + replacement.len();
+        return TableAction::Edit(FormatEdit {
+            range: table_end..table_end,
+            replacement,
+            selection: Selection::caret(caret),
+        });
+    }
+    let rest = &text[table_end..];
+    if rest.is_empty() {
+        TableAction::Edit(FormatEdit {
+            range: table_end..table_end,
+            replacement: "\n\n".to_owned(),
+            selection: Selection::caret(table_end + 2),
+        })
+    } else if rest == "\n" {
+        TableAction::Edit(FormatEdit {
+            range: (table_end + 1)..(table_end + 1),
+            replacement: "\n".to_owned(),
+            selection: Selection::caret(table_end + 2),
+        })
+    } else if rest == "\n\n" {
+        TableAction::Move(table_end + 2)
+    } else if rest.starts_with("\n\n") {
+        TableAction::Edit(FormatEdit {
+            range: (table_end + 2)..(table_end + 2),
+            replacement: "\n".to_owned(),
+            selection: Selection::caret(table_end + 2),
+        })
+    } else {
+        TableAction::Edit(FormatEdit {
+            range: table_end..table_end,
+            replacement: "\n\n".to_owned(),
+            selection: Selection::caret(table_end + 2),
+        })
+    }
+}
+
+fn row_cells_for<'a>(spans: &'a [Span], line: &Range<usize>) -> Option<&'a [Range<usize>]> {
+    spans
+        .iter()
+        .find(|s| {
+            matches!(s.kind, SpanKind::TableRow { .. })
+                && s.range.start >= line.start
+                && s.range.start <= line.end
+        })
+        .map(|s| s.cells.as_slice())
+}
+
+fn last_cell_end(text: &str, spans: &[Span], line: &Range<usize>) -> usize {
+    if let Some(last) = row_cells_for(spans, line).and_then(|cells| cells.last()) {
+        return last.end;
+    }
+    let cols = split_cells(&text[line.clone()]).len();
+    line.start + cell_start(&text[line.clone()], cols.saturating_sub(1))
 }
 
 /// The offset in `line` where the text of cell `column` starts (after its pipe and the space
@@ -755,6 +905,112 @@ mod tests {
             )
             .as_deref(),
             Some("> [!tip] T\n> | a | b |\n> | --- | --- |\n> | 1 | 2 |\n> |‸  |  |")
+        );
+    }
+
+    #[test]
+    fn enter_in_last_cell_exits_table_onto_new_paragraph() {
+        let run_enter = |input: &str| {
+            let at = input.find(BAR).unwrap();
+            let text = input.replace(BAR, "");
+            let spans = parse(&text);
+            let mut out = text.clone();
+            let pos = match enter(&text, &spans, at)? {
+                TableAction::Move(p) => p,
+                TableAction::Edit(edit) => {
+                    out.replace_range(edit.range, &edit.replacement);
+                    edit.selection.head
+                }
+                TableAction::Stay => at,
+            };
+            out.insert(pos, BAR);
+            Some(out)
+        };
+        // Last cell at EOF exits with a blank line so typing does not merge into the table.
+        assert_eq!(
+            run_enter("| a | b |\n|---|---|\n| 1 | 2‸ |").as_deref(),
+            Some("| a | b |\n|---|---|\n| 1 | 2 |\n\n‸")
+        );
+        // Existing blank line + following text inserts a fresh line after the blank line.
+        assert_eq!(
+            run_enter("| a | b |\n|---|---|\n| 1 | 2‸ |\n\nnext").as_deref(),
+            Some("| a | b |\n|---|---|\n| 1 | 2 |\n\n‸\nnext")
+        );
+        // Existing trailing blank line + empty line just moves there without adding extra lines.
+        assert_eq!(
+            run_enter("| a | b |\n|---|---|\n| 1 | 2‸ |\n\n").as_deref(),
+            Some("| a | b |\n|---|---|\n| 1 | 2 |\n\n‸")
+        );
+        // Earlier column of the last row still inserts a new row below.
+        assert_eq!(
+            run_enter("| a | b |\n|---|---|\n| 1‸ | 2 |").as_deref(),
+            Some("| a | b |\n| --- | --- |\n| 1 | 2 |\n|‸  |  |")
+        );
+        // Table inside a callout exits into a quoted paragraph line.
+        assert_eq!(
+            run_enter("> [!note] T\n> | a | b |\n> |---|---|\n> | 1 | 2‸ |").as_deref(),
+            Some("> [!note] T\n> | a | b |\n> |---|---|\n> | 1 | 2 |\n>\n> ‸")
+        );
+        // Typing after exiting is not parsed as a table row.
+        let exited = run_enter("| a | b |\n|---|---|\n| 1 | 2‸ |")
+            .unwrap()
+            .replace(BAR, "hello");
+        assert!(
+            !parse(&exited)
+                .iter()
+                .any(|s| matches!(s.kind, SpanKind::TableRow { .. }) && s.range.end == exited.len())
+        );
+    }
+
+    #[test]
+    fn backspace_deletes_empty_body_row_in_one_step_and_steps_between_cells() {
+        let run_bs = |input: &str| {
+            let at = input.find(BAR).unwrap();
+            let text = input.replace(BAR, "");
+            let spans = parse(&text);
+            let action = backspace(&text, &spans, at)?;
+            let mut out = text.clone();
+            let pos = match action {
+                TableAction::Move(p) => p,
+                TableAction::Edit(edit) => {
+                    out.replace_range(edit.range, &edit.replacement);
+                    edit.selection.head
+                }
+                TableAction::Stay => at,
+            };
+            out.insert(pos, BAR);
+            Some(out)
+        };
+        // Empty body row (from cell 0 or cell 1): deleted in one step, caret at end of previous cell.
+        assert_eq!(
+            run_bs("| a | b |\n|---|---|\n| 1 | 2 |\n| ‸ |  |").as_deref(),
+            Some("| a | b |\n|---|---|\n| 1 | 2‸ |")
+        );
+        assert_eq!(
+            run_bs("| a | b |\n|---|---|\n| 1 | 2 |\n|  | ‸ |").as_deref(),
+            Some("| a | b |\n|---|---|\n| 1 | 2‸ |")
+        );
+        // First body row empty: deletes it and returns to last header cell.
+        assert_eq!(
+            run_bs("| a | b |\n|---|---|\n| ‸ |  |").as_deref(),
+            Some("| a | b‸ |\n|---|---|")
+        );
+        // Empty cell on a non-empty row: moves to end of previous cell without deleting the row.
+        assert_eq!(
+            run_bs("| a | b |\n|---|---|\n| 1 | ‸ |").as_deref(),
+            Some("| a | b |\n|---|---|\n| 1‸ |  |")
+        );
+        // Start of a non-empty cell: moves to end of previous cell without breaking pipes.
+        assert_eq!(
+            run_bs("| a | b |\n|---|---|\n| 1 | ‸2 |").as_deref(),
+            Some("| a | b |\n|---|---|\n| 1‸ | 2 |")
+        );
+        // Inside cell text (past start): returns None so normal backspace deletes the character.
+        assert_eq!(run_bs("| a | b |\n|---|---|\n| 1 | 2‸ |"), None);
+        // Start of first header cell: stays put without deleting the leading pipe.
+        assert_eq!(
+            run_bs("| ‸a | b |\n|---|---|\n| 1 | 2 |").as_deref(),
+            Some("| ‸a | b |\n|---|---|\n| 1 | 2 |")
         );
     }
 }

@@ -360,6 +360,7 @@ impl Editor {
                     now,
                 )
             });
+            self.flush_auto_space_if_left(cx);
         }
         true
     }
@@ -381,14 +382,29 @@ impl Editor {
         let Some(layout) = self.layout.as_ref().filter(|l| l.on_table(head)) else {
             return false;
         };
-        match layout.table_tab(head, back) {
+        let target = layout.table_tab(head, back);
+        let prev_cell = layout.table_cell_range_at(head);
+        match target {
             Some(to) => {
+                let prev_line = line_index_at(self.doc.text(), head);
+                let next_line = line_index_at(self.doc.text(), to);
                 self.doc.set_selection(Selection::caret(to));
-                self.moved(cx);
+                if prev_line == next_line
+                    && self.auto_space_line == Some(prev_line)
+                    && let Some(cell_range) = prev_cell
+                {
+                    self.auto_space_line = None;
+                    if !self.flush_auto_space_range(cell_range, cx) {
+                        self.moved(cx);
+                    }
+                } else {
+                    self.moved(cx);
+                }
             }
             // Tab in the last cell of the last row adds a row
             None if !back => {
                 self.table_op(TableOp::AppendRow, cx);
+                self.flush_auto_space_if_left(cx);
             }
             None => {}
         }
@@ -422,8 +438,9 @@ impl Editor {
         true
     }
 
-    /// Enter in a table cell: the caret goes to the same column of the next row, and a row is
-    /// added when it was the last one. Returns whether the caret was in a table.
+    /// Enter in a table cell: moves to the same column of the next row, exits the table on the
+    /// last cell of the last row, or inserts a row below on earlier columns of the last row.
+    /// Returns whether the caret was in a table.
     pub(super) fn table_enter(&mut self, cx: &mut Context<Self>) -> bool {
         let head = self.doc.selection().head;
         if !self.layout.as_ref().is_some_and(|l| l.on_table_cell(head)) {
@@ -432,16 +449,51 @@ impl Editor {
         let Some(spans) = self.spans() else {
             return false;
         };
-        match table_edit::cell_below(self.doc.text(), &spans, head) {
-            Some(to) => {
+        match table_edit::enter(self.doc.text(), &spans, head) {
+            Some(table_edit::TableAction::Move(to)) => {
                 self.doc.set_selection(Selection::caret(to));
                 self.moved(cx);
+                true
             }
-            None => {
-                self.table_op(TableOp::InsertRowBelow, cx);
+            Some(table_edit::TableAction::Edit(edit)) => {
+                self.edit(cx, |d, now| d.apply_edit(edit, now));
+                self.flush_auto_space_if_left(cx);
+                true
             }
+            Some(table_edit::TableAction::Stay) => true,
+            None => false,
         }
-        true
+    }
+
+    /// Backspace with an empty selection in a table cell: deletes an empty body row in one step
+    /// and moves to the previous cell, or steps to the previous cell at cell start without
+    /// breaking table pipe syntax.
+    pub(super) fn table_backspace(&mut self, cx: &mut Context<Self>) -> bool {
+        let sel = self.doc.selection();
+        if !self.live || !sel.is_empty() || self.marked_range.is_some() {
+            return false;
+        }
+        let head = sel.head;
+        if !self.layout.as_ref().is_some_and(|l| l.on_table_cell(head)) {
+            return false;
+        }
+        let Some(spans) = self.spans() else {
+            return false;
+        };
+        match table_edit::backspace(self.doc.text(), &spans, head) {
+            Some(table_edit::TableAction::Move(to)) => {
+                self.doc.set_selection(Selection::caret(to));
+                self.moved(cx);
+                true
+            }
+            Some(table_edit::TableAction::Edit(edit)) => {
+                self.auto_space_line = None;
+                self.edit(cx, |d, now| d.apply_edit(edit, now));
+                true
+            }
+            Some(table_edit::TableAction::Stay) => true,
+            None => false,
+        }
     }
 
     /// Tab: next cell in a table, indents list lines (or selected lines in Source mode), anywhere
@@ -498,6 +550,7 @@ impl Editor {
 
     pub(super) fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
         self.marked_range = None;
+        self.auto_space_line = None;
         self.anim.borrow_mut().block_spawn = None;
         if let Some(range) = self.doc.undo_range() {
             self.changed(cx);
@@ -507,11 +560,91 @@ impl Editor {
 
     pub(super) fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
         self.marked_range = None;
+        self.auto_space_line = None;
         self.anim.borrow_mut().block_spawn = None;
         if let Some(range) = self.doc.redo_range() {
             self.changed(cx);
             self.anim.borrow_mut().edit_flash = Some(scroll::EditFlash::new(range, Instant::now()));
         }
+    }
+
+    pub(super) fn record_auto_space_line(&mut self) {
+        if self.live && self.marked_range.is_none() {
+            self.auto_space_line = Some(line_index_at(self.doc.text(), self.doc.selection().head));
+        }
+    }
+
+    /// Formats CJK ↔ ASCII spacing in `range` while preserving the current selection (shifted by
+    /// any inserted spaces). Returns `true` when the document changed.
+    pub(super) fn flush_auto_space_range(
+        &mut self,
+        range: Range<usize>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.live
+            || self.marked_range.is_some()
+            || range.is_empty()
+            || !cx.try_global::<AutoSpace>().is_none_or(|a| a.0)
+        {
+            return false;
+        }
+        let Some(spans) = self.spans() else {
+            return false;
+        };
+        let Some(spaced) = diana_core::spacing::format_spacing(
+            self.doc.text(),
+            &spans,
+            Selection {
+                anchor: range.start,
+                head: range.end,
+            },
+        ) else {
+            return false;
+        };
+        let sel = self.doc.selection();
+        let start = spaced.edit.range.start;
+        let end = spaced.edit.range.end;
+        let delta = spaced.insertions;
+        let new_end = start + spaced.edit.replacement.len();
+        let shift = |pos: usize| {
+            if pos >= end {
+                pos + delta
+            } else if pos <= start {
+                pos
+            } else {
+                (pos + delta).min(new_end)
+            }
+        };
+        let new_sel = Selection {
+            anchor: shift(sel.anchor),
+            head: shift(sel.head),
+        };
+        self.doc.replace(
+            spaced.edit.range,
+            &spaced.edit.replacement,
+            diana_core::EditKind::Other,
+            Instant::now(),
+        );
+        self.doc.set_selection(new_sel);
+        self.changed(cx);
+        true
+    }
+
+    /// If the caret has moved off the previously edited line, formats that line's CJK ↔ ASCII
+    /// spacing. Returns `true` when the document was updated.
+    pub(super) fn flush_auto_space_if_left(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(prev_line) = self.auto_space_line else {
+            return false;
+        };
+        let now_line = line_index_at(self.doc.text(), self.doc.selection().head);
+        if now_line == prev_line {
+            return false;
+        }
+        self.auto_space_line = None;
+        let Some(range) = line_byte_range(self.doc.text(), prev_line) else {
+            return false;
+        };
+        self.flush_auto_space_range(range, cx)
     }
 
     // ---- mouse -------------------------------------------------------------------------
@@ -524,6 +657,7 @@ impl Editor {
     /// Formats CJK ↔ ASCII letter/digit spacing in the selection (or the whole note when the
     /// selection is empty) as one undo step. Returns the number of spaces inserted.
     pub fn format_spacing(&mut self, cx: &mut Context<Self>) -> usize {
+        self.auto_space_line = None;
         let spans = self
             .spans()
             .unwrap_or_else(|| Rc::new(markdown::parse(self.doc.text())));
@@ -569,4 +703,23 @@ impl Editor {
         self.doc.apply_edit(edit, Instant::now());
         self.changed(cx);
     }
+}
+
+pub(super) fn line_index_at(text: &str, byte: usize) -> usize {
+    let byte = byte.min(text.len());
+    text.as_bytes()[..byte]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count()
+}
+
+fn line_byte_range(text: &str, line_index: usize) -> Option<Range<usize>> {
+    let mut start = 0usize;
+    for (i, line) in text.split('\n').enumerate() {
+        if i == line_index {
+            return Some(start..start + line.len());
+        }
+        start += line.len() + 1;
+    }
+    None
 }

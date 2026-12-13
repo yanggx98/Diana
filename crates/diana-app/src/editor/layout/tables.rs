@@ -78,12 +78,16 @@ impl LayoutCache {
             };
             let mut cells = Vec::with_capacity(table.cells.len());
             for (cell, range) in table.cells.iter().zip(&table.ranges) {
-                let shaped = self.cached("", Some(cell), style_key, no_wrap, setup, window, cx);
+                let cell_start = line.start + range.start;
+                let shaped = match local_marked(input.marked, cell_start, range.len()) {
+                    Some(marked) => shape("", Some(cell), Some(marked), no_wrap, setup, window, cx),
+                    None => self.cached("", Some(cell), style_key, no_wrap, setup, window, cx),
+                };
                 cells.push(CellLayout {
                     width: shaped.width(),
                     shaped,
                     display: Rc::new(cell.clone()),
-                    source_start: line.start + range.start,
+                    source_start: cell_start,
                     source_len: range.len(),
                     x: Pixels::ZERO,
                 });
@@ -119,15 +123,27 @@ impl LayoutCache {
                 for (c, cell) in cells.iter_mut().enumerate() {
                     let wrap = (columns[c] - metrics.table_cell_padding * 2.0).max(px(1.0));
                     if cell.width > wrap {
-                        let shaped = self.cached(
-                            "",
-                            Some(&cell.display),
-                            setup.key(wrap),
-                            wrap,
-                            setup,
-                            window,
-                            cx,
-                        );
+                        let shaped =
+                            match local_marked(input.marked, cell.source_start, cell.source_len) {
+                                Some(marked) => shape(
+                                    "",
+                                    Some(&cell.display),
+                                    Some(marked),
+                                    wrap,
+                                    setup,
+                                    window,
+                                    cx,
+                                ),
+                                None => self.cached(
+                                    "",
+                                    Some(&cell.display),
+                                    setup.key(wrap),
+                                    wrap,
+                                    setup,
+                                    window,
+                                    cx,
+                                ),
+                            };
                         cell.width = shaped.width();
                         cell.shaped = shaped;
                     }

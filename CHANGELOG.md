@@ -7,6 +7,17 @@ may change behaviour).
 
 ## [Unreleased]
 
+### Changed
+
+- Apply automatic CJK spacing when the caret leaves an edited line or table cell in Live mode, covering Enter as well as arrow, mouse, and Tab navigation without modifying unedited lines.
+- Exit a table onto a new paragraph line when pressing Enter in its last cell instead of adding a new row.
+
+### Fixed
+
+- Keep table rows rendered as cells with composition underlines during IME input instead of reverting to raw Markdown source.
+- Delete an empty table body row in a single Backspace and return the caret to the end of the previous cell, and step across cell boundaries on Backspace without breaking table pipes.
+- Prevent plain text lines immediately below a table (with no unescaped `|`) from being rendered as table rows.
+
 ## [0.11.0] - 2026-12-13
 
 ### Added

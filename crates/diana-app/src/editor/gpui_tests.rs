@@ -685,6 +685,40 @@ fn auto_space_only_on_enter(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn auto_space_triggers_when_leaving_edited_line_or_table_cell(cx: &mut TestAppContext) {
+    // Merely navigating across an unedited line must not modify it.
+    let (editor, cx) = setup_live("第1章\n第2章", cx);
+    caret_to(&editor, 0, cx);
+    cx.dispatch_action(Down);
+    redraw(cx);
+    assert_eq!(text(&editor, cx), "第1章\n第2章");
+
+    // Editing a line and moving away with Up formats the edited line without touching others.
+    caret_to(&editor, "第1章\n第2".len(), cx);
+    cx.simulate_input("章Rust");
+    assert_eq!(text(&editor, cx), "第1章\n第2章Rust章");
+    cx.dispatch_action(Up);
+    redraw(cx);
+    assert_eq!(text(&editor, cx), "第1章\n第 2 章 Rust 章");
+
+    // Editing a table cell and pressing Tab formats the cell we just left.
+    let (editor, cx) = setup_live("| a | b |\n| --- | --- |\n| 使用 | 第1 |", cx);
+    let after_use = text(&editor, cx).find("使用").unwrap() + "使用".len();
+    caret_to(&editor, after_use, cx);
+    cx.simulate_input("Rust");
+    assert_eq!(
+        text(&editor, cx),
+        "| a | b |\n| --- | --- |\n| 使用Rust | 第1 |"
+    );
+    cx.dispatch_action(Tab);
+    redraw(cx);
+    assert_eq!(
+        text(&editor, cx),
+        "| a | b |\n| --- | --- |\n| 使用 Rust | 第1 |"
+    );
+}
+
+#[gpui::test]
 fn format_spacing_action_and_single_undo(cx: &mut TestAppContext) {
     let (editor, cx) = setup_live("用Rust写第1个程序，跳过`msvc-build-tools`。", cx);
     cx.dispatch_action(FormatSpacing);
@@ -1873,6 +1907,58 @@ fn enter_in_a_table_goes_down_a_row_and_adds_one_at_the_end(cx: &mut TestAppCont
     caret_to(&editor, 1, cx);
     cx.dispatch_action(Enter);
     assert_eq!(text_of(&editor, cx), "a\n\n\n| x |\n|---|");
+}
+
+#[gpui::test]
+fn enter_in_last_table_cell_exits_table(cx: &mut TestAppContext) {
+    let (editor, cx) = setup_live(TABLE, cx);
+    // Caret at end of last cell `2` (33..34).
+    caret_to(&editor, 34, cx);
+    cx.dispatch_action(Enter);
+    redraw(cx);
+    assert_eq!(text_of(&editor, cx), format!("{TABLE}\n\n"));
+    assert_eq!(selection_of(&editor, cx).head, TABLE.len() + 2);
+    assert!(editor.read_with(cx, |e, _| !e.in_table_cell()));
+}
+
+#[gpui::test]
+fn backspace_in_empty_table_row_deletes_row_and_returns_to_previous_cell(cx: &mut TestAppContext) {
+    let text = "| a | b |\n| --- | --- |\n| 1 | 2 |\n|  |  |";
+    let (editor, cx) = setup_live(text, cx);
+    let empty_cell = text.rfind("|  |").unwrap() + 1;
+    caret_to(&editor, empty_cell, cx);
+    cx.dispatch_action(Backspace);
+    redraw(cx);
+    assert_eq!(text_of(&editor, cx), "| a | b |\n| --- | --- |\n| 1 | 2 |");
+    let after_two = text_of(&editor, cx).find('2').unwrap() + 1;
+    assert_eq!(selection_of(&editor, cx).head, after_two);
+    // Undo restores the empty row in one step.
+    cx.dispatch_action(Undo);
+    redraw(cx);
+    assert_eq!(text_of(&editor, cx), text);
+}
+
+#[gpui::test]
+fn table_stays_rendered_during_ime_composition(cx: &mut TestAppContext) {
+    let (editor, cx) = setup_live(TABLE, cx);
+    caret_to(&editor, 30, cx); // right after `1` in body row
+    editor.update(cx, |e, cx| {
+        e.marked_range = Some(29..30);
+        e.version += 1;
+        cx.notify();
+    });
+    redraw(cx);
+    editor.read_with(cx, |e, _| {
+        let layout = e.layout.as_ref().unwrap();
+        assert!(
+            layout.lines[4].table.is_some() && layout.lines[4].cells.len() == 2,
+            "table row must stay rendered as cells during IME composition"
+        );
+        assert!(
+            layout.lines[2].table.is_some() && layout.lines[2].cells.len() == 2,
+            "header row must remain part of the rendered table"
+        );
+    });
 }
 
 #[gpui::test]

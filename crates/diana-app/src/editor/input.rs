@@ -126,6 +126,9 @@ impl EntityInputHandler for Editor {
                 .replace(range, &new_text, diana_core::EditKind::Other, now);
         }
         self.marked_range = None;
+        if !new_text.is_empty() {
+            self.record_auto_space_line();
+        }
         self.changed(cx);
         if !new_text.is_empty() {
             let sound = if composing || new_text == " " {

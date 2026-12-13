@@ -245,6 +245,7 @@ impl Render for Editor {
                 }
                 let before = t.version();
                 if !t.try_delete_pair(true, cx)
+                    && !t.table_backspace(cx)
                     && !t.delete_in_callout_title(motion::prev_grapheme, true, cx)
                     && !t.backspace_empty_code_block(cx)
                     && !t.backspace_list_or_code(cx)
@@ -342,6 +343,7 @@ impl Render for Editor {
                     let auto_space = t.live
                         && t.marked_range.is_none()
                         && cx.try_global::<AutoSpace>().is_none_or(|a| a.0);
+                    t.auto_space_line = None;
                     t.edit(cx, |d, n| d.enter_with_spacing(n, auto_space));
                 }
                 cx.emit(EditorEvent::TypeSound(TypeSoundKind::Enter));

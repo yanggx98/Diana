@@ -223,6 +223,13 @@ impl EditorLayout {
             .is_some_and(|i| self.lines[i].table.is_some() && !self.lines[i].cells.is_empty())
     }
 
+    /// Source byte range of the table cell containing `index`, if `index` is on a table cell row.
+    pub fn table_cell_range_at(&self, index: usize) -> Option<Range<usize>> {
+        let i = self.line_for_index(index)?;
+        let (cell, _) = self.lines[i].cell_for_index(index)?;
+        Some(cell.source_start..cell.source_start + cell.source_len)
+    }
+
     /// Where Tab (or Shift+Tab with `back`) takes the caret from `index` in a table: the start
     /// of the next (previous) cell, going on to the next (previous) row. `None` at the ends.
     pub fn table_tab(&self, index: usize, back: bool) -> Option<usize> {
