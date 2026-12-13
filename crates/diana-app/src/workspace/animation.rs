@@ -208,25 +208,8 @@ impl Workspace {
         let moving_minimal = self.minimal.step(dt);
         let moving_peek = self.peek.step(dt);
         let moving_outline = self.outline_anim.step(dt);
-        let moving_sidebar_tab = self.sidebar_tab_anim.step(dt);
-        let moving_tag_drill = self.tag_drill_anim.step(dt);
-        if !moving_tag_drill && self.selected_tag.is_none() {
-            self.last_selected_tag = None;
-        }
+        let moving_sidebar = self.sidebar.advance_animations(dt);
         let moving_lightbox = self.lightbox.as_mut().is_some_and(|lb| lb.advance(dt));
-        let moving_tree_sel = if let Some(cur) = self.tree_sel_idx.as_mut() {
-            let diff = self.tree_sel_target - *cur;
-            if diff.abs() < 0.01 {
-                *cur = self.tree_sel_target;
-                false
-            } else {
-                let factor = 1.0 - (-22.0 * dt).exp();
-                *cur += diff * factor;
-                true
-            }
-        } else {
-            false
-        };
         let moving_indicator = if let Some(cur) = self.outline_indicator_y.as_mut() {
             let diff = self.outline_indicator_target - *cur;
             if diff.abs() < 0.25 {
@@ -255,10 +238,8 @@ impl Workspace {
         moving_minimal
             || moving_peek
             || moving_outline
-            || moving_sidebar_tab
-            || moving_tag_drill
+            || moving_sidebar
             || moving_lightbox
-            || moving_tree_sel
             || moving_indicator
     }
 }

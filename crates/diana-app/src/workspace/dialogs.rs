@@ -220,14 +220,14 @@ impl Workspace {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(item("fmenu-note", IconName::Plus, tr("new_note")).on_click(
                         cx.listener(move |this, _, _, cx| {
-                            this.expanded.insert(note_in.clone());
+                            this.sidebar.expanded.insert(note_in.clone());
                             this.create_note_in(note_in.clone(), cx)
                         }),
                     ))
                     .child(
                         item("fmenu-folder", IconName::Folder, tr("new_folder")).on_click(
                             cx.listener(move |this, _, window, cx| {
-                                this.expanded.insert(folder_in.clone());
+                                this.sidebar.expanded.insert(folder_in.clone());
                                 this.start_new_folder(folder_in.clone(), window, cx)
                             }),
                         ),

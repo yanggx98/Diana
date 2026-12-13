@@ -7,7 +7,7 @@ impl Workspace {
             return;
         };
         if let Some(name) = editor.update(cx, |e, _| e.take_tag()) {
-            self.pending_tag = Some(name);
+            self.sidebar.pending_tag = Some(name);
             cx.notify();
         }
     }
@@ -16,14 +16,14 @@ impl Workspace {
     /// chosen, a way back and the notes that carry it.
     #[cfg(test)]
     pub(in crate::workspace) fn side_rows(&self) -> Vec<SideRow> {
-        if let Some(tag) = &self.selected_tag {
+        if let Some(tag) = &self.sidebar.selected_tag {
             return self.tag_detail_rows(tag);
         }
         self.tag_overview_rows()
     }
 
     fn tag_overview_rows(&self) -> Vec<SideRow> {
-        let query = self.query.trim().to_lowercase();
+        let query = self.sidebar.query.trim().to_lowercase();
         self.tag_index
             .tags()
             .into_iter()
@@ -65,19 +65,20 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let want_detail = self.selected_tag.is_some();
-        if let Some(tag) = self.selected_tag.as_ref() {
-            self.last_selected_tag = Some(tag.clone());
+        let want_detail = self.sidebar.selected_tag.is_some();
+        if let Some(tag) = self.sidebar.selected_tag.as_ref() {
+            self.sidebar.last_selected_tag = Some(tag.clone());
         }
-        if self.tag_drill_anim.target_on() != want_detail {
-            self.tag_drill_anim.set_target(want_detail);
+        if self.sidebar.tag_drill_anim.target_on() != want_detail {
+            self.sidebar.tag_drill_anim.set_target(want_detail);
             self.schedule_animation(window, cx);
         }
-        let drill_t = self.tag_drill_anim.eased();
+        let drill_t = self.sidebar.tag_drill_anim.eased();
         let detail_tag = self
+            .sidebar
             .selected_tag
             .as_deref()
-            .or(self.last_selected_tag.as_deref());
+            .or(self.sidebar.last_selected_tag.as_deref());
         let moving = drill_t > 0.0 && drill_t < 1.0 && detail_tag.is_some();
         let t = cx.theme();
         let muted = t.muted_foreground;
@@ -107,7 +108,7 @@ impl Workspace {
                                 .collect::<Vec<_>>()
                         }),
                     )
-                    .track_scroll(&this.tag_scroll)
+                    .track_scroll(&this.sidebar.tag_scroll)
                     .flex_1()
                     .min_h(px(0.0)),
                 )
@@ -132,7 +133,7 @@ impl Workspace {
                                 .collect::<Vec<_>>()
                         }),
                     )
-                    .track_scroll(&this.tag_notes_scroll)
+                    .track_scroll(&this.sidebar.tag_notes_scroll)
                     .flex_1()
                     .min_h(px(0.0)),
                 )
@@ -199,9 +200,9 @@ impl Workspace {
                 base(SharedString::from(format!("tag-{}", tag.name)))
                     .hover(move |d| d.bg(hover))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.selected_tag = Some(name.clone());
-                        this.last_selected_tag = Some(name.clone());
-                        this.tag_drill_anim.set_target(true);
+                        this.sidebar.selected_tag = Some(name.clone());
+                        this.sidebar.last_selected_tag = Some(name.clone());
+                        this.sidebar.tag_drill_anim.set_target(true);
                         this.kick_animation(window, cx);
                     }))
                     .child(
@@ -222,8 +223,8 @@ impl Workspace {
             SideRow::Back(tag, count) => base(SharedString::from("tag-back"))
                 .hover(move |d| d.bg(hover))
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.selected_tag = None;
-                    this.tag_drill_anim.set_target(false);
+                    this.sidebar.selected_tag = None;
+                    this.sidebar.tag_drill_anim.set_target(false);
                     this.kick_animation(window, cx);
                 }))
                 .child(icon(IconName::ChevronLeft))

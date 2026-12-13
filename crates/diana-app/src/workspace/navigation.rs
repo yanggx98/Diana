@@ -115,7 +115,7 @@ impl Workspace {
             return;
         };
         for dir in path.ancestors().skip(1) {
-            self.expanded.insert(dir.to_path_buf());
+            self.sidebar.expanded.insert(dir.to_path_buf());
         }
         self.select_note(note, cx);
     }
@@ -152,7 +152,7 @@ impl Workspace {
                 match result {
                     Ok((tree, db, icons)) => {
                         if this.tree.is_none() {
-                            this.expanded = top_level_folders(&tree);
+                            this.sidebar.expanded = top_level_folders(&tree);
                         }
                         this.tree = Some(tree);
                         this.db = Some(db);
@@ -251,7 +251,7 @@ impl Workspace {
         };
         let mut dir = path.parent();
         while let Some(d) = dir.filter(|d| *d != vault.root()) {
-            self.expanded.insert(d.to_path_buf());
+            self.sidebar.expanded.insert(d.to_path_buf());
             dir = d.parent();
         }
     }
@@ -260,7 +260,7 @@ impl Workspace {
     pub(super) fn jump_to(&mut self, note: Note, range: Range<usize>, cx: &mut Context<Self>) {
         // folders above the note are opened so it shows in the sidebar
         for dir in note.path.ancestors().skip(1) {
-            self.expanded.insert(dir.to_path_buf());
+            self.sidebar.expanded.insert(dir.to_path_buf());
         }
         if self
             .editor_note
@@ -346,7 +346,7 @@ impl Workspace {
             };
             this.update_in(cx, |this, window, cx| {
                 if this.switch_vault(root.clone(), cx) {
-                    this.search.update(cx, |search, cx| {
+                    this.sidebar.search.update(cx, |search, cx| {
                         search.set_value("", window, cx);
                     });
                     this.remember(|c| {
@@ -396,14 +396,8 @@ impl Workspace {
                 self.tag_task = None;
                 self.tag_files.clear();
                 self.tag_sync = false;
-                self.sidebar_tab = SidebarTab::Notes;
-                self.sidebar_tab_anim.reset();
-                self.selected_tag = None;
-                self.last_selected_tag = None;
-                self.tag_drill_anim.reset();
+                self.sidebar.reset_for_vault();
                 self.tree = None;
-                self.expanded.clear();
-                self.search_collapsed.clear();
                 self.close_note(cx);
                 true
             }

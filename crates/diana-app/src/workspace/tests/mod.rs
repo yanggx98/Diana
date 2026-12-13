@@ -218,17 +218,17 @@ fn creating_nested_folder_expands_parents_inline_and_switches_to_notes_tab(
     let root = f.dir.path().to_path_buf();
     let work = root.join("Work");
     f.ws.update(cx, |w, _| {
-        w.sidebar_tab = SidebarTab::Tags;
-        w.expanded.clear();
+        w.sidebar.tab = SidebarTab::Tags;
+        w.sidebar.expanded.clear();
     });
     cx.update(|window, cx| {
         f.ws.update(cx, |w, cx| w.start_new_folder(work.clone(), window, cx))
     });
     f.ws.read_with(cx, |w, _| {
-        assert!(w.sidebar_tab == SidebarTab::Notes);
-        assert!(w.expanded.contains(&work));
+        assert!(w.sidebar.tab == SidebarTab::Notes);
+        assert!(w.sidebar.expanded.contains(&work));
         assert!(!w.overlay_open());
-        let rows = visible_rows(w.tree.as_ref().unwrap(), &w.expanded);
+        let rows = visible_rows(w.tree.as_ref().unwrap(), &w.sidebar.expanded);
         assert_eq!(new_folder_insert_pos(&rows, &root, Some(&root)), (0, 0));
         assert_eq!(new_folder_insert_pos(&rows, &work, Some(&root)), (1, 1));
     });
@@ -237,10 +237,10 @@ fn creating_nested_folder_expands_parents_inline_and_switches_to_notes_tab(
     assert!(q4.is_dir());
     f.ws.read_with(cx, |w, _| {
         assert!(w.rename.is_none());
-        assert!(w.expanded.contains(&work));
-        assert!(w.expanded.contains(&work.join("2026")));
-        assert!(!w.expanded.contains(&root));
-        assert!(w.expanded.iter().all(|p| p.starts_with(&root)));
+        assert!(w.sidebar.expanded.contains(&work));
+        assert!(w.sidebar.expanded.contains(&work.join("2026")));
+        assert!(!w.sidebar.expanded.contains(&root));
+        assert!(w.sidebar.expanded.iter().all(|p| p.starts_with(&root)));
     });
     // blurring an empty new-folder input cancels it
     cx.update(|window, cx| {
@@ -318,7 +318,7 @@ fn renaming_a_folder_reopens_the_open_note_inside_it(cx: &mut TestAppContext) {
     open_note(&f, "Work/x.md", cx);
     type_text(&f, "!", cx);
     let work = f.dir.path().join("Work");
-    f.ws.update(cx, |w, _| w.expanded.insert(work.join("Deep")));
+    f.ws.update(cx, |w, _| w.sidebar.expanded.insert(work.join("Deep")));
     cx.update(|window, cx| {
         f.ws.update(cx, |w, cx| w.start_rename_folder(work.clone(), window, cx))
     });
@@ -334,7 +334,11 @@ fn renaming_a_folder_reopens_the_open_note_inside_it(cx: &mut TestAppContext) {
             f.dir.path().join("Job").join("x.md")
         );
         assert!(w.editor.is_some());
-        assert!(w.expanded.contains(&f.dir.path().join("Job").join("Deep")));
+        assert!(
+            w.sidebar
+                .expanded
+                .contains(&f.dir.path().join("Job").join("Deep"))
+        );
         assert_eq!(w.tree.as_ref().unwrap().folders[0].name, "Job");
     });
 }
@@ -558,8 +562,8 @@ fn clicking_a_tag_shows_its_notes_in_the_sidebar(cx: &mut TestAppContext) {
     editor.update(cx, |e, cx| e.request_tag("rust".to_owned(), cx));
     cx.run_until_parked();
     f.ws.read_with(cx, |w, _| {
-        assert!(w.sidebar_tab == SidebarTab::Tags);
-        assert_eq!(w.selected_tag.as_deref(), Some("rust"));
+        assert!(w.sidebar.tab == SidebarTab::Tags);
+        assert_eq!(w.sidebar.selected_tag.as_deref(), Some("rust"));
         // the sidebar was folded away: it comes back to show them
         assert!(!w.minimal.target_on());
         let rows = w.side_rows();
@@ -581,8 +585,8 @@ fn clicking_a_tag_shows_its_notes_in_the_sidebar(cx: &mut TestAppContext) {
     });
     // with no tag chosen the rows are the tags, narrowed by the search box
     f.ws.update(cx, |w, _| {
-        w.selected_tag = None;
-        w.query = "oth".to_owned();
+        w.sidebar.selected_tag = None;
+        w.sidebar.query = "oth".to_owned();
     });
     f.ws.read_with(cx, |w, _| {
         let rows = w.side_rows();
@@ -1374,19 +1378,19 @@ fn folder_icon_sets_persists_follows_rename_and_removes(cx: &mut TestAppContext)
 fn toggling_a_folder_while_searching_keeps_the_normal_open_set(cx: &mut TestAppContext) {
     let (f, cx) = open_vault(&[("A/x.md", b"x")], cx);
     f.ws.update(cx, |w, cx| {
-        let before = w.expanded.clone();
+        let before = w.sidebar.expanded.clone();
         let folder = w.tree.as_ref().unwrap().folders[0].path.clone();
-        w.query = "x".into();
+        w.sidebar.query = "x".into();
         w.toggle_folder(&folder, cx);
         assert_eq!(
-            w.expanded, before,
+            w.sidebar.expanded, before,
             "the normal open folders are not touched"
         );
-        assert!(w.search_collapsed.contains(&folder));
-        w.query.clear();
+        assert!(w.sidebar.search_collapsed.contains(&folder));
+        w.sidebar.query.clear();
         w.toggle_folder(&folder, cx);
         assert_ne!(
-            w.expanded, before,
+            w.sidebar.expanded, before,
             "without a search the normal list changes"
         );
     });
@@ -1444,6 +1448,14 @@ fn jumping_to_a_heading_puts_it_at_the_top_of_the_view(cx: &mut TestAppContext) 
 fn switching_vault_replaces_the_tree_and_closes_the_note(cx: &mut TestAppContext) {
     let (f, cx) = open_vault(&[("a.md", b"a")], cx);
     open_note(&f, "a.md", cx);
+    f.ws.update(cx, |workspace, _| {
+        workspace.sidebar.tab = SidebarTab::Tags;
+        workspace.sidebar.selected_tag = Some("review".into());
+        workspace
+            .sidebar
+            .search_collapsed
+            .insert(f.dir.path().join("Work"));
+    });
     let other = tempfile::tempdir().unwrap();
     fs::write(other.path().join("b.md"), b"b").unwrap();
     let switched =
@@ -1452,6 +1464,9 @@ fn switching_vault_replaces_the_tree_and_closes_the_note(cx: &mut TestAppContext
     assert!(switched);
     f.ws.read_with(cx, |w, _| {
         assert!(w.selected.is_none() && w.editor.is_none());
+        assert!(w.sidebar.tab == SidebarTab::Notes);
+        assert!(w.sidebar.selected_tag.is_none());
+        assert!(w.sidebar.search_collapsed.is_empty());
         let tree = w.tree.as_ref().expect("the new vault is scanned");
         assert_eq!(tree.notes.len(), 1);
         assert_eq!(tree.notes[0].title, "b");
@@ -1463,15 +1478,19 @@ fn the_remembered_note_is_reopened_and_its_folders_unfolded(cx: &mut TestAppCont
     let (f, cx) = open_vault(&[("Work/Deep/x.md", b"x"), ("y.md", b"y")], cx);
     let path = f.dir.path().join("Work").join("Deep").join("x.md");
     f.ws.update(cx, |w, cx| {
-        w.expanded.clear();
+        w.sidebar.expanded.clear();
         w.restore = Some(path.clone());
         w.reload(cx);
     });
     cx.run_until_parked();
     f.ws.read_with(cx, |w, _| {
         assert_eq!(w.selected.as_ref().map(|n| n.title.as_str()), Some("x"));
-        assert!(w.expanded.contains(&f.dir.path().join("Work")));
-        assert!(w.expanded.contains(&f.dir.path().join("Work").join("Deep")));
+        assert!(w.sidebar.expanded.contains(&f.dir.path().join("Work")));
+        assert!(
+            w.sidebar
+                .expanded
+                .contains(&f.dir.path().join("Work").join("Deep"))
+        );
         assert!(w.restore.is_none());
     });
 }

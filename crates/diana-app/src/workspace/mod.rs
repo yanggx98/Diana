@@ -20,7 +20,7 @@ mod watching;
 use lightbox::Lightbox;
 #[cfg(test)]
 use menus::{BlockMenuY, place_block_menu};
-use sidebar::DraggedTreeItem;
+use sidebar::{DraggedTreeItem, SidebarState, SidebarTab};
 pub(crate) use theme::editor_palette;
 
 use crate::i18n::{self, message, tr};
@@ -91,7 +91,6 @@ const OUTLINE_SECONDS: f32 = 0.22;
 const TREE_ROW_HEIGHT: f32 = 28.0;
 const TREE_ROW_PAD_Y: f32 = 1.0;
 const TREE_ROW_STRIDE: f32 = TREE_ROW_HEIGHT + TREE_ROW_PAD_Y * 2.0;
-const SIDEBAR_TAB_SECONDS: f32 = 0.20;
 const SIDEBAR_TAB_WIDTH: f32 = 48.0;
 /// Height of the title bar of the note pane. The peek over the note in minimal mode is the title
 /// bar only.
@@ -199,13 +198,6 @@ enum ConflictDialog {
     Changed,
     /// The file is gone.
     Removed,
-}
-
-/// What the sidebar lists.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SidebarTab {
-    Notes,
-    Tags,
 }
 
 /// One candidate row in the floating note-link completion popup.
@@ -566,20 +558,13 @@ pub struct Workspace {
     display_scale: f32,
     /// `None` until the first scan finishes.
     tree: Option<Folder>,
-    /// Folders the user has opened.
-    expanded: HashSet<PathBuf>,
+    sidebar: SidebarState,
     /// The outline and word count of the open note, for the text version they were made from.
     outline_cache: RefCell<Option<OutlineCache>>,
     /// Where the open folder and note are remembered; `None` remembers nothing (tests).
     config_path: Option<PathBuf>,
     /// A note to open as soon as the first scan has finished.
     restore: Option<PathBuf>,
-    /// The search box and what is typed in it.
-    search: Entity<InputState>,
-    query: String,
-    /// Folders closed by hand while a search is showing.
-    search_collapsed: HashSet<PathBuf>,
-    _search_sub: Subscription,
     selected: Option<Note>,
     /// The editor for the selected note, once it has been read.
     editor: Option<Entity<Editor>>,
@@ -635,29 +620,6 @@ pub struct Workspace {
     tag_sync: bool,
     tag_files: std::collections::BTreeSet<PathBuf>,
     tag_task: Option<Task<()>>,
-    /// What the sidebar lists: the notes of the vault, or its tags.
-    sidebar_tab: SidebarTab,
-    /// Sliding indicator for the Notes / Tags segmented tab control (0 = Notes, 1 = Tags).
-    sidebar_tab_anim: Anim,
-    /// Scroll handle for the sidebar note tree, used to lock the sliding selection pill on scroll.
-    tree_scroll: UniformListScrollHandle,
-    /// Scroll handle for the Tags overview list so switching tabs preserves scroll position.
-    tag_scroll: UniformListScrollHandle,
-    /// Scroll handle for the selected tag's notes list.
-    tag_notes_scroll: UniformListScrollHandle,
-    /// Smoothed row index of the selected note highlight pill (multiplied by `uniform_list`'s
-    /// actual measured row height at paint time so DPI rounding never causes vertical drift).
-    tree_sel_idx: Option<f32>,
-    tree_sel_target: f32,
-    tree_sel_row_count: usize,
-    /// The tag whose notes the Tags tab lists.
-    selected_tag: Option<String>,
-    /// Retained during the Pop transition back to the tag list so the outgoing detail view stays visible.
-    last_selected_tag: Option<String>,
-    /// Push/Pop slide inside the Tags tab (0 = tag list, 1 = selected tag's notes).
-    tag_drill_anim: Anim,
-    /// A tag was clicked in the text; the sidebar shows it on the next frame (it needs the window).
-    pending_tag: Option<String>,
     /// A picture shown large over the note (clicked in the text), and whether it still has to
     /// take the focus (that needs the window, so it is done at the next frame).
     lightbox: Option<Lightbox>,
@@ -695,14 +657,7 @@ impl Workspace {
         cx.background_executor()
             .spawn(async { diana_core::highlight::warm_up() })
             .detach();
-        let search = i18n::input("search_notes", window, cx);
-        let search_sub = cx.subscribe(&search, |this, state, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.query = state.read(cx).value().to_string();
-                this.search_collapsed.clear();
-                cx.notify();
-            }
-        });
+        let sidebar = SidebarState::new(window, cx);
         let mut this = Self {
             menu: None,
             emoji_picker: None,
@@ -735,14 +690,10 @@ impl Workspace {
             note_icons: HashMap::new(),
             display_scale: 1.0,
             tree: None,
-            expanded: HashSet::new(),
+            sidebar,
             outline_cache: RefCell::new(None),
             config_path: None,
             restore: None,
-            search,
-            query: String::new(),
-            search_collapsed: HashSet::new(),
-            _search_sub: search_sub,
             selected: None,
             editor: None,
             editor_note: None,
@@ -780,18 +731,6 @@ impl Workspace {
             tag_sync: false,
             tag_files: Default::default(),
             tag_task: None,
-            sidebar_tab: SidebarTab::Notes,
-            sidebar_tab_anim: Anim::new(SIDEBAR_TAB_SECONDS),
-            tree_scroll: UniformListScrollHandle::new(),
-            tag_scroll: UniformListScrollHandle::new(),
-            tag_notes_scroll: UniformListScrollHandle::new(),
-            tree_sel_idx: None,
-            tree_sel_target: 0.0,
-            tree_sel_row_count: 0,
-            selected_tag: None,
-            last_selected_tag: None,
-            tag_drill_anim: Anim::new(SIDEBAR_TAB_SECONDS),
-            pending_tag: None,
             lightbox: None,
             pending_lightbox_focus: false,
             minimal: Anim::new(MINIMAL_SECONDS),
@@ -1117,12 +1056,7 @@ impl Render for Workspace {
                 window.focus(&lightbox.focus, cx);
             }
         }
-        if let Some(tag) = self.pending_tag.take() {
-            self.sidebar_tab = SidebarTab::Tags;
-            self.last_selected_tag = Some(tag.clone());
-            self.selected_tag = Some(tag);
-            // Jump straight to the tag's notes so only the primary Notes -> Tags slide plays.
-            self.tag_drill_anim.snap(true);
+        if self.sidebar.apply_pending_tag() {
             // the sidebar is folded away in minimal mode: bring it back to show the tag
             if self.minimal.target_on() {
                 self.set_minimal(false, window, cx);

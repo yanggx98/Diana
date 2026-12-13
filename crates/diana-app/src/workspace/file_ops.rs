@@ -27,10 +27,10 @@ impl Workspace {
                     // show the new note: open its folder and the folders above it
                     let mut dir = Some(folder.as_path());
                     while let Some(d) = dir.filter(|d| *d != vault.root()) {
-                        this.expanded.insert(d.to_path_buf());
+                        this.sidebar.expanded.insert(d.to_path_buf());
                         dir = d.parent();
                     }
-                    this.sidebar_tab = SidebarTab::Notes;
+                    this.sidebar.tab = SidebarTab::Notes;
                     this.reload(cx);
                     this.pending_rename = Some(note.clone());
                     this.select_note(note, cx);
@@ -48,7 +48,7 @@ impl Workspace {
     // ---- renaming and deleting ---------------------------------------------------------
 
     pub(super) fn start_rename(&mut self, note: Note, window: &mut Window, cx: &mut Context<Self>) {
-        self.sidebar_tab = SidebarTab::Notes;
+        self.sidebar.tab = SidebarTab::Notes;
         self.expand_ancestors(&note.path);
         let name = note.title.clone();
         self.open_name_dialog(RenameTarget::Note(note), name, false, window, cx);
@@ -60,7 +60,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.sidebar_tab = SidebarTab::Notes;
+        self.sidebar.tab = SidebarTab::Notes;
         self.expand_ancestors(&note.path);
         let name = note.title.clone();
         self.open_name_dialog(RenameTarget::Note(note), name, true, window, cx);
@@ -72,7 +72,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.sidebar_tab = SidebarTab::Notes;
+        self.sidebar.tab = SidebarTab::Notes;
         self.expand_ancestors(&folder);
         let name = folder
             .file_name()
@@ -88,14 +88,14 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.sidebar_tab = SidebarTab::Notes;
-        self.query.clear();
+        self.sidebar.tab = SidebarTab::Notes;
+        self.sidebar.query.clear();
         if self.vault.as_ref().is_some_and(|v| parent != v.root()) {
-            self.expanded.insert(parent.clone());
+            self.sidebar.expanded.insert(parent.clone());
             self.expand_ancestors(&parent);
         }
         let scroll_idx = self.tree.as_ref().map(|tree| {
-            let rows = visible_rows(tree, &self.expanded);
+            let rows = visible_rows(tree, &self.sidebar.expanded);
             new_folder_insert_pos(&rows, &parent, self.vault.as_ref().map(Vault::root)).0
         });
         self.open_name_dialog(
@@ -106,7 +106,8 @@ impl Workspace {
             cx,
         );
         if let Some(idx) = scroll_idx {
-            self.tree_scroll
+            self.sidebar
+                .tree_scroll
                 .scroll_to_item(idx, gpui::ScrollStrategy::Nearest);
         }
     }
@@ -284,7 +285,8 @@ impl Workspace {
                     // everything that remembered a path inside the folder follows it
                     let moved =
                         |p: &Path| p.strip_prefix(&folder).ok().map(|rest| renamed.join(rest));
-                    this.expanded = this
+                    this.sidebar.expanded = this
+                        .sidebar
                         .expanded
                         .drain()
                         .map(|p| moved(&p).unwrap_or(p))
@@ -294,7 +296,7 @@ impl Workspace {
                         .drain()
                         .map(|(p, icon)| (moved(&p).unwrap_or(p), icon))
                         .collect();
-                    this.search_collapsed.clear();
+                    this.sidebar.search_collapsed.clear();
                     if open.is_none() {
                         let (ef, el) = this.rewrite_open_editor_links(&renames, cx);
                         files_updated += ef;
@@ -360,9 +362,9 @@ impl Workspace {
             this.update(cx, |this, cx| {
                 match result {
                     Ok(()) => {
-                        this.expanded.retain(|p| !p.starts_with(&folder));
+                        this.sidebar.expanded.retain(|p| !p.starts_with(&folder));
                         this.note_icons.retain(|p, _| !p.starts_with(&folder));
-                        this.search_collapsed.clear();
+                        this.sidebar.search_collapsed.clear();
                         if open {
                             this.close_note(cx);
                         } else {
@@ -574,7 +576,7 @@ impl Workspace {
                         this.note_icons.insert(moved.path.clone(), icon);
                     }
                     if this.vault.as_ref().is_some_and(|v| dest_folder != v.root()) {
-                        this.expanded.insert(dest_folder);
+                        this.sidebar.expanded.insert(dest_folder);
                     }
                     if !open {
                         let (ef, el) = this.rewrite_open_editor_links(&renames, cx);
@@ -684,20 +686,21 @@ impl Workspace {
                             .ok()
                             .map(|rest| moved_dir.join(rest))
                     };
-                    this.expanded = this
+                    this.sidebar.expanded = this
+                        .sidebar
                         .expanded
                         .drain()
                         .map(|p| remap(&p).unwrap_or(p))
                         .collect();
                     if this.vault.as_ref().is_some_and(|v| dest_parent != v.root()) {
-                        this.expanded.insert(dest_parent);
+                        this.sidebar.expanded.insert(dest_parent);
                     }
                     this.note_icons = this
                         .note_icons
                         .drain()
                         .map(|(p, icon)| (remap(&p).unwrap_or(p), icon))
                         .collect();
-                    this.search_collapsed.clear();
+                    this.sidebar.search_collapsed.clear();
                     if open.is_none() {
                         let (ef, el) = this.rewrite_open_editor_links(&renames, cx);
                         files_updated += ef;

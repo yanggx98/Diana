@@ -7,13 +7,132 @@ mod tree;
 pub(super) use drag::DraggedTreeItem;
 use drag::TreeDragPreview;
 
+const SIDEBAR_TAB_SECONDS: f32 = 0.20;
+
+/// What the sidebar lists.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SidebarTab {
+    Notes,
+    Tags,
+}
+
+pub(super) struct SidebarState {
+    /// Folders the user has opened.
+    pub(super) expanded: HashSet<PathBuf>,
+    /// The search box and what is typed in it.
+    pub(super) search: Entity<InputState>,
+    pub(super) query: String,
+    /// Folders closed by hand while a search is showing.
+    pub(super) search_collapsed: HashSet<PathBuf>,
+    _search_sub: Subscription,
+    /// What the sidebar lists: the notes of the vault, or its tags.
+    pub(super) tab: SidebarTab,
+    /// Sliding indicator for the Notes / Tags segmented tab control (0 = Notes, 1 = Tags).
+    tab_anim: Anim,
+    /// Scroll handle for the sidebar note tree, used to lock the sliding selection pill on scroll.
+    pub(super) tree_scroll: UniformListScrollHandle,
+    /// Scroll handle for the Tags overview list so switching tabs preserves scroll position.
+    tag_scroll: UniformListScrollHandle,
+    /// Scroll handle for the selected tag's notes list.
+    tag_notes_scroll: UniformListScrollHandle,
+    /// Smoothed row index of the selected note highlight pill (multiplied by `uniform_list`'s
+    /// actual measured row height at paint time so DPI rounding never causes vertical drift).
+    tree_sel_idx: Option<f32>,
+    tree_sel_target: f32,
+    tree_sel_row_count: usize,
+    /// The tag whose notes the Tags tab lists.
+    pub(super) selected_tag: Option<String>,
+    /// Retained during the Pop transition back to the tag list so the outgoing detail view stays visible.
+    last_selected_tag: Option<String>,
+    /// Push/Pop slide inside the Tags tab (0 = tag list, 1 = selected tag's notes).
+    tag_drill_anim: Anim,
+    /// A tag was clicked in the text; the sidebar shows it on the next frame (it needs the window).
+    pending_tag: Option<String>,
+}
+
+impl SidebarState {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
+        let search = i18n::input("search_notes", window, cx);
+        let search_sub = cx.subscribe(&search, |this, state, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.sidebar.query = state.read(cx).value().to_string();
+                this.sidebar.search_collapsed.clear();
+                cx.notify();
+            }
+        });
+        Self {
+            expanded: HashSet::new(),
+            search,
+            query: String::new(),
+            search_collapsed: HashSet::new(),
+            _search_sub: search_sub,
+            tab: SidebarTab::Notes,
+            tab_anim: Anim::new(SIDEBAR_TAB_SECONDS),
+            tree_scroll: UniformListScrollHandle::new(),
+            tag_scroll: UniformListScrollHandle::new(),
+            tag_notes_scroll: UniformListScrollHandle::new(),
+            tree_sel_idx: None,
+            tree_sel_target: 0.0,
+            tree_sel_row_count: 0,
+            selected_tag: None,
+            last_selected_tag: None,
+            tag_drill_anim: Anim::new(SIDEBAR_TAB_SECONDS),
+            pending_tag: None,
+        }
+    }
+
+    pub(super) fn reset_for_vault(&mut self) {
+        self.tab = SidebarTab::Notes;
+        self.tab_anim.reset();
+        self.selected_tag = None;
+        self.last_selected_tag = None;
+        self.tag_drill_anim.reset();
+        self.expanded.clear();
+        self.search_collapsed.clear();
+    }
+
+    pub(super) fn apply_pending_tag(&mut self) -> bool {
+        let Some(tag) = self.pending_tag.take() else {
+            return false;
+        };
+        self.tab = SidebarTab::Tags;
+        self.last_selected_tag = Some(tag.clone());
+        self.selected_tag = Some(tag);
+        // Jump straight to the tag's notes so only the primary Notes -> Tags slide plays.
+        self.tag_drill_anim.snap(true);
+        true
+    }
+
+    pub(super) fn advance_animations(&mut self, dt: f32) -> bool {
+        let moving_tab = self.tab_anim.step(dt);
+        let moving_tag_drill = self.tag_drill_anim.step(dt);
+        if !moving_tag_drill && self.selected_tag.is_none() {
+            self.last_selected_tag = None;
+        }
+        let moving_tree_sel = if let Some(cur) = self.tree_sel_idx.as_mut() {
+            let diff = self.tree_sel_target - *cur;
+            if diff.abs() < 0.01 {
+                *cur = self.tree_sel_target;
+                false
+            } else {
+                let factor = 1.0 - (-22.0 * dt).exp();
+                *cur += diff * factor;
+                true
+            }
+        } else {
+            false
+        };
+        moving_tab || moving_tag_drill || moving_tree_sel
+    }
+}
+
 impl Workspace {
     pub(super) fn toggle_folder(&mut self, path: &Path, cx: &mut Context<Self>) {
         // while searching, folders open and close on their own list so the normal one is kept
-        let set = if self.query.trim().is_empty() {
-            &mut self.expanded
+        let set = if self.sidebar.query.trim().is_empty() {
+            &mut self.sidebar.expanded
         } else {
-            &mut self.search_collapsed
+            &mut self.sidebar.search_collapsed
         };
         if !set.remove(path) {
             set.insert(path.to_path_buf());
@@ -60,9 +179,9 @@ impl Workspace {
         let t = cx.theme();
         let fg = t.foreground;
         let muted = t.muted_foreground;
-        let tab_t = self.sidebar_tab_anim.eased();
+        let tab_t = self.sidebar.tab_anim.eased();
         let tab_item = |id: &'static str, label: &'static str, tab: SidebarTab| {
-            let active = self.sidebar_tab == tab;
+            let active = self.sidebar.tab == tab;
             let weight = if tab == SidebarTab::Tags {
                 tab_t
             } else {
@@ -82,9 +201,9 @@ impl Workspace {
                 .when(!active, |d| d.hover(move |d| d.text_color(fg)))
                 .child(label)
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    if this.sidebar_tab != tab {
-                        this.sidebar_tab = tab;
-                        this.sidebar_tab_anim.set_target(tab == SidebarTab::Tags);
+                    if this.sidebar.tab != tab {
+                        this.sidebar.tab = tab;
+                        this.sidebar.tab_anim.set_target(tab == SidebarTab::Tags);
                         this.kick_animation(window, cx);
                     }
                 }))
@@ -115,21 +234,21 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let want_tags = self.sidebar_tab == SidebarTab::Tags;
-        if self.sidebar_tab_anim.target_on() != want_tags {
-            self.sidebar_tab_anim.set_target(want_tags);
+        let want_tags = self.sidebar.tab == SidebarTab::Tags;
+        if self.sidebar.tab_anim.target_on() != want_tags {
+            self.sidebar.tab_anim.set_target(want_tags);
             self.schedule_animation(window, cx);
         }
-        let tab_t = self.sidebar_tab_anim.eased();
+        let tab_t = self.sidebar.tab_anim.eased();
         let show_notes = tab_t < 1.0;
         let show_tags = tab_t > 0.0;
         let tags_pane = show_tags.then(|| self.render_tag_list(window, cx));
-        let searching = !self.query.trim().is_empty();
+        let searching = !self.sidebar.query.trim().is_empty();
         let tree_rows = match &self.tree {
             Some(tree) if show_notes && searching => {
-                filter_rows(tree, &self.query, &self.search_collapsed)
+                filter_rows(tree, &self.sidebar.query, &self.sidebar.search_collapsed)
             }
-            Some(tree) if show_notes => visible_rows(tree, &self.expanded),
+            Some(tree) if show_notes => visible_rows(tree, &self.sidebar.expanded),
             _ => Vec::new(),
         };
         let mut rows: Vec<SidebarRow> = tree_rows.iter().cloned().map(SidebarRow::Tree).collect();
@@ -170,26 +289,26 @@ impl Workspace {
         let tree_sel_idx = match selected_idx {
             Some(idx) => {
                 let target = idx as f32;
-                let row_count_changed = row_count != self.tree_sel_row_count;
-                self.tree_sel_row_count = row_count;
-                match self.tree_sel_idx {
+                let row_count_changed = row_count != self.sidebar.tree_sel_row_count;
+                self.sidebar.tree_sel_row_count = row_count;
+                match self.sidebar.tree_sel_idx {
                     Some(cur) if !row_count_changed && (cur - target).abs() <= 12.0 => {
-                        self.tree_sel_target = target;
+                        self.sidebar.tree_sel_target = target;
                         if (cur - target).abs() > 0.01 {
                             self.schedule_animation(window, cx);
                         }
                         Some(cur)
                     }
                     _ => {
-                        self.tree_sel_idx = Some(target);
-                        self.tree_sel_target = target;
+                        self.sidebar.tree_sel_idx = Some(target);
+                        self.sidebar.tree_sel_target = target;
                         Some(target)
                     }
                 }
             }
             None => {
-                self.tree_sel_row_count = row_count;
-                self.tree_sel_idx = None;
+                self.sidebar.tree_sel_row_count = row_count;
+                self.sidebar.tree_sel_idx = None;
                 None
             }
         };
@@ -274,7 +393,7 @@ impl Workspace {
                     .flex_none()
                     .px_2()
                     .child(
-                        Input::new(&self.search)
+                        Input::new(&self.sidebar.search)
                             .small()
                             .cleanable(true)
                             .prefix(icon(IconName::Search)),
@@ -334,7 +453,7 @@ impl Workspace {
                             let selected_bg = t.sidebar_accent;
                             let folder_tint_bg = t.sidebar_accent.opacity(0.45);
                             let radius = t.radius;
-                            let tree_scroll_paint = self.tree_scroll.clone();
+                            let tree_scroll_paint = self.sidebar.tree_scroll.clone();
                             let sel_pill = (folder_tint_range.is_some() || tree_sel_idx.is_some())
                                 .then(|| {
                                     canvas(
@@ -470,7 +589,7 @@ impl Workspace {
                                                     },
                                                 ),
                                             )
-                                            .track_scroll(&self.tree_scroll)
+                                            .track_scroll(&self.sidebar.tree_scroll)
                                             .flex_1()
                                             .min_h(px(0.0)),
                                         )
