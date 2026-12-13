@@ -19,6 +19,7 @@ mod theme;
 mod watching;
 
 use animation::WorkspaceAnimation;
+use indexes::IndexState;
 use lightbox::Lightbox;
 #[cfg(test)]
 use menus::{BlockMenuY, place_block_menu};
@@ -45,7 +46,7 @@ use diana_core::{
     frontmatter::{self, FrontMatter, Value},
     headings,
     table_edit::{ColumnAlign, TableOp},
-    tags::{TagCount, TagIndex},
+    tags::TagCount,
     top_level_folders, visible_rows,
     watch::{Changes, VaultWatcher},
 };
@@ -580,16 +581,7 @@ pub struct Workspace {
     props_open: bool,
     /// Active inline edit inside the properties block, if any.
     prop_edit: Option<PropEdit>,
-    /// The tags of every note, kept up to date (see `refresh_tag_index`).
-    tag_index: TagIndex,
-    /// Cached incoming links for the open note.
-    backlinks: Vec<diana_core::link::Backlink>,
-    backlink_query: Option<gpui::Task<()>>,
-    graph_load: Option<gpui::Task<()>>,
-    /// What the tag index still has to read (see `queue_tags`), and the task doing it.
-    tag_sync: bool,
-    tag_files: std::collections::BTreeSet<PathBuf>,
-    tag_task: Option<Task<()>>,
+    indexes: IndexState,
     /// The window title last set (the open note's name).
     window_title: String,
     /// Watching the vault folder for outside changes (off in tests, see `enable_watching`).
@@ -656,13 +648,7 @@ impl Workspace {
             view: ViewMode::Live,
             props_open: false,
             prop_edit: None,
-            tag_index: TagIndex::default(),
-            backlinks: Vec::new(),
-            backlink_query: None,
-            graph_load: None,
-            tag_sync: false,
-            tag_files: Default::default(),
-            tag_task: None,
+            indexes: IndexState::default(),
             window_title: String::new(),
             watching: false,
             watcher: None,

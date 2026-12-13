@@ -24,7 +24,8 @@ impl Workspace {
 
     fn tag_overview_rows(&self) -> Vec<SideRow> {
         let query = self.sidebar.query.trim().to_lowercase();
-        self.tag_index
+        self.indexes
+            .tag_index()
             .tags()
             .into_iter()
             .filter(|t| query.is_empty() || t.name.to_lowercase().contains(&query))
@@ -33,7 +34,7 @@ impl Workspace {
     }
 
     fn tag_detail_rows(&self, tag: &str) -> Vec<SideRow> {
-        let notes = self.tag_index.notes_with(tag);
+        let notes = self.indexes.tag_index().notes_with(tag);
         let mut rows = vec![SideRow::Back(tag.to_owned(), notes.len())];
         for path in notes {
             let note = self

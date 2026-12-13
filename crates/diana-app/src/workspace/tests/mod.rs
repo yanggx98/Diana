@@ -504,7 +504,8 @@ fn the_tag_index_follows_the_vault_and_saves(cx: &mut TestAppContext) {
     );
     let names = |f: &Fixture, cx: &VisualTestContext| {
         f.ws.read_with(cx, |w, _| {
-            w.tag_index
+            w.indexes
+                .tag_index()
                 .tags()
                 .into_iter()
                 .map(|t| (t.name, t.notes))
@@ -544,6 +545,63 @@ fn the_tag_index_follows_the_vault_and_saves(cx: &mut TestAppContext) {
         !now.iter().any(|(n, _)| n == "rust" || n == "idea"),
         "{now:?}"
     );
+}
+
+#[gpui::test]
+fn switching_notes_cancels_only_the_previous_backlink_query(cx: &mut TestAppContext) {
+    let (fixture, cx) = open_vault(
+        &[
+            ("source.md", b"#rust [target](target.md)"),
+            ("target.md", b"text"),
+        ],
+        cx,
+    );
+    open_note(&fixture, "target.md", cx);
+    let source = note(&fixture, "source.md");
+    fixture.ws.update(cx, |workspace, cx| {
+        assert_eq!(workspace.indexes.backlinks().len(), 1);
+        assert_eq!(workspace.indexes.backlinks()[0].source, source.path);
+        workspace.refresh_backlinks(cx);
+        workspace.select_note(source, cx);
+        assert!(workspace.indexes.backlinks().is_empty());
+    });
+    cx.run_until_parked();
+    fixture.ws.read_with(cx, |workspace, _| {
+        assert!(workspace.indexes.backlinks().is_empty());
+        assert_eq!(workspace.indexes.tag_index().notes_with("rust").len(), 1);
+    });
+}
+
+#[gpui::test]
+fn switching_vault_discards_pending_index_work(cx: &mut TestAppContext) {
+    let (fixture, cx) = open_vault(
+        &[
+            ("source.md", b"#old [target](target.md)"),
+            ("target.md", b"text"),
+        ],
+        cx,
+    );
+    open_note(&fixture, "target.md", cx);
+    let other = tempfile::tempdir().unwrap();
+    fs::write(other.path().join("target.md"), b"#new").unwrap();
+    cx.update(|window, cx| {
+        fixture.ws.update(cx, |workspace, cx| {
+            workspace.refresh_tags_of(vec![fixture.dir.path().join("source.md")], cx);
+            workspace.refresh_backlinks(cx);
+            workspace.toggle_graph(window, cx);
+            assert!(workspace.switch_vault(other.path().to_path_buf(), cx));
+            assert!(workspace.indexes.tag_index().tags().is_empty());
+            assert!(workspace.indexes.backlinks().is_empty());
+        });
+    });
+    cx.run_until_parked();
+    fixture.ws.read_with(cx, |workspace, _| {
+        assert!(workspace.overlays.graph.is_none());
+        assert!(workspace.indexes.backlinks().is_empty());
+        let tags = workspace.indexes.tag_index();
+        assert!(tags.notes_with("old").is_empty());
+        assert_eq!(tags.notes_with("new").len(), 1);
+    });
 }
 
 #[gpui::test]

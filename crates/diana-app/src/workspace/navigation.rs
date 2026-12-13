@@ -199,8 +199,7 @@ impl Workspace {
         self.selected = Some(note.clone());
         self.editor = None;
         self.editor_note = None;
-        self.backlinks.clear();
-        self.backlink_query = None;
+        self.indexes.clear_backlinks();
         self.editor_sub = None;
         self.save = SaveState::Saved;
         self.save_timer = None;
@@ -389,13 +388,7 @@ impl Workspace {
                 }
                 self.db = None;
                 self.note_icons.clear();
-                self.tag_index = TagIndex::default();
-                self.backlinks.clear();
-                self.backlink_query = None;
-                self.graph_load = None;
-                self.tag_task = None;
-                self.tag_files.clear();
-                self.tag_sync = false;
+                self.indexes = IndexState::default();
                 self.sidebar.reset_for_vault();
                 self.tree = None;
                 self.close_note(cx);
@@ -424,8 +417,7 @@ impl Workspace {
         self.find_bar = None;
         self.editor = None;
         self.editor_note = None;
-        self.backlinks.clear();
-        self.backlink_query = None;
+        self.indexes.clear_backlinks();
         self.editor_sub = None;
         self.selected = None;
         self.remember(|c| c.last_note = None);

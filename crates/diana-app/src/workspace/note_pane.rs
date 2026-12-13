@@ -58,7 +58,7 @@ impl Workspace {
         let m = self.animation.minimal.eased();
         let rest = 1.0 - m;
         let top_pad = note_top_padding(m);
-        let has_links = !self.backlinks.is_empty() || !self.outgoing_links().is_empty();
+        let has_links = !self.indexes.backlinks().is_empty() || !self.outgoing_links().is_empty();
         let outline_col = (!heads.is_empty() || has_links).then(|| {
             self.render_outline(
                 &heads,

@@ -79,6 +79,8 @@ Before declaring work done: `cargo fmt --all`, clippy clean, tests pass. If you 
 
 ## Architecture guidelines
 
+- **Workspace indexes**: `workspace/indexes.rs` owns `IndexState` (tag index, queued file refreshes, backlinks and task handles). Changing or closing a note calls `clear_backlinks` without interrupting vault indexing. A successful vault switch replaces the entire index state, dropping the pending tasks before the new scan. The graph load task belongs here; the displayed graph stays in `OverlayState`.
+
 - **Overlays and transitions**: `workspace/overlays.rs` owns transient menus, pickers and dialogs. `OverlayState::is_covering` excludes slash and link suggestions so they do not suppress themselves. Inline rename, properties editing and find-in-note remain separate. `workspace/animation.rs` owns `WorkspaceAnimation` (minimal mode, peek, outline and frame timing); smooth wheel scrolling keeps its own frame loop. Advance sidebar and lightbox animations even when another transition is active.
 
 - **Sidebar state**: `workspace/sidebar/mod.rs` owns `SidebarState` (search input and subscription, expanded folders, tags navigation, scroll handles and sidebar animations). Keep the vault tree, selected note and tag index on the workspace side. Delegate the sidebar part of vault switches and frame updates to `reset_for_vault` and `advance_animations`.

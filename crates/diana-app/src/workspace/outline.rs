@@ -90,7 +90,7 @@ impl Workspace {
                 }))
         };
 
-        let backlink_entries = &self.backlinks;
+        let backlink_entries = self.indexes.backlinks();
         let outgoing_entries = self.outgoing_links();
         let has_any_links = !backlink_entries.is_empty() || !outgoing_entries.is_empty();
 

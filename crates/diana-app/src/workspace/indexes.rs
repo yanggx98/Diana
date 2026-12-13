@@ -1,8 +1,46 @@
 use super::*;
+use diana_core::{link::Backlink, tags::TagIndex};
+use std::collections::BTreeSet;
+
+#[derive(Default)]
+pub(super) struct IndexState {
+    tag_index: TagIndex,
+    backlinks: Vec<Backlink>,
+    backlink_query: Option<Task<()>>,
+    graph_load: Option<Task<()>>,
+    tag_sync: bool,
+    tag_files: BTreeSet<PathBuf>,
+    tag_task: Option<Task<()>>,
+}
+
+impl IndexState {
+    pub(super) fn tag_index(&self) -> &TagIndex {
+        &self.tag_index
+    }
+
+    pub(super) fn backlinks(&self) -> &[Backlink] {
+        &self.backlinks
+    }
+
+    pub(super) fn clear_backlinks(&mut self) {
+        self.backlinks.clear();
+        self.backlink_query = None;
+    }
+
+    fn next_batch(&mut self) -> Option<(bool, Vec<PathBuf>)> {
+        let sync = std::mem::take(&mut self.tag_sync);
+        let files = std::mem::take(&mut self.tag_files);
+        if !sync && files.is_empty() {
+            self.tag_task = None;
+            return None;
+        }
+        Some((sync, files.into_iter().collect()))
+    }
+}
 
 impl Workspace {
     pub(super) fn toggle_graph(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.graph_load.take().is_some() {
+        if self.indexes.graph_load.take().is_some() {
             return;
         }
         if self.overlays.graph.take().is_some() {
@@ -24,7 +62,7 @@ impl Workspace {
             .editor
             .as_ref()
             .map(|editor| editor.read(cx).doc().text().to_owned());
-        self.graph_load = Some(cx.spawn_in(window, async move |this, cx| {
+        self.indexes.graph_load = Some(cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -36,7 +74,7 @@ impl Workspace {
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
-                this.graph_load = None;
+                this.indexes.graph_load = None;
                 match result {
                     Ok((index, notes, current)) => {
                         this.open_graph(index, notes, current, window, cx)
@@ -97,14 +135,14 @@ impl Workspace {
             return;
         };
         let path = note.path.clone();
-        self.backlink_query = Some(cx.spawn(async move |this, cx| {
+        self.indexes.backlink_query = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { db.backlinks_for(&path) })
                 .await;
             this.update(cx, |this, cx| {
                 match result {
-                    Ok(entries) => this.backlinks = entries,
+                    Ok(entries) => this.indexes.backlinks = entries,
                     Err(error) => this.status = Some(error.to_string().into()),
                 }
                 cx.notify();
@@ -116,27 +154,27 @@ impl Workspace {
     /// Asks for the tag index to be brought up to date: `sync` lists the tree's notes again,
     /// `files` are read again. One background task does the work, in batches, so two requests
     /// never overwrite each other's result.
-    pub(super) fn queue_tags(&mut self, sync: bool, files: Vec<PathBuf>, cx: &mut Context<Self>) {
-        self.tag_sync |= sync;
-        self.tag_files.extend(files);
-        if self.tag_task.is_some() {
+    fn queue_tags(&mut self, sync: bool, files: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.indexes.tag_sync |= sync;
+        self.indexes.tag_files.extend(files);
+        if self.indexes.tag_task.is_some() {
             return;
         }
-        self.tag_task = Some(cx.spawn(async move |this, cx| {
+        self.indexes.tag_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 let work = this.update(cx, |this, _| {
-                    let sync = std::mem::take(&mut this.tag_sync);
-                    let files = std::mem::take(&mut this.tag_files);
-                    if !sync && files.is_empty() {
-                        this.tag_task = None;
-                        return None;
-                    }
+                    let (sync, files) = this.indexes.next_batch()?;
                     let notes = sync
                         .then(|| this.tree.as_ref().map(Folder::all_notes))
                         .flatten();
                     let root = this.vault.as_ref().map(|v| v.root().to_path_buf());
-                    let files: Vec<_> = files.into_iter().collect();
-                    Some((this.tag_index.clone(), this.db.clone(), root, notes, files))
+                    Some((
+                        this.indexes.tag_index.clone(),
+                        this.db.clone(),
+                        root,
+                        notes,
+                        files,
+                    ))
                 });
                 let Ok(Some((mut index, db, root, notes, files))) = work else {
                     break;
@@ -166,7 +204,7 @@ impl Workspace {
                     if this.vault.as_ref().map(Vault::root) != root.as_deref() {
                         return;
                     }
-                    this.tag_index = index;
+                    this.indexes.tag_index = index;
                     if let Err(error) = link_result {
                         this.status = Some(error.to_string().into());
                     }
