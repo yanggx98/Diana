@@ -347,8 +347,9 @@ pub(crate) fn enter_edit_with_spans(
 /// 1. the visual start of a line inside an indented fenced code block (deletes the hidden
 ///    list-prefix indentation together with the preceding newline in one press), or
 /// 2. right after a list marker / task box (`- `, `1. `, `- [ ] `, indented or top-level):
-///    deletes the entire empty list row (including its preceding newline when not on the first
-///    line), or removes the list marker while keeping any trailing text on the line.
+///    removes the list marker in one press and stays on the current line (keeping any quote
+///    prefix or trailing text) so the user can type plain text or press Backspace again to join
+///    the previous line.
 ///
 /// Returns `None` when Backspace should perform a normal single-grapheme deletion.
 pub fn backspace_edit(text: &str, selection: Selection) -> Option<FormatEdit> {
@@ -403,7 +404,7 @@ pub fn backspace_edit(text: &str, selection: Selection) -> Option<FormatEdit> {
 
     // 2. Right after a list marker (or task box), either top-level or inside a quote/callout.
     let raw_line = &text[line_range.clone()];
-    let (q_len, q_depth) = markdown::quote_prefix(raw_line);
+    let (q_len, _) = markdown::quote_prefix(raw_line);
     let line = &raw_line[q_len..];
     let marker = parse_marker(line)?;
     let content = &line[marker.len..];
@@ -419,30 +420,10 @@ pub fn backspace_edit(text: &str, selection: Selection) -> Option<FormatEdit> {
     if caret != content_start + marker_end {
         return None;
     }
-    if q_depth > 0 {
-        // Inside a quote/callout, remove the list marker while keeping the quote prefix.
-        return Some(FormatEdit {
-            range: content_start..caret,
-            replacement: String::new(),
-            selection: Selection::caret(content_start),
-        });
-    }
-    if line[marker_end..].trim().is_empty() {
-        let remove_start = if line_range.start > 0 {
-            line_range.start - 1
-        } else {
-            0
-        };
-        return Some(FormatEdit {
-            range: remove_start..line_range.end,
-            replacement: String::new(),
-            selection: Selection::caret(remove_start),
-        });
-    }
     Some(FormatEdit {
-        range: line_range.start..caret,
+        range: content_start..caret,
         replacement: String::new(),
-        selection: Selection::caret(line_range.start),
+        selection: Selection::caret(content_start),
     })
 }
 
@@ -767,18 +748,23 @@ mod tests {
     }
 
     #[test]
-    fn backspace_on_list_marker_deletes_empty_row_or_strips_marker() {
-        assert_eq!(backspace("1. Linux\n2. ‸").as_deref(), Some("1. Linux‸"));
+    fn backspace_on_list_marker_strips_marker_and_stays_on_line() {
+        assert_eq!(backspace("1. Linux\n2. ‸").as_deref(), Some("1. Linux\n‸"));
+        assert_eq!(backspace("- a\n- ‸").as_deref(), Some("- a\n‸"));
         assert_eq!(
             backspace("1. Linux\n    1. ‸").as_deref(),
-            Some("1. Linux‸")
+            Some("1. Linux\n‸")
         );
         assert_eq!(backspace("- ‸").as_deref(), Some("‸"));
-        assert_eq!(backspace("1. Linux\n- [ ] ‸").as_deref(), Some("1. Linux‸"));
+        assert_eq!(
+            backspace("1. Linux\n- [ ] ‸").as_deref(),
+            Some("1. Linux\n‸")
+        );
         assert_eq!(
             backspace("1. Linux\n2. ‸Macos").as_deref(),
             Some("1. Linux\n‸Macos")
         );
+        assert_eq!(backspace("> - a\n> - ‸").as_deref(), Some("> - a\n> ‸"));
     }
 
     #[test]

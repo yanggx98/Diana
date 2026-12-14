@@ -17,6 +17,7 @@ may change behaviour).
 - Keep table rows rendered as cells with composition underlines during IME input instead of reverting to raw Markdown source.
 - Delete an empty table body row in a single Backspace and return the caret to the end of the previous cell, and step across cell boundaries on Backspace without breaking table pipes.
 - Prevent plain text lines immediately below a table (with no unescaped `|`) from being rendered as table rows.
+- Strip only the list marker on Backspace in an empty list item (`- `, `1. `, `- [ ] `) and stay on the line so plain text can be typed instead of jumping back to the previous list item.
 
 ## [0.11.0] - 2026-12-13
 
