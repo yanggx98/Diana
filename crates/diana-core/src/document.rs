@@ -270,13 +270,41 @@ impl Document {
 
     /// Enter: continues a list or quote, otherwise inserts a newline (one undo step).
     pub fn enter(&mut self, now: Instant) {
-        match crate::list_edit::enter_edit(self.text(), self.selection) {
-            Some(edit) => {
-                self.replace(edit.range, &edit.replacement, EditKind::Other, now);
-                self.selection = edit.selection;
-            }
-            None => self.insert("\n", now),
+        self.enter_with_spacing(now, false);
+    }
+
+    /// Format only the text left on the completed line, together with the newline in one edit.
+    pub fn enter_with_spacing(&mut self, now: Instant, auto_space: bool) {
+        let text = self.text();
+        let spans = crate::markdown::parse(text);
+        let range = self.selection.range();
+        let mut edit = crate::list_edit::enter_edit_with_spans(text, self.selection, &spans)
+            .unwrap_or_else(|| crate::FormatEdit {
+                selection: Selection::caret(range.start + 1),
+                range,
+                replacement: "\n".into(),
+            });
+        let end = edit.range.start;
+        let start = motion::line_range(text, end).start;
+        // Empty selections mean "whole note" to format_spacing. Exiting an empty list
+        // or quote can also consume Enter without creating a new line.
+        if auto_space
+            && start < end
+            && edit.replacement.starts_with('\n')
+            && let Some(spaced) = crate::spacing::format_spacing(
+                text,
+                &spans,
+                Selection {
+                    anchor: start,
+                    head: end,
+                },
+            )
+        {
+            edit.range.start = start;
+            edit.replacement.insert_str(0, &spaced.edit.replacement);
+            edit.selection = Selection::caret(start + edit.replacement.len());
         }
+        self.apply_edit(edit, now);
     }
 
     /// Tab or Shift+Tab (`outdent`) on list lines. Returns whether anything changed; when it
@@ -284,6 +312,17 @@ impl Document {
     /// decides what the key does instead.
     pub fn indent(&mut self, outdent: bool, now: Instant) -> bool {
         let Some(edit) = crate::list_edit::indent_edit(self.text(), self.selection, outdent) else {
+            return false;
+        };
+        self.replace(edit.range, &edit.replacement, EditKind::Other, now);
+        self.selection = edit.selection;
+        true
+    }
+
+    /// Indents or outdents every line touched by the selection (for Source-mode Tab / Shift+Tab).
+    pub fn indent_lines(&mut self, outdent: bool, now: Instant) -> bool {
+        let Some(edit) = crate::list_edit::indent_lines_edit(self.text(), self.selection, outdent)
+        else {
             return false;
         };
         self.replace(edit.range, &edit.replacement, EditKind::Other, now);
@@ -306,23 +345,25 @@ impl Document {
     }
 
     pub fn undo(&mut self) -> bool {
-        match self.history.undo(&mut self.buffer) {
-            Some(selection) => {
-                self.selection = selection;
-                true
-            }
-            None => false,
-        }
+        self.undo_range().is_some()
+    }
+
+    /// Undoes the last entry and returns the affected byte range in the resulting text.
+    pub fn undo_range(&mut self) -> Option<Range<usize>> {
+        let (selection, range) = self.history.undo_with_range(&mut self.buffer)?;
+        self.selection = selection;
+        Some(range)
     }
 
     pub fn redo(&mut self) -> bool {
-        match self.history.redo(&mut self.buffer) {
-            Some(selection) => {
-                self.selection = selection;
-                true
-            }
-            None => false,
-        }
+        self.redo_range().is_some()
+    }
+
+    /// Redoes the last undone entry and returns the affected byte range in the resulting text.
+    pub fn redo_range(&mut self) -> Option<Range<usize>> {
+        let (selection, range) = self.history.redo_with_range(&mut self.buffer)?;
+        self.selection = selection;
+        Some(range)
     }
 
     #[cfg(test)]

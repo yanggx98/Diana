@@ -384,9 +384,9 @@ impl Controls {
     }
 }
 
-struct Tooltip {
-    label: SharedString,
-    palette: Palette,
+pub(super) struct Tooltip {
+    pub(super) label: SharedString,
+    pub(super) palette: Palette,
 }
 
 impl Render for Tooltip {

@@ -83,21 +83,38 @@ impl EntityInputHandler for Editor {
             new_text
         };
         let (new_text, _) = self.prepare_callout_input(&mut range, new_text);
-        let auto_space = self.live && cx.try_global::<super::AutoSpace>().is_none_or(|a| a.0);
-        let (new_text, caret_after) = if auto_space {
-            let spans = self.spans().unwrap_or_default();
-            let adj = diana_core::spacing::adjust_input(
-                self.doc.text(),
-                &spans,
-                range.clone(),
-                &new_text,
-            );
-            let caret_after =
-                (adj.caret_offset < adj.text.len()).then_some(range.start + adj.caret_offset);
-            (std::borrow::Cow::Owned(adj.text), caret_after)
-        } else {
-            (new_text, None)
-        };
+        if !composing && range == self.doc.selection().range() {
+            let now = Instant::now();
+            if let Some(edit) =
+                diana_core::typing::wrap_selection(self.doc.text(), range.clone(), &new_text)
+            {
+                self.doc.apply_edit(edit, now);
+                self.marked_range = None;
+                self.changed(cx);
+                cx.emit(EditorEvent::TypeSound(TypeSoundKind::Key));
+                return;
+            }
+            if self.live {
+                let spans = self.spans().unwrap_or_default();
+                if let Some(edit) = diana_core::typing::cjk_trigger(
+                    self.doc.text(),
+                    &spans,
+                    range.clone(),
+                    &new_text,
+                ) {
+                    let sound = if new_text == " " {
+                        TypeSoundKind::Space
+                    } else {
+                        TypeSoundKind::Key
+                    };
+                    self.doc.apply_edit(edit, now);
+                    self.marked_range = None;
+                    self.changed(cx);
+                    cx.emit(EditorEvent::TypeSound(sound));
+                    return;
+                }
+            }
+        }
         let now = Instant::now();
         if composing {
             // committing a composition belongs to the undo step it opened
@@ -108,10 +125,10 @@ impl EntityInputHandler for Editor {
             self.doc
                 .replace(range, &new_text, diana_core::EditKind::Other, now);
         }
-        if let Some(pos) = caret_after {
-            self.doc.set_selection(Selection::caret(pos));
-        }
         self.marked_range = None;
+        if !new_text.is_empty() {
+            self.record_auto_space_line();
+        }
         self.changed(cx);
         if !new_text.is_empty() {
             let sound = if composing || new_text == " " {

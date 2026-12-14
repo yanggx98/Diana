@@ -319,7 +319,7 @@ fn read_text(note: &Note) -> Option<String> {
 
 /// The text of the note file at `path` as the editor would hold it (no BOM, LF line ends), or
 /// `None` when it cannot be read, is too big to be searched or indexed, or is not UTF-8.
-pub(crate) fn read_note_text(path: &Path) -> Option<String> {
+pub fn read_note_text(path: &Path) -> Option<String> {
     if fs::metadata(path).ok()?.len() > MAX_FILE_BYTES {
         return None;
     }

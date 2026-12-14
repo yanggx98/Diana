@@ -1,17 +1,95 @@
 //! Pure-GPUI painting for rendered ` ```card ` link cards (all 5 styles) and their hover action
 //! bar. Depends only on `gpui`, `diana-core`, and internal editor/link_card types.
 
-use diana_core::card::CardStyle;
+use std::sync::{Arc, OnceLock};
+
+use diana_core::card::{CardData, CardStyle};
 use gpui::{
-    App, Bounds, Corners, Edges, Font, FontWeight, Hsla, Pixels, SharedString, TextRun, Window,
-    fill, outline, point, px, quad, size,
+    App, Bounds, Corners, Edges, Font, FontWeight, Hsla, IntoElement, Pixels, RenderImage,
+    SharedString, Styled, TextRun, Window, fill, outline, point, px, quad, size,
 };
 
-use super::layout::CardSlot;
+use super::layout::{CardSlot, card_dimensions};
 use super::style::Palette;
-use crate::link_card::FetchState;
+use crate::link_card::{CardImage, FetchState};
 
 const CARD_RADIUS: f32 = 8.0;
+
+pub(crate) fn link_card_preview(
+    style: CardStyle,
+    title: &'static str,
+    description: &'static str,
+    mono_font: Font,
+    palette: Palette,
+) -> impl IntoElement {
+    static LIGHT_COVER: OnceLock<Option<CardImage>> = OnceLock::new();
+    static DARK_COVER: OnceLock<Option<CardImage>> = OnceLock::new();
+    let (cache, bytes): (&_, &[u8]) = if palette.dark {
+        (
+            &DARK_COVER,
+            include_bytes!("../../../../assets/link-card-placeholder-dark.png"),
+        )
+    } else {
+        (
+            &LIGHT_COVER,
+            include_bytes!("../../../../assets/link-card-placeholder-light.png"),
+        )
+    };
+    let cover = cache
+        .get_or_init(|| {
+            let mut pixels = image::load_from_memory(bytes).ok()?.into_rgba8();
+            for pixel in pixels.pixels_mut() {
+                pixel.0.swap(0, 2);
+            }
+            Some(CardImage {
+                data: Arc::new(RenderImage::new([image::Frame::new(pixels)])),
+            })
+        })
+        .clone();
+    let data = CardData {
+        url: "https://example.com/diana".into(),
+        title: Some(title.into()),
+        desc: Some(description.into()),
+        image: None,
+        favicon: None,
+        style: None,
+    };
+    let (_, height) = card_dimensions(style, Pixels::ZERO, true, cover.is_some());
+    gpui::canvas(
+        |bounds, _, _| bounds,
+        move |bounds, _, window, cx| {
+            let (width, _) = card_dimensions(style, bounds.size.width, true, cover.is_some());
+            let width = width.min(bounds.size.width);
+            let rect = Bounds::new(bounds.origin, size(width, height));
+            let text = window.text_style();
+            let slot = CardSlot {
+                start: 0,
+                data,
+                style,
+                fetch_state: FetchState::Idle,
+                cover,
+                favicon: None,
+                width,
+                height,
+            };
+            paint_card(
+                window,
+                rect,
+                &slot,
+                false,
+                false,
+                0.0,
+                &text.font(),
+                &mono_font,
+                &palette,
+                text.color,
+                cx,
+            );
+        },
+    )
+    .w_full()
+    .h(height)
+}
 
 /// Paints one rendered link card inside `rect` (already in window coordinates).
 #[allow(clippy::too_many_arguments)]

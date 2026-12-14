@@ -37,6 +37,9 @@ pub struct SlashTrigger {
     pub in_list: bool,
     /// The list item already has a task box.
     pub in_task: bool,
+    /// The caret is inside a blockquote or callout (`> ` prefix), where nested callouts are
+    /// disallowed.
+    pub in_quote: bool,
     /// Opened from the editor's right-click context menu rather than by typing `/`.
     pub context_menu: bool,
 }
@@ -324,12 +327,19 @@ pub fn trigger(text: &str, caret: usize, spans: &[Span]) -> Option<SlashTrigger>
     }
     let list = list_prefix(prefix);
     let block_ok = list.is_some() && text[caret..line.end].trim().is_empty();
+    let in_quote = prefix.contains('>')
+        || spans.iter().any(|s| {
+            matches!(s.kind, SpanKind::BlockQuote { .. })
+                && s.range.start <= start
+                && start <= s.range.end
+        });
     Some(SlashTrigger {
         start,
         query: query.to_owned(),
         block_ok,
         in_list: list.is_some_and(|l| l.marker_end.is_some()),
         in_task: list.is_some_and(|l| l.task_box),
+        in_quote,
         context_menu: false,
     })
 }
@@ -348,12 +358,19 @@ pub fn trigger_at(text: &str, caret: usize, spans: &[Span]) -> Option<SlashTrigg
     let prefix = &text[line.start..caret];
     let list = list_prefix(prefix);
     let block_ok = list.is_some() && text[caret..line.end].trim().is_empty();
+    let in_quote = prefix.contains('>')
+        || spans.iter().any(|s| {
+            matches!(s.kind, SpanKind::BlockQuote { .. })
+                && s.range.start <= caret
+                && caret <= s.range.end
+        });
     Some(SlashTrigger {
         start: caret,
         query: String::new(),
         block_ok,
         in_list: list.is_some_and(|l| l.marker_end.is_some()),
         in_task: list.is_some_and(|l| l.task_box),
+        in_quote,
         context_menu: true,
     })
 }
@@ -485,6 +502,7 @@ pub fn filter_for_with(
     hits.retain(|c| match c.action {
         SlashAction::Divider => !trigger.in_list,
         SlashAction::Task => !trigger.in_task,
+        SlashAction::Callout => !trigger.in_quote,
         _ => true,
     });
     hits
@@ -508,6 +526,7 @@ pub fn apply(
     ) || (action.is_block() && !trigger.block_ok)
         || (action == SlashAction::Divider && trigger.in_list)
         || (action == SlashAction::Task && trigger.in_task)
+        || (action == SlashAction::Callout && trigger.in_quote)
     {
         return None;
     }
@@ -932,5 +951,24 @@ mod tests {
     fn multibyte_text_keeps_offsets_on_boundaries() {
         assert_eq!(run("你好 /ta‸", "link"), "你好 [‸]()");
         assert_eq!(run("日本語\n/q‸", "quote"), "日本語\n> ‸");
+    }
+
+    #[test]
+    fn callout_disallows_nested_callout_but_allows_other_blocks() {
+        let (text, caret) = split("> [!tip] Title\n> /cal‸");
+        let spans = markdown::parse(&text);
+        let t = trigger(&text, caret, &spans).expect("trigger");
+        assert!(t.in_quote);
+        assert!(
+            !filter_for(&t)
+                .iter()
+                .any(|c| c.action == SlashAction::Callout)
+        );
+        assert_eq!(apply(&text, &t, caret, SlashAction::Callout), None);
+        // Other blocks (code block, table) keep `> ` on continuation lines
+        assert_eq!(
+            run("> [!tip] Title\n> /co‸", "code"),
+            "> [!tip] Title\n> ```\n> ‸\n> ```"
+        );
     }
 }

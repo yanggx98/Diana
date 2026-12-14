@@ -7,6 +7,64 @@ may change behaviour).
 
 ## [Unreleased]
 
+### Changed
+
+- Apply automatic CJK spacing when the caret leaves an edited line or table cell in Live mode, covering Enter as well as arrow, mouse, and Tab navigation without modifying unedited lines.
+- Exit a table onto a new paragraph line when pressing Enter in its last cell instead of adding a new row.
+
+### Fixed
+
+- Keep table rows rendered as cells with composition underlines during IME input instead of reverting to raw Markdown source.
+- Delete an empty table body row in a single Backspace and return the caret to the end of the previous cell, and step across cell boundaries on Backspace without breaking table pipes.
+- Prevent plain text lines immediately below a table (with no unescaped `|`) from being rendered as table rows.
+
+## [0.11.0] - 2026-12-13
+
+### Added
+
+- Sync after pending saves finish. Review Git conflicts in Live mode with word highlights and keep the local, remote or both versions per section. Use Source for manual edits. Continue sync leaves unrelated files unstaged.
+- Preview paired deletion in coral in Live mode. Backspace and Delete unwrap inline formatting or remove empty pairs in one undoable step. Toggle it in Settings > Editor.
+- Choose Classic, Diamond, or Diamond with guides for unordered lists in Live mode using preview cards in Editor settings.
+- Add an optional weather canvas behind the note editor with independent precipitation (`Clear`, `Rain`, `Storm`, `Snow`, `Petals`, `Leaves`) and wind (`Still`, `Breeze`, `Gusts`) layers, text-column fade, block-top interactions (rain splashes, snow caps blown into drifting dust by gusts, and resting petals/leaves lifted by gusts), toggleable storm lightning, `0 fps` dormancy when idle or unfocused, and persistence in `config.toml` (`weather_precip`, `weather_wind`, `weather_avoid_text`, `weather_lightning`) under **Settings > Editor**.
+
+### Changed
+
+- Unify Live mode spacing between paragraphs, headings, lists, quotes and rendered blocks. Adjacent cards and code blocks share a margin, and explicit blank lines keep their full height.
+- Apply automatic CJK spacing only when Enter finishes a line in Live mode, leaving typing and IME commits untouched. Undo restores the line and its spacing together.
+- Keep note and folder icons in a Git-friendly `.diana/icons.toml` file, and migrate existing SQLite icons with a local backup.
+- Keep Diana's SQLite database and link-card caches local, removing previously tracked cache files from Git while preserving the local copies.
+- Reuse a local SQLite link index when opening a vault, updating modified notes in the background and loading backlinks when needed.
+- Group list, highlight, and link card appearance in Rendering Styles, with live list spacing and link card previews with abstract covers. Link card data controls are now in General.
+- Refactor block drag-and-drop to use a free 2D `0.80×` scaled translucent floating preview card, a global indentation-aware horizontal drop indicator bar, smooth callout container expansion when targeting inside a callout (including its last position or an empty callout), and post-drop settle-in with neighbor FLIP transitions.
+
+### Fixed
+
+- Keep unsaved edits when retrying a vault switch, renaming or moving a note, and keep autosave running when other files change. Avoid false conflicts after a failed vault switch.
+- Restore Windows sidebar icons when their saved paths use different capitalization from the vault.
+- Wait for an in-progress save and any newer edits before switching notes, so rapid switches cannot start overlapping writes.
+- Expand callout header selection lift, block menu bounds, and delete animation to cover the entire callout card rather than only its header line, and inset lifted child cards cleanly inside callouts.
+- Avoid inserting spurious blank lines when dragging blocks into or out of callouts in tight single-newline notes, and clamp selection highlight rectangles inside nested code blocks.
+
+## [0.10.0] - 2026-12-08
+
+### Added
+
+- Support nesting other blocks inside callouts (headings, bullet/numbered/task lists with `Enter`/`Tab`/`Shift+Tab`/`Backspace` editing, fenced code blocks with syntax highlighting and clean copying, tables with in-place editing, standalone images, horizontal rules, and nested blockquotes); nested callouts inside callouts remain unsupported.
+- Upgrade the right-hand outline panel to show both backlinks (with line context snippets that jump directly to the link occurrence) and live outgoing links (with `#heading` anchors and missing/broken link indicators), and keep the panel available even on notes without headings.
+- Enhance note-link completion with full-width `【【` trigger support, in-note (`[[#heading`) and cross-note (`[[note#heading`) heading anchor completion, custom display labels (`[[note|label`), and one-step "Create note" for missing targets.
+- Automatically rewrite affected relative/root Markdown links across the vault (and in the open editor) when renaming a note or folder, preserving link text, `#anchor`, titles, `./`, `%20`, and `<...>` formatting while skipping code blocks, inline code, HTML comments, and front matter.
+- Add an interactive Local (1-hop / 2-hop) and Global **Link Graph** (`Ctrl/Cmd+Shift+G` or title-bar button) with pan, zoom, node dragging, neighbor highlighting, orphan/broken-link filters, and click/double-click navigation.
+- Support dragging and dropping notes and folders in the sidebar file tree to reorganize directory structure (into any folder, onto a sibling note's folder, or onto the root tree area), with automatic Markdown link rewriting, icon preservation, and cycle/overwrite protection.
+- Support dragging blocks into, within, and out of callouts (automatically adding/removing `> ` prefixes while keeping callout headers moving the whole card and blocking callout-in-callout nesting) and dragging top-level blocks into list items.
+- Automatically insert spaces between CJK characters and inline code spans (`` `code` ``) during both Live auto-spacing and `Alt+Shift+F` spacing formatting without modifying code contents.
+- Indent and outdent selected lines on `Tab` / `Shift+Tab` in Source mode instead of replacing the selection with spaces.
+- Add writing flow micro-interactions: single-line selection wrapping on delimiter keystrokes (keeping inner text selected for double-tap `**bold**` / `==highlight==`), smart paste (URL over selection turns into `[text](url)`, multi-line paste inherits blockquote prefixes and list indentation, plus `Ctrl/Cmd+Shift+V` for plain paste), `Tab` jump-out over closing inline delimiters, CJK punctuation shortcuts (`···` for fenced code blocks, `＝＝` for `==`, `》 ` for `> `), and subtle undo/redo range flash highlights.
+- Allow desktop pets to perch and stroll on visible document blocks (horizontal rules, code blocks, callouts, images, diagrams, and link cards) via drag-and-drop or autonomous parabolic jumps, with gentle scroll-inertia hops, automatic dismount before scrolling out of view, cursor-block avoidance, and a toggle in **Settings > Pets** (`pet_roam_blocks`).
+
+### Fixed
+
+- Fix desktop pets failing to jump onto centered document blocks from the far left or right edges in wide/fullscreen windows by flying a drag-free parabolic arc with adaptive apex height and symplectic Euler velocity compensation.
+
 ## [0.9.0] - 2026-12-07
 
 ### Added
@@ -242,7 +300,9 @@ built on gpui and gpui-kit.
 - Two fenced code blocks with nothing between them are drawn as two boxes.
 - The border and shadow of a picture as wide as the editor are no longer clipped at its edges.
 
-[Unreleased]: https://github.com/yanggx98/Diana/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/yanggx98/Diana/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/yanggx98/Diana/compare/v0.10.0...v0.11.0
+[0.10.0]: https://github.com/yanggx98/Diana/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/yanggx98/Diana/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/yanggx98/Diana/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/yanggx98/Diana/compare/v0.6.0...v0.7.0

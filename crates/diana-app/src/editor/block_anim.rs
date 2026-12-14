@@ -1321,6 +1321,197 @@ fn rgb_to_hsl(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
     (h.rem_euclid(1.0), s.clamp(0.0, 1.0), l.clamp(0.0, 1.0))
 }
 
+/// Hash of a block's trimmed text used to match stationary neighbors across a block drop for FLIP.
+pub(crate) fn block_text_hash(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.trim().hash(&mut h);
+    h.finish()
+}
+
+/// Paint-only settle-in + neighbor FLIP animation played right after releasing a block drag.
+pub(crate) struct BlockDropAnim {
+    elapsed: f32,
+    release_origin: gpui::Point<Pixels>,
+    moved_start_byte: usize,
+    old_neighbors: Vec<(u64, Pixels)>,
+    flash: bool,
+    resolved: bool,
+    moved_lines: Option<(usize, usize)>,
+    moved_top: Pixels,
+    moved_bottom: Pixels,
+    init_dx: Pixels,
+    init_dy: Pixels,
+    flip_ranges: Vec<(usize, usize, Pixels)>,
+}
+
+/// Snapshot of [`BlockDropAnim`] for one frame's paint pass.
+pub(crate) struct DropSettlePreview {
+    pub(crate) moved_first: usize,
+    pub(crate) moved_last: usize,
+    pub(crate) moved_top: Pixels,
+    pub(crate) moved_bottom: Pixels,
+    pub(crate) moved_dx: Pixels,
+    pub(crate) moved_dy: Pixels,
+    /// Remaining glide fraction `1.0 -> 0.0` (used for the fading settle shadow).
+    pub(crate) glide_rem: f32,
+    /// Subtle landing glow alpha `0.12 -> 0.0` over the block's final home.
+    pub(crate) flash_alpha: f32,
+    flip_ranges: Vec<(usize, usize, Pixels)>,
+}
+
+impl DropSettlePreview {
+    /// True while the moved block is still gliding from its release coordinates into place.
+    pub(crate) fn gliding(&self) -> bool {
+        self.glide_rem > 0.005
+    }
+
+    pub(crate) fn line_shift(&self, line: usize, gliding_pass: bool) -> Option<Pixels> {
+        let is_moved = line >= self.moved_first && line <= self.moved_last;
+        if gliding_pass {
+            return is_moved.then_some(self.moved_dy);
+        }
+        if is_moved && self.gliding() {
+            return None;
+        }
+        for &(first, last, dy) in &self.flip_ranges {
+            if line >= first && line <= last {
+                return Some(dy);
+            }
+        }
+        Some(Pixels::ZERO)
+    }
+}
+
+impl BlockDropAnim {
+    const SETTLE_DURATION: f32 = 0.18;
+    const FLIP_DURATION: f32 = 0.16;
+    const FLASH_DURATION: f32 = 0.24;
+
+    pub(crate) fn new(
+        release_origin: gpui::Point<Pixels>,
+        moved_start_byte: usize,
+        old_neighbors: Vec<(u64, Pixels)>,
+        flash: bool,
+    ) -> Self {
+        Self {
+            elapsed: 0.0,
+            release_origin,
+            moved_start_byte,
+            old_neighbors,
+            flash,
+            resolved: false,
+            moved_lines: None,
+            moved_top: Pixels::ZERO,
+            moved_bottom: Pixels::ZERO,
+            init_dx: Pixels::ZERO,
+            init_dy: Pixels::ZERO,
+            flip_ranges: Vec::new(),
+        }
+    }
+
+    /// Resolves target block & neighbor FLIP ranges against the post-drop layout and advances one
+    /// frame. Returns `(preview, still_moving)`.
+    pub(crate) fn step(
+        &mut self,
+        dt: f32,
+        layout: &EditorLayout,
+        text: &str,
+        bounds_origin: gpui::Point<Pixels>,
+    ) -> (Option<DropSettlePreview>, bool) {
+        if !self.resolved {
+            self.resolved = true;
+            let Some(line_idx) = layout.line_for_index(self.moved_start_byte) else {
+                return (None, false);
+            };
+            let Some(block) = layout
+                .block_boxes
+                .iter()
+                .find(|b| b.first <= line_idx && line_idx <= b.last)
+            else {
+                return (None, false);
+            };
+            let Some((m_first, m_last, m_top, m_bottom)) = layout.block_visual_span(block.index)
+            else {
+                return (None, false);
+            };
+            self.moved_lines = Some((m_first, m_last));
+            self.moved_top = m_top;
+            self.moved_bottom = m_bottom;
+            self.init_dx = (self.release_origin.x - bounds_origin.x).clamp(px(-320.0), px(320.0));
+            self.init_dy =
+                (self.release_origin.y - (bounds_origin.y + m_top)).clamp(px(-360.0), px(360.0));
+
+            let mut cursor = 0usize;
+            for b in &layout.block_boxes {
+                if b.first >= m_first && b.last <= m_last {
+                    continue;
+                }
+                let start = layout.lines[b.first].start;
+                let last_line = &layout.lines[b.last];
+                let end = (last_line.start + last_line.len).min(text.len());
+                let h = block_text_hash(&text[start..end]);
+                if let Some(rel) = self.old_neighbors[cursor..]
+                    .iter()
+                    .position(|&(oh, _)| oh == h)
+                {
+                    let old_y = self.old_neighbors[cursor + rel].1;
+                    cursor += rel + 1;
+                    let dy = (old_y - b.top).clamp(px(-260.0), px(260.0));
+                    if dy.abs() > px(0.5) {
+                        self.flip_ranges.push((b.first, b.last, dy));
+                    }
+                }
+            }
+        }
+
+        let Some((moved_first, moved_last)) = self.moved_lines else {
+            return (None, false);
+        };
+        self.elapsed += dt;
+        let total = if self.flash {
+            Self::FLASH_DURATION
+        } else {
+            Self::SETTLE_DURATION
+        };
+        if self.elapsed >= total {
+            return (None, false);
+        }
+        let settle_t = (self.elapsed / Self::SETTLE_DURATION).min(1.0);
+        let glide_rem = 1.0 - ease_out_cubic(settle_t);
+        let flip_t = (self.elapsed / Self::FLIP_DURATION).min(1.0);
+        let flip_rem = 1.0 - ease_out_cubic(flip_t);
+        // Gentle bell-shaped arrival glow that fades in as the block settles and fades out softly,
+        // avoiding any sudden flash on the release frame.
+        let flash_alpha = if self.flash {
+            let ft = (self.elapsed / Self::FLASH_DURATION).min(1.0);
+            (ft * std::f32::consts::PI).sin().max(0.0) * 0.065
+        } else {
+            0.0
+        };
+        let flip_ranges = self
+            .flip_ranges
+            .iter()
+            .filter_map(|&(first, last, dy)| {
+                let cur = dy * flip_rem;
+                (cur.abs() > px(0.25)).then_some((first, last, cur))
+            })
+            .collect();
+        let preview = DropSettlePreview {
+            moved_first,
+            moved_last,
+            moved_top: self.moved_top,
+            moved_bottom: self.moved_bottom,
+            moved_dx: self.init_dx * glide_rem,
+            moved_dy: self.init_dy * glide_rem,
+            glide_rem,
+            flash_alpha,
+            flip_ranges,
+        };
+        (Some(preview), true)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

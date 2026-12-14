@@ -409,6 +409,7 @@ fn parse_once(text: &str) -> Vec<Span> {
     let mut stack: Vec<Open> = Vec::new();
     let mut lists: Vec<bool> = Vec::new();
     let mut quote_depth = 0usize;
+    let mut table_broken = false;
 
     for (event, range) in Parser::new_ext(body, options).into_offset_iter() {
         match event {
@@ -450,6 +451,7 @@ fn parse_once(text: &str) -> Vec<Span> {
                             }
                         }
                     }
+                    Tag::Table(_) => table_broken = false,
                     Tag::TableHead => open.kind = Some(SpanKind::TableRow { header: true }),
                     Tag::TableRow => open.kind = Some(SpanKind::TableRow { header: false }),
                     Tag::TableCell => open.is_cell = true,
@@ -463,6 +465,7 @@ fn parse_once(text: &str) -> Vec<Span> {
                         lists.pop();
                     }
                     TagEnd::BlockQuote(_) => quote_depth = quote_depth.saturating_sub(1),
+                    TagEnd::Table => table_broken = false,
                     _ => {}
                 }
                 let Some(open) = stack.pop() else { continue };
@@ -473,6 +476,16 @@ fn parse_once(text: &str) -> Vec<Span> {
                     continue;
                 }
                 if let Some(kind) = open.kind {
+                    if matches!(kind, SpanKind::TableRow { header: false }) {
+                        let (start, end) = (
+                            line_start(body, open.range.start),
+                            line_end(body, open.range.start),
+                        );
+                        if table_broken || !has_unescaped_pipe(&body[start..end]) {
+                            table_broken = true;
+                            continue;
+                        }
+                    }
                     finish(body, kind, &open, &mut spans);
                 }
             }
@@ -496,7 +509,17 @@ fn parse_once(text: &str) -> Vec<Span> {
             Event::Rule => {
                 touch(&mut stack, &range);
                 let range = trim_newlines(body, &range);
-                spans.push(Span::new(SpanKind::Rule, range, Vec::new()));
+                let start = line_start(body, range.start);
+                let (q_len, _) = quote_prefix(&body[start..range.start]);
+                let rule_start = if body[start + q_len..range.start]
+                    .bytes()
+                    .all(|b| matches!(b, b' ' | b'\t'))
+                {
+                    start
+                } else {
+                    range.start
+                };
+                spans.push(Span::new(SpanKind::Rule, rule_start..range.end, Vec::new()));
             }
             _ => touch(&mut stack, &range),
         }
@@ -517,9 +540,8 @@ fn parse_once(text: &str) -> Vec<Span> {
 }
 
 /// The highlighted ranges of the code between the fences of the block `range` (absolute in
-/// `body`). Indented fenced blocks inside list items have their common list-prefix whitespace
-/// stripped before highlighting and mapped back to `body` offsets; blocks inside quotes are
-/// left plain.
+/// `body`). Fenced blocks nested inside quotes/callouts or list items have their quote prefix
+/// and common list-prefix whitespace stripped before highlighting and mapped back to `body`.
 fn code_tokens(
     body: &str,
     range: &Range<usize>,
@@ -528,20 +550,22 @@ fn code_tokens(
     let Some(language) = language else {
         return Vec::new();
     };
+    let first_line_start = line_start(body, range.start);
     let first_end = line_end(body, range.start).min(range.end);
-    let opening = &body[range.start..first_end];
-    let indent_bytes = opening.len() - opening.trim_start_matches([' ', '\t']).len();
-    // Whatever stands before `range.start` on its line must be pure whitespace (not `> ` or a
-    // list marker); indented fenced blocks inside lists expand `range.start` to `line_start`.
-    let before = &body[line_start(body, range.start)..range.start];
-    if !before.bytes().all(|b| matches!(b, b' ' | b'\t'))
-        || !opening[indent_bytes..].starts_with(['`', '~'])
-    {
+    let first_line = &body[first_line_start..first_end];
+    let (q_len, q_depth) = quote_prefix(first_line);
+    let after_quote = &first_line[q_len..];
+    let indent_bytes = after_quote.len() - after_quote.trim_start_matches([' ', '\t']).len();
+    let fence_start = first_line_start + q_len + indent_bytes;
+    // Whatever stands before the fence on its line must be only quote prefixes and whitespace.
+    if range.start > fence_start || !after_quote[indent_bytes..].starts_with(['`', '~']) {
         return Vec::new();
     }
     let start = (first_end + 1).min(range.end);
     let last_start = line_start(body, range.end);
-    let end = if last_start > range.start && is_fence_line(&body[last_start..range.end]) {
+    let end = if last_start > range.start
+        && is_fence_line_in_quote(&body[last_start..range.end], q_depth)
+    {
         last_start
     } else {
         range.end
@@ -549,12 +573,11 @@ fn code_tokens(
     if start >= end {
         return Vec::new();
     }
-    let prefix_cols: usize = before
+    let prefix_cols: usize = after_quote[..indent_bytes]
         .chars()
-        .chain(opening[..indent_bytes].chars())
         .map(|c| if c == '\t' { 4 } else { 1 })
         .sum();
-    if prefix_cols == 0 {
+    if q_depth == 0 && prefix_cols == 0 {
         return match crate::highlight::highlight(language, &body[start..end]) {
             Some(tokens) => tokens
                 .iter()
@@ -564,16 +587,19 @@ fn code_tokens(
         };
     }
 
-    // Strip up to `prefix_cols` leading spaces/tabs from each content line before highlighting,
-    // recording `(stripped_start, body_content_start)` per line to map tokens back to `body`.
+    // Strip up to `q_depth` quote prefixes and `prefix_cols` leading spaces/tabs from each content
+    // line before highlighting, recording `(stripped_start, body_content_start)` per line to map
+    // tokens back to `body`.
     let mut stripped = String::with_capacity(end - start);
     let mut line_map: Vec<(usize, usize)> = Vec::new();
     let mut pos = start;
     while pos < end {
         let le = line_end(body, pos).min(end);
+        let line_q = quote_prefix_up_to(&body[pos..le], q_depth);
+        let content_start = pos + line_q;
         let mut cols = 0usize;
-        let mut ws_end = pos;
-        for (rel, ch) in body[pos..le].char_indices() {
+        let mut ws_end = content_start;
+        for (rel, ch) in body[content_start..le].char_indices() {
             let step = match ch {
                 ' ' => 1,
                 '\t' => 4,
@@ -583,7 +609,7 @@ fn code_tokens(
                 break;
             }
             cols += step;
-            ws_end = pos + rel + ch.len_utf8();
+            ws_end = content_start + rel + ch.len_utf8();
             if cols == prefix_cols {
                 break;
             }
@@ -623,11 +649,14 @@ fn finish(body: &str, kind: SpanKind, open: &Open, out: &mut Vec<Span>) {
             let orig_start = range.start;
             let first_line_start = line_start(body, orig_start);
             let before_fence = &body[first_line_start..orig_start];
-            // Include leading whitespace before an indented opening fence (e.g. inside a list
-            // item) so live rendering treats the opening line as part of the code block.
+            let (q_len, q_depth) = quote_prefix(before_fence);
+            let after_quote = &before_fence[q_len..];
+            // Include leading quote prefixes and whitespace before an indented/quoted opening
+            // fence (e.g. inside a callout or list item) so live rendering treats the opening
+            // line as part of the code block.
             if open.fenced
                 && !before_fence.is_empty()
-                && before_fence.bytes().all(|b| matches!(b, b' ' | b'\t'))
+                && after_quote.bytes().all(|b| matches!(b, b' ' | b'\t'))
             {
                 range.start = first_line_start;
             }
@@ -636,11 +665,11 @@ fn finish(body: &str, kind: SpanKind, open: &Open, out: &mut Vec<Span>) {
                 let first_end = line_end(body, range.start).min(range.end);
                 markers.push(marker(range.start..first_end));
                 let last_start = line_start(body, range.end);
-                let has_closing =
-                    last_start > range.start && is_fence_line(&body[last_start..range.end]);
+                let has_closing = last_start > range.start
+                    && is_fence_line_in_quote(&body[last_start..range.end], q_depth);
                 // Hide the list-item indentation prefix on content lines when the fenced block
-                // is nested inside a list (either indented or starting after a list marker).
-                let prefix_cols: usize = before_fence
+                // is nested inside a list (either top-level or inside a callout/quote).
+                let prefix_cols: usize = after_quote
                     .chars()
                     .map(|c| if c == '\t' { 4 } else { 1 })
                     .sum();
@@ -653,9 +682,11 @@ fn finish(body: &str, kind: SpanKind, open: &Open, out: &mut Vec<Span>) {
                             break;
                         }
                         let le = line_end(body, pos).min(content_end);
+                        let line_q = quote_prefix_up_to(&body[pos..le], q_depth);
+                        let content_start = pos + line_q;
                         let mut cols = 0usize;
-                        let mut ws_end = pos;
-                        for (rel, ch) in body[pos..le].char_indices() {
+                        let mut ws_end = content_start;
+                        for (rel, ch) in body[content_start..le].char_indices() {
                             let step = match ch {
                                 ' ' => 1,
                                 '\t' => 4,
@@ -665,13 +696,13 @@ fn finish(body: &str, kind: SpanKind, open: &Open, out: &mut Vec<Span>) {
                                 break;
                             }
                             cols += step;
-                            ws_end = pos + rel + ch.len_utf8();
+                            ws_end = content_start + rel + ch.len_utf8();
                             if cols == prefix_cols {
                                 break;
                             }
                         }
-                        if ws_end > pos {
-                            markers.push(marker(pos..ws_end));
+                        if ws_end > content_start {
+                            markers.push(marker(content_start..ws_end));
                         }
                         pos = le;
                     }
@@ -752,11 +783,14 @@ fn finish(body: &str, kind: SpanKind, open: &Open, out: &mut Vec<Span>) {
         }
         SpanKind::ListItem { .. } => {
             let start = line_start(body, range.start);
-            let Some(marker_end) = list_marker_end(body, start) else {
+            let first_end = line_end(body, start);
+            let (q_len, _) = quote_prefix(&body[start..first_end]);
+            let marker_start = start + q_len;
+            let Some(marker_end) = list_marker_end(body, marker_start) else {
                 return;
             };
             let end = trim_newlines(body, &range).end.max(marker_end);
-            let mut markers = vec![marker(start..marker_end)];
+            let mut markers = vec![marker(marker_start..marker_end)];
             // Hide leading indentation on continuation lines of the item (outside code blocks),
             // since Live mode already indents the line via `LineBlock::indent`.
             let mut pos = line_end(body, start);
@@ -769,13 +803,15 @@ fn finish(body: &str, kind: SpanKind, open: &Open, out: &mut Vec<Span>) {
                         && pos < s.range.end
                 });
                 if !in_child_block {
-                    let line = &body[pos..le];
+                    let (cq_len, _) = quote_prefix(&body[pos..le]);
+                    let content_start = pos + cq_len;
+                    let line = &body[content_start..le];
                     let ws_len = line
                         .bytes()
                         .take_while(|b| matches!(b, b' ' | b'\t'))
                         .count();
                     if ws_len > 0 && ws_len < line.len() {
-                        markers.push(marker(pos..pos + ws_len));
+                        markers.push(marker(content_start..content_start + ws_len));
                     }
                 }
                 pos = le;
@@ -790,7 +826,19 @@ fn finish(body: &str, kind: SpanKind, open: &Open, out: &mut Vec<Span>) {
             let mut pos = start;
             while pos <= end {
                 let line_end = line_end(body, pos).min(end);
-                let (len, depth) = quote_prefix(&body[pos..line_end]);
+                // Inside a nested fenced code block, only strip the quote depth of the block's
+                // opening fence so `>` characters belonging to the code itself are preserved.
+                let code_depth = out.iter().find_map(|s| {
+                    (s.kind == SpanKind::CodeBlock && s.range.start <= pos && pos <= s.range.end)
+                        .then(|| {
+                            let open_end = super::markdown::line_end(body, s.range.start);
+                            quote_prefix(&body[s.range.start..open_end]).1
+                        })
+                });
+                let (len, depth) = match code_depth {
+                    Some(max_d) => (quote_prefix_up_to(&body[pos..line_end], max_d), max_d),
+                    None => quote_prefix(&body[pos..line_end]),
+                };
                 if len > 0 {
                     markers.push(marker(pos..pos + len));
                     deepest = deepest.max(depth);
@@ -828,6 +876,20 @@ fn finish(body: &str, kind: SpanKind, open: &Open, out: &mut Vec<Span>) {
     }
 }
 
+/// Whether a table body line contains an unescaped `|` pipe outside its quote prefix.
+/// Plain lines immediately below a GFM table have no pipe and should stay paragraphs.
+fn has_unescaped_pipe(line: &str) -> bool {
+    let (q_len, _) = quote_prefix(line);
+    let mut backslashes = 0usize;
+    for c in line[q_len..].chars() {
+        if c == '|' && backslashes.is_multiple_of(2) {
+            return true;
+        }
+        backslashes = if c == '\\' { backslashes + 1 } else { 0 };
+    }
+    false
+}
+
 /// Whether `line` is a code fence (three or more backticks or tildes, nothing else).
 fn is_fence_line(line: &str) -> bool {
     let line = line.trim_start_matches([' ', '\t']).trim_end();
@@ -835,6 +897,12 @@ fn is_fence_line(line: &str) -> bool {
         return false;
     };
     line.len() >= 3 && line.chars().all(|c| c == first)
+}
+
+/// Whether `line` is a code fence after stripping up to `max_depth` leading quote markers.
+fn is_fence_line_in_quote(line: &str, max_depth: usize) -> bool {
+    let q = quote_prefix_up_to(line, max_depth);
+    is_fence_line(&line[q..])
 }
 
 /// Byte offset (from `line_start`) where a list item's marker and the spaces after it end;
@@ -864,7 +932,7 @@ fn list_marker_end(body: &str, line_start: usize) -> Option<usize> {
 }
 
 /// Length of the `>` markers at the start of a quoted line and how many `>` there are.
-fn quote_prefix(line: &str) -> (usize, usize) {
+pub(crate) fn quote_prefix(line: &str) -> (usize, usize) {
     let bytes = line.as_bytes();
     let (mut i, mut depth) = (0, 0);
     loop {
@@ -883,6 +951,28 @@ fn quote_prefix(line: &str) -> (usize, usize) {
         i = j;
     }
     (i, depth)
+}
+
+/// Length in bytes of up to `max_depth` leading `>` quote markers at the start of `line`.
+pub(crate) fn quote_prefix_up_to(line: &str, max_depth: usize) -> usize {
+    let bytes = line.as_bytes();
+    let (mut i, mut depth) = (0, 0);
+    while depth < max_depth {
+        let mut j = i;
+        while j < i + 3 && bytes.get(j) == Some(&b' ') {
+            j += 1;
+        }
+        if bytes.get(j) != Some(&b'>') {
+            break;
+        }
+        j += 1;
+        depth += 1;
+        if bytes.get(j) == Some(&b' ') {
+            j += 1;
+        }
+        i = j;
+    }
+    i
 }
 
 /// A code span: the backtick runs at both ends are the markers.
@@ -907,7 +997,11 @@ pub fn table_alignments(text: &str, delimiter: &Span) -> Vec<Align> {
     let Some(line) = text.get(delimiter.range.clone()) else {
         return Vec::new();
     };
-    let line = line.trim().trim_start_matches('|').trim_end_matches('|');
+    let (q_len, _) = quote_prefix(line);
+    let line = line[q_len..]
+        .trim()
+        .trim_start_matches('|')
+        .trim_end_matches('|');
     line.split('|')
         .map(|cell| {
             let cell = cell.trim();
@@ -1218,6 +1312,15 @@ mod block_tests {
         let text = "| `x\\|y` | c |\n|---|---|";
         let spans = parse(text);
         assert_eq!(&text[spans[0].cells[0].clone()], "`x\\|y`");
+        // A plain line immediately below a table (no unescaped `|`) must not become a table row.
+        let adjacent = "| a | b |\n|---|---|\n| 1 | 2 |\nplain text\n| 3 | 4 |";
+        let adj_spans = parse(adjacent);
+        let table_rows: Vec<&str> = adj_spans
+            .iter()
+            .filter(|s| matches!(s.kind, SpanKind::TableRow { .. }))
+            .map(|s| &adjacent[s.range.clone()])
+            .collect();
+        assert_eq!(table_rows, ["| a | b |", "| 1 | 2 |"]);
     }
 
     fn code_blocks(text: &str) -> Vec<(usize, usize)> {
