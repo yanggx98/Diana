@@ -7,10 +7,13 @@ may change behaviour).
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-17
+
 ### Changed
 
 - Apply automatic CJK spacing when the caret leaves an edited line or table cell in Live mode, covering Enter as well as arrow, mouse, and Tab navigation without modifying unedited lines.
 - Exit a table onto a new paragraph line when pressing Enter in its last cell instead of adding a new row.
+- Remove the duplicate sync button from the bottom-left sidebar footer and left-align the Settings button.
 
 ### Fixed
 
@@ -18,6 +21,7 @@ may change behaviour).
 - Delete an empty table body row in a single Backspace and return the caret to the end of the previous cell, and step across cell boundaries on Backspace without breaking table pipes.
 - Prevent plain text lines immediately below a table (with no unescaped `|`) from being rendered as table rows.
 - Strip only the list marker on Backspace in an empty list item (`- `, `1. `, `- [ ] `) and stay on the line so plain text can be typed instead of jumping back to the previous list item.
+- Align the note title in minimal (focus) mode with the Live editor content column.
 
 ## [0.11.0] - 2026-12-13
 
@@ -301,7 +305,8 @@ built on gpui and gpui-kit.
 - Two fenced code blocks with nothing between them are drawn as two boxes.
 - The border and shadow of a picture as wide as the editor are no longer clipped at its edges.
 
-[Unreleased]: https://github.com/yanggx98/Diana/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/yanggx98/Diana/compare/v0.11.1...HEAD
+[0.11.1]: https://github.com/yanggx98/Diana/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/yanggx98/Diana/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/yanggx98/Diana/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/yanggx98/Diana/compare/v0.8.0...v0.9.0

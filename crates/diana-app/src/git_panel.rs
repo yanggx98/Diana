@@ -67,6 +67,7 @@ impl Focusable for GitPanel {
 }
 
 impl GitPanel {
+    #[cfg(test)]
     pub fn status_label(&self) -> &'static str {
         if self.busy {
             return tr("git_syncing");

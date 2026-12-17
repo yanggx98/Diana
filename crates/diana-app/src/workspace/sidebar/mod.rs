@@ -652,21 +652,7 @@ impl Workspace {
                     .flex_none()
                     .px_3()
                     .items_center()
-                    .justify_between()
-                    .child(
-                        Button::new("sync-status")
-                            .ghost()
-                            .small()
-                            .child(icon(IconName::RefreshCw))
-                            .label(self.git_panel.as_ref().map_or(tr("git_panel"), |panel| {
-                                panel.view.read(cx).status_label()
-                            }))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.toggle_git_panel(window, cx)
-                                }),
-                            ),
-                    )
+                    .justify_start()
                     .child(
                         Button::new("open-settings")
                             .ghost()

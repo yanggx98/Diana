@@ -79,7 +79,7 @@ use gpui::{
 
 use self::block_controls::{Action as BlockAction, Button as BlockButton, HoveredBlocks};
 use self::layout::{DiagramView, EditorLayout, LayoutCache};
-use self::style::BlockMetrics;
+pub use self::style::BlockMetrics;
 use diana_core::block_edit::{self, Block, BlockKind};
 
 /// Whether Enter formats CJK spacing on the completed line in Live mode.

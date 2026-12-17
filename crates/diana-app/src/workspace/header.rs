@@ -291,9 +291,15 @@ impl Workspace {
             return div().into_any_element();
         };
         let icon = self.note_icons.get(&note.path).cloned();
+        let left_inset = if self.view == ViewMode::Live {
+            crate::editor::BlockMetrics::HANDLE_WIDTH
+        } else {
+            0.0
+        };
         v_flex()
             .h(px(TITLE_BLOCK_HEIGHT))
             .flex_none()
+            .pl(px(left_inset))
             .child(
                 h_flex()
                     .h(px(48.0))
