@@ -19,14 +19,14 @@ use diana_core::canvas::{
     handle_positions, shape_snap_points,
 };
 use gpui::{
-    App, BorderStyle, Bounds, Corners, Edges, Hsla, LineCap, LineJoin, PathBuilder, PathStyle,
-    Pixels, Point, RenderImage, SharedString, StrokeOptions, TextAlign, TextRun, Window, fill,
-    hsla, point, px, quad, size,
+    App, BorderStyle, Bounds, ContentMask, Corners, Edges, FontWeight, Hsla, LineCap, LineJoin,
+    PathBuilder, PathStyle, Pixels, Point, RenderImage, SharedString, StrokeOptions, TextAlign,
+    TextRun, Window, fill, hsla, point, px, quad, size,
 };
 
 use super::{
-    CanvasView, DragState, GridMode, HANDLE_RADIUS_PX, TextEditTarget, rgba_to_hsla,
-    selection_accent_color,
+    CanvasView, DragState, GridMode, HANDLE_RADIUS_PX, NoteCardPreview, TextEditTarget,
+    rgba_to_hsla, selection_accent_color,
 };
 
 /// Immutable frame snapshot captured during `Render` and painted inside the GPUI `canvas` callback.
@@ -39,12 +39,14 @@ pub(crate) struct CanvasPaintSnapshot {
     bg: Hsla,
     fg: Hsla,
     editing_target: Option<TextEditTarget>,
+    editing_card_id: Option<u64>,
     preview_element: Option<CanvasElement>,
     selection_frame: Option<RectF>,
     selected_connector: Option<(Vec2, Vec2)>,
     snap_preview: Option<ConnectorSnap>,
     smart_guides: Vec<SmartGuideLine>,
     image_cache: HashMap<u64, Arc<RenderImage>>,
+    note_previews: HashMap<String, NoteCardPreview>,
     marquee: Option<RectF>,
     eraser_trail: Vec<Vec2>,
 }
@@ -52,6 +54,7 @@ pub(crate) struct CanvasPaintSnapshot {
 impl CanvasPaintSnapshot {
     pub(crate) fn from_view(view: &CanvasView, dark: bool, bg: Hsla, fg: Hsla) -> Self {
         let editing_target = view.text_edit.as_ref().map(|e| e.target);
+        let editing_card_id = view.card_edit.as_ref().map(|c| c.element_id);
         let preview_element = view.active_preview_element();
         let is_creating = matches!(
             view.drag,
@@ -70,6 +73,7 @@ impl CanvasPaintSnapshot {
         let snap_preview = view.snap_preview;
         let smart_guides = view.smart_guides.clone();
         let image_cache = view.image_cache.clone();
+        let note_previews = view.note_previews.clone();
         let marquee = match &view.drag {
             Some(DragState::Marquee {
                 start_world,
@@ -92,12 +96,14 @@ impl CanvasPaintSnapshot {
             bg,
             fg,
             editing_target,
+            editing_card_id,
             preview_element,
             selection_frame,
             selected_connector,
             snap_preview,
             smart_guides,
             image_cache,
+            note_previews,
             marquee,
             eraser_trail,
         }
@@ -370,6 +376,57 @@ impl CanvasPaintSnapshot {
                     BorderStyle::Solid,
                 ));
             }
+            ElementKind::NoteCard {
+                origin,
+                size: sz,
+                note_path,
+                title,
+                excerpt,
+            } => {
+                let (live_title, live_excerpt, missing) =
+                    if let Some(p) = self.note_previews.get(note_path) {
+                        (p.title.as_str(), p.excerpt.as_str(), p.missing)
+                    } else {
+                        (title.as_str(), excerpt.as_str(), false)
+                    };
+                self.paint_card(
+                    CardPaint {
+                        rect: RectF::new(origin.x, origin.y, sz.x, sz.y).normalized(),
+                        title: live_title,
+                        body: live_excerpt,
+                        is_note_card: true,
+                        missing,
+                        hide_text: false,
+                        accent: &el.style.stroke,
+                        opacity,
+                    },
+                    to_screen,
+                    window,
+                    cx,
+                );
+            }
+            ElementKind::TextCard {
+                origin,
+                size: sz,
+                title,
+                body,
+            } => {
+                self.paint_card(
+                    CardPaint {
+                        rect: RectF::new(origin.x, origin.y, sz.x, sz.y).normalized(),
+                        title,
+                        body,
+                        is_note_card: false,
+                        missing: false,
+                        hide_text: self.editing_card_id == Some(el.id),
+                        accent: &el.style.stroke,
+                        opacity,
+                    },
+                    to_screen,
+                    window,
+                    cx,
+                );
+            }
             ElementKind::Rect { .. }
             | ElementKind::Ellipse { .. }
             | ElementKind::Diamond { .. } => {
@@ -632,6 +689,238 @@ impl CanvasPaintSnapshot {
         }
     }
 
+    fn paint_card(
+        &self,
+        card: CardPaint<'_>,
+        to_screen: &impl Fn(Vec2) -> Point<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let r = card.rect;
+        let tl = to_screen(Vec2::new(r.left(), r.top()));
+        let br = to_screen(Vec2::new(r.right(), r.bottom()));
+        let w = (br.x - tl.x).max(px(1.0));
+        let h = (br.y - tl.y).max(px(1.0));
+        let bounds = Bounds::new(tl, size(w, h));
+        let radius = px((10.0 * self.zoom).clamp(4.0, 14.0));
+        let radii = Corners::all(radius);
+
+        let mut card_bg = rgba_to_hsla(CanvasColor::card_fill_rgba(self.dark));
+        card_bg.a *= card.opacity;
+        window.paint_quad(quad(
+            bounds,
+            radii,
+            card_bg,
+            Edges::all(px(0.0)),
+            hsla(0.0, 0.0, 0.0, 0.0),
+            BorderStyle::Solid,
+        ));
+
+        if *card.accent != CanvasColor::Ink {
+            let mut tint = rgba_to_hsla(card.accent.tint_rgba(self.dark));
+            tint.a *= 0.65 * card.opacity;
+            window.paint_quad(quad(
+                bounds,
+                radii,
+                tint,
+                Edges::all(px(0.0)),
+                hsla(0.0, 0.0, 0.0, 0.0),
+                BorderStyle::Solid,
+            ));
+        }
+
+        let border_color = if card.missing {
+            rgba_to_hsla(CanvasColor::Rose.stroke_rgba(self.dark)).opacity(0.65 * card.opacity)
+        } else if *card.accent == CanvasColor::Ink {
+            self.fg
+                .opacity(if self.dark { 0.18 } else { 0.16 } * card.opacity)
+        } else {
+            rgba_to_hsla(card.accent.stroke_rgba(self.dark)).opacity(0.75 * card.opacity)
+        };
+
+        let strip_color = if card.missing {
+            Some(
+                rgba_to_hsla(CanvasColor::Rose.stroke_rgba(self.dark)).opacity(0.78 * card.opacity),
+            )
+        } else if *card.accent != CanvasColor::Ink {
+            Some(rgba_to_hsla(card.accent.stroke_rgba(self.dark)).opacity(0.8 * card.opacity))
+        } else if card.is_note_card {
+            Some(
+                rgba_to_hsla(CanvasColor::Blue.stroke_rgba(self.dark)).opacity(0.72 * card.opacity),
+            )
+        } else {
+            None
+        };
+
+        let header_h = px(34.0 * self.zoom);
+        let pad_x = px(12.0 * self.zoom);
+        let has_header = card.is_note_card || !card.title.trim().is_empty();
+
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            if let Some(sc) = strip_color {
+                let strip_h = px((3.0 * self.zoom).max(2.0));
+                window.paint_quad(fill(
+                    Bounds::new(bounds.origin, size(bounds.size.width, strip_h)),
+                    sc,
+                ));
+            }
+
+            if !card.hide_text && self.zoom >= 0.35 {
+                let base_style = window.text_style();
+                let fg_color =
+                    rgba_to_hsla(CanvasColor::Ink.stroke_rgba(self.dark)).opacity(card.opacity);
+                let muted_color =
+                    rgba_to_hsla(CanvasColor::Gray.stroke_rgba(self.dark)).opacity(card.opacity);
+
+                let mut body_y = bounds.origin.y + px(12.0 * self.zoom);
+                if has_header {
+                    let title_fs = (13.5 * self.zoom).clamp(7.0, 48.0);
+                    let title_lh = px(title_fs * 1.3);
+                    let mut title_font = base_style.font();
+                    title_font.weight = FontWeight::SEMIBOLD;
+                    let title_str = if card.title.trim().is_empty() {
+                        "Note"
+                    } else {
+                        card.title.trim()
+                    };
+                    let title_text: SharedString = title_str.to_owned().into();
+                    let run = TextRun {
+                        len: title_text.len(),
+                        font: title_font,
+                        color: fg_color,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let shaped =
+                        window
+                            .text_system()
+                            .shape_line(title_text, px(title_fs), &[run], None);
+                    let title_y =
+                        bounds.origin.y + (header_h - title_lh) * 0.5 + px(1.5 * self.zoom);
+                    let _ = shaped.paint(
+                        point(bounds.origin.x + pad_x, title_y),
+                        title_lh,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+
+                    // Subtle jump indicator ("↗") in top-right of NoteCard header.
+                    if card.is_note_card && !card.missing {
+                        let badge: SharedString = "↗".into();
+                        let badge_run = TextRun {
+                            len: badge.len(),
+                            font: base_style.font(),
+                            color: muted_color.opacity(0.85),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        let shaped_badge = window.text_system().shape_line(
+                            badge,
+                            px(title_fs * 0.95),
+                            &[badge_run],
+                            None,
+                        );
+                        let bx = bounds.right() - pad_x - shaped_badge.width();
+                        let _ = shaped_badge.paint(
+                            point(bx, title_y),
+                            title_lh,
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                    }
+
+                    // Header divider line
+                    let div_y = bounds.origin.y + header_h;
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(bounds.origin.x, div_y),
+                            size(bounds.size.width, px(1.0)),
+                        ),
+                        self.fg.opacity(0.10 * card.opacity),
+                    ));
+                    body_y = div_y + px(8.0 * self.zoom);
+                }
+
+                let body_fs = (12.0 * self.zoom).clamp(6.5, 42.0);
+                let body_lh = px(body_fs * 1.45);
+                let wrap_w = (bounds.size.width - pad_x * 2.0).max(px(24.0));
+                let body_color = if card.missing {
+                    rgba_to_hsla(CanvasColor::Rose.stroke_rgba(self.dark))
+                        .opacity(0.85 * card.opacity)
+                } else if card.is_note_card {
+                    muted_color
+                } else {
+                    fg_color
+                };
+                let body_src = if card.missing {
+                    "Note not found"
+                } else {
+                    card.body
+                };
+                if !body_src.trim().is_empty() {
+                    let mut cursor_y = body_y;
+                    let max_y = bounds.bottom() - px(8.0 * self.zoom);
+                    for para in body_src.split('\n') {
+                        if cursor_y + body_lh * 0.5 > max_y {
+                            break;
+                        }
+                        if para.is_empty() {
+                            cursor_y += body_lh * 0.65;
+                            continue;
+                        }
+                        let line_text: SharedString = para.to_owned().into();
+                        let run = TextRun {
+                            len: line_text.len(),
+                            font: base_style.font(),
+                            color: body_color,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        if let Ok(wrapped) = window.text_system().shape_text(
+                            line_text,
+                            px(body_fs),
+                            &[run],
+                            Some(wrap_w),
+                            None,
+                        ) {
+                            for wl in wrapped {
+                                let _ = wl.paint(
+                                    point(bounds.origin.x + pad_x, cursor_y),
+                                    body_lh,
+                                    TextAlign::Left,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                                cursor_y += body_lh * (wl.wrap_boundaries.len() + 1) as f32;
+                                if cursor_y + body_lh * 0.5 > max_y {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        // Crisp 1.3 px rounded card border painted last over the interior mask.
+        window.paint_quad(quad(
+            bounds,
+            radii,
+            hsla(0.0, 0.0, 0.0, 0.0),
+            Edges::all(px((1.3 * self.zoom).clamp(1.0, 2.2))),
+            border_color,
+            BorderStyle::Solid,
+        ));
+    }
+
     fn paint_selection_overlay(
         &self,
         frame_world: RectF,
@@ -813,6 +1102,18 @@ struct ArrowPaint {
     screen_sw: f32,
     color: Hsla,
     seed: u64,
+}
+
+#[derive(Clone, Copy)]
+struct CardPaint<'a> {
+    rect: RectF,
+    title: &'a str,
+    body: &'a str,
+    is_note_card: bool,
+    missing: bool,
+    hide_text: bool,
+    accent: &'a CanvasColor,
+    opacity: f32,
 }
 
 #[derive(Clone, Copy)]

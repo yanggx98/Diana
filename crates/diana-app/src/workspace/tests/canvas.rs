@@ -345,3 +345,126 @@ fn workspace_zoom_and_save_actions_route_to_open_canvas(cx: &mut TestAppContext)
     });
     assert!(text.contains("![](assets/Drawing%20"));
 }
+
+#[gpui::test]
+fn phase3_standalone_board_create_cards_autosave_and_jump_to_note(cx: &mut TestAppContext) {
+    let (f, cx) = open_vault(&[("guide.md", b"# Guide\n- [x] Ready\nHello world")], cx);
+
+    // Create a standalone board in the vault root via workspace action.
+    f.ws.update(cx, |w, cx| w.new_board(cx));
+    settle_workspace(cx);
+
+    let board_path = f.dir.path().join("Board.svg");
+    assert!(board_path.exists(), "Board.svg should be created on disk");
+    let board_view = f.ws.read_with(cx, |w, _| {
+        assert!(w.session.is_board());
+        assert_eq!(w.session.selected().map(|n| &n.path), Some(&board_path));
+        w.session.board().cloned().expect("embedded board open")
+    });
+
+    // Drop guide.md onto the open board as a NoteCard and add a TextCard with title/body.
+    let guide_path = f.dir.path().join("guide.md");
+    f.ws.update(cx, |w, cx| {
+        w.drop_note_on_board(
+            Note {
+                path: guide_path.clone(),
+                title: "guide".into(),
+            },
+            gpui::point(px(200.0), px(150.0)),
+            cx,
+        );
+    });
+    settle_workspace(cx);
+
+    board_view.update_in(cx, |v, window, cx| {
+        let tc_id = v.doc.push(
+            ElementKind::TextCard {
+                origin: Vec2::new(360.0, 40.0),
+                size: Vec2::new(240.0, 150.0),
+                title: String::new(),
+                body: String::new(),
+            },
+            ElementStyle::default(),
+        );
+        v.open_card_editor(tc_id, window, cx);
+        let edit = v.card_edit.as_ref().expect("card editor open");
+        let ti = edit.title_input.clone();
+        let bi = edit.body_input.clone();
+        ti.update(cx, |s, cx| s.set_value("Plan", window, cx));
+        bi.update(cx, |s, cx| s.set_value("Step 1\nStep 2", window, cx));
+        v.commit_card_edit(cx);
+    });
+
+    // Save the standalone board and jump to guide.md via OpenNote event.
+    f.ws.update(cx, |w, cx| w.flush_save(cx));
+    settle_workspace(cx);
+
+    let saved_svg = std::fs::read_to_string(&board_path).expect("read saved Board.svg");
+    let parsed = diana_core::canvas::from_svg(&saved_svg).expect("Board.svg round-trips");
+    assert_eq!(parsed.elements.len(), 2);
+    assert!(parsed.elements.iter().any(|e| matches!(
+        &e.kind,
+        ElementKind::NoteCard { note_path, excerpt, .. }
+            if note_path == "guide.md" && excerpt.contains("☑ Ready")
+    )));
+    assert!(parsed.elements.iter().any(|e| matches!(
+        &e.kind,
+        ElementKind::TextCard { title, body, .. }
+            if title == "Plan" && body == "Step 1\nStep 2"
+    )));
+
+    // Clicking / opening the NoteCard jumps directly to guide.md in the editor.
+    f.ws.update(cx, |w, cx| w.restore_note(&guide_path, cx));
+    settle_workspace(cx);
+    f.ws.read_with(cx, |w, _| {
+        assert!(!w.session.is_board());
+        assert_eq!(w.session.note().map(|n| &n.path), Some(&guide_path));
+    });
+}
+
+#[gpui::test]
+fn phase3_renaming_note_rewrites_note_card_links_in_standalone_boards(cx: &mut TestAppContext) {
+    let (f, cx) = open_vault(&[("alpha.md", b"# Alpha\nDetails")], cx);
+
+    // Write a standalone board referencing alpha.md.
+    let board_path = f.dir.path().join("Map.svg");
+    let mut doc = diana_core::canvas::CanvasDoc::new(StrokeFeel::Crisp);
+    doc.push(
+        ElementKind::NoteCard {
+            origin: Vec2::new(20.0, 20.0),
+            size: Vec2::new(260.0, 180.0),
+            note_path: "alpha.md".into(),
+            title: "alpha".into(),
+            excerpt: "Details".into(),
+        },
+        ElementStyle::default(),
+    );
+    let svg = diana_core::canvas::to_svg(&doc, false).expect("serialize board");
+    std::fs::write(&board_path, svg).expect("write Map.svg");
+
+    // Reload vault so Map.svg is in the tree, then rename alpha.md -> beta.md.
+    f.ws.update(cx, |w, cx| w.reload(cx));
+    settle_workspace(cx);
+
+    let alpha_note = Note {
+        path: f.dir.path().join("alpha.md"),
+        title: "alpha".into(),
+    };
+    cx.update(|window, cx| {
+        f.ws.update(cx, |w, cx| {
+            w.start_rename(alpha_note, window, cx);
+            let input = w.rename.as_ref().expect("rename active").input.clone();
+            input.update(cx, |s, cx| s.set_value("beta", window, cx));
+            w.commit_rename(cx);
+        });
+    });
+    settle_workspace(cx);
+
+    let updated_svg = std::fs::read_to_string(&board_path).expect("read updated Map.svg");
+    let parsed = diana_core::canvas::from_svg(&updated_svg).expect("parse updated Map.svg");
+    assert!(parsed.elements.iter().any(|e| matches!(
+        &e.kind,
+        ElementKind::NoteCard { note_path, title, .. }
+            if note_path == "beta.md" && title == "beta"
+    )));
+}

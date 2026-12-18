@@ -8,6 +8,12 @@ pub mod geometry;
 pub mod history;
 pub mod svg;
 
+use std::{
+    fs::File,
+    io::Read as _,
+    path::{Component, Path, PathBuf},
+};
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -45,6 +51,18 @@ pub const SHAPE_LABEL_FONT_SIZE: f32 = 14.0;
 pub const HIGHLIGHTER_WIDTH_MULTIPLIER: f32 = 6.0;
 /// Base opacity multiplier applied to [`ElementKind::Highlighter`] strokes.
 pub const HIGHLIGHTER_OPACITY: f32 = 0.32;
+/// Minimum width (world px) for spatial whiteboard cards (`NoteCard`, `TextCard`).
+pub const CARD_MIN_WIDTH: f32 = 160.0;
+/// Minimum height (world px) for spatial whiteboard cards (`NoteCard`, `TextCard`).
+pub const CARD_MIN_HEIGHT: f32 = 96.0;
+/// Default size (world px) for newly inserted [`ElementKind::NoteCard`] elements.
+pub const DEFAULT_NOTE_CARD_SIZE: Vec2 = Vec2::new(260.0, 180.0);
+/// Default size (world px) for newly inserted [`ElementKind::TextCard`] elements.
+pub const DEFAULT_TEXT_CARD_SIZE: Vec2 = Vec2::new(240.0, 150.0);
+/// Maximum character count allowed in a card title.
+pub const MAX_CARD_TITLE_CHARS: usize = 256;
+/// Maximum character count allowed in a card body/excerpt.
+pub const MAX_CARD_BODY_CHARS: usize = 8_192;
 
 fn default_version() -> u32 {
     CANVAS_VERSION
@@ -609,6 +627,29 @@ pub enum ElementKind {
         mime: String,
         data_base64: String,
     },
+    /// Spatial whiteboard card referencing a Markdown note in the vault.
+    ///
+    /// `note_path` is stored relative to the board file's directory using forward slashes (`/`)
+    /// so vaults stay portable across machines. `title` and `excerpt` cache the last rendered
+    /// preview for standalone browser/SVG viewing and are refreshed live inside Diana.
+    NoteCard {
+        origin: Vec2,
+        size: Vec2,
+        note_path: String,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        excerpt: String,
+    },
+    /// Free-form multi-line sticky/markdown text card directly on the whiteboard.
+    TextCard {
+        origin: Vec2,
+        size: Vec2,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        body: String,
+    },
 }
 
 impl ElementKind {
@@ -618,6 +659,11 @@ impl ElementKind {
             self,
             Self::Rect { .. } | Self::Ellipse { .. } | Self::Diamond { .. }
         )
+    }
+
+    /// Whether this element kind is a spatial whiteboard card (`NoteCard` or `TextCard`).
+    pub fn is_card(&self) -> bool {
+        matches!(self, Self::NoteCard { .. } | Self::TextCard { .. })
     }
 }
 
@@ -841,6 +887,55 @@ impl CanvasDoc {
                         )));
                     }
                 }
+                ElementKind::NoteCard {
+                    origin,
+                    size,
+                    note_path,
+                    title,
+                    excerpt,
+                } => {
+                    if !origin.is_finite() || !size.is_finite() || size.x <= 0.0 || size.y <= 0.0 {
+                        return Err(CanvasError::InvalidData(format!(
+                            "note card element {} has invalid bounds",
+                            el.id
+                        )));
+                    }
+                    if note_path.trim().is_empty() {
+                        return Err(CanvasError::InvalidData(format!(
+                            "note card element {} has empty note_path",
+                            el.id
+                        )));
+                    }
+                    if title.chars().count() > MAX_CARD_TITLE_CHARS
+                        || excerpt.chars().count() > MAX_CARD_BODY_CHARS
+                    {
+                        return Err(CanvasError::InvalidData(format!(
+                            "note card element {} exceeds text length limits",
+                            el.id
+                        )));
+                    }
+                }
+                ElementKind::TextCard {
+                    origin,
+                    size,
+                    title,
+                    body,
+                } => {
+                    if !origin.is_finite() || !size.is_finite() || size.x <= 0.0 || size.y <= 0.0 {
+                        return Err(CanvasError::InvalidData(format!(
+                            "text card element {} has invalid bounds",
+                            el.id
+                        )));
+                    }
+                    if title.chars().count() > MAX_CARD_TITLE_CHARS
+                        || body.chars().count() > MAX_CARD_BODY_CHARS
+                    {
+                        return Err(CanvasError::InvalidData(format!(
+                            "text card element {} exceeds text length limits",
+                            el.id
+                        )));
+                    }
+                }
             }
         }
         Ok(())
@@ -850,6 +945,321 @@ impl CanvasDoc {
 /// Allowed safe raster MIME types for embedded [`ElementKind::Image`] annotations.
 pub fn is_allowed_image_mime(mime: &str) -> bool {
     matches!(mime, "image/png" | "image/jpeg" | "image/webp")
+}
+
+/// Fast header check returning whether `path` is a standalone Diana canvas board `.svg` file.
+///
+/// Inline drawings stored inside an `assets/` folder are excluded so they do not clutter the
+/// sidebar file tree. Reads at most 8 KiB from the file head to check for `<metadata id="diana-canvas-v1">`.
+pub fn is_standalone_board_file(path: &Path) -> bool {
+    if !path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+    {
+        return false;
+    }
+    if path.parent().and_then(|p| p.file_name()).is_some_and(|n| {
+        n.to_string_lossy()
+            .eq_ignore_ascii_case(crate::attachment::ASSETS_FOLDER)
+    }) {
+        return false;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 8192];
+    let Ok(n) = file.read(&mut head) else {
+        return false;
+    };
+    let Ok(prefix) = std::str::from_utf8(&head[..n]) else {
+        // Fallback: allow UTF-8 cut at the end of the 8 KiB slice.
+        let valid_up_to = match std::str::from_utf8(&head[..n]) {
+            Ok(s) => s.len(),
+            Err(e) => e.valid_up_to(),
+        };
+        if valid_up_to == 0 {
+            return false;
+        }
+        let s = String::from_utf8_lossy(&head[..valid_up_to]);
+        return s.contains(METADATA_ID);
+    };
+    prefix.contains(METADATA_ID)
+}
+
+/// Extracts a clean plain-text preview of up to `max_lines` lines from Markdown note content
+/// for rendering inside a [`ElementKind::NoteCard`].
+pub fn extract_note_preview(markdown: &str, max_lines: usize) -> String {
+    if max_lines == 0 {
+        return String::new();
+    }
+    let body = strip_leading_frontmatter(markdown);
+    let mut out = Vec::new();
+    let mut in_fence = false;
+
+    for raw in body.lines() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if trimmed.is_empty()
+            || trimmed == "---"
+            || trimmed == "***"
+            || trimmed == "___"
+            || (trimmed.starts_with('|')
+                && trimmed.ends_with('|')
+                && trimmed.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ')))
+        {
+            continue;
+        }
+        let cleaned = clean_markdown_preview_line(trimmed);
+        if cleaned.is_empty() {
+            continue;
+        }
+        out.push(truncate_chars(&cleaned, 72));
+        if out.len() >= max_lines {
+            break;
+        }
+    }
+    out.join("\n")
+}
+
+fn strip_leading_frontmatter(markdown: &str) -> &str {
+    let text = markdown.strip_prefix('\u{feff}').unwrap_or(markdown);
+    let rest = if let Some(r) = text.strip_prefix("---\r\n") {
+        r
+    } else if let Some(r) = text.strip_prefix("---\n") {
+        r
+    } else {
+        return text;
+    };
+    let mut offset = 0usize;
+    for line in rest.split_inclusive('\n') {
+        let t = line.trim();
+        offset += line.len();
+        if t == "---" || t == "..." {
+            return &rest[offset..];
+        }
+    }
+    text
+}
+
+fn clean_markdown_preview_line(line: &str) -> String {
+    // Strip heading hashes, blockquote markers, and list/task bullets into clean display prefixes.
+    let (prefix, mut body) = if let Some(rest) = line
+        .strip_prefix("- [x] ")
+        .or_else(|| line.strip_prefix("- [X] "))
+    {
+        ("☑ ", rest)
+    } else if let Some(rest) = line.strip_prefix("- [ ] ") {
+        ("☐ ", rest)
+    } else if let Some(rest) = line
+        .strip_prefix("- ")
+        .or_else(|| line.strip_prefix("* "))
+        .or_else(|| line.strip_prefix("+ "))
+    {
+        ("• ", rest)
+    } else if let Some(rest) = line.strip_prefix("> ") {
+        ("│ ", rest)
+    } else if line.starts_with('#') {
+        let stripped = line.trim_start_matches('#');
+        if let Some(rest) = stripped.strip_prefix(' ') {
+            ("", rest)
+        } else {
+            ("", line)
+        }
+    } else {
+        ("", line)
+    };
+
+    body = body.trim();
+    let mut out = String::with_capacity(prefix.len() + body.len());
+    out.push_str(prefix);
+
+    let chars: Vec<char> = body.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        // Inline image ![alt](url) -> [alt] or Image
+        if chars[i] == '!'
+            && i + 1 < chars.len()
+            && chars[i + 1] == '['
+            && let Some((label, end_idx)) = parse_md_link_at(&chars, i + 1)
+        {
+            if !label.is_empty() {
+                out.push('[');
+                out.push_str(&label);
+                out.push(']');
+            }
+            i = end_idx;
+            continue;
+        }
+        // Inline link [label](url) -> label
+        if chars[i] == '['
+            && let Some((label, end_idx)) = parse_md_link_at(&chars, i)
+        {
+            out.push_str(&label);
+            i = end_idx;
+            continue;
+        }
+        // Strip inline emphasis/code/highlight markers
+        if matches!(chars[i], '*' | '_' | '`' | '~') {
+            i += 1;
+            continue;
+        }
+        if chars[i] == '=' && i + 1 < chars.len() && chars[i + 1] == '=' {
+            i += 2;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+
+    out.trim().to_owned()
+}
+
+fn parse_md_link_at(chars: &[char], open_bracket: usize) -> Option<(String, usize)> {
+    let mut j = open_bracket + 1;
+    while j < chars.len() && chars[j] != ']' {
+        j += 1;
+    }
+    if j + 1 >= chars.len() || chars[j + 1] != '(' {
+        return None;
+    }
+    let label: String = chars[open_bracket + 1..j].iter().collect();
+    let mut k = j + 2;
+    while k < chars.len() && chars[k] != ')' {
+        k += 1;
+    }
+    if k >= chars.len() {
+        return None;
+    }
+    Some((label, k + 1))
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+/// Computes a portable forward-slash relative path from `from_dir` to `to_file` (both inside vault).
+pub fn relative_board_note_path(from_dir: &Path, to_file: &Path) -> String {
+    let from_comps: Vec<_> = from_dir.components().collect();
+    let to_comps: Vec<_> = to_file.components().collect();
+    let common = from_comps
+        .iter()
+        .zip(to_comps.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+
+    let mut parts = Vec::new();
+    for _ in common..from_comps.len() {
+        parts.push("..".to_owned());
+    }
+    for comp in &to_comps[common..] {
+        if let Component::Normal(os) = comp {
+            parts.push(os.to_string_lossy().into_owned());
+        }
+    }
+    parts.join("/")
+}
+
+/// Resolves a [`ElementKind::NoteCard`] `note_path` relative to `board_dir`, ensuring it stays
+/// inside `vault_root` and points to a `.md` path.
+pub fn resolve_board_note_path(
+    vault_root: &Path,
+    board_dir: &Path,
+    note_path: &str,
+) -> Option<PathBuf> {
+    let trimmed = note_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let decoded = crate::link::percent_decode(trimmed);
+    let raw = if let Some(rooted) = decoded.strip_prefix('/') {
+        vault_root.join(rooted)
+    } else {
+        board_dir.join(decoded)
+    };
+    let normalized = normalize_lexical_path(&raw)?;
+    if !normalized.starts_with(vault_root) {
+        return None;
+    }
+    if !normalized
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+    {
+        return None;
+    }
+    Some(normalized)
+}
+
+fn normalize_lexical_path(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    Some(out)
+}
+
+/// Updates [`ElementKind::NoteCard`] paths (and titles) inside `doc` when notes or folders are
+/// renamed/moved, or when the board file itself moves from `old_board_dir` to `new_board_dir`.
+/// Returns the number of note card references updated.
+pub fn rewrite_board_note_links(
+    doc: &mut CanvasDoc,
+    vault_root: &Path,
+    old_board_dir: &Path,
+    new_board_dir: &Path,
+    renames: &[(PathBuf, PathBuf)],
+) -> usize {
+    let mut updated = 0usize;
+    for el in &mut doc.elements {
+        let ElementKind::NoteCard {
+            note_path, title, ..
+        } = &mut el.kind
+        else {
+            continue;
+        };
+        let Some(resolved) = resolve_board_note_path(vault_root, old_board_dir, note_path) else {
+            continue;
+        };
+        let new_target = renames
+            .iter()
+            .find(|(old, _)| *old == resolved)
+            .map(|(_, new)| new.clone())
+            .unwrap_or_else(|| resolved.clone());
+        let next_rel = relative_board_note_path(new_board_dir, &new_target);
+        let next_title = new_target
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(title.as_str())
+            .to_owned();
+        if *note_path != next_rel || (new_target != resolved && *title != next_title) {
+            *note_path = next_rel;
+            if new_target != resolved {
+                *title = next_title;
+            }
+            updated += 1;
+        }
+    }
+    updated
 }
 
 #[cfg(test)]

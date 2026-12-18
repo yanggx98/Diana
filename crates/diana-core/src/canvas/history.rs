@@ -51,6 +51,11 @@ impl CanvasHistory {
         }
     }
 
+    /// Monotonic revision identifier of the current document state (changes on every push/undo/redo).
+    pub fn revision(&self) -> u64 {
+        self.current_rev
+    }
+
     /// Records the state `snapshot` (captured just before an edit) and clears the redo branch.
     pub fn push(&mut self, snapshot: CanvasDoc) {
         self.redo_stack.clear();

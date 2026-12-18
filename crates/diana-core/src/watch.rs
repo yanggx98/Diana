@@ -52,10 +52,14 @@ impl Changes {
             }
             let exists = path.exists();
             // other files (images, ...) are not in the tree
-            if exists && !path.is_dir() && !is_note_path(path) {
+            if exists
+                && !path.is_dir()
+                && !is_note_path(path)
+                && !crate::canvas::is_standalone_board_file(path)
+            {
                 return false;
             }
-            let listed = tree.find_note(path).is_some() || tree.find_folder(path).is_some();
+            let listed = tree.find_entry(path).is_some() || tree.find_folder(path).is_some();
             listed != exists
         })
     }
@@ -76,9 +80,10 @@ fn is_relevant(root: &Path, path: &Path) -> bool {
     let hidden = relative
         .components()
         .any(|c| c.as_os_str().to_string_lossy().starts_with('.'));
-    let temporary = path
-        .file_name()
-        .is_some_and(|n| n.to_string_lossy().ends_with(".md.tmp"));
+    let temporary = path.file_name().is_some_and(|n| {
+        let s = n.to_string_lossy();
+        s.ends_with(".md.tmp") || s.ends_with(".svg.tmp")
+    });
     !hidden && !temporary
 }
 

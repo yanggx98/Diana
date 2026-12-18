@@ -20,10 +20,7 @@ impl Workspace {
         {
             let ok = self.file_change.is_none()
                 && self.session.save == SaveState::Saved
-                && self
-                    .session
-                    .editor()
-                    .is_none_or(|e| !e.read(cx).doc().is_modified());
+                && !self.session.is_modified(cx);
             panel.view.update(cx, |panel, cx| panel.saved(ok, cx));
         }
     }
@@ -33,13 +30,52 @@ impl Workspace {
         if self.changing_current_path() {
             return;
         }
-        let (Some((note, editor)), Some(vault)) = (self.session.snapshot(), self.vault.clone())
-        else {
-            return;
-        };
         if matches!(self.session.save, SaveState::Saving | SaveState::Conflict) {
             return;
         }
+        let Some(vault) = self.vault.clone() else {
+            return;
+        };
+
+        if let Some((note, board, disk_hash)) = self.session.board_snapshot() {
+            if !board.read(cx).is_dirty() {
+                self.session.save = SaveState::Saved;
+                cx.notify();
+                return;
+            }
+            let bytes = match board.update(cx, |view, cx| view.export_svg_bytes(cx)) {
+                Ok(b) => b,
+                Err(err) => {
+                    let message = message(
+                        "save_note_failed",
+                        &[("name", &note.title), ("error", &err)],
+                    );
+                    self.session.save = SaveState::Failed(message.clone());
+                    self.status = Some(message.into());
+                    cx.notify();
+                    return;
+                }
+            };
+            self.session.save = SaveState::Saving;
+            cx.notify();
+            cx.spawn(async move |this, cx| {
+                let target = note.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { vault.write_checked(&target, &bytes, disk_hash) })
+                    .await;
+                this.update(cx, |this, cx| {
+                    this.finish_board_save(board, note, result, cx)
+                })
+                .ok();
+            })
+            .detach();
+            return;
+        }
+
+        let Some((note, editor)) = self.session.snapshot() else {
+            return;
+        };
         let (text, bytes, hash) = {
             let doc = editor.read(cx).doc();
             if !doc.is_modified() {
@@ -108,6 +144,46 @@ impl Workspace {
         cx.notify();
     }
 
+    fn finish_board_save(
+        &mut self,
+        board: Entity<crate::canvas::CanvasView>,
+        note: Note,
+        result: Result<u64, VaultError>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.board() != Some(&board) {
+            return;
+        }
+        match result {
+            Ok(hash) => {
+                self.session.set_board_disk_hash(&board, hash);
+                board.update(cx, |v, cx| v.mark_saved_external(cx));
+                self.session.close_warned = false;
+                let modified = board.read(cx).is_dirty();
+                self.session.save = SaveState::after_write(modified);
+                if modified {
+                    self.schedule_save(cx);
+                }
+                if let Some(next) = self.session.pending_select.take() {
+                    self.select_note(next, cx);
+                }
+            }
+            Err(VaultError::Conflict(_)) => {
+                self.session.pending_select = None;
+                self.session.save = SaveState::Conflict;
+                self.overlays.dialog = Some(ConflictDialog::Changed);
+            }
+            Err(e) => {
+                self.session.pending_select = None;
+                let message = message("save_note_failed", &[("name", &note.title), ("error", &e)]);
+                self.session.save = SaveState::Failed(message.clone());
+                self.status = Some(message.into());
+            }
+        }
+        self.resume_git(cx);
+        cx.notify();
+    }
+
     pub(super) fn can_close(&mut self, cx: &mut Context<Self>) -> bool {
         if self.file_change.is_some() || self.session.save == SaveState::Saving {
             self.status = Some(tr("saving_close").into());
@@ -133,8 +209,35 @@ impl Workspace {
             cx.notify();
             return false;
         }
-        let (Some((note, editor)), Some(vault)) = (self.session.snapshot(), self.vault.as_ref())
-        else {
+        let Some(vault) = self.vault.clone() else {
+            return true;
+        };
+        if let Some((note, board, disk_hash)) = self.session.board_snapshot() {
+            if !board.read(cx).is_dirty() {
+                return true;
+            }
+            if self.session.save == SaveState::Conflict {
+                self.status = Some(tr("save_before_action").into());
+                cx.notify();
+                return false;
+            }
+            let bytes = match board.update(cx, |v, cx| v.export_svg_bytes(cx)) {
+                Ok(b) => b,
+                Err(e) => {
+                    let msg = message("save_note_failed", &[("name", &note.title), ("error", &e)]);
+                    self.session.save = SaveState::Failed(msg.clone());
+                    self.status = Some(msg.into());
+                    cx.notify();
+                    return false;
+                }
+            };
+            let result = vault.write_checked(&note, &bytes, disk_hash);
+            let saved = result.is_ok();
+            self.session.save_timer = None;
+            self.finish_board_save(board, note, result, cx);
+            return saved;
+        }
+        let Some((note, editor)) = self.session.snapshot() else {
             return true;
         };
         let doc = editor.read(cx).doc();

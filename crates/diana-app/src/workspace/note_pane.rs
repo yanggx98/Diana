@@ -240,6 +240,82 @@ impl Workspace {
         });
 
         let bg = t.background;
+        if let Some(board) = self.session.board().cloned() {
+            let drop_accent = t.primary;
+            return v_flex()
+                .relative()
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .bg(bg)
+                .children(chrome)
+                .child(
+                    div()
+                        .id("board-pane")
+                        .relative()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .min_h(px(0.0))
+                        .can_drop(|dragged, _, _| {
+                            dragged.downcast_ref::<DraggedTreeItem>().is_some_and(
+                                |item| matches!(item, DraggedTreeItem::Note(n) if !n.is_board()),
+                            )
+                        })
+                        .drag_over::<DraggedTreeItem>(move |style, item, _, _| {
+                            if matches!(item, DraggedTreeItem::Note(n) if !n.is_board()) {
+                                style.border_2().border_color(drop_accent)
+                            } else {
+                                style
+                            }
+                        })
+                        .on_drop(cx.listener(|this, item: &DraggedTreeItem, window, cx| {
+                            if let DraggedTreeItem::Note(note) = item
+                                && !note.is_board()
+                            {
+                                this.drop_note_on_board(note.clone(), window.mouse_position(), cx);
+                            }
+                        }))
+                        .child(board)
+                        .when_some(self.status.clone(), |d, status| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .bottom(px(14.0))
+                                    .right(px(14.0))
+                                    .px_3()
+                                    .py_1()
+                                    .rounded(px(8.0))
+                                    .bg(t.popover)
+                                    .border_1()
+                                    .border_color(t.danger)
+                                    .text_xs()
+                                    .text_color(t.danger)
+                                    .child(status),
+                            )
+                        }),
+                )
+                .children(peek)
+                .child(
+                    canvas(
+                        |bounds, _, _| bounds,
+                        move |_, _, window, _| {
+                            window.on_mouse_event(
+                                move |event: &MouseMoveEvent, phase, window, cx| {
+                                    if phase == DispatchPhase::Bubble {
+                                        pointer.update(cx, |this, cx| {
+                                            this.on_pointer_move(event.position.y, window, cx)
+                                        });
+                                    }
+                                },
+                            );
+                        },
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+                .into_any_element();
+        }
+
         let pet_cfg = crate::pet::settings(cx);
         let show_pet = pet_cfg.enabled && !pet_cfg.species.is_empty();
         let (perches, scroll_y) = if show_pet && pet_cfg.roam_blocks {
@@ -389,5 +465,6 @@ impl Workspace {
             )
             .children(self.render_update_notice(cx))
             .children(peek)
+            .into_any_element()
     }
 }

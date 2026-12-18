@@ -8,8 +8,9 @@ use std::ops::{Add, Mul, Sub};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ArrowHead, CanvasDoc, CanvasElement, ConnectorBinding, CornerRadius, ElementKind, FillStyle,
-    HIGHLIGHTER_WIDTH_MULTIPLIER, ShapeAnchor, StrokeFeel, TextAlign,
+    ArrowHead, CARD_MIN_HEIGHT, CARD_MIN_WIDTH, CanvasDoc, CanvasElement, ConnectorBinding,
+    CornerRadius, ElementKind, FillStyle, HIGHLIGHTER_WIDTH_MULTIPLIER, ShapeAnchor, StrokeFeel,
+    TextAlign,
 };
 
 /// Default canvas grid spacing in world pixels (matches the visual dot/line grid).
@@ -305,7 +306,9 @@ pub fn element_bounds(el: &CanvasElement) -> RectF {
         ElementKind::Rect { origin, size, .. }
         | ElementKind::Ellipse { origin, size }
         | ElementKind::Diamond { origin, size }
-        | ElementKind::Image { origin, size, .. } => {
+        | ElementKind::Image { origin, size, .. }
+        | ElementKind::NoteCard { origin, size, .. }
+        | ElementKind::TextCard { origin, size, .. } => {
             RectF::new(origin.x, origin.y, size.x, size.y).normalized()
         }
         ElementKind::Connector { start, end, .. } => RectF::from_points(*start, *end),
@@ -327,7 +330,10 @@ pub fn element_visual_bounds(el: &CanvasElement, feel: StrokeFeel) -> RectF {
         StrokeFeel::Sketch => 3.5,
     };
     match &el.kind {
-        ElementKind::Text { .. } | ElementKind::Image { .. } => base.expand(2.0),
+        ElementKind::Text { .. }
+        | ElementKind::Image { .. }
+        | ElementKind::NoteCard { .. }
+        | ElementKind::TextCard { .. } => base.expand(2.0),
         ElementKind::Highlighter { .. } => base.expand(sw * HIGHLIGHTER_WIDTH_MULTIPLIER * 0.5),
         ElementKind::Connector {
             start,
@@ -405,10 +411,14 @@ pub fn hit_test_element(el: &CanvasElement, point: Vec2, tolerance: f32) -> bool
                     .any(|w| point_to_segment_distance(point, w[0], w[1]) <= hpad),
             }
         }
-        ElementKind::Image { origin, size, .. } => RectF::new(origin.x, origin.y, size.x, size.y)
-            .normalized()
-            .expand(tol)
-            .contains_point(point),
+        ElementKind::Image { origin, size, .. }
+        | ElementKind::NoteCard { origin, size, .. }
+        | ElementKind::TextCard { origin, size, .. } => {
+            RectF::new(origin.x, origin.y, size.x, size.y)
+                .normalized()
+                .expand(tol)
+                .contains_point(point)
+        }
         ElementKind::Rect {
             origin,
             size,
@@ -834,6 +844,14 @@ pub fn resize_element_from(
             *origin = Vec2::new(min_x, min_y);
             *size = Vec2::new(w, h);
         }
+        ElementKind::NoteCard { origin, size, .. } | ElementKind::TextCard { origin, size, .. } => {
+            let min_x = x0.min(x1);
+            let min_y = y0.min(y1);
+            let w = (x1 - x0).abs().max(CARD_MIN_WIDTH);
+            let h = (y1 - y0).abs().max(CARD_MIN_HEIGHT);
+            *origin = Vec2::new(min_x, min_y);
+            *size = Vec2::new(w, h);
+        }
         ElementKind::Connector {
             start,
             end,
@@ -909,7 +927,9 @@ pub fn translate_element(el: &mut CanvasElement, dx: f32, dy: f32) {
         | ElementKind::Ellipse { origin, .. }
         | ElementKind::Diamond { origin, .. }
         | ElementKind::Text { origin, .. }
-        | ElementKind::Image { origin, .. } => {
+        | ElementKind::Image { origin, .. }
+        | ElementKind::NoteCard { origin, .. }
+        | ElementKind::TextCard { origin, .. } => {
             *origin = *origin + delta;
         }
         ElementKind::Connector { start, end, .. } => {
@@ -1536,6 +1556,9 @@ pub fn element_stroke_paths(el: &CanvasElement, feel: StrokeFeel) -> Vec<Vec<Vec
                 StrokeFeel::Sketch => sketch_line(s, e, el.id, 1.0),
             }
         }
+        ElementKind::NoteCard { origin, size, .. } | ElementKind::TextCard { origin, size, .. } => {
+            vec![rect_outline_polyline(*origin, *size, CornerRadius::Medium)]
+        }
         ElementKind::Text { .. } | ElementKind::Image { .. } => Vec::new(),
     };
 
@@ -2140,8 +2163,10 @@ pub struct ConnectorSnap {
 /// Non-shape elements (freehand, connector, text) return an empty vector.
 pub fn shape_snap_points(el: &CanvasElement) -> Vec<Vec2> {
     match &el.kind {
-        ElementKind::Rect { origin, size, .. } => {
-            let r = RectF::new(origin.x, origin.y, size.x, size.y);
+        ElementKind::Rect { origin, size, .. }
+        | ElementKind::NoteCard { origin, size, .. }
+        | ElementKind::TextCard { origin, size, .. } => {
+            let r = RectF::new(origin.x, origin.y, size.x, size.y).normalized();
             let c = r.center();
             vec![
                 // 0..4: four corners (vertices)
@@ -2205,8 +2230,10 @@ pub fn shape_snap_points(el: &CanvasElement) -> Vec<Vec2> {
 
 fn shape_edges(el: &CanvasElement) -> Option<[(Vec2, Vec2); 4]> {
     match &el.kind {
-        ElementKind::Rect { origin, size, .. } => {
-            let r = RectF::new(origin.x, origin.y, size.x, size.y);
+        ElementKind::Rect { origin, size, .. }
+        | ElementKind::NoteCard { origin, size, .. }
+        | ElementKind::TextCard { origin, size, .. } => {
+            let r = RectF::new(origin.x, origin.y, size.x, size.y).normalized();
             let nw = Vec2::new(r.left(), r.top());
             let ne = Vec2::new(r.right(), r.top());
             let se = Vec2::new(r.right(), r.bottom());
@@ -2327,7 +2354,7 @@ pub fn snap_connector_to_shapes(
     let mut best_edge: Option<(f32, ConnectorSnap)> = None;
 
     for el in doc.elements.iter().rev() {
-        if exclude_id == Some(el.id) || !el.kind.is_fillable() {
+        if exclude_id == Some(el.id) || (!el.kind.is_fillable() && !el.kind.is_card()) {
             continue;
         }
         // Quick AABB reject with generous margin.

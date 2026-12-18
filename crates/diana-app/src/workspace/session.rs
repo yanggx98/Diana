@@ -1,4 +1,5 @@
 use super::*;
+use crate::canvas::CanvasView;
 
 enum NotePhase {
     Closed,
@@ -10,6 +11,12 @@ enum NotePhase {
     Open {
         note: Note,
         editor: Entity<Editor>,
+        _subscription: Subscription,
+    },
+    OpenBoard {
+        note: Note,
+        canvas: Entity<CanvasView>,
+        disk_hash: u64,
         _subscription: Subscription,
     },
 }
@@ -45,8 +52,14 @@ impl NoteSession {
         match &self.phase {
             NotePhase::Closed => None,
             NotePhase::Loading { target, .. } => Some(target),
-            NotePhase::Failed(note) | NotePhase::Open { note, .. } => Some(note),
+            NotePhase::Failed(note)
+            | NotePhase::Open { note, .. }
+            | NotePhase::OpenBoard { note, .. } => Some(note),
         }
+    }
+
+    pub(super) fn is_board(&self) -> bool {
+        self.selected().is_some_and(Note::is_board)
     }
 
     pub(super) fn loaded(&self) -> Option<(&Note, &Entity<Editor>)> {
@@ -56,24 +69,80 @@ impl NoteSession {
         }
     }
 
+    pub(super) fn loaded_board(&self) -> Option<(&Note, &Entity<CanvasView>, u64)> {
+        match &self.phase {
+            NotePhase::OpenBoard {
+                note,
+                canvas,
+                disk_hash,
+                ..
+            } => Some((note, canvas, *disk_hash)),
+            _ => None,
+        }
+    }
+
     pub(super) fn snapshot(&self) -> Option<(Note, Entity<Editor>)> {
         self.loaded()
             .map(|(note, editor)| (note.clone(), editor.clone()))
     }
 
+    pub(super) fn board_snapshot(&self) -> Option<(Note, Entity<CanvasView>, u64)> {
+        self.loaded_board()
+            .map(|(note, canvas, hash)| (note.clone(), canvas.clone(), hash))
+    }
+
     pub(super) fn note(&self) -> Option<&Note> {
-        self.loaded().map(|(note, _)| note)
+        match &self.phase {
+            NotePhase::Open { note, .. } | NotePhase::OpenBoard { note, .. } => Some(note),
+            _ => None,
+        }
     }
 
     pub(super) fn editor(&self) -> Option<&Entity<Editor>> {
         self.loaded().map(|(_, editor)| editor)
     }
 
+    pub(super) fn board(&self) -> Option<&Entity<CanvasView>> {
+        self.loaded_board().map(|(_, canvas, _)| canvas)
+    }
+
+    pub(super) fn is_loaded(&self) -> bool {
+        matches!(
+            self.phase,
+            NotePhase::Open { .. } | NotePhase::OpenBoard { .. }
+        )
+    }
+
+    pub(super) fn is_modified(&self, cx: &App) -> bool {
+        match &self.phase {
+            NotePhase::Open { editor, .. } => editor.read(cx).doc().is_modified(),
+            NotePhase::OpenBoard { canvas, .. } => canvas.read(cx).is_dirty(),
+            _ => false,
+        }
+    }
+
+    pub(super) fn set_board_disk_hash(&mut self, target: &Entity<CanvasView>, hash: u64) {
+        if let NotePhase::OpenBoard {
+            canvas, disk_hash, ..
+        } = &mut self.phase
+            && canvas == target
+        {
+            *disk_hash = hash;
+        }
+    }
+
     pub(super) fn relocate(&mut self, target: Note, cx: &mut Context<Workspace>) {
-        if let NotePhase::Open { note, editor, .. } = &mut self.phase {
-            *note = target;
-            let dir = note.path.parent().map(Path::to_path_buf);
-            editor.update(cx, |editor, cx| editor.set_base_dir(dir, cx));
+        match &mut self.phase {
+            NotePhase::Open { note, editor, .. } => {
+                *note = target;
+                let dir = note.path.parent().map(Path::to_path_buf);
+                editor.update(cx, |editor, cx| editor.set_base_dir(dir, cx));
+            }
+            NotePhase::OpenBoard { note, canvas, .. } => {
+                *note = target.clone();
+                canvas.update(cx, |view, cx| view.set_board_path(target.path, cx));
+            }
+            _ => {}
         }
     }
 
@@ -82,39 +151,78 @@ impl NoteSession {
         let request = target.clone();
         let task = cx.spawn(async move |this, cx| {
             let target = (*request).clone();
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    vault.read_bytes(&target).map(|bytes| {
-                        let op =
-                            diana_core::git::conflict_operation(vault.root(), &target.path, &bytes);
-                        (bytes, op)
+            if target.is_board() {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let bytes = vault.read_bytes(&target).map_err(|e| e.to_string())?;
+                        let hash = diana_core::content_hash(&bytes);
+                        let text = std::str::from_utf8(&bytes)
+                            .map_err(|e| format!("{}: {e}", target.title))?;
+                        let doc = diana_core::canvas::from_svg(text)
+                            .map_err(|e| format!("{}: {e}", target.title))?;
+                        Ok::<_, String>((doc, hash))
                     })
+                    .await;
+                this.update(cx, |this, cx| {
+                    if !matches!(&this.session.phase, NotePhase::Loading { target, .. } if Rc::ptr_eq(target, &request)) {
+                        return;
+                    }
+                    let note = (*request).clone();
+                    match result {
+                        Ok((doc, disk_hash)) => {
+                            this.open_board_session(note, doc, disk_hash, cx);
+                            this.status = None;
+                        }
+                        Err(error) => {
+                            this.session.phase = NotePhase::Failed(note);
+                            this.status =
+                                Some(message("board_load_failed", &[("error", &error)]).into());
+                        }
+                    }
+                    cx.notify();
                 })
-                .await;
-            this.update(cx, |this, cx| {
-                if !matches!(&this.session.phase, NotePhase::Loading { target, .. } if Rc::ptr_eq(target, &request)) {
-                    return;
-                }
-                let note = (*request).clone();
-                let loaded = result.map_err(|error| error.to_string()).and_then(|(bytes, op)| {
-                    Document::from_bytes(&bytes)
-                        .map(|doc| (doc, op))
-                        .map_err(|error| format!("{}: {error}", note.title))
-                });
-                match loaded {
-                    Ok((doc, op)) => {
-                        this.open_editor(note, doc, op, cx);
-                        this.status = None;
+                .ok();
+            } else {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        vault.read_bytes(&target).map(|bytes| {
+                            let op = diana_core::git::conflict_operation(
+                                vault.root(),
+                                &target.path,
+                                &bytes,
+                            );
+                            (bytes, op)
+                        })
+                    })
+                    .await;
+                this.update(cx, |this, cx| {
+                    if !matches!(&this.session.phase, NotePhase::Loading { target, .. } if Rc::ptr_eq(target, &request)) {
+                        return;
                     }
-                    Err(error) => {
-                        this.session.phase = NotePhase::Failed(note);
-                        this.status = Some(error.into());
+                    let note = (*request).clone();
+                    let loaded = result
+                        .map_err(|error| error.to_string())
+                        .and_then(|(bytes, op)| {
+                            Document::from_bytes(&bytes)
+                                .map(|doc| (doc, op))
+                                .map_err(|error| format!("{}: {error}", note.title))
+                        });
+                    match loaded {
+                        Ok((doc, op)) => {
+                            this.open_editor(note, doc, op, cx);
+                            this.status = None;
+                        }
+                        Err(error) => {
+                            this.session.phase = NotePhase::Failed(note);
+                            this.status = Some(error.into());
+                        }
                     }
-                }
-                cx.notify();
-            })
-            .ok();
+                    cx.notify();
+                })
+                .ok();
+            }
         });
         Self {
             phase: NotePhase::Loading {
@@ -134,6 +242,21 @@ impl NoteSession {
         self.phase = NotePhase::Open {
             note,
             editor,
+            _subscription: subscription,
+        };
+    }
+
+    pub(super) fn attach_board(
+        &mut self,
+        note: Note,
+        canvas: Entity<CanvasView>,
+        disk_hash: u64,
+        subscription: Subscription,
+    ) {
+        self.phase = NotePhase::OpenBoard {
+            note,
+            canvas,
+            disk_hash,
             _subscription: subscription,
         };
     }

@@ -1,7 +1,7 @@
 # Diana 自定义画板（Custom Canvas）设计文档
 
 - **日期**：2026-12-18
-- **状态**：Phase 1 与 Phase 2 均已实现并通过自动化测试（待真机窗口手工验证）；Phase 3 独立白板规划待按需迭代。
+- **状态**：Phase 1、Phase 2 与 Phase 3 均已实现并通过自动化测试（待真机窗口手工验证）。
 - **涉及模块**：
   - `crates/diana-core/src/canvas/`（零 UI 依赖：数据模型、几何与吸附/对齐/分布/分组、历史栈、SVG 编解码与安全校验）
   - `crates/diana-core/src/slash.rs`、`crates/diana-core/src/attachment.rs`
@@ -143,6 +143,10 @@ pub enum ElementKind {
     Text { origin: Vec2, content: String, font_size: f32, align: TextAlign },
     /// 粘贴或拖入的本地截图/位图批注（安全内联 data:image/(png|jpeg|webp);base64,...）。
     Image { origin: Vec2, size: Vec2, mime: String, data_base64: String },
+    /// 空间白板笔记引用卡片（相对路径存储，随笔记重命名自动重写，实时刷新 Markdown 摘要预览）。
+    NoteCard { origin: Vec2, size: Vec2, note_path: String, title: String, excerpt: String },
+    /// 自由多行文本卡片（双击原地编辑标题与多行正文，支持语义色与磁吸连线）。
+    TextCard { origin: Vec2, size: Vec2, title: String, body: String },
 }
 
 pub struct ElementStyle {
@@ -192,10 +196,14 @@ pub struct ElementStyle {
 - **荧光笔工具（`M` / `0`）**：宽幅半透明方头笔触（`6×` 线宽、`0.32` 透明度、`square` 笔头 + `bevel` 转角），未选中图元且当前为默认墨色时自动切换为琥珀黄，适合截图与架构图标注；
 - **截图 / 本地图片粘贴与拖入批注**：画板内 `Ctrl+V` 优先粘贴系统剪贴板截图或复制的图片文件，或直接将 PNG/JPEG/WebP/BMP/GIF 文件拖入画布，安全内联为 Base64 `<image>` 图元，支持缩放、移动、与荧光笔/箭头/文字同层批注并完整导出单文件 SVG。
 
-### 4.4 Phase 3（独立白板扩展，按需）
+### 4.4 Phase 3（独立白板与融合空间画布，已完成）
 
-- 侧边栏支持直接新建/管理独立画板文件；
-- 扩展为支持 Markdown 卡片与笔记引用的空间白板视图。
+- **独立 `.svg` 白板文件管理**：沿用单文件可编辑 SVG 规范（`<metadata id="diana-canvas-v1">`），存放在普通笔记目录中（自动排除 `assets/` 内嵌配图与不含元数据的普通 SVG）；侧边栏顶部与文件夹右键菜单支持「新建画板」，文件树以独立图标与 `.md` 笔记同级展示，支持重命名、拖拽移动、移入回收站、图标设置与外部改动监听；
+- **主内容区嵌入式打开与自动保存**：点击侧边栏白板直接在右侧主区域铺满打开（`CanvasHostMode::Embedded`），复用 `NoteSession` 与 `Vault::write_checked`（1 s 防抖自动保存、切笔记/关闭前自动落盘、冲突弹窗、支持极简聚焦模式与 `Ctrl +/-/0` 画布缩放）；
+- **融合空间卡片**：
+  - **笔记卡片（`NoteCard`）**：支持从侧边栏直接拖拽 `.md` 笔记到白板，或通过顶部工具栏搜索插入器（`N`）放置；实时渲染笔记标题与 Markdown 摘要预览，点击右上角 `↗` / 双击 / 选中按 `Enter` 直接跳转打开原笔记；重命名或移动 `.md` 笔记/文件夹/白板时自动重写卡片相对路径并更新标题；
+  - **文本卡片（`TextCard`，`C`）**：支持自由标题 + 多行正文（双击原地多行编辑），支持 8 色语义卡片配色；
+  - 两类卡片均原生支持磁吸边缘/顶点连线（拖动或缩放卡片时连线自动跟随）、分组、复制、对齐分布、智能参考线与标准独立 SVG 卡片导出。
 
 ---
 

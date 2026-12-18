@@ -101,12 +101,12 @@ impl Workspace {
         }
     }
 
-    /// Opens the note at `path` (and unfolds the folders above it) if the tree has it.
+    /// Opens the note or standalone board at `path` (and unfolds the folders above it) if the tree has it.
     pub(super) fn restore_note(&mut self, path: &Path, cx: &mut Context<Self>) {
         let Some(note) = self
             .tree
             .as_ref()
-            .and_then(|tree| tree.find_note(path))
+            .and_then(|tree| tree.find_entry(path))
             .cloned()
         else {
             return;
@@ -162,6 +162,8 @@ impl Workspace {
                         }
                         this.refresh_backlinks(cx);
                         this.refresh_tag_index(cx);
+                        this.refresh_board_available_notes(cx);
+                        this.refresh_board_note_previews(cx);
                         if let Some(path) = this.restore.take() {
                             this.restore_note(&path, cx);
                         }
@@ -188,9 +190,7 @@ impl Workspace {
             self.session.pending_select = Some(note);
             return;
         }
-        if let Some(editor) = self.session.editor()
-            && editor.read(cx).doc().is_modified()
-        {
+        if self.session.is_modified(cx) {
             if self.session.save.blocks_switching() {
                 self.status = Some(tr("unsaved_switch").into());
                 cx.notify();

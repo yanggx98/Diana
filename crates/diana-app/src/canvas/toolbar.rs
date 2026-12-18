@@ -24,8 +24,9 @@ use gpui_kit::{
 use crate::{i18n::tr, popover};
 
 use super::{
-    CanvasEvent, CanvasTool, CanvasView, DragState, GridMode, SELECTION_PAD_PX, arrow_label_key,
-    color_label_key, fill_label_key, radius_label_key, rgba_to_hsla, width_label_key,
+    CanvasEvent, CanvasHostMode, CanvasTool, CanvasView, DragState, GridMode, SELECTION_PAD_PX,
+    arrow_label_key, color_label_key, fill_label_key, radius_label_key, rgba_to_hsla,
+    width_label_key,
 };
 
 const PILL_RADIUS: f32 = 10.0;
@@ -161,6 +162,26 @@ impl CanvasView {
                         "canvas_tool_text",
                         cx,
                     ))
+                    .child(tool_btn(
+                        "tool-text-card",
+                        CanvasTool::TextCard,
+                        IconName::StickyNote,
+                        "canvas_tool_text_card",
+                        cx,
+                    ))
+                    .when(self.host_mode == CanvasHostMode::Embedded, |d| {
+                        d.child(
+                            Button::new("tool-note-card")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::FileText)
+                                .selected(self.note_picker_open)
+                                .tooltip(tr("canvas_tool_note_card"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_note_picker(window, cx);
+                                })),
+                        )
+                    })
                     .child(tool_btn(
                         "tool-eraser",
                         CanvasTool::Eraser,
@@ -640,6 +661,7 @@ impl CanvasView {
             tr("canvas_save_insert")
         };
 
+        let is_modal = self.host_mode == CanvasHostMode::Modal;
         div().absolute().top(px(14.0)).right(px(14.0)).child(
             Self::pill_container("canvas-action-pill", cx)
                 .child(
@@ -660,49 +682,51 @@ impl CanvasView {
                             this.copy_as_png(cx);
                         })),
                 )
-                .child(
-                    Button::new("canvas-fullscreen")
-                        .ghost()
-                        .xsmall()
-                        .icon(if fullscreen {
-                            IconName::Minimize2
-                        } else {
-                            IconName::Maximize2
-                        })
-                        .tooltip(if fullscreen {
-                            tr("canvas_exit_fullscreen")
-                        } else {
-                            tr("canvas_fullscreen")
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.fullscreen = !this.fullscreen;
-                            cx.notify();
-                        })),
-                )
-                .child(Self::pill_divider(cx))
-                .when(dirty, |d| {
-                    d.child(div().size(px(7.0)).rounded(px(3.5)).mr_1().bg(amber_dot))
-                })
-                .child(
-                    Button::new("canvas-save")
-                        .primary()
-                        .xsmall()
-                        .icon(IconName::Save)
-                        .label(save_label)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.trigger_save(cx);
-                        })),
-                )
-                .child(
-                    Button::new("canvas-close")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Close)
-                        .tooltip(tr("canvas_close"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.request_close(cx);
-                        })),
-                ),
+                .when(is_modal, |d| {
+                    d.child(
+                        Button::new("canvas-fullscreen")
+                            .ghost()
+                            .xsmall()
+                            .icon(if fullscreen {
+                                IconName::Minimize2
+                            } else {
+                                IconName::Maximize2
+                            })
+                            .tooltip(if fullscreen {
+                                tr("canvas_exit_fullscreen")
+                            } else {
+                                tr("canvas_fullscreen")
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.fullscreen = !this.fullscreen;
+                                cx.notify();
+                            })),
+                    )
+                    .child(Self::pill_divider(cx))
+                    .when(dirty, |d| {
+                        d.child(div().size(px(7.0)).rounded(px(3.5)).mr_1().bg(amber_dot))
+                    })
+                    .child(
+                        Button::new("canvas-save")
+                            .primary()
+                            .xsmall()
+                            .icon(IconName::Save)
+                            .label(save_label)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.trigger_save(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("canvas-close")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .tooltip(tr("canvas_close"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.request_close(cx);
+                            })),
+                    )
+                }),
         )
     }
 
@@ -780,8 +804,10 @@ impl CanvasView {
     ) -> Option<gpui::AnyElement> {
         if self.selected.is_empty()
             || self.style_popover_open
+            || self.note_picker_open
             || self.confirm_close
             || self.text_edit.is_some()
+            || self.card_edit.is_some()
             || matches!(
                 self.drag,
                 Some(
@@ -823,13 +849,32 @@ impl CanvasView {
             .filter_map(|id| self.doc.get(*id))
             .any(|el| matches!(el.kind, ElementKind::Connector { .. }));
 
+        let selected_note_card_path = if self.selected.len() == 1 {
+            self.selected
+                .first()
+                .and_then(|id| self.doc.get(*id))
+                .and_then(|el| match &el.kind {
+                    ElementKind::NoteCard { note_path, .. } => {
+                        self.resolve_note_card_path(note_path)
+                    }
+                    _ => None,
+                })
+        } else {
+            None
+        };
+
         let can_group = self.selected.len() >= 2;
         let is_grouped = self.selection_has_group();
         let est_w = 370.0_f32
             + if has_fillable { 64.0 } else { 0.0 }
             + if has_rect { 44.0 } else { 0.0 }
             + if has_connector { 92.0 } else { 0.0 }
-            + if can_group || is_grouped { 32.0 } else { 0.0 };
+            + if can_group || is_grouped { 32.0 } else { 0.0 }
+            + if selected_note_card_path.is_some() {
+                80.0
+            } else {
+                0.0
+            };
         let bar_h = 34.0_f32;
 
         let center_x = (tl_x + br_x) * 0.5;
@@ -935,6 +980,18 @@ impl CanvasView {
                                 this.cycle_end_head(cx);
                             })),
                     )
+            })
+            .when_some(selected_note_card_path, |d, note_abs| {
+                d.child(Self::pill_divider(cx)).child(
+                    Button::new("ctx-open-note-card")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::ExternalLink)
+                        .label(tr("canvas_open_note"))
+                        .on_click(cx.listener(move |_this, _, _, cx| {
+                            cx.emit(CanvasEvent::OpenNote(note_abs.clone()));
+                        })),
+                )
             })
             .child(Self::pill_divider(cx))
             .when(can_group || is_grouped, |d| {

@@ -953,11 +953,14 @@ impl Render for Workspace {
         if let Some(note) = self.pending_rename.take() {
             self.start_rename_new_note(note, window, cx);
         }
-        if self.pending_focus
-            && let Some(editor) = self.session.editor()
-        {
-            editor.read(cx).focus_handle(cx).focus(window, cx);
-            self.pending_focus = false;
+        if self.pending_focus {
+            if let Some(editor) = self.session.editor() {
+                editor.read(cx).focus_handle(cx).focus(window, cx);
+                self.pending_focus = false;
+            } else if let Some(board) = self.session.board() {
+                board.read(cx).focus_handle(cx).focus(window, cx);
+                self.pending_focus = false;
+            }
         }
         if self.overlays.pending_emoji {
             self.overlays.pending_emoji = false;
@@ -1068,7 +1071,7 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &FindInNote, window, cx| {
-                if this.overlays.canvas.is_none() {
+                if this.overlays.canvas.is_none() && !this.session.is_board() {
                     this.open_find(window, cx);
                 }
             }))
@@ -1078,7 +1081,7 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleView, _, cx| {
-                if this.overlays.canvas.is_none() {
+                if this.overlays.canvas.is_none() && !this.session.is_board() {
                     this.toggle_view(cx);
                 }
             }))
@@ -1090,6 +1093,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
                 if let Some(canvas) = &this.overlays.canvas {
                     canvas.view.update(cx, |v, cx| v.step_zoom(1.15, cx));
+                } else if let Some(board) = this.session.board().cloned() {
+                    board.update(cx, |v, cx| v.step_zoom(1.15, cx));
                 } else {
                     crate::settings::step_font_size(1.0, cx);
                 }
@@ -1097,6 +1102,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
                 if let Some(canvas) = &this.overlays.canvas {
                     canvas.view.update(cx, |v, cx| v.step_zoom(1.0 / 1.15, cx));
+                } else if let Some(board) = this.session.board().cloned() {
+                    board.update(cx, |v, cx| v.step_zoom(1.0 / 1.15, cx));
                 } else {
                     crate::settings::step_font_size(-1.0, cx);
                 }
@@ -1104,6 +1111,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ZoomReset, _, cx| {
                 if let Some(canvas) = &this.overlays.canvas {
                     canvas.view.update(cx, |v, cx| v.reset_or_fit_zoom(cx));
+                } else if let Some(board) = this.session.board().cloned() {
+                    board.update(cx, |v, cx| v.reset_or_fit_zoom(cx));
                 } else {
                     crate::settings::reset_font_size(cx);
                 }

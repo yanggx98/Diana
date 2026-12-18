@@ -23,15 +23,24 @@ pub enum VaultError {
     },
 }
 
-/// A Markdown note on disk.
+/// A Markdown note or standalone canvas board on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Note {
     pub path: PathBuf,
-    /// File name without the `.md` extension.
+    /// File name without the `.md` (or `.svg` for boards) extension.
     pub title: String,
 }
 
-/// A folder in the vault with its sub-folders and notes.
+impl Note {
+    /// Whether this entry is a standalone `.svg` canvas board rather than a `.md` Markdown note.
+    pub fn is_board(&self) -> bool {
+        self.path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+    }
+}
+
+/// A folder in the vault with its sub-folders, Markdown notes, and standalone canvas boards.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Folder {
     /// The folder's own name (for the vault root, the root folder's name).
@@ -39,17 +48,32 @@ pub struct Folder {
     pub path: PathBuf,
     /// Sub-folders, sorted by name (case-insensitive). Empty folders are included.
     pub folders: Vec<Folder>,
-    /// Notes directly in this folder, sorted by title (case-insensitive).
+    /// Markdown notes directly in this folder, sorted by title (case-insensitive).
     pub notes: Vec<Note>,
+    /// Standalone Diana `.svg` canvas boards directly in this folder, sorted by title.
+    pub boards: Vec<Note>,
 }
 
 impl Folder {
-    /// The note stored at `path`, looked up in this folder and all folders below it.
+    /// The Markdown note stored at `path`, looked up in this folder and all folders below it.
     pub fn find_note(&self, path: &Path) -> Option<&Note> {
         self.notes
             .iter()
             .find(|n| n.path == path)
             .or_else(|| self.folders.iter().find_map(|f| f.find_note(path)))
+    }
+
+    /// The standalone canvas board stored at `path`, looked up in this folder and all folders below it.
+    pub fn find_board(&self, path: &Path) -> Option<&Note> {
+        self.boards
+            .iter()
+            .find(|b| b.path == path)
+            .or_else(|| self.folders.iter().find_map(|f| f.find_board(path)))
+    }
+
+    /// Either a Markdown note or a standalone canvas board stored at `path`.
+    pub fn find_entry(&self, path: &Path) -> Option<&Note> {
+        self.find_note(path).or_else(|| self.find_board(path))
     }
 
     /// The folder at `path`, this one or any below it.
@@ -60,7 +84,7 @@ impl Folder {
         self.folders.iter().find_map(|f| f.find_folder(path))
     }
 
-    /// Every note in this folder and all folders below it.
+    /// Every Markdown note in this folder and all folders below it.
     pub fn all_notes(&self) -> Vec<Note> {
         let mut out = self.notes.clone();
         for folder in &self.folders {
@@ -69,9 +93,20 @@ impl Folder {
         out
     }
 
-    /// Notes in this folder and all folders below it.
+    /// Every standalone canvas board in this folder and all folders below it.
+    pub fn all_boards(&self) -> Vec<Note> {
+        let mut out = self.boards.clone();
+        for folder in &self.folders {
+            out.extend(folder.all_boards());
+        }
+        out
+    }
+
+    /// Notes (and boards) in this folder and all folders below it.
     pub fn note_count(&self) -> usize {
-        self.notes.len() + self.folders.iter().map(Folder::note_count).sum::<usize>()
+        self.notes.len()
+            + self.boards.len()
+            + self.folders.iter().map(Folder::note_count).sum::<usize>()
     }
 }
 
@@ -137,6 +172,11 @@ impl Vault {
         Ok(notes)
     }
 
+    /// Every standalone canvas board `.svg` in the vault (excluding inline drawings inside `assets/`).
+    pub fn list_boards(&self) -> Result<Vec<Note>, VaultError> {
+        Ok(self.tree()?.all_boards())
+    }
+
     /// The note's path relative to the vault root (the note's own path if it lies outside).
     pub fn relative_path<'a>(&self, note: &'a Note) -> &'a Path {
         note.path.strip_prefix(&self.root).unwrap_or(&note.path)
@@ -197,7 +237,9 @@ impl Vault {
             path: note.path.clone(),
             source,
         };
-        let tmp = note.path.with_extension("md.tmp");
+        let tmp = note
+            .path
+            .with_extension(if note.is_board() { "svg.tmp" } else { "md.tmp" });
         fs::write(&tmp, bytes).map_err(io_err)?;
         if let Err(source) = fs::rename(&tmp, &note.path) {
             let _ = fs::remove_file(&tmp);
@@ -232,9 +274,53 @@ impl Vault {
         unreachable!("the loop only ends by returning")
     }
 
-    /// Renames `note` to `new_title` (the `.md` extension is added) in the same folder and returns
-    /// the renamed note. Never overwrites: a different existing file with that name is
-    /// [`VaultError::Exists`]. A name that cannot be a file name is [`VaultError::InvalidName`].
+    /// Creates a new standalone canvas board `Board.svg` (or `Board 2.svg`, ...) in `folder`,
+    /// initialized with a valid empty Diana canvas SVG. Never overwrites an existing file.
+    pub fn create_board(
+        &self,
+        folder: &Path,
+        stroke_feel: crate::canvas::StrokeFeel,
+    ) -> Result<Note, VaultError> {
+        if !folder.starts_with(&self.root) || !folder.is_dir() {
+            return Err(VaultError::Missing(folder.to_path_buf()));
+        }
+        let doc = crate::canvas::CanvasDoc::new(stroke_feel);
+        let svg = crate::canvas::to_svg(&doc, false).map_err(|e| VaultError::Io {
+            path: folder.to_path_buf(),
+            source: io::Error::other(e.to_string()),
+        })?;
+        for n in 1u32.. {
+            let title = if n == 1 {
+                "Board".to_owned()
+            } else {
+                format!("Board {n}")
+            };
+            let path = folder.join(format!("{title}.svg"));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    use std::io::Write as _;
+                    if let Err(source) = file.write_all(svg.as_bytes()) {
+                        drop(file);
+                        let _ = fs::remove_file(&path);
+                        return Err(VaultError::Io { path, source });
+                    }
+                    return Ok(Note { path, title });
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(source) => return Err(VaultError::Io { path, source }),
+            }
+        }
+        unreachable!("the loop only ends by returning")
+    }
+
+    /// Renames `note` (or standalone board) to `new_title` (keeping its `.md` or `.svg` extension)
+    /// in the same folder and returns the renamed entry. Never overwrites: a different existing
+    /// file with that name is [`VaultError::Exists`]. A name that cannot be a file name is
+    /// [`VaultError::InvalidName`].
     pub fn rename_note(&self, note: &Note, new_title: &str) -> Result<Note, VaultError> {
         let title = new_title.trim();
         check_title(title)?;
@@ -243,7 +329,8 @@ impl Vault {
             .parent()
             .filter(|f| f.starts_with(&self.root))
             .ok_or_else(|| VaultError::Missing(note.path.clone()))?;
-        let path = folder.join(format!("{title}.md"));
+        let ext = if note.is_board() { "svg" } else { "md" };
+        let path = folder.join(format!("{title}.{ext}"));
         if path == note.path {
             return Ok(note.clone());
         }
@@ -442,7 +529,9 @@ impl Vault {
             path: note.path.clone(),
             source,
         };
-        let tmp = note.path.with_extension("md.tmp");
+        let tmp = note
+            .path
+            .with_extension(if note.is_board() { "svg.tmp" } else { "md.tmp" });
         fs::write(&tmp, text).map_err(io_err)?;
         fs::rename(&tmp, &note.path).map_err(io_err)
     }
@@ -503,6 +592,7 @@ fn read_folder(dir: &Path) -> Result<Folder, VaultError> {
         path: dir.to_path_buf(),
         folders: Vec::new(),
         notes: Vec::new(),
+        boards: Vec::new(),
     };
     for entry in fs::read_dir(dir).map_err(io_err)? {
         let entry = entry.map_err(io_err)?;
@@ -520,10 +610,19 @@ fn read_folder(dir: &Path) -> Result<Folder, VaultError> {
                 title: title.to_owned(),
                 path,
             });
+        } else if path.is_file()
+            && crate::canvas::is_standalone_board_file(&path)
+            && let Some(title) = path.file_stem().and_then(|s| s.to_str())
+        {
+            folder.boards.push(Note {
+                title: title.to_owned(),
+                path,
+            });
         }
     }
     folder.folders.sort_by_cached_key(|f| f.name.to_lowercase());
     folder.notes.sort_by_cached_key(|n| n.title.to_lowercase());
+    folder.boards.sort_by_cached_key(|b| b.title.to_lowercase());
     Ok(folder)
 }
 
@@ -1030,5 +1129,43 @@ mod tests {
         let back = vault.move_folder(&moved, dir.path()).unwrap();
         assert_eq!(back, dir.path().join("a"));
         assert!(back.join("sub").join("n.md").exists());
+    }
+
+    #[test]
+    fn standalone_boards_create_scan_rename_and_skip_assets_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::open(dir.path()).unwrap();
+        let b1 = vault
+            .create_board(dir.path(), crate::canvas::StrokeFeel::Crisp)
+            .unwrap();
+        let b2 = vault
+            .create_board(dir.path(), crate::canvas::StrokeFeel::Sketch)
+            .unwrap();
+        assert!(b1.is_board());
+        assert_eq!(b1.title, "Board");
+        assert_eq!(b2.title, "Board 2");
+
+        // An inline drawing inside assets/ must NOT appear as a standalone board.
+        let assets = dir.path().join("assets");
+        fs::create_dir_all(&assets).unwrap();
+        let inline_svg =
+            crate::canvas::to_svg(&crate::canvas::CanvasDoc::default(), false).unwrap();
+        fs::write(assets.join("Drawing 20261218.svg"), &inline_svg).unwrap();
+        // A plain SVG without Diana metadata must also be skipped.
+        fs::write(dir.path().join("logo.svg"), "<svg></svg>").unwrap();
+
+        let tree = vault.tree().unwrap();
+        assert_eq!(tree.boards.len(), 2);
+        assert!(tree.find_board(&b1.path).is_some());
+        assert!(tree.find_entry(&b2.path).is_some());
+        assert!(vault.list_notes().unwrap().is_empty());
+        assert_eq!(vault.list_boards().unwrap().len(), 2);
+
+        // Renaming a board keeps the .svg extension.
+        let renamed = vault.rename_note(&b1, "System Map").unwrap();
+        assert!(renamed.is_board());
+        assert_eq!(renamed.path, dir.path().join("System Map.svg"));
+        assert!(renamed.path.exists());
+        assert!(!b1.path.exists());
     }
 }

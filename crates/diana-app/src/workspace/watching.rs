@@ -64,23 +64,47 @@ impl Workspace {
             self.reload(cx);
         }
         // notes edited elsewhere may have other tags now (a removed one is forgotten)
-        let edited = changes
+        let edited: Vec<PathBuf> = changes
             .changed
             .iter()
             .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("md")))
             .cloned()
             .collect();
+        if !edited.is_empty() && self.session.board().is_some() {
+            self.refresh_board_note_previews(cx);
+        }
         self.refresh_tags_of(edited, cx);
     }
 
     pub(super) fn check_external(&mut self, cx: &mut Context<Self>) {
-        let (Some((note, editor)), Some(vault)) = (self.session.snapshot(), self.vault.clone())
-        else {
-            return;
-        };
         if self.changing_current_path() || self.session.save == SaveState::Saving {
             return;
         }
+        let Some(vault) = self.vault.clone() else {
+            return;
+        };
+        if let Some((note, board, disk_hash)) = self.session.board_snapshot() {
+            let path = note.path.clone();
+            cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { vault.current_hash(&note) })
+                    .await;
+                this.update(cx, |this, cx| {
+                    if this.session.note().is_some_and(|n| n.path == path)
+                        && this.session.board() == Some(&board)
+                    {
+                        this.apply_external_board(board, disk_hash, result, cx);
+                    }
+                })
+                .ok();
+            })
+            .detach();
+            return;
+        }
+        let Some((note, editor)) = self.session.snapshot() else {
+            return;
+        };
         let path = note.path.clone();
         let hash = editor.read(cx).doc().disk_hash();
         cx.spawn(async move |this, cx| {
@@ -135,12 +159,89 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Replaces the editor's contents with what is on disk, discarding unsaved edits.
+    fn apply_external_board(
+        &mut self,
+        board: Entity<crate::canvas::CanvasView>,
+        disk_hash: u64,
+        result: Result<u64, VaultError>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.changing_current_path()
+            || self.session.board() != Some(&board)
+            || self.session.save == SaveState::Saving
+        {
+            return;
+        }
+        let missing = matches!(
+            &result,
+            Err(VaultError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound
+        );
+        let changed = matches!(&result, Ok(h) if *h != disk_hash);
+        match external_action(board.read(cx).is_dirty(), changed, missing) {
+            ExternalAction::Nothing => {}
+            ExternalAction::Reload => self.reload_from_disk(cx),
+            ExternalAction::Conflict => {
+                self.session.save = SaveState::Conflict;
+                self.session.save_timer = None;
+                self.overlays.dialog = Some(ConflictDialog::Changed);
+            }
+            ExternalAction::Missing => {
+                self.session.save = SaveState::Conflict;
+                self.session.save_timer = None;
+                self.overlays.dialog = Some(ConflictDialog::Removed);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Replaces the editor's (or standalone board's) contents with what is on disk, discarding unsaved edits.
     pub(super) fn reload_from_disk(&mut self, cx: &mut Context<Self>) {
         self.overlays.dismiss_handle_menus();
         self.overlays.dialog = None;
-        let (Some((note, editor)), Some(vault)) = (self.session.snapshot(), self.vault.clone())
-        else {
+        let Some(vault) = self.vault.clone() else {
+            return;
+        };
+        if let Some((note, board, disk_hash)) = self.session.board_snapshot() {
+            cx.spawn(async move |this, cx| {
+                let target = note.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let bytes = vault.read_bytes(&target).map_err(|e| e.to_string())?;
+                        let hash = diana_core::content_hash(&bytes);
+                        let text = std::str::from_utf8(&bytes)
+                            .map_err(|e| format!("{}: {e}", target.title))?;
+                        let doc = diana_core::canvas::from_svg(text)
+                            .map_err(|e| format!("{}: {e}", target.title))?;
+                        Ok::<_, String>((doc, hash))
+                    })
+                    .await;
+                this.update(cx, |this, cx| {
+                    if this.changing_current_path()
+                        || this.session.save == SaveState::Saving
+                        || this.session.board() != Some(&board)
+                        || this.session.loaded_board().map(|(_, _, h)| h) != Some(disk_hash)
+                    {
+                        return;
+                    }
+                    match result {
+                        Ok((doc, new_hash)) => {
+                            this.session.set_board_disk_hash(&board, new_hash);
+                            board.update(cx, |v, cx| v.replace_doc_from_disk(doc, cx));
+                            this.session.save = SaveState::Saved;
+                            this.session.save_timer = None;
+                            this.refresh_board_note_previews(cx);
+                        }
+                        Err(message) => this.status = Some(message.into()),
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+            return;
+        }
+        let Some((note, editor)) = self.session.snapshot() else {
             return;
         };
         let version = editor.read(cx).version();

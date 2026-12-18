@@ -6,6 +6,7 @@ use crate::vault::Folder;
 pub enum TreeRowKind {
     Folder { expanded: bool },
     Note,
+    Board,
 }
 
 /// One visible line of the file tree.
@@ -47,12 +48,24 @@ fn push_children(
             push_children(sub, depth + 1, expanded, rows);
         }
     }
-    for note in &folder.notes {
+    let mut entries: Vec<(TreeRowKind, &crate::vault::Note)> = folder
+        .notes
+        .iter()
+        .map(|n| (TreeRowKind::Note, n))
+        .chain(folder.boards.iter().map(|b| (TreeRowKind::Board, b)))
+        .collect();
+    entries.sort_by_cached_key(|(kind, entry)| {
+        (
+            entry.title.to_lowercase(),
+            matches!(kind, TreeRowKind::Board),
+        )
+    });
+    for (kind, entry) in entries {
         rows.push(TreeRow {
             depth,
-            kind: TreeRowKind::Note,
-            label: note.title.clone(),
-            path: note.path.clone(),
+            kind,
+            label: entry.title.clone(),
+            path: entry.path.clone(),
         });
     }
 }
@@ -78,7 +91,7 @@ pub fn filter_rows(root: &Folder, query: &str, collapsed: &HashSet<PathBuf>) -> 
 pub fn count_matches(root: &Folder, query: &str) -> usize {
     filter_rows(root, query, &HashSet::new())
         .iter()
-        .filter(|r| r.kind == TreeRowKind::Note)
+        .filter(|r| matches!(r.kind, TreeRowKind::Note | TreeRowKind::Board))
         .count()
 }
 
@@ -113,13 +126,25 @@ fn filter_into(
             }
         }
     }
-    for note in &folder.notes {
-        if show_all || name_matches(&note.title, terms) {
+    let mut entries: Vec<(TreeRowKind, &crate::vault::Note)> = folder
+        .notes
+        .iter()
+        .map(|n| (TreeRowKind::Note, n))
+        .chain(folder.boards.iter().map(|b| (TreeRowKind::Board, b)))
+        .collect();
+    entries.sort_by_cached_key(|(kind, entry)| {
+        (
+            entry.title.to_lowercase(),
+            matches!(kind, TreeRowKind::Board),
+        )
+    });
+    for (kind, entry) in entries {
+        if show_all || name_matches(&entry.title, terms) {
             rows.push(TreeRow {
                 depth,
-                kind: TreeRowKind::Note,
-                label: note.title.clone(),
-                path: note.path.clone(),
+                kind,
+                label: entry.title.clone(),
+                path: entry.path.clone(),
             });
         }
     }
@@ -156,6 +181,7 @@ mod tests {
                     TreeRowKind::Folder { expanded: true } => "v ",
                     TreeRowKind::Folder { expanded: false } => "> ",
                     TreeRowKind::Note => "",
+                    TreeRowKind::Board => "[B] ",
                 };
                 format!("{}{mark}{}", "  ".repeat(r.depth), r.label)
             })

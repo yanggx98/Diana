@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::canvas::{CanvasEvent, CanvasView};
+use crate::canvas::{BoardNoteItem, CanvasEvent, CanvasView, NoteCardPreview};
 
 /// An open vector drawing canvas modal overlay and the editor session it belongs to.
 pub(super) struct OpenCanvas {
@@ -136,7 +136,7 @@ impl Workspace {
                     cx.notify();
                 }
             }
-            CanvasEvent::CopiedPng => {}
+            CanvasEvent::CopiedPng | CanvasEvent::Changed | CanvasEvent::OpenNote(_) => {}
             CanvasEvent::SaveFailed(err) => {
                 let msg: SharedString = err.clone().into();
                 self.status = Some(msg.clone());
@@ -347,4 +347,241 @@ impl Workspace {
                 }),
         )
     }
+
+    // ---- standalone boards (Phase 3) ---------------------------------------------------
+
+    /// Creates a new standalone `.svg` board in the active folder (or vault root) and opens it.
+    pub(super) fn new_board(&mut self, cx: &mut Context<Self>) {
+        let Some(vault) = self.vault.as_ref() else {
+            return;
+        };
+        let folder = target_folder(self.session.selected(), vault.root());
+        self.create_board_in(folder, cx);
+    }
+
+    /// Creates a new standalone `.svg` board inside `folder`, reloads the tree, opens it, and
+    /// prompts for an inline rename in the sidebar (matching `create_note_in`).
+    pub(super) fn create_board_in(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        let Some(vault) = self.vault.clone() else {
+            return;
+        };
+        self.overlays.folder_menu = None;
+        let feel = crate::settings::canvas_stroke_feel(cx);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { vault.create_board(&folder, feel) })
+                .await;
+            this.update(cx, |this, cx| match result {
+                Ok(board) => {
+                    this.expand_ancestors(&board.path);
+                    this.sidebar.tab = SidebarTab::Notes;
+                    this.pending_rename = Some(board.clone());
+                    this.select_note(board, cx);
+                    this.reload(cx);
+                }
+                Err(e) => {
+                    this.status = Some(e.to_string().into());
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Attaches a loaded standalone `.svg` board into [`NoteSession`] as an embedded `CanvasView`.
+    pub(super) fn open_board_session(
+        &mut self,
+        note: Note,
+        doc: diana_core::canvas::CanvasDoc,
+        disk_hash: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(vault_root) = self.vault.as_ref().map(|v| v.root().to_path_buf()) else {
+            return;
+        };
+        let board_path = note.path.clone();
+        let canvas = cx.new(|cx| CanvasView::open_board(board_path, vault_root, doc, cx));
+        let sub = cx.subscribe(&canvas, |this, _, event: &CanvasEvent, cx| {
+            this.on_embedded_board_event(event, cx);
+        });
+        self.session
+            .attach_board(note.clone(), canvas, disk_hash, cx_sub_keep(sub));
+        self.session.save = SaveState::Saved;
+        self.pending_focus = true;
+        self.remember(|config| config.last_note = Some(note.path.clone()));
+        self.refresh_board_available_notes(cx);
+        self.refresh_board_note_previews(cx);
+        cx.notify();
+    }
+
+    fn on_embedded_board_event(&mut self, event: &CanvasEvent, cx: &mut Context<Self>) {
+        match event {
+            CanvasEvent::Changed => {
+                if self.session.save != SaveState::Saving {
+                    self.session.save = SaveState::Dirty;
+                }
+                self.session.close_warned = false;
+                if !self.changing_current_path() {
+                    self.schedule_save(cx);
+                }
+                cx.notify();
+            }
+            CanvasEvent::Saved { .. } => {
+                self.flush_save(cx);
+            }
+            CanvasEvent::SaveFailed(err) => {
+                self.status = Some(err.clone().into());
+                cx.notify();
+            }
+            CanvasEvent::OpenNote(path) => {
+                self.restore_note(path, cx);
+            }
+            CanvasEvent::Closed | CanvasEvent::CopiedPng => {}
+        }
+    }
+
+    /// Updates the open embedded board's searchable note list from the current vault tree.
+    pub(super) fn refresh_board_available_notes(&mut self, cx: &mut Context<Self>) {
+        let (Some(board), Some(tree), Some(vault)) = (
+            self.session.board().cloned(),
+            self.tree.as_ref(),
+            self.vault.as_ref(),
+        ) else {
+            return;
+        };
+        let items: Vec<BoardNoteItem> = tree
+            .all_notes()
+            .into_iter()
+            .map(|n| {
+                let folder = vault
+                    .relative_path(&n)
+                    .parent()
+                    .and_then(|p| p.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("")
+                    .to_owned();
+                BoardNoteItem {
+                    path: n.path,
+                    title: n.title,
+                    folder,
+                }
+            })
+            .collect();
+        board.update(cx, |view, cx| view.set_available_notes(items, cx));
+    }
+
+    /// Reads referenced `.md` notes off the UI thread and updates live [`NoteCardPreview`]s on
+    /// the open embedded board.
+    pub(super) fn refresh_board_note_previews(&mut self, cx: &mut Context<Self>) {
+        let (Some((board_note, board, _)), Some(vault)) =
+            (self.session.board_snapshot(), self.vault.clone())
+        else {
+            return;
+        };
+        let refs = board.read(cx).referenced_note_paths();
+        if refs.is_empty() {
+            return;
+        }
+        let vault_root = vault.root().to_path_buf();
+        let board_dir = board_note
+            .path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| vault_root.clone());
+        cx.spawn(async move |this, cx| {
+            let previews = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut map = HashMap::new();
+                    for rel in refs {
+                        let resolved = diana_core::canvas::resolve_board_note_path(
+                            &vault_root,
+                            &board_dir,
+                            &rel,
+                        );
+                        let preview = match resolved {
+                            Some(abs) if abs.is_file() => {
+                                let title = abs
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("Note")
+                                    .to_owned();
+                                let excerpt = std::fs::read_to_string(&abs)
+                                    .map(|text| diana_core::canvas::extract_note_preview(&text, 8))
+                                    .unwrap_or_default();
+                                NoteCardPreview {
+                                    title,
+                                    excerpt,
+                                    missing: false,
+                                }
+                            }
+                            _ => {
+                                let fallback_title = Path::new(&rel)
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("Note")
+                                    .to_owned();
+                                NoteCardPreview {
+                                    title: fallback_title,
+                                    excerpt: String::new(),
+                                    missing: true,
+                                }
+                            }
+                        };
+                        map.insert(rel, preview);
+                    }
+                    map
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.session.board() == Some(&board) {
+                    board.update(cx, |view, cx| view.set_note_previews(previews, cx));
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Handles dropping a sidebar `.md` note onto an open embedded board, inserting a `NoteCard`.
+    pub(super) fn drop_note_on_board(
+        &mut self,
+        note: Note,
+        drop_pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if note.is_board() {
+            return;
+        }
+        let Some(board) = self.session.board().cloned() else {
+            return;
+        };
+        let path = note.path.clone();
+        let title = note.title.clone();
+        cx.spawn(async move |this, cx| {
+            let excerpt = cx
+                .background_executor()
+                .spawn(async move {
+                    std::fs::read_to_string(&path)
+                        .map(|text| diana_core::canvas::extract_note_preview(&text, 8))
+                        .unwrap_or_default()
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.session.board() == Some(&board) {
+                    board.update(cx, |view, cx| {
+                        view.add_note_card_at_screen(&note.path, title, excerpt, Some(drop_pos), cx)
+                    });
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+}
+
+fn cx_sub_keep(sub: Subscription) -> Subscription {
+    sub
 }

@@ -3,26 +3,28 @@
 use std::f32::consts::FRAC_PI_4;
 
 use diana_core::canvas::{
-    AlignOp, ArrowHead, CanvasColor, CanvasElement, ConnectorBinding, ConnectorSnap, CornerRadius,
-    DEFAULT_FONT_SIZE, DistributeOp, ElementKind, ElementStyle, FillStyle, GRID_STEP,
-    MAX_IMAGE_BASE64_BYTES, RectF, ResizeHandle, SHAPE_LABEL_FONT_SIZE, StrokeStyle, StrokeWidth,
-    TextAlign, Vec2, align_elements, bring_to_front, compute_smart_guides,
-    detach_bindings_for_deleted, distribute_elements, duplicate_elements, element_bounds,
-    elements_in_rect, encode_base64, expand_selection_with_groups, group_elements, hit_test,
-    hit_test_handle, paste_elements, resize_element_from, resize_rect, send_to_back,
-    simplify_freehand, snap_connector_to_shapes, snap_point, snap_rect, translate_element,
-    ungroup_elements, update_bound_connectors,
+    AlignOp, ArrowHead, CARD_MIN_HEIGHT, CARD_MIN_WIDTH, CanvasColor, CanvasElement,
+    ConnectorBinding, ConnectorSnap, CornerRadius, DEFAULT_FONT_SIZE, DEFAULT_TEXT_CARD_SIZE,
+    DistributeOp, ElementKind, ElementStyle, FillStyle, GRID_STEP, MAX_IMAGE_BASE64_BYTES, RectF,
+    ResizeHandle, SHAPE_LABEL_FONT_SIZE, StrokeStyle, StrokeWidth, TextAlign, Vec2, align_elements,
+    bring_to_front, compute_smart_guides, detach_bindings_for_deleted, distribute_elements,
+    duplicate_elements, element_bounds, elements_in_rect, encode_base64,
+    expand_selection_with_groups, group_elements, hit_test, hit_test_handle, paste_elements,
+    resize_element_from, resize_rect, send_to_back, simplify_freehand, snap_connector_to_shapes,
+    snap_point, snap_rect, translate_element, ungroup_elements, update_bound_connectors,
 };
 use gpui::{
     AppContext as _, ClipboardEntry, Context, ExternalPaths, Image, ImageFormat, KeyDownEvent,
     KeyUpEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollDelta, ScrollEvent, Window,
 };
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use image::{ColorType, ImageEncoder as _, codecs::png::PngEncoder};
 
+use crate::i18n::tr;
+
 use super::{
-    CanvasTool, CanvasView, ConnectorEndpoint, DragState, MAX_ZOOM, MIN_ZOOM, SELECTION_PAD_PX,
-    TextEditState, TextEditTarget,
+    CanvasEvent, CanvasHostMode, CanvasTool, CanvasView, CardEditState, ConnectorEndpoint,
+    DragState, MAX_ZOOM, MIN_ZOOM, SELECTION_PAD_PX, TextEditState, TextEditTarget,
 };
 
 /// Minimum screen-pixel movement before recording a new freehand sample point.
@@ -207,8 +209,14 @@ impl CanvasView {
         if self.style_popover_open {
             self.style_popover_open = false;
         }
+        if self.note_picker_open {
+            self.close_note_picker(cx);
+        }
         if self.text_edit.is_some() {
             self.commit_text_edit(cx);
+        }
+        if self.card_edit.is_some() {
+            self.commit_card_edit(cx);
         }
 
         let Some(bounds) = self.canvas_bounds.get() else {
@@ -288,6 +296,29 @@ impl CanvasView {
                 let snapped = self.maybe_snap_grid(world, event.modifiers.alt);
                 self.open_text_editor_new(snapped, window, cx);
             }
+            CanvasTool::TextCard => {
+                let size = DEFAULT_TEXT_CARD_SIZE;
+                let raw_origin = Vec2::new(world.x - size.x * 0.5, world.y - size.y * 0.5);
+                let origin = self.maybe_snap_grid(raw_origin, event.modifiers.alt);
+                self.history.push(self.doc.clone());
+                let id = self.doc.push(
+                    ElementKind::TextCard {
+                        origin,
+                        size,
+                        title: String::new(),
+                        body: String::new(),
+                    },
+                    ElementStyle {
+                        stroke: self.current_style.stroke.clone(),
+                        fill: FillStyle::Card,
+                        ..ElementStyle::default()
+                    },
+                );
+                self.selected = vec![id];
+                self.tool = CanvasTool::Select;
+                self.sync_change_notification(cx);
+                self.open_card_editor(id, window, cx);
+            }
             CanvasTool::Eraser => {
                 self.selected.clear();
                 let mut snapshot_taken = false;
@@ -357,7 +388,29 @@ impl CanvasView {
         // 2. Hit test elements from top to bottom.
         let tol = 6.0 / self.zoom;
         if let Some(hit_id) = hit_test(&self.doc, world, tol) {
-            // Double-click existing Text element or fillable shape to edit its text/label inline.
+            // Single click on top-right jump icon ("↗") of a NoteCard opens that note directly.
+            if event.click_count == 1
+                && let Some(el) = self.doc.get(hit_id)
+                && let ElementKind::NoteCard {
+                    origin,
+                    size,
+                    note_path,
+                    ..
+                } = &el.kind
+            {
+                let r = RectF::new(origin.x, origin.y, size.x, size.y).normalized();
+                if world.x >= r.right() - 32.0
+                    && world.x <= r.right()
+                    && world.y >= r.top()
+                    && world.y <= r.top() + 34.0
+                    && let Some(abs) = self.resolve_note_card_path(note_path)
+                {
+                    cx.emit(CanvasEvent::OpenNote(abs));
+                    return;
+                }
+            }
+
+            // Double-click Text, fillable shape, TextCard, or NoteCard.
             if event.click_count >= 2
                 && let Some(el) = self.doc.get(hit_id)
             {
@@ -371,6 +424,18 @@ impl CanvasView {
                     self.selected = vec![hit_id];
                     self.sync_style_from_selection();
                     self.open_shape_label_editor(hit_id, window, cx);
+                    return;
+                }
+                if matches!(el.kind, ElementKind::TextCard { .. }) {
+                    self.selected = vec![hit_id];
+                    self.sync_style_from_selection();
+                    self.open_card_editor(hit_id, window, cx);
+                    return;
+                }
+                if let ElementKind::NoteCard { note_path, .. } = &el.kind
+                    && let Some(abs) = self.resolve_note_card_path(note_path)
+                {
+                    cx.emit(CanvasEvent::OpenNote(abs));
                     return;
                 }
             }
@@ -427,6 +492,7 @@ impl CanvasView {
             additive: event.modifiers.shift,
             base_selection,
         });
+        self.sync_change_notification(cx);
         cx.notify();
     }
 
@@ -444,6 +510,7 @@ impl CanvasView {
             start_screen: event.position,
             start_pan: self.pan,
         });
+        self.sync_change_notification(cx);
         cx.notify();
     }
 
@@ -778,6 +845,7 @@ impl CanvasView {
         }
 
         self.drag = Some(drag);
+        self.sync_change_notification(cx);
         cx.notify();
     }
 
@@ -846,6 +914,7 @@ impl CanvasView {
             DragState::Pan { .. } | DragState::Resize { .. } | DragState::Erase { .. } => {}
         }
 
+        self.sync_change_notification(cx);
         cx.notify();
     }
 
@@ -912,10 +981,24 @@ impl CanvasView {
             return;
         }
 
-        // While typing inside the floating text input, let the Input handle keys (Escape handled on wrapper).
+        // While typing inside the floating text input or inline TextCard editor, let the Input handle keys.
         if self.text_edit.is_some() {
             if key == "escape" {
                 self.cancel_text_edit(window, cx);
+            }
+            return;
+        }
+        if self.card_edit.is_some() {
+            if key == "escape" {
+                self.commit_card_edit(cx);
+                self.focus.focus(window, cx);
+            }
+            return;
+        }
+        if self.note_picker_open {
+            if key == "escape" {
+                self.close_note_picker(cx);
+                self.focus.focus(window, cx);
             }
             return;
         }
@@ -994,6 +1077,12 @@ impl CanvasView {
                         self.open_text_editor_for_existing(id, window, cx);
                     } else if el.kind.is_fillable() {
                         self.open_shape_label_editor(id, window, cx);
+                    } else if matches!(el.kind, ElementKind::TextCard { .. }) {
+                        self.open_card_editor(id, window, cx);
+                    } else if let ElementKind::NoteCard { note_path, .. } = &el.kind
+                        && let Some(abs) = self.resolve_note_card_path(note_path)
+                    {
+                        cx.emit(CanvasEvent::OpenNote(abs));
                     }
                 }
             }
@@ -1003,6 +1092,8 @@ impl CanvasView {
                     self.snap_preview = None;
                     self.smart_guides.clear();
                     cx.notify();
+                } else if self.note_picker_open {
+                    self.close_note_picker(cx);
                 } else if self.style_popover_open {
                     self.style_popover_open = false;
                     cx.notify();
@@ -1033,6 +1124,10 @@ impl CanvasView {
             "l" | "6" => self.set_tool(CanvasTool::Line, cx),
             "a" | "7" => self.set_tool(CanvasTool::Arrow, cx),
             "t" | "8" => self.set_tool(CanvasTool::Text, cx),
+            "c" => self.set_tool(CanvasTool::TextCard, cx),
+            "n" if self.host_mode == CanvasHostMode::Embedded => {
+                self.toggle_note_picker(window, cx);
+            }
             "e" | "9" => self.set_tool(CanvasTool::Eraser, cx),
             _ => {}
         }
@@ -1346,6 +1441,7 @@ impl CanvasView {
         detach_bindings_for_deleted(&mut self.doc, &to_remove);
         self.hovered_handle = None;
         self.hovered_connector_endpoint = None;
+        self.sync_change_notification(cx);
         cx.notify();
     }
 
@@ -1515,6 +1611,7 @@ impl CanvasView {
         if self.doc != snapshot {
             self.history.push(snapshot);
         }
+        self.sync_change_notification(cx);
         cx.notify();
     }
 
@@ -1658,6 +1755,7 @@ impl CanvasView {
             input,
             _sub: sub,
         });
+        self.sync_change_notification(cx);
         cx.notify();
     }
 
@@ -1715,6 +1813,7 @@ impl CanvasView {
                 }
             }
         }
+        self.sync_change_notification(cx);
         cx.notify();
     }
 
@@ -1723,6 +1822,94 @@ impl CanvasView {
             self.focus.focus(window, cx);
             cx.notify();
         }
+    }
+
+    /// Opens the inline multi-line editor over an existing [`ElementKind::TextCard`].
+    pub(crate) fn open_card_editor(
+        &mut self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(el) = self.doc.get(id).cloned() else {
+            return;
+        };
+        let ElementKind::TextCard { title, body, .. } = el.kind else {
+            return;
+        };
+        let title_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder(tr("canvas_card_title_placeholder")));
+        let body_input = cx.new(|cx| {
+            TextareaState::new(window, cx).placeholder(tr("canvas_card_body_placeholder"))
+        });
+        title_input.update(cx, |state, cx| {
+            if !title.is_empty() {
+                state.set_value(title.clone(), window, cx);
+            }
+            if title.is_empty() && body.is_empty() {
+                state.focus(window, cx);
+            }
+        });
+        body_input.update(cx, |state, cx| {
+            if !body.is_empty() {
+                state.set_value(body.clone(), window, cx);
+            }
+            if !title.is_empty() || !body.is_empty() {
+                state.focus(window, cx);
+            }
+        });
+        let body_for_enter = body_input.clone();
+        let title_sub = cx.subscribe_in(
+            &title_input,
+            window,
+            move |_this, _, event: &InputEvent, window, cx| {
+                if matches!(
+                    event,
+                    InputEvent::PressEnter {
+                        secondary: false,
+                        shift: false
+                    }
+                ) {
+                    body_for_enter.update(cx, |state, cx| state.focus(window, cx));
+                }
+            },
+        );
+        let body_sub = cx.subscribe(&body_input, |_this, _, _event: &InputEvent, _cx| {});
+        self.card_edit = Some(CardEditState {
+            element_id: id,
+            title_input,
+            body_input,
+            _title_sub: title_sub,
+            _body_sub: body_sub,
+        });
+        cx.notify();
+    }
+
+    /// Commits any pending inline [`ElementKind::TextCard`] title/body edits as one undoable step.
+    pub(crate) fn commit_card_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(edit) = self.card_edit.take() else {
+            return;
+        };
+        let next_title = edit.title_input.read(cx).value().to_string();
+        let next_body = edit.body_input.read(cx).value().to_string();
+        let changed = self.doc.get(edit.element_id).is_some_and(|el| {
+            matches!(
+                &el.kind,
+                ElementKind::TextCard { title, body, .. }
+                    if title != &next_title || body != &next_body
+            )
+        });
+        if changed {
+            self.history.push(self.doc.clone());
+            if let Some(el) = self.doc.get_mut(edit.element_id)
+                && let ElementKind::TextCard { title, body, .. } = &mut el.kind
+            {
+                *title = next_title;
+                *body = next_body;
+            }
+            self.sync_change_notification(cx);
+        }
+        cx.notify();
     }
 }
 
@@ -1862,6 +2049,14 @@ fn remap_element_between_rects(
             let r = RectF::new(origin.x, origin.y, size.x, size.y).normalized();
             *origin = map_pt(Vec2::new(r.x, r.y));
             *size = Vec2::new((r.w * sx).max(1.0), (r.h * sy).max(1.0));
+        }
+        ElementKind::NoteCard { origin, size, .. } | ElementKind::TextCard { origin, size, .. } => {
+            let r = RectF::new(origin.x, origin.y, size.x, size.y).normalized();
+            *origin = map_pt(Vec2::new(r.x, r.y));
+            *size = Vec2::new(
+                (r.w * sx).max(CARD_MIN_WIDTH),
+                (r.h * sy).max(CARD_MIN_HEIGHT),
+            );
         }
         ElementKind::Connector { start, end, .. } => {
             *start = map_pt(*start);

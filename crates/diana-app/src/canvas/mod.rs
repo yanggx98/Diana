@@ -4,27 +4,43 @@ mod interaction;
 mod render;
 mod toolbar;
 
-use std::{cell::Cell, collections::HashMap, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    cell::Cell,
+    collections::HashMap,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
 
 use diana_core::canvas::{
     ArrowHead, CanvasBackground, CanvasColor, CanvasDoc, CanvasElement, CanvasHistory,
-    ConnectorBinding, ConnectorSnap, CornerRadius, ElementKind, ElementStyle, FillStyle, RectF,
-    ResizeHandle, SmartGuideLine, StrokeFeel, StrokeWidth, TextAlign, Vec2, decode_base64,
-    doc_bounds, element_bounds, to_svg,
+    ConnectorBinding, ConnectorSnap, CornerRadius, DEFAULT_NOTE_CARD_SIZE, ElementKind,
+    ElementStyle, FillStyle, RectF, ResizeHandle, SmartGuideLine, StrokeFeel, StrokeWidth,
+    TextAlign, Vec2, decode_base64, doc_bounds, element_bounds, relative_board_note_path,
+    resolve_board_note_path, rewrite_board_note_links, to_svg,
 };
 use gpui::{
-    Bounds, ClipboardItem, Context, CursorStyle, Entity, EventEmitter, ExternalPaths, FocusHandle,
-    Focusable, Hsla, Image, ImageFormat, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Pixels, Point, Render, RenderImage, Styled as _, Subscription, SvgRenderer,
-    SvgSize, Window, canvas, div, hsla, px,
+    AppContext as _, Bounds, ClipboardItem, Context, CursorStyle, Entity, EventEmitter,
+    ExternalPaths, FocusHandle, Focusable, Hsla, Image, ImageFormat, InteractiveElement as _,
+    IntoElement, MouseButton, ParentElement as _, Pixels, Point, Render, RenderImage,
+    StatefulInteractiveElement as _, Styled as _, Subscription, SvgRenderer, SvgSize, Window,
+    canvas, div, hsla, px,
 };
 use gpui_kit::{
-    component::{ActiveTheme as _, input::Input, input::InputState},
+    assets::IconName,
+    component::{
+        ActiveTheme as _, Icon, Sizable as _, StyledExt as _,
+        button::{Button, ButtonVariants as _},
+        h_flex,
+        input::{Input, InputEvent, InputState, Textarea, TextareaState},
+        v_flex,
+    },
     prelude::FluentBuilder as _,
 };
 use image::{ColorType, ImageEncoder as _, codecs::png::PngEncoder};
 
-use crate::popover;
+use crate::{i18n::tr, popover};
 
 /// Minimum zoom factor (`25%`).
 pub(crate) const MIN_ZOOM: f32 = 0.25;
@@ -34,6 +50,32 @@ pub(crate) const MAX_ZOOM: f32 = 4.0;
 pub(crate) const SELECTION_PAD_PX: f32 = 6.0;
 /// Radius of each of the 8 circular resize handles in screen pixels.
 pub(crate) const HANDLE_RADIUS_PX: f32 = 4.0;
+
+/// How [`CanvasView`] is hosted in the application UI.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CanvasHostMode {
+    /// Floating modal/fullscreen overlay editing an inline note drawing.
+    #[default]
+    Modal,
+    /// Embedded directly in the workspace main pane editing a standalone `.svg` whiteboard.
+    Embedded,
+}
+
+/// Live preview metadata resolved from a `.md` note on disk for rendering a [`ElementKind::NoteCard`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NoteCardPreview {
+    pub title: String,
+    pub excerpt: String,
+    pub missing: bool,
+}
+
+/// Entry shown in the searchable "Add note card" picker inside standalone whiteboards.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoardNoteItem {
+    pub path: PathBuf,
+    pub title: String,
+    pub folder: String,
+}
 
 /// Events emitted by [`CanvasView`] to the hosting workspace.
 #[derive(Clone, Debug)]
@@ -52,6 +94,10 @@ pub enum CanvasEvent {
     Closed,
     /// The current drawing was rasterized and copied to the system clipboard as PNG.
     CopiedPng,
+    /// The board document was modified (emitted in [`CanvasHostMode::Embedded`] for autosave).
+    Changed,
+    /// The user clicked or double-clicked a [`ElementKind::NoteCard`] to jump to that `.md` note.
+    OpenNote(PathBuf),
 }
 
 /// Active drawing or manipulation tool in [`CanvasView`].
@@ -68,6 +114,7 @@ pub enum CanvasTool {
     Line,
     Arrow,
     Text,
+    TextCard,
     Eraser,
 }
 
@@ -154,11 +201,23 @@ pub(crate) struct TextEditState {
     pub _sub: Subscription,
 }
 
-/// Native GPUI vector drawing canvas overlay view.
+/// Active inline multi-line editor session for a [`ElementKind::TextCard`].
+pub(crate) struct CardEditState {
+    pub element_id: u64,
+    pub title_input: Entity<InputState>,
+    pub body_input: Entity<TextareaState>,
+    pub _title_sub: Subscription,
+    pub _body_sub: Subscription,
+}
+
+/// Native GPUI vector drawing canvas overlay view (also embeds directly in the main pane for standalone boards).
 pub struct CanvasView {
+    pub(crate) host_mode: CanvasHostMode,
     pub(crate) doc: CanvasDoc,
     pub(crate) history: CanvasHistory,
+    pub(crate) last_notified_rev: u64,
     pub(crate) target_path: Option<PathBuf>,
+    pub(crate) vault_root: Option<PathBuf>,
     pub(crate) expected_hash: Option<[u8; 32]>,
 
     pub(crate) tool: CanvasTool,
@@ -166,6 +225,10 @@ pub struct CanvasView {
     pub(crate) snap_to_grid: bool,
     pub(crate) fullscreen: bool,
     pub(crate) style_popover_open: bool,
+    pub(crate) note_picker_open: bool,
+    pub(crate) note_picker_input: Option<Entity<InputState>>,
+    pub(crate) _note_picker_sub: Option<Subscription>,
+    pub(crate) note_picker_query: String,
     pub(crate) confirm_close: bool,
     pub(crate) copied_png: bool,
 
@@ -186,7 +249,10 @@ pub struct CanvasView {
     pub(crate) clipboard: Vec<CanvasElement>,
     pub(crate) paste_step: u32,
     pub(crate) image_cache: HashMap<u64, Arc<RenderImage>>,
+    pub(crate) note_previews: HashMap<String, NoteCardPreview>,
+    pub(crate) available_notes: Vec<BoardNoteItem>,
     pub(crate) text_edit: Option<TextEditState>,
+    pub(crate) card_edit: Option<CardEditState>,
 
     pub(crate) canvas_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(crate) focus: FocusHandle,
@@ -210,15 +276,22 @@ impl CanvasView {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         Self {
+            host_mode: CanvasHostMode::Modal,
             doc: CanvasDoc::new(default_feel),
             history: CanvasHistory::new(),
+            last_notified_rev: 0,
             target_path: None,
+            vault_root: None,
             expected_hash: None,
             tool: CanvasTool::Pen,
             grid_mode: GridMode::Dots,
             snap_to_grid: true,
             fullscreen: false,
             style_popover_open: false,
+            note_picker_open: false,
+            note_picker_input: None,
+            _note_picker_sub: None,
+            note_picker_query: String::new(),
             confirm_close: false,
             copied_png: false,
             current_style: ElementStyle::default(),
@@ -237,7 +310,10 @@ impl CanvasView {
             clipboard: Vec::new(),
             paste_step: 0,
             image_cache: HashMap::new(),
+            note_previews: HashMap::new(),
+            available_notes: Vec::new(),
             text_edit: None,
+            card_edit: None,
             canvas_bounds: Rc::new(Cell::new(None)),
             focus,
         }
@@ -260,15 +336,22 @@ impl CanvasView {
             })
             .unwrap_or((0.0, 0.0));
         Self {
+            host_mode: CanvasHostMode::Modal,
             doc,
             history: CanvasHistory::new(),
+            last_notified_rev: 0,
             target_path: Some(path),
+            vault_root: None,
             expected_hash: Some(expected_hash),
             tool: CanvasTool::Select,
             grid_mode: GridMode::Dots,
             snap_to_grid: true,
             fullscreen: false,
             style_popover_open: false,
+            note_picker_open: false,
+            note_picker_input: None,
+            _note_picker_sub: None,
+            note_picker_query: String::new(),
             confirm_close: false,
             copied_png: false,
             current_style: ElementStyle::default(),
@@ -287,10 +370,267 @@ impl CanvasView {
             clipboard: Vec::new(),
             paste_step: 0,
             image_cache: HashMap::new(),
+            note_previews: HashMap::new(),
+            available_notes: Vec::new(),
             text_edit: None,
+            card_edit: None,
             canvas_bounds: Rc::new(Cell::new(None)),
             focus,
         }
+    }
+
+    /// Opens a standalone `.svg` whiteboard embedded directly inside the workspace main pane.
+    pub fn open_board(
+        path: PathBuf,
+        vault_root: PathBuf,
+        doc: CanvasDoc,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        let initial_pan = doc_bounds(&doc)
+            .map(|b| {
+                let c = b.center();
+                (-c.x, -c.y)
+            })
+            .unwrap_or((0.0, 0.0));
+        Self {
+            host_mode: CanvasHostMode::Embedded,
+            doc,
+            history: CanvasHistory::new(),
+            last_notified_rev: 0,
+            target_path: Some(path),
+            vault_root: Some(vault_root),
+            expected_hash: None,
+            tool: CanvasTool::Select,
+            grid_mode: GridMode::Dots,
+            snap_to_grid: true,
+            fullscreen: false,
+            style_popover_open: false,
+            note_picker_open: false,
+            note_picker_input: None,
+            _note_picker_sub: None,
+            note_picker_query: String::new(),
+            confirm_close: false,
+            copied_png: false,
+            current_style: ElementStyle::default(),
+            current_radius: CornerRadius::Medium,
+            current_start_head: ArrowHead::None,
+            current_end_head: ArrowHead::OpenV,
+            pan: initial_pan,
+            zoom: 1.0,
+            selected: Vec::new(),
+            drag: None,
+            space_held: false,
+            hovered_handle: None,
+            hovered_connector_endpoint: None,
+            snap_preview: None,
+            smart_guides: Vec::new(),
+            clipboard: Vec::new(),
+            paste_step: 0,
+            image_cache: HashMap::new(),
+            note_previews: HashMap::new(),
+            available_notes: Vec::new(),
+            text_edit: None,
+            card_edit: None,
+            canvas_bounds: Rc::new(Cell::new(None)),
+            focus,
+        }
+    }
+
+    /// Emits [`CanvasEvent::Changed`] once per history revision change in [`CanvasHostMode::Embedded`].
+    pub(crate) fn sync_change_notification(&mut self, cx: &mut Context<Self>) {
+        let rev = self.history.revision();
+        if rev != self.last_notified_rev {
+            self.last_notified_rev = rev;
+            if self.host_mode == CanvasHostMode::Embedded {
+                cx.emit(CanvasEvent::Changed);
+            }
+        }
+    }
+
+    /// Updates the standalone board's disk path after a rename or move.
+    pub fn set_board_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.target_path = Some(path);
+        cx.notify();
+    }
+
+    /// Updates the searchable list of vault Markdown notes shown in the "Add note card" picker.
+    pub fn set_available_notes(&mut self, notes: Vec<BoardNoteItem>, cx: &mut Context<Self>) {
+        self.available_notes = notes;
+        cx.notify();
+    }
+
+    /// Updates cached live Markdown previews for [`ElementKind::NoteCard`] elements in this board.
+    pub fn set_note_previews(
+        &mut self,
+        previews: HashMap<String, NoteCardPreview>,
+        cx: &mut Context<Self>,
+    ) {
+        for el in &mut self.doc.elements {
+            if let ElementKind::NoteCard {
+                note_path,
+                title,
+                excerpt,
+                ..
+            } = &mut el.kind
+                && let Some(preview) = previews.get(note_path)
+                && !preview.missing
+            {
+                *title = preview.title.clone();
+                *excerpt = preview.excerpt.clone();
+            }
+        }
+        self.note_previews = previews;
+        cx.notify();
+    }
+
+    /// Returns all unique `note_path` strings currently referenced by [`ElementKind::NoteCard`]s.
+    pub fn referenced_note_paths(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for el in &self.doc.elements {
+            if let ElementKind::NoteCard { note_path, .. } = &el.kind
+                && !out.contains(note_path)
+            {
+                out.push(note_path.clone());
+            }
+        }
+        out
+    }
+
+    /// Rewrites [`ElementKind::NoteCard`] relative paths inside this board after note/folder/board moves.
+    pub fn rewrite_note_links(
+        &mut self,
+        old_board_dir: &Path,
+        new_board_dir: &Path,
+        renames: &[(PathBuf, PathBuf)],
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let Some(root) = self.vault_root.clone() else {
+            return 0;
+        };
+        let snapshot = self.doc.clone();
+        let count =
+            rewrite_board_note_links(&mut self.doc, &root, old_board_dir, new_board_dir, renames);
+        if count > 0 {
+            self.history.push(snapshot);
+            self.sync_change_notification(cx);
+            cx.notify();
+        }
+        count
+    }
+
+    /// Inserts a [`ElementKind::NoteCard`] referencing `abs_note_path` at `screen_pos` (or viewport center).
+    pub fn add_note_card_at_screen(
+        &mut self,
+        abs_note_path: &Path,
+        title: String,
+        excerpt: String,
+        screen_pos: Option<Point<Pixels>>,
+        cx: &mut Context<Self>,
+    ) {
+        let world_center = screen_pos
+            .and_then(|pos| {
+                self.canvas_bounds
+                    .get()
+                    .map(|b| self.screen_to_canvas(b, pos))
+            })
+            .unwrap_or_else(|| Vec2::new(-self.pan.0 / self.zoom, -self.pan.1 / self.zoom));
+        self.add_note_card_at_world(abs_note_path, title, excerpt, world_center, cx);
+    }
+
+    /// Inserts a [`ElementKind::NoteCard`] centered at `world_center`.
+    pub fn add_note_card_at_world(
+        &mut self,
+        abs_note_path: &Path,
+        title: String,
+        excerpt: String,
+        world_center: Vec2,
+        cx: &mut Context<Self>,
+    ) {
+        let board_dir = self
+            .target_path
+            .as_deref()
+            .and_then(Path::parent)
+            .or(self.vault_root.as_deref());
+        let Some(board_dir) = board_dir else {
+            return;
+        };
+        let rel_path = relative_board_note_path(board_dir, abs_note_path);
+        let size = DEFAULT_NOTE_CARD_SIZE;
+        let raw_origin = Vec2::new(world_center.x - size.x * 0.5, world_center.y - size.y * 0.5);
+        let origin = self.maybe_snap_grid(raw_origin, false);
+
+        self.history.push(self.doc.clone());
+        let id = self.doc.push(
+            ElementKind::NoteCard {
+                origin,
+                size,
+                note_path: rel_path.clone(),
+                title: title.clone(),
+                excerpt: excerpt.clone(),
+            },
+            ElementStyle {
+                stroke: CanvasColor::Ink,
+                fill: FillStyle::Card,
+                ..ElementStyle::default()
+            },
+        );
+        self.note_previews.insert(
+            rel_path,
+            NoteCardPreview {
+                title,
+                excerpt,
+                missing: false,
+            },
+        );
+        self.selected = vec![id];
+        self.tool = CanvasTool::Select;
+        self.sync_change_notification(cx);
+        cx.notify();
+    }
+
+    /// Serializes the current document to standalone SVG bytes for workspace autosave.
+    pub fn export_svg_bytes(&mut self, cx: &mut Context<Self>) -> Result<Vec<u8>, String> {
+        if self.text_edit.is_some() {
+            self.commit_text_edit(cx);
+        }
+        if self.card_edit.is_some() {
+            self.commit_card_edit(cx);
+        }
+        let export_dark = self.export_dark_theme(cx.theme().is_dark());
+        to_svg(&self.doc, export_dark)
+            .map(String::into_bytes)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Marks the current history revision saved after an external workspace save finishes.
+    pub fn mark_saved_external(&mut self, cx: &mut Context<Self>) {
+        self.history.mark_saved();
+        self.confirm_close = false;
+        cx.notify();
+    }
+
+    /// Replaces the document from disk after an external non-conflicting change.
+    pub fn replace_doc_from_disk(&mut self, doc: CanvasDoc, cx: &mut Context<Self>) {
+        self.text_edit = None;
+        self.card_edit = None;
+        self.drag = None;
+        self.selected.clear();
+        self.doc = doc;
+        self.history = CanvasHistory::new();
+        self.last_notified_rev = self.history.revision();
+        cx.notify();
+    }
+
+    /// Resolves a [`ElementKind::NoteCard`]'s relative `note_path` into an absolute vault path.
+    pub(crate) fn resolve_note_card_path(&self, note_path: &str) -> Option<PathBuf> {
+        let vault_root = self.vault_root.as_deref()?;
+        let board_dir = self
+            .target_path
+            .as_deref()
+            .and_then(Path::parent)
+            .unwrap_or(vault_root);
+        resolve_board_note_path(vault_root, board_dir, note_path)
     }
 
     /// Whether the document has unsaved edits since opening or last save.
@@ -321,8 +661,15 @@ impl CanvasView {
         if self.text_edit.is_some() {
             self.commit_text_edit(cx);
         }
+        if self.card_edit.is_some() {
+            self.commit_card_edit(cx);
+        }
+        if self.host_mode == CanvasHostMode::Embedded {
+            return;
+        }
         if self.is_dirty() {
             self.style_popover_open = false;
+            self.note_picker_open = false;
             self.confirm_close = true;
             cx.notify();
         } else {
@@ -334,6 +681,9 @@ impl CanvasView {
     pub fn trigger_save(&mut self, cx: &mut Context<Self>) {
         if self.text_edit.is_some() {
             self.commit_text_edit(cx);
+        }
+        if self.card_edit.is_some() {
+            self.commit_card_edit(cx);
         }
         let export_dark = self.export_dark_theme(cx.theme().is_dark());
         match to_svg(&self.doc, export_dark) {
@@ -362,6 +712,9 @@ impl CanvasView {
     pub(crate) fn copy_as_png(&mut self, cx: &mut Context<Self>) {
         if self.text_edit.is_some() {
             self.commit_text_edit(cx);
+        }
+        if self.card_edit.is_some() {
+            self.commit_card_edit(cx);
         }
         let export_dark = self.export_dark_theme(cx.theme().is_dark());
         let doc = self.doc.clone();
@@ -527,7 +880,8 @@ impl CanvasView {
             CanvasTool::Select => CursorStyle::Arrow,
             CanvasTool::Hand => CursorStyle::OpenHand,
             CanvasTool::Text => CursorStyle::IBeam,
-            CanvasTool::Pen
+            CanvasTool::TextCard
+            | CanvasTool::Pen
             | CanvasTool::Highlighter
             | CanvasTool::Rect
             | CanvasTool::Ellipse
@@ -667,84 +1021,103 @@ impl Render for CanvasView {
 
         let cursor = self.active_cursor();
         let text_overlay = self.render_text_input_overlay(cx);
+        let card_overlay = self.render_card_edit_overlay(cx);
         let top_center_pill = self.render_top_center_pill(cx);
         let style_popover = self
             .style_popover_open
             .then(|| self.render_style_popover(cx));
+        let note_picker = self
+            .note_picker_open
+            .then(|| self.render_note_picker_popover(cx));
         let top_right_pill = self.render_top_right_pill(cx);
         let bottom_left_pill = self.render_bottom_left_pill(cx);
         let context_bar = self.render_context_mini_bar(cx);
-        let confirm_dialog = self.confirm_close.then(|| self.render_confirm_close(cx));
+        let confirm_dialog = (self.host_mode == CanvasHostMode::Modal && self.confirm_close)
+            .then(|| self.render_confirm_close(cx));
 
-        div()
-            .id("canvas-backdrop")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::on_key_down))
-            .on_key_up(cx.listener(Self::on_key_up))
-            .absolute()
-            .inset_0()
-            .bg(backdrop_color)
-            .flex()
-            .items_center()
-            .justify_center()
-            .when(!fullscreen, |d| d.p(px(24.0)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.request_close(cx);
-                }),
+        let inner = div()
+            .id("canvas-modal")
+            .relative()
+            .w_full()
+            .h_full()
+            .bg(bg)
+            .overflow_hidden()
+            .when(
+                self.host_mode == CanvasHostMode::Modal && !fullscreen,
+                |d| {
+                    d.rounded(px(popover::DIALOG_RADIUS))
+                        .border_1()
+                        .border_color(border)
+                        .shadow(popover::dialog_shadows(dark))
+                },
             )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            // Interactive drawing surface
             .child(
                 div()
-                    .id("canvas-modal")
-                    .relative()
-                    .w_full()
-                    .h_full()
-                    .bg(bg)
-                    .overflow_hidden()
-                    .when(!fullscreen, |d| {
-                        d.rounded(px(popover::DIALOG_RADIUS))
-                            .border_1()
-                            .border_color(border)
-                            .shadow(popover::dialog_shadows(dark))
-                    })
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                    // Interactive drawing surface
-                    .child(
-                        div()
-                            .id("canvas-surface-wrap")
-                            .absolute()
-                            .inset_0()
-                            .cursor(cursor)
-                            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_left_mouse_down))
-                            .on_mouse_down(
-                                MouseButton::Middle,
-                                cx.listener(Self::on_middle_mouse_down),
-                            )
-                            .on_mouse_move(cx.listener(Self::on_mouse_move))
-                            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
-                            .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
-                            .on_scroll(cx.listener(Self::on_scroll_wheel))
-                            .on_drop::<ExternalPaths>(cx.listener(Self::on_files_dropped))
-                            .child(drawing_surface),
-                    )
-                    // Floating text input overlay (when placing / editing Text element)
-                    .when_some(text_overlay, |d, overlay| d.child(overlay))
-                    // Contextual floating mini-bar above selected element(s)
-                    .when_some(context_bar, |d, bar| d.child(bar))
-                    // Top-center compact tool pill
-                    .child(top_center_pill)
-                    // On-demand full style popover below top-center pill
-                    .when_some(style_popover, |d, pop| d.child(pop))
-                    // Top-right action pill
-                    .child(top_right_pill)
-                    // Bottom-left undo/redo + zoom pill
-                    .child(bottom_left_pill)
-                    // In-view unsaved changes confirmation overlay
-                    .when_some(confirm_dialog, |d, dlg| d.child(dlg)),
+                    .id("canvas-surface-wrap")
+                    .absolute()
+                    .inset_0()
+                    .cursor(cursor)
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_left_mouse_down))
+                    .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_middle_mouse_down))
+                    .on_mouse_move(cx.listener(Self::on_mouse_move))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+                    .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
+                    .on_scroll(cx.listener(Self::on_scroll_wheel))
+                    .on_drop::<ExternalPaths>(cx.listener(Self::on_files_dropped))
+                    .child(drawing_surface),
             )
+            // Inline text input overlay (when placing / editing Text or shape label)
+            .when_some(text_overlay, |d, overlay| d.child(overlay))
+            // Inline multi-line TextCard editor overlay
+            .when_some(card_overlay, |d, overlay| d.child(overlay))
+            // Contextual floating mini-bar above selected element(s)
+            .when_some(context_bar, |d, bar| d.child(bar))
+            // Top-center compact tool pill
+            .child(top_center_pill)
+            // On-demand full style popover below top-center pill
+            .when_some(style_popover, |d, pop| d.child(pop))
+            // Searchable Note Card picker below top-center pill (standalone boards)
+            .when_some(note_picker, |d, pop| d.child(pop))
+            // Top-right action pill
+            .child(top_right_pill)
+            // Bottom-left undo/redo + zoom pill
+            .child(bottom_left_pill)
+            // In-view unsaved changes confirmation overlay (Modal mode only)
+            .when_some(confirm_dialog, |d, dlg| d.child(dlg));
+
+        if self.host_mode == CanvasHostMode::Embedded {
+            div()
+                .id("canvas-embedded-root")
+                .track_focus(&self.focus)
+                .on_key_down(cx.listener(Self::on_key_down))
+                .on_key_up(cx.listener(Self::on_key_up))
+                .size_full()
+                .child(inner)
+        } else {
+            div()
+                .id("canvas-backdrop")
+                .track_focus(&self.focus)
+                .on_key_down(cx.listener(Self::on_key_down))
+                .on_key_up(cx.listener(Self::on_key_up))
+                .absolute()
+                .inset_0()
+                .bg(backdrop_color)
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(!fullscreen, |d| d.p(px(24.0)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.request_close(cx);
+                    }),
+                )
+                .child(inner)
+        }
     }
 }
 
@@ -884,6 +1257,233 @@ impl CanvasView {
                 .child(input)
                 .into_any_element(),
         )
+    }
+
+    /// Renders the inline multi-line card editor positioned directly over a [`ElementKind::TextCard`].
+    fn render_card_edit_overlay(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let edit = self.card_edit.as_ref()?;
+        let bounds = self.canvas_bounds.get()?;
+        let el = self.doc.get(edit.element_id)?;
+        let r = element_bounds(el).normalized();
+        let (x0, y0) = self.canvas_to_local(bounds, Vec2::new(r.left(), r.top()));
+        let (x1, y1) = self.canvas_to_local(bounds, Vec2::new(r.right(), r.bottom()));
+        let vw = f32::from(bounds.size.width);
+        let vh = f32::from(bounds.size.height);
+        let card_w = (x1 - x0).max(200.0);
+        let card_h = (y1 - y0).max(120.0);
+        let left = x0.clamp(8.0, (vw - card_w - 8.0).max(8.0));
+        let top = y0.clamp(56.0, (vh - card_h - 8.0).max(56.0));
+        let dark = cx.theme().is_dark();
+        let fg = rgba_to_hsla(CanvasColor::Ink.stroke_rgba(dark));
+        let card_bg = rgba_to_hsla(CanvasColor::card_fill_rgba(dark));
+        let accent = selection_accent_color(dark);
+        let body_h = (card_h - 46.0).max(56.0);
+
+        Some(
+            v_flex()
+                .id("canvas-card-edit-overlay")
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(card_w))
+                .h(px(card_h))
+                .rounded(px(10.0))
+                .bg(card_bg)
+                .border_2()
+                .border_color(accent)
+                .shadow(popover::menu_shadows(dark))
+                .overflow_hidden()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                    let mods = &event.keystroke.modifiers;
+                    if event.keystroke.key == "escape"
+                        || (event.keystroke.key == "enter" && mods.secondary(cx))
+                    {
+                        cx.stop_propagation();
+                        this.commit_card_edit(cx);
+                        this.focus.focus(window, cx);
+                    }
+                }))
+                .child(
+                    h_flex()
+                        .h(px(34.0))
+                        .px_2p5()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(cx.theme().border.opacity(0.7))
+                        .child(
+                            Input::new(&edit.title_input)
+                                .appearance(false)
+                                .w_full()
+                                .px_0()
+                                .py_0()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(fg),
+                        ),
+                )
+                .child(
+                    div().flex_1().px_2().py_1().child(
+                        Textarea::new(&edit.body_input)
+                            .appearance(false)
+                            .h(px(body_h))
+                            .text_xs()
+                            .text_color(fg),
+                    ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Toggles the searchable "Add note card" popover inside standalone whiteboards.
+    pub(crate) fn toggle_note_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.note_picker_open {
+            self.close_note_picker(cx);
+            return;
+        }
+        self.style_popover_open = false;
+        self.note_picker_open = true;
+        self.note_picker_query.clear();
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr("canvas_note_picker_placeholder"))
+        });
+        input.update(cx, |state, cx| state.focus(window, cx));
+        let sub = cx.subscribe(&input, |this, state, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.note_picker_query = state.read(cx).value().to_string();
+                cx.notify();
+            }
+        });
+        self.note_picker_input = Some(input);
+        self._note_picker_sub = Some(sub);
+        cx.notify();
+    }
+
+    pub(crate) fn close_note_picker(&mut self, cx: &mut Context<Self>) {
+        if self.note_picker_open {
+            self.note_picker_open = false;
+            self.note_picker_input = None;
+            self._note_picker_sub = None;
+            self.note_picker_query.clear();
+            cx.notify();
+        }
+    }
+
+    fn render_note_picker_popover(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let t = cx.theme();
+        let dark = t.is_dark();
+        let query = self.note_picker_query.trim().to_lowercase();
+        let matches: Vec<BoardNoteItem> = self
+            .available_notes
+            .iter()
+            .filter(|item| {
+                query.is_empty()
+                    || item.title.to_lowercase().contains(&query)
+                    || item.folder.to_lowercase().contains(&query)
+            })
+            .take(12)
+            .cloned()
+            .collect();
+
+        let list = if matches.is_empty() {
+            div()
+                .px_2()
+                .py_3()
+                .text_xs()
+                .text_color(t.muted_foreground)
+                .child(tr("canvas_note_picker_empty"))
+                .into_any_element()
+        } else {
+            v_flex()
+                .gap_0p5()
+                .children(matches.into_iter().enumerate().map(|(idx, item)| {
+                    let path = item.path.clone();
+                    let title = item.title.clone();
+                    let folder = item.folder.clone();
+                    let hover = t.list_hover;
+                    h_flex()
+                        .id(("canvas-note-pick", idx))
+                        .px_2()
+                        .py_1()
+                        .gap_2()
+                        .items_center()
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .hover(move |d| d.bg(hover))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let excerpt = std::fs::read_to_string(&path)
+                                .map(|text| diana_core::canvas::extract_note_preview(&text, 6))
+                                .unwrap_or_default();
+                            this.add_note_card_at_screen(&path, title.clone(), excerpt, None, cx);
+                            this.close_note_picker(cx);
+                            this.focus.focus(window, cx);
+                        }))
+                        .child(
+                            Icon::new(IconName::FileText)
+                                .xsmall()
+                                .text_color(t.muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_xs()
+                                .text_color(t.foreground)
+                                .truncate()
+                                .child(item.title),
+                        )
+                        .when(!folder.is_empty(), |d| {
+                            d.child(div().text_xs().text_color(t.muted_foreground).child(folder))
+                        })
+                }))
+                .into_any_element()
+        };
+
+        div()
+            .absolute()
+            .top(px(58.0))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(
+                v_flex()
+                    .id("canvas-note-picker")
+                    .w(px(300.0))
+                    .p_2()
+                    .gap_2()
+                    .rounded(px(12.0))
+                    .bg(t.popover.opacity(0.97))
+                    .border_1()
+                    .border_color(popover::border_color(cx))
+                    .shadow(popover::menu_shadows(dark))
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "escape" {
+                            cx.stop_propagation();
+                            this.close_note_picker(cx);
+                            this.focus.focus(window, cx);
+                        }
+                    }))
+                    .when_some(self.note_picker_input.as_ref(), |d, input| {
+                        d.child(Input::new(input).xsmall())
+                    })
+                    .child(list)
+                    .child(
+                        h_flex().justify_end().child(
+                            Button::new("canvas-note-picker-close")
+                                .ghost()
+                                .xsmall()
+                                .label(tr("cancel"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_note_picker(cx);
+                                    this.focus.focus(window, cx);
+                                })),
+                        ),
+                    ),
+            )
+            .into_any_element()
     }
 }
 

@@ -77,10 +77,10 @@ pub fn to_svg(doc: &CanvasDoc, dark: bool) -> Result<String, CanvasError> {
         r#"<metadata id="{METADATA_ID}"><![CDATA[{safe_json}]]></metadata>"#,
     );
 
-    // Emit <defs> clip paths for elements using patterned/textured fills.
+    // Emit <defs> clip paths for elements using patterned/textured fills or whiteboard cards.
     let mut has_defs = false;
     for (idx, el) in doc.elements.iter().enumerate() {
-        if el.kind.is_fillable() && is_textured_fill(el.style.fill) {
+        if (el.kind.is_fillable() && is_textured_fill(el.style.fill)) || el.kind.is_card() {
             if !has_defs {
                 out.push_str("<defs>\n");
                 has_defs = true;
@@ -207,6 +207,20 @@ fn write_shape_clip_primitive(out: &mut String, kind: &ElementKind) {
             let r = RectF::new(origin.x, origin.y, size.x, size.y).normalized();
             let pts = diamond_points_attr(r);
             let _ = write!(out, r#"<polygon points="{pts}"/>"#);
+        }
+        ElementKind::NoteCard { origin, size, .. } | ElementKind::TextCard { origin, size, .. } => {
+            let r = RectF::new(origin.x, origin.y, size.x, size.y).normalized();
+            let rad = 10.0_f32.min(r.w * 0.5).min(r.h * 0.5);
+            let _ = write!(
+                out,
+                r#"<rect x="{}" y="{}" width="{}" height="{}" rx="{}" ry="{}"/>"#,
+                fmt_num(r.x),
+                fmt_num(r.y),
+                fmt_num(r.w),
+                fmt_num(r.h),
+                fmt_num(rad),
+                fmt_num(rad),
+            );
         }
         _ => {}
     }
@@ -453,6 +467,45 @@ fn render_element(out: &mut String, el: &CanvasElement, idx: usize, feel: Stroke
                 fmt_num(r.h),
             );
         }
+        ElementKind::NoteCard {
+            origin,
+            size,
+            title,
+            excerpt,
+            ..
+        } => {
+            write_card_svg(
+                out,
+                CardSvg {
+                    rect: RectF::new(origin.x, origin.y, size.x, size.y).normalized(),
+                    clip_id: &format!("clip-{idx}-{}", el.id),
+                    title,
+                    body: excerpt,
+                    is_note_card: true,
+                    accent: &el.style.stroke,
+                    dark,
+                },
+            );
+        }
+        ElementKind::TextCard {
+            origin,
+            size,
+            title,
+            body,
+        } => {
+            write_card_svg(
+                out,
+                CardSvg {
+                    rect: RectF::new(origin.x, origin.y, size.x, size.y).normalized(),
+                    clip_id: &format!("clip-{idx}-{}", el.id),
+                    title,
+                    body,
+                    is_note_card: false,
+                    accent: &el.style.stroke,
+                    dark,
+                },
+            );
+        }
         ElementKind::Text {
             origin,
             content,
@@ -589,6 +642,148 @@ fn render_fill(
             out.push_str("</g>\n");
         }
     }
+}
+
+struct CardSvg<'a> {
+    rect: RectF,
+    clip_id: &'a str,
+    title: &'a str,
+    body: &'a str,
+    is_note_card: bool,
+    accent: &'a CanvasColor,
+    dark: bool,
+}
+
+fn write_card_svg(out: &mut String, card: CardSvg<'_>) {
+    let r = card.rect;
+    let rad = 10.0_f32.min(r.w * 0.5).min(r.h * 0.5);
+    let card_bg = CanvasColor::card_fill_rgba(card.dark).to_hex();
+    let tint = card.accent.tint_rgba(card.dark);
+    let accent_hex = card.accent.stroke_hex(card.dark);
+    let fg_hex = CanvasColor::Ink.stroke_hex(card.dark);
+    let muted_hex = CanvasColor::Gray.stroke_hex(card.dark);
+    let border_hex = if *card.accent == CanvasColor::Ink {
+        if card.dark { "#33333b" } else { "#d4d8e0" }.to_owned()
+    } else {
+        accent_hex.clone()
+    };
+    let header_h = 34.0_f32;
+    let has_header = card.is_note_card || !card.title.trim().is_empty();
+
+    // 1. Opaque card background + optional subtle semantic tint
+    let _ = writeln!(
+        out,
+        r#"<rect x="{}" y="{}" width="{}" height="{}" rx="{}" ry="{}" fill="{card_bg}" stroke="none"/>"#,
+        fmt_num(r.x),
+        fmt_num(r.y),
+        fmt_num(r.w),
+        fmt_num(r.h),
+        fmt_num(rad),
+        fmt_num(rad),
+    );
+    if *card.accent != CanvasColor::Ink {
+        let _ = writeln!(
+            out,
+            r#"<rect x="{}" y="{}" width="{}" height="{}" rx="{}" ry="{}" fill="{}" fill-opacity="{}" stroke="none"/>"#,
+            fmt_num(r.x),
+            fmt_num(r.y),
+            fmt_num(r.w),
+            fmt_num(r.h),
+            fmt_num(rad),
+            fmt_num(rad),
+            tint.to_hex(),
+            fmt_alpha(tint.a * 0.65),
+        );
+    }
+
+    // 2. Clipped interior: top accent bar, header title, divider, and multi-line body preview
+    let _ = writeln!(out, r#"<g clip-path="url(#{})">"#, card.clip_id);
+    if *card.accent != CanvasColor::Ink || card.is_note_card {
+        let strip_hex = if *card.accent == CanvasColor::Ink {
+            CanvasColor::Blue.stroke_hex(card.dark)
+        } else {
+            accent_hex
+        };
+        let _ = writeln!(
+            out,
+            r#"<rect x="{}" y="{}" width="{}" height="3" fill="{strip_hex}" fill-opacity="0.75"/>"#,
+            fmt_num(r.x),
+            fmt_num(r.y),
+            fmt_num(r.w),
+        );
+    }
+
+    let pad_x = 12.0_f32;
+    let body_top = if has_header {
+        let title_text = if card.title.trim().is_empty() {
+            "Note"
+        } else {
+            card.title.trim()
+        };
+        let _ = writeln!(
+            out,
+            r#"<text x="{}" y="{}" fill="{fg_hex}" font-family="{}" font-size="13.5" font-weight="600" xml:space="preserve">{}</text>"#,
+            fmt_num(r.x + pad_x),
+            fmt_num(r.y + 23.0),
+            escape_xml_attr(SVG_FONT_FAMILY),
+            escape_xml_text(title_text),
+        );
+        let div_y = r.y + header_h;
+        let _ = writeln!(
+            out,
+            r#"<line x1="{}" y1="{}" x2="{}" y2="{}" stroke="{muted_hex}" stroke-opacity="0.22" stroke-width="1"/>"#,
+            fmt_num(r.x),
+            fmt_num(div_y),
+            fmt_num(r.x + r.w),
+            fmt_num(div_y),
+        );
+        div_y + 18.0
+    } else {
+        r.y + 24.0
+    };
+
+    if !card.body.trim().is_empty() {
+        let body_fs = 12.0_f32;
+        let line_h = 17.5_f32;
+        let max_lines = (((r.bottom() - body_top) / line_h).floor() as usize).clamp(1, 24);
+        let _ = write!(
+            out,
+            r#"<text x="{}" y="{}" fill="{}" font-family="{}" font-size="{}" xml:space="preserve">"#,
+            fmt_num(r.x + pad_x),
+            fmt_num(body_top),
+            if card.is_note_card {
+                &muted_hex
+            } else {
+                &fg_hex
+            },
+            escape_xml_attr(SVG_FONT_FAMILY),
+            fmt_num(body_fs),
+        );
+        for (line_idx, line) in card.body.split('\n').take(max_lines).enumerate() {
+            let dy = if line_idx == 0 { 0.0 } else { line_h };
+            let _ = write!(
+                out,
+                r#"<tspan x="{}" dy="{}">{}</tspan>"#,
+                fmt_num(r.x + pad_x),
+                fmt_num(dy),
+                escape_xml_text(line),
+            );
+        }
+        out.push_str("</text>\n");
+    }
+    out.push_str("</g>\n");
+
+    // 3. Crisp 1.3 px rounded card border
+    let _ = writeln!(
+        out,
+        r#"<rect x="{}" y="{}" width="{}" height="{}" rx="{}" ry="{}" fill="none" stroke="{border_hex}" stroke-width="1.3"/>"#,
+        fmt_num(r.x),
+        fmt_num(r.y),
+        fmt_num(r.w),
+        fmt_num(r.h),
+        fmt_num(rad),
+        fmt_num(rad),
+    );
 }
 
 fn write_filled_shape(out: &mut String, kind: &ElementKind, fill_hex: &str, fill_opacity: f32) {
@@ -1312,6 +1507,99 @@ mod tests {
         ] {
             assert!(!is_canvas_svg(bad));
             assert!(matches!(from_svg(bad), Err(CanvasError::UnsafeSvg(_))));
+        }
+    }
+
+    #[test]
+    fn phase3_note_card_text_card_preview_and_link_rewrite_round_trip() {
+        use super::super::{
+            extract_note_preview, rewrite_board_note_links, shape_snap_points,
+            snap_connector_to_shapes, translate_element, update_bound_connectors,
+        };
+        let mut doc = CanvasDoc::new(StrokeFeel::Crisp);
+        let note_id = doc.push(
+            ElementKind::NoteCard {
+                origin: Vec2::new(40.0, 40.0),
+                size: Vec2::new(260.0, 180.0),
+                note_path: "Projects/Diana.md".into(),
+                title: "Diana".into(),
+                excerpt: extract_note_preview(
+                    "---\ntags: [rust]\n---\n# Heading\n- [x] Done task\nSee [Guide](guide.md) and **bold**.",
+                    4,
+                ),
+            },
+            ElementStyle {
+                stroke: CanvasColor::Blue,
+                ..ElementStyle::default()
+            },
+        );
+        let text_id = doc.push(
+            ElementKind::TextCard {
+                origin: Vec2::new(360.0, 40.0),
+                size: Vec2::new(240.0, 150.0),
+                title: "Ideas".into(),
+                body: "First line\nSecond line".into(),
+            },
+            ElementStyle {
+                stroke: CanvasColor::Amber,
+                ..ElementStyle::default()
+            },
+        );
+
+        // Snap a connector between the two cards and verify dynamic follow.
+        let right_mid = shape_snap_points(doc.get(note_id).unwrap())[5];
+        let left_mid = shape_snap_points(doc.get(text_id).unwrap())[7];
+        let snap_a = snap_connector_to_shapes(&doc, right_mid, None, 10.0, 8.0).unwrap();
+        let snap_b = snap_connector_to_shapes(&doc, left_mid, None, 10.0, 8.0).unwrap();
+        assert_eq!(snap_a.binding.element_id, note_id);
+        assert_eq!(snap_b.binding.element_id, text_id);
+
+        let conn_id = doc.push(
+            ElementKind::Connector {
+                start: snap_a.point,
+                end: snap_b.point,
+                start_head: ArrowHead::None,
+                end_head: ArrowHead::OpenV,
+                start_binding: Some(snap_a.binding),
+                end_binding: Some(snap_b.binding),
+            },
+            ElementStyle::default(),
+        );
+        translate_element(doc.get_mut(note_id).unwrap(), 20.0, 40.0);
+        update_bound_connectors(&mut doc, &[note_id]);
+        if let ElementKind::Connector { start, .. } = &doc.get(conn_id).unwrap().kind {
+            assert!((start.x - (right_mid.x + 20.0)).abs() < 0.01);
+            assert!((start.y - (right_mid.y + 40.0)).abs() < 0.01);
+        }
+
+        // Verify SVG round-trip & preview extraction.
+        let svg = to_svg(&doc, false).expect("serialize phase 3 board");
+        assert!(svg.contains("Diana"));
+        assert!(svg.contains("☑ Done task"));
+        assert!(svg.contains("Ideas"));
+        let restored = from_svg(&svg).expect("round-trip phase 3 board");
+        assert_eq!(restored, doc);
+
+        // Verify note link rewriting on note rename and board move.
+        let root = std::path::PathBuf::from("vault");
+        let old_note = root.join("Projects").join("Diana.md");
+        let new_note = root.join("Work").join("Diana App.md");
+        let rewritten = rewrite_board_note_links(
+            &mut doc,
+            &root,
+            &root,
+            &root.join("Boards"),
+            &[(old_note, new_note)],
+        );
+        assert_eq!(rewritten, 1);
+        match &doc.get(note_id).unwrap().kind {
+            ElementKind::NoteCard {
+                note_path, title, ..
+            } => {
+                assert_eq!(note_path, "../Work/Diana App.md");
+                assert_eq!(title, "Diana App");
+            }
+            other => panic!("expected NoteCard, got {other:?}"),
         }
     }
 }
