@@ -3,24 +3,26 @@
 use std::f32::consts::FRAC_PI_4;
 
 use diana_core::canvas::{
-    ArrowHead, CanvasColor, CanvasElement, ConnectorBinding, ConnectorSnap, CornerRadius,
-    DEFAULT_FONT_SIZE, ElementKind, ElementStyle, FillStyle, GRID_STEP, RectF, ResizeHandle,
-    StrokeStyle, StrokeWidth, TextAlign, Vec2, bring_to_front, detach_bindings_for_deleted,
-    element_bounds, elements_in_rect, hit_test, hit_test_handle, resize_element_from, resize_rect,
-    send_to_back, simplify_freehand, snap_connector_to_shapes, snap_point, snap_rect,
-    translate_element, update_bound_connectors,
+    AlignOp, ArrowHead, CanvasColor, CanvasElement, ConnectorBinding, ConnectorSnap, CornerRadius,
+    DEFAULT_FONT_SIZE, DistributeOp, ElementKind, ElementStyle, FillStyle, GRID_STEP,
+    MAX_IMAGE_BASE64_BYTES, RectF, ResizeHandle, SHAPE_LABEL_FONT_SIZE, StrokeStyle, StrokeWidth,
+    TextAlign, Vec2, align_elements, bring_to_front, compute_smart_guides,
+    detach_bindings_for_deleted, distribute_elements, duplicate_elements, element_bounds,
+    elements_in_rect, encode_base64, expand_selection_with_groups, group_elements, hit_test,
+    hit_test_handle, paste_elements, resize_element_from, resize_rect, send_to_back,
+    simplify_freehand, snap_connector_to_shapes, snap_point, snap_rect, translate_element,
+    ungroup_elements, update_bound_connectors,
 };
 use gpui::{
-    AppContext as _, Context, KeyDownEvent, KeyUpEvent, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ScrollDelta, ScrollEvent, Window,
+    AppContext as _, ClipboardEntry, Context, ExternalPaths, Image, ImageFormat, KeyDownEvent,
+    KeyUpEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollDelta, ScrollEvent, Window,
 };
 use gpui_kit::component::input::{InputEvent, InputState};
-
-use crate::i18n::tr;
+use image::{ColorType, ImageEncoder as _, codecs::png::PngEncoder};
 
 use super::{
     CanvasTool, CanvasView, ConnectorEndpoint, DragState, MAX_ZOOM, MIN_ZOOM, SELECTION_PAD_PX,
-    TextEditState,
+    TextEditState, TextEditTarget,
 };
 
 /// Minimum screen-pixel movement before recording a new freehand sample point.
@@ -31,6 +33,10 @@ const ERASER_TRAIL_MAX_POINTS: usize = 24;
 const CONNECTOR_VERTEX_SNAP_PX: f32 = 14.0;
 /// Screen-pixel snap radius for continuous shape edges when placing connector endpoints.
 const CONNECTOR_EDGE_SNAP_PX: f32 = 12.0;
+/// Screen-pixel snap threshold for smart alignment guides during drag movement.
+const SMART_GUIDE_SNAP_PX: f32 = 6.0;
+/// Maximum initial world dimension (px) for pasted or dropped annotation screenshots.
+const MAX_INSERTED_IMAGE_DIM: f32 = 640.0;
 
 impl CanvasView {
     /// Snaps `world` to the 20 px canvas grid when grid snapping is enabled and `Alt` is not held.
@@ -71,15 +77,23 @@ impl CanvasView {
     pub(crate) fn active_preview_element(&self) -> Option<CanvasElement> {
         let preview_id = self.doc.next_id();
         match &self.drag {
-            Some(DragState::CreateFreehand { points, .. }) if !points.is_empty() => {
-                Some(CanvasElement {
-                    id: preview_id,
-                    kind: ElementKind::Freehand {
+            Some(DragState::CreateFreehand {
+                points,
+                highlighter,
+                ..
+            }) if !points.is_empty() => Some(CanvasElement::new(
+                preview_id,
+                if *highlighter {
+                    ElementKind::Highlighter {
                         points: points.clone(),
-                    },
-                    style: self.current_style.clone(),
-                })
-            }
+                    }
+                } else {
+                    ElementKind::Freehand {
+                        points: points.clone(),
+                    }
+                },
+                self.current_style.clone(),
+            )),
             Some(DragState::CreateShape {
                 tool,
                 start_world,
@@ -96,11 +110,11 @@ impl CanvasView {
                     *end_binding,
                     *shift,
                 )?;
-                Some(CanvasElement {
-                    id: preview_id,
+                Some(CanvasElement::new(
+                    preview_id,
                     kind,
-                    style: self.current_style.clone(),
-                })
+                    self.current_style.clone(),
+                ))
             }
             _ => None,
         }
@@ -221,11 +235,12 @@ impl CanvasView {
                 });
                 cx.notify();
             }
-            CanvasTool::Pen => {
+            CanvasTool::Pen | CanvasTool::Highlighter => {
                 self.selected.clear();
                 self.drag = Some(DragState::CreateFreehand {
                     points: vec![world],
                     last_screen: event.position,
+                    highlighter: self.tool == CanvasTool::Highlighter,
                 });
                 cx.notify();
             }
@@ -342,24 +357,35 @@ impl CanvasView {
         // 2. Hit test elements from top to bottom.
         let tol = 6.0 / self.zoom;
         if let Some(hit_id) = hit_test(&self.doc, world, tol) {
-            // Double-click existing Text element to re-edit inline.
+            // Double-click existing Text element or fillable shape to edit its text/label inline.
             if event.click_count >= 2
-                && self
-                    .doc
-                    .get(hit_id)
-                    .is_some_and(|el| matches!(el.kind, ElementKind::Text { .. }))
+                && let Some(el) = self.doc.get(hit_id)
             {
-                self.selected = vec![hit_id];
-                self.sync_style_from_selection();
-                self.open_text_editor_for_existing(hit_id, window, cx);
-                return;
+                if matches!(el.kind, ElementKind::Text { .. }) {
+                    self.selected = vec![hit_id];
+                    self.sync_style_from_selection();
+                    self.open_text_editor_for_existing(hit_id, window, cx);
+                    return;
+                }
+                if el.kind.is_fillable() {
+                    self.selected = vec![hit_id];
+                    self.sync_style_from_selection();
+                    self.open_shape_label_editor(hit_id, window, cx);
+                    return;
+                }
             }
 
+            let group_ids = expand_selection_with_groups(&self.doc, &[hit_id]);
             if event.modifiers.shift {
-                if let Some(pos) = self.selected.iter().position(|&id| id == hit_id) {
-                    self.selected.remove(pos);
+                let all_selected = group_ids.iter().all(|id| self.selected.contains(id));
+                if all_selected {
+                    self.selected.retain(|id| !group_ids.contains(id));
                 } else {
-                    self.selected.push(hit_id);
+                    for id in group_ids {
+                        if !self.selected.contains(&id) {
+                            self.selected.push(id);
+                        }
+                    }
                 }
                 self.sync_style_from_selection();
                 cx.notify();
@@ -367,7 +393,7 @@ impl CanvasView {
             }
 
             if !self.selected.contains(&hit_id) {
-                self.selected = vec![hit_id];
+                self.selected = group_ids;
             }
             self.sync_style_from_selection();
             let originals: Vec<CanvasElement> = self
@@ -375,13 +401,12 @@ impl CanvasView {
                 .iter()
                 .filter_map(|id| self.doc.get(*id).cloned())
                 .collect();
-            let initial_origin = self
+            let initial_bounds = self
                 .selection_bounds()
-                .map(|b| Vec2::new(b.x, b.y))
-                .unwrap_or(world);
+                .unwrap_or_else(|| RectF::new(world.x, world.y, 0.0, 0.0));
             self.drag = Some(DragState::Move {
                 start_world: world,
-                initial_origin,
+                initial_bounds,
                 originals,
                 moved: false,
             });
@@ -508,7 +533,7 @@ impl CanvasView {
             }
             DragState::Move {
                 start_world,
-                initial_origin,
+                initial_bounds,
                 originals,
                 moved,
             } => {
@@ -518,16 +543,52 @@ impl CanvasView {
                     *moved = true;
                 }
                 if *moved {
-                    let has_grid_subject = originals
-                        .iter()
-                        .any(|o| !matches!(o.kind, ElementKind::Freehand { .. }));
-                    let delta = if self.snap_to_grid && !event.modifiers.alt && has_grid_subject {
-                        let snapped_origin = snap_point(*initial_origin + raw_delta, GRID_STEP);
-                        snapped_origin - *initial_origin
-                    } else {
-                        raw_delta
-                    };
                     let moved_ids: Vec<u64> = originals.iter().map(|o| o.id).collect();
+                    let has_grid_subject = originals.iter().any(|o| {
+                        !matches!(
+                            o.kind,
+                            ElementKind::Freehand { .. } | ElementKind::Highlighter { .. }
+                        )
+                    });
+                    let mut delta = raw_delta;
+                    if !event.modifiers.alt {
+                        let raw_rect = RectF::new(
+                            initial_bounds.x + raw_delta.x,
+                            initial_bounds.y + raw_delta.y,
+                            initial_bounds.w,
+                            initial_bounds.h,
+                        );
+                        let guide_snap = compute_smart_guides(
+                            &self.doc,
+                            raw_rect,
+                            &moved_ids,
+                            SMART_GUIDE_SNAP_PX / self.zoom,
+                        );
+                        let grid_origin = snap_point(
+                            Vec2::new(initial_bounds.x, initial_bounds.y) + raw_delta,
+                            GRID_STEP,
+                        );
+                        let grid_delta =
+                            grid_origin - Vec2::new(initial_bounds.x, initial_bounds.y);
+                        delta.x = if guide_snap.snapped_x {
+                            raw_delta.x + guide_snap.delta.x
+                        } else if self.snap_to_grid && has_grid_subject {
+                            grid_delta.x
+                        } else {
+                            raw_delta.x
+                        };
+                        delta.y = if guide_snap.snapped_y {
+                            raw_delta.y + guide_snap.delta.y
+                        } else if self.snap_to_grid && has_grid_subject {
+                            grid_delta.y
+                        } else {
+                            raw_delta.y
+                        };
+                        self.smart_guides = guide_snap.guides;
+                    } else {
+                        self.smart_guides.clear();
+                    }
+
                     for orig in originals.iter() {
                         if let Some(el) = self.doc.get_mut(orig.id) {
                             *el = orig.clone();
@@ -664,6 +725,7 @@ impl CanvasView {
             DragState::CreateFreehand {
                 points,
                 last_screen,
+                ..
             } => {
                 let dx = f32::from(event.position.x - last_screen.x);
                 let dy = f32::from(event.position.y - last_screen.y);
@@ -730,15 +792,21 @@ impl CanvasView {
         };
 
         match drag {
-            DragState::CreateFreehand { points, .. } => {
+            DragState::CreateFreehand {
+                points,
+                highlighter,
+                ..
+            } => {
                 if !points.is_empty() {
                     let eps = (1.2 / self.zoom).clamp(0.4, 2.5);
                     let simplified = simplify_freehand(&points, eps);
                     self.history.push(self.doc.clone());
-                    self.doc.push(
-                        ElementKind::Freehand { points: simplified },
-                        self.current_style.clone(),
-                    );
+                    let kind = if highlighter {
+                        ElementKind::Highlighter { points: simplified }
+                    } else {
+                        ElementKind::Freehand { points: simplified }
+                    };
+                    self.doc.push(kind, self.current_style.clone());
                 }
             }
             DragState::CreateShape {
@@ -769,12 +837,13 @@ impl CanvasView {
                 self.snap_preview = None;
             }
             DragState::Marquee { .. } => {
+                self.selected = expand_selection_with_groups(&self.doc, &self.selected);
                 self.sync_style_from_selection();
             }
-            DragState::Pan { .. }
-            | DragState::Move { .. }
-            | DragState::Resize { .. }
-            | DragState::Erase { .. } => {}
+            DragState::Move { .. } => {
+                self.smart_guides.clear();
+            }
+            DragState::Pan { .. } | DragState::Resize { .. } | DragState::Erase { .. } => {}
         }
 
         cx.notify();
@@ -880,6 +949,26 @@ impl CanvasView {
                     cx.notify();
                     return;
                 }
+                "c" => {
+                    self.copy_selected();
+                    return;
+                }
+                "v" => {
+                    self.paste_from_clipboard(cx);
+                    return;
+                }
+                "d" => {
+                    self.duplicate_selected(cx);
+                    return;
+                }
+                "g" if mods.shift => {
+                    self.ungroup_selected(cx);
+                    return;
+                }
+                "g" => {
+                    self.group_selected(cx);
+                    return;
+                }
                 _ => {}
             }
             return;
@@ -896,12 +985,30 @@ impl CanvasView {
                     cx.notify();
                 }
             }
+            "enter" => {
+                if self.selected.len() == 1
+                    && let Some(id) = self.selected.first().copied()
+                    && let Some(el) = self.doc.get(id)
+                {
+                    if matches!(el.kind, ElementKind::Text { .. }) {
+                        self.open_text_editor_for_existing(id, window, cx);
+                    } else if el.kind.is_fillable() {
+                        self.open_shape_label_editor(id, window, cx);
+                    }
+                }
+            }
             "escape" => {
-                if self.style_popover_open {
+                if self.drag.is_some() {
+                    self.drag = None;
+                    self.snap_preview = None;
+                    self.smart_guides.clear();
+                    cx.notify();
+                } else if self.style_popover_open {
                     self.style_popover_open = false;
                     cx.notify();
                 } else if !self.selected.is_empty() {
                     self.selected.clear();
+                    self.smart_guides.clear();
                     cx.notify();
                 } else {
                     self.request_close(cx);
@@ -919,6 +1026,7 @@ impl CanvasView {
             "v" | "1" => self.set_tool(CanvasTool::Select, cx),
             "h" => self.set_tool(CanvasTool::Hand, cx),
             "p" | "2" => self.set_tool(CanvasTool::Pen, cx),
+            "m" | "0" => self.set_tool(CanvasTool::Highlighter, cx),
             "r" | "3" => self.set_tool(CanvasTool::Rect, cx),
             "o" | "4" => self.set_tool(CanvasTool::Ellipse, cx),
             "d" | "5" => self.set_tool(CanvasTool::Diamond, cx),
@@ -949,6 +1057,12 @@ impl CanvasView {
     pub(crate) fn set_tool(&mut self, tool: CanvasTool, cx: &mut Context<Self>) {
         if self.tool != tool {
             self.tool = tool;
+            if tool == CanvasTool::Highlighter
+                && self.selected.is_empty()
+                && self.current_style.stroke == CanvasColor::Ink
+            {
+                self.current_style.stroke = CanvasColor::Amber;
+            }
             if tool != CanvasTool::Select {
                 self.hovered_handle = None;
                 self.hovered_connector_endpoint = None;
@@ -956,6 +1070,234 @@ impl CanvasView {
             if !matches!(tool, CanvasTool::Line | CanvasTool::Arrow) {
                 self.snap_preview = None;
             }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn selection_has_group(&self) -> bool {
+        self.selected
+            .iter()
+            .filter_map(|id| self.doc.get(*id))
+            .any(|el| el.group_id.is_some())
+    }
+
+    pub(crate) fn copy_selected(&mut self) {
+        if self.selected.is_empty() {
+            return;
+        }
+        self.clipboard = self
+            .doc
+            .elements
+            .iter()
+            .filter(|e| self.selected.contains(&e.id))
+            .cloned()
+            .collect();
+        self.paste_step = 0;
+    }
+
+    pub(crate) fn duplicate_selected(&mut self, cx: &mut Context<Self>) {
+        if self.selected.is_empty() {
+            return;
+        }
+        self.history.push(self.doc.clone());
+        let added = duplicate_elements(
+            &mut self.doc,
+            &self.selected,
+            Vec2::new(GRID_STEP, GRID_STEP),
+        );
+        if !added.is_empty() {
+            self.selected = added;
+            self.sync_style_from_selection();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn paste_from_clipboard(&mut self, cx: &mut Context<Self>) {
+        // Prefer an OS clipboard screenshot / copied image file for instant annotation.
+        if let Some(item) = cx.read_from_clipboard() {
+            for entry in item.entries() {
+                match entry {
+                    ClipboardEntry::Image(img) => {
+                        if self.insert_image_bytes(img.format, img.bytes.clone(), None, cx) {
+                            return;
+                        }
+                    }
+                    ClipboardEntry::ExternalPaths(paths) => {
+                        let mut inserted_any = false;
+                        for (idx, path) in paths.paths().iter().enumerate() {
+                            if let Some(fmt) = image_format_for_path(path)
+                                && let Ok(bytes) = std::fs::read(path)
+                            {
+                                let offset =
+                                    Vec2::new(idx as f32 * GRID_STEP, idx as f32 * GRID_STEP);
+                                let center = self.viewport_center_world() + offset;
+                                inserted_any |=
+                                    self.insert_image_bytes(fmt, bytes, Some(center), cx);
+                            }
+                        }
+                        if inserted_any {
+                            return;
+                        }
+                    }
+                    ClipboardEntry::String(_) => {}
+                }
+            }
+        }
+
+        if self.clipboard.is_empty() {
+            return;
+        }
+        self.paste_step = self.paste_step.saturating_add(1);
+        let shift = GRID_STEP * self.paste_step as f32;
+        self.history.push(self.doc.clone());
+        let added = paste_elements(&mut self.doc, &self.clipboard, Vec2::new(shift, shift));
+        if !added.is_empty() {
+            self.selected = added;
+            self.sync_style_from_selection();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn on_files_dropped(
+        &mut self,
+        paths: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        if self.confirm_close {
+            return;
+        }
+        let drop_world = self
+            .canvas_bounds
+            .get()
+            .map(|b| self.screen_to_canvas(b, window.mouse_position()));
+        for (idx, path) in paths.paths().iter().enumerate() {
+            if path.is_dir() {
+                continue;
+            }
+            let Some(fmt) = image_format_for_path(path) else {
+                continue;
+            };
+            let Ok(bytes) = std::fs::read(path) else {
+                continue;
+            };
+            let target =
+                drop_world.map(|p| p + Vec2::new(idx as f32 * GRID_STEP, idx as f32 * GRID_STEP));
+            self.insert_image_bytes(fmt, bytes, target, cx);
+        }
+    }
+
+    fn viewport_center_world(&self) -> Vec2 {
+        Vec2::new(-self.pan.0 / self.zoom, -self.pan.1 / self.zoom)
+    }
+
+    /// Decodes a raster image, encodes it safely as inline base64 (converting unsupported formats
+    /// to PNG), inserts it into the canvas, and selects it for immediate annotation.
+    pub(crate) fn insert_image_bytes(
+        &mut self,
+        format: ImageFormat,
+        bytes: Vec<u8>,
+        center_world: Option<Vec2>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let svg_renderer = cx.svg_renderer();
+        let Ok(rendered) = Image::from_bytes(format, bytes.clone()).to_image_data(svg_renderer)
+        else {
+            return false;
+        };
+        let dim = rendered.size(0);
+        let nat_w = dim.width.0.max(1) as f32;
+        let nat_h = dim.height.0.max(1) as f32;
+
+        // Keep PNG/JPEG/WebP bytes verbatim when within the base64 limit; otherwise re-encode
+        // decoded RGBA pixels to PNG.
+        let (mime, final_bytes) = match format {
+            ImageFormat::Png if bytes.len() * 4 / 3 < MAX_IMAGE_BASE64_BYTES => {
+                ("image/png".to_owned(), bytes)
+            }
+            ImageFormat::Jpeg if bytes.len() * 4 / 3 < MAX_IMAGE_BASE64_BYTES => {
+                ("image/jpeg".to_owned(), bytes)
+            }
+            ImageFormat::Webp if bytes.len() * 4 / 3 < MAX_IMAGE_BASE64_BYTES => {
+                ("image/webp".to_owned(), bytes)
+            }
+            _ => match render_image_to_png(&rendered) {
+                Some(png) if png.len() * 4 / 3 < MAX_IMAGE_BASE64_BYTES => {
+                    ("image/png".to_owned(), png)
+                }
+                _ => return false,
+            },
+        };
+        let data_base64 = encode_base64(&final_bytes);
+        if data_base64.len() > MAX_IMAGE_BASE64_BYTES {
+            return false;
+        }
+
+        let scale = (MAX_INSERTED_IMAGE_DIM / nat_w.max(nat_h)).min(1.0);
+        let w = (nat_w * scale).max(GRID_STEP);
+        let h = (nat_h * scale).max(GRID_STEP);
+        let center = center_world.unwrap_or_else(|| self.viewport_center_world());
+        let raw_origin = Vec2::new(center.x - w * 0.5, center.y - h * 0.5);
+        let origin = self.maybe_snap_grid(raw_origin, false);
+
+        self.history.push(self.doc.clone());
+        let id = self.doc.push(
+            ElementKind::Image {
+                origin,
+                size: Vec2::new(w, h),
+                mime,
+                data_base64,
+            },
+            ElementStyle::default(),
+        );
+        self.image_cache.insert(id, rendered);
+        self.selected = vec![id];
+        self.tool = CanvasTool::Select;
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn group_selected(&mut self, cx: &mut Context<Self>) {
+        if self.selected.len() < 2 {
+            return;
+        }
+        let snapshot = self.doc.clone();
+        if group_elements(&mut self.doc, &self.selected).is_some() {
+            self.history.push(snapshot);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn ungroup_selected(&mut self, cx: &mut Context<Self>) {
+        if self.selected.is_empty() {
+            return;
+        }
+        let snapshot = self.doc.clone();
+        if ungroup_elements(&mut self.doc, &self.selected) {
+            self.history.push(snapshot);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn align_selected(&mut self, op: AlignOp, cx: &mut Context<Self>) {
+        if self.selected.len() < 2 {
+            return;
+        }
+        let snapshot = self.doc.clone();
+        if align_elements(&mut self.doc, &self.selected, op) {
+            self.history.push(snapshot);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn distribute_selected(&mut self, op: DistributeOp, cx: &mut Context<Self>) {
+        if self.selected.len() < 3 {
+            return;
+        }
+        let snapshot = self.doc.clone();
+        if distribute_elements(&mut self.doc, &self.selected, op) {
+            self.history.push(snapshot);
             cx.notify();
         }
     }
@@ -1208,7 +1550,7 @@ impl CanvasView {
     fn open_text_editor_new(&mut self, origin: Vec2, window: &mut Window, cx: &mut Context<Self>) {
         self.spawn_text_editor(
             TextEditSeed {
-                editing_id: None,
+                target: TextEditTarget::NewText,
                 origin,
                 initial_text: String::new(),
                 font_size: DEFAULT_FONT_SIZE,
@@ -1240,11 +1582,38 @@ impl CanvasView {
         };
         self.spawn_text_editor(
             TextEditSeed {
-                editing_id: Some(id),
+                target: TextEditTarget::ExistingText(id),
                 origin,
                 initial_text: content,
                 font_size,
                 align,
+                style: el.style,
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn open_shape_label_editor(
+        &mut self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(el) = self.doc.get(id).cloned() else {
+            return;
+        };
+        if !el.kind.is_fillable() {
+            return;
+        }
+        let center = element_bounds(&el).center();
+        self.spawn_text_editor(
+            TextEditSeed {
+                target: TextEditTarget::ShapeLabel(id),
+                origin: center,
+                initial_text: el.label.unwrap_or_default(),
+                font_size: SHAPE_LABEL_FONT_SIZE,
+                align: TextAlign::Center,
                 style: el.style,
             },
             window,
@@ -1258,8 +1627,7 @@ impl CanvasView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let input =
-            cx.new(|cx| InputState::new(window, cx).placeholder(tr("canvas_text_placeholder")));
+        let input = cx.new(|cx| InputState::new(window, cx));
         input.update(cx, |state, cx| {
             if !seed.initial_text.is_empty() {
                 state.set_value(seed.initial_text, window, cx);
@@ -1282,7 +1650,7 @@ impl CanvasView {
                 },
             );
         self.text_edit = Some(TextEditState {
-            editing_id: seed.editing_id,
+            target: seed.target,
             origin: seed.origin,
             font_size: seed.font_size,
             align: seed.align,
@@ -1300,8 +1668,8 @@ impl CanvasView {
         let raw = edit.input.read(cx).value().to_string();
         let trimmed = raw.trim();
 
-        match edit.editing_id {
-            Some(id) => {
+        match edit.target {
+            TextEditTarget::ExistingText(id) => {
                 if trimmed.is_empty() {
                     if self.doc.get(id).is_some() {
                         self.history.push(self.doc.clone());
@@ -1320,7 +1688,18 @@ impl CanvasView {
                     }
                 }
             }
-            None => {
+            TextEditTarget::ShapeLabel(id) => {
+                let next_label = (!trimmed.is_empty()).then_some(raw);
+                if let Some(el) = self.doc.get(id)
+                    && el.label != next_label
+                {
+                    self.history.push(self.doc.clone());
+                    if let Some(el_mut) = self.doc.get_mut(id) {
+                        el_mut.label = next_label;
+                    }
+                }
+            }
+            TextEditTarget::NewText => {
                 if !trimmed.is_empty() {
                     self.history.push(self.doc.clone());
                     let id = self.doc.push(
@@ -1348,12 +1727,54 @@ impl CanvasView {
 }
 
 struct TextEditSeed {
-    editing_id: Option<u64>,
+    target: TextEditTarget,
     origin: Vec2,
     initial_text: String,
     font_size: f32,
     align: TextAlign,
     style: ElementStyle,
+}
+
+fn image_format_for_path(path: &std::path::Path) -> Option<ImageFormat> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some(ImageFormat::Png),
+        "jpg" | "jpeg" => Some(ImageFormat::Jpeg),
+        "webp" => Some(ImageFormat::Webp),
+        "bmp" => Some(ImageFormat::Bmp),
+        "gif" => Some(ImageFormat::Gif),
+        _ => None,
+    }
+}
+
+fn render_image_to_png(rendered: &gpui::RenderImage) -> Option<Vec<u8>> {
+    let bytes = rendered.as_bytes(0)?;
+    let dim = rendered.size(0);
+    let width = u32::try_from(dim.width.0).ok()?;
+    let height = u32::try_from(dim.height.0).ok()?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity(bytes.len());
+    for px_bgra in bytes.as_chunks::<4>().0 {
+        let a = px_bgra[3];
+        if a == 0 {
+            rgba.extend_from_slice(&[0, 0, 0, 0]);
+        } else if a == 255 {
+            rgba.extend_from_slice(&[px_bgra[2], px_bgra[1], px_bgra[0], 255]);
+        } else {
+            let af = f32::from(a) / 255.0;
+            let r = (f32::from(px_bgra[2]) / af).round().clamp(0.0, 255.0) as u8;
+            let g = (f32::from(px_bgra[1]) / af).round().clamp(0.0, 255.0) as u8;
+            let b = (f32::from(px_bgra[0]) / af).round().clamp(0.0, 255.0) as u8;
+            rgba.extend_from_slice(&[r, g, b, a]);
+        }
+    }
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png)
+        .write_image(&rgba, width, height, ColorType::Rgba8.into())
+        .ok()?;
+    Some(png)
 }
 
 /// Constrains `current` to form a square/circle relative to `start`.
@@ -1436,7 +1857,8 @@ fn remap_element_between_rects(
     match &mut out.kind {
         ElementKind::Rect { origin, size, .. }
         | ElementKind::Ellipse { origin, size }
-        | ElementKind::Diamond { origin, size } => {
+        | ElementKind::Diamond { origin, size }
+        | ElementKind::Image { origin, size, .. } => {
             let r = RectF::new(origin.x, origin.y, size.x, size.y).normalized();
             *origin = map_pt(Vec2::new(r.x, r.y));
             *size = Vec2::new((r.w * sx).max(1.0), (r.h * sy).max(1.0));
@@ -1445,7 +1867,7 @@ fn remap_element_between_rects(
             *start = map_pt(*start);
             *end = map_pt(*end);
         }
-        ElementKind::Freehand { points } => {
+        ElementKind::Freehand { points } | ElementKind::Highlighter { points } => {
             for p in points {
                 *p = map_pt(*p);
             }
@@ -1481,15 +1903,15 @@ mod tests {
 
     #[test]
     fn multi_element_remap_scales_proportionally() {
-        let orig = CanvasElement {
-            id: 1,
-            kind: ElementKind::Rect {
+        let orig = CanvasElement::new(
+            1,
+            ElementKind::Rect {
                 origin: Vec2::new(10.0, 20.0),
                 size: Vec2::new(40.0, 20.0),
                 radius: CornerRadius::Medium,
             },
-            style: ElementStyle::default(),
-        };
+            ElementStyle::default(),
+        );
         let old = RectF::new(0.0, 0.0, 100.0, 100.0);
         let new = RectF::new(0.0, 0.0, 200.0, 50.0);
         let mapped = remap_element_between_rects(&orig, old, new);

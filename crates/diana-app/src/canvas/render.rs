@@ -5,10 +5,13 @@
 //! strokes, and 4 `ArrowHead`s), active drawing previews, selection overlay with 8 circular
 //! handles, marquee selection box, and eraser sweep trail.
 
+use std::{collections::HashMap, sync::Arc};
+
 use diana_core::canvas::{
     ArrowHead, CanvasColor, CanvasDoc, CanvasElement, ConnectorSnap, ElementKind, FillStyle,
-    GRID_STEP, RectF, StrokeFeel, TextAlign as CanvasTextAlign, Vec2, arrowhead_geometry,
-    element_stroke_paths, element_visual_bounds, generate_fill_geometry,
+    GRID_STEP, HIGHLIGHTER_OPACITY, HIGHLIGHTER_WIDTH_MULTIPLIER, RectF, SHAPE_LABEL_FONT_SIZE,
+    SmartGuideLine, StrokeFeel, TextAlign as CanvasTextAlign, Vec2, arrowhead_geometry,
+    element_bounds, element_stroke_paths, element_visual_bounds, generate_fill_geometry,
     geometry::{
         diamond_outline_polyline, ellipse_outline_polyline, sketch_open_arrowhead,
         smooth_freehand_curves,
@@ -17,12 +20,13 @@ use diana_core::canvas::{
 };
 use gpui::{
     App, BorderStyle, Bounds, Corners, Edges, Hsla, LineCap, LineJoin, PathBuilder, PathStyle,
-    Pixels, Point, SharedString, StrokeOptions, TextAlign, TextRun, Window, fill, hsla, point, px,
-    quad, size,
+    Pixels, Point, RenderImage, SharedString, StrokeOptions, TextAlign, TextRun, Window, fill,
+    hsla, point, px, quad, size,
 };
 
 use super::{
-    CanvasView, DragState, GridMode, HANDLE_RADIUS_PX, rgba_to_hsla, selection_accent_color,
+    CanvasView, DragState, GridMode, HANDLE_RADIUS_PX, TextEditTarget, rgba_to_hsla,
+    selection_accent_color,
 };
 
 /// Immutable frame snapshot captured during `Render` and painted inside the GPUI `canvas` callback.
@@ -34,18 +38,20 @@ pub(crate) struct CanvasPaintSnapshot {
     dark: bool,
     bg: Hsla,
     fg: Hsla,
-    editing_text_id: Option<u64>,
+    editing_target: Option<TextEditTarget>,
     preview_element: Option<CanvasElement>,
     selection_frame: Option<RectF>,
     selected_connector: Option<(Vec2, Vec2)>,
     snap_preview: Option<ConnectorSnap>,
+    smart_guides: Vec<SmartGuideLine>,
+    image_cache: HashMap<u64, Arc<RenderImage>>,
     marquee: Option<RectF>,
     eraser_trail: Vec<Vec2>,
 }
 
 impl CanvasPaintSnapshot {
     pub(crate) fn from_view(view: &CanvasView, dark: bool, bg: Hsla, fg: Hsla) -> Self {
-        let editing_text_id = view.text_edit.as_ref().and_then(|e| e.editing_id);
+        let editing_target = view.text_edit.as_ref().map(|e| e.target);
         let preview_element = view.active_preview_element();
         let is_creating = matches!(
             view.drag,
@@ -62,6 +68,8 @@ impl CanvasPaintSnapshot {
             view.selection_frame_world()
         };
         let snap_preview = view.snap_preview;
+        let smart_guides = view.smart_guides.clone();
+        let image_cache = view.image_cache.clone();
         let marquee = match &view.drag {
             Some(DragState::Marquee {
                 start_world,
@@ -83,11 +91,13 @@ impl CanvasPaintSnapshot {
             dark,
             bg,
             fg,
-            editing_text_id,
+            editing_target,
             preview_element,
             selection_frame,
             selected_connector,
             snap_preview,
+            smart_guides,
+            image_cache,
             marquee,
             eraser_trail,
         }
@@ -121,7 +131,7 @@ impl CanvasPaintSnapshot {
 
         // 2. Document elements (AABB culled).
         for el in &self.doc.elements {
-            if self.editing_text_id == Some(el.id) {
+            if self.editing_target == Some(TextEditTarget::ExistingText(el.id)) {
                 continue;
             }
             if !element_visual_bounds(el, self.doc.stroke_feel).intersects(viewport_world) {
@@ -145,6 +155,11 @@ impl CanvasPaintSnapshot {
         // 4b. Active magnetic shape edge/vertex snap feedback for connectors.
         if let Some(snap) = self.snap_preview {
             self.paint_snap_indicator(snap, &to_screen, window);
+        }
+
+        // 4c. Smart alignment guides while dragging elements.
+        if !self.smart_guides.is_empty() {
+            self.paint_smart_guides(&to_screen, window);
         }
 
         // 5. Marquee selection rectangle.
@@ -299,11 +314,96 @@ impl CanvasPaintSnapshot {
                     }
                 }
             },
+            ElementKind::Highlighter { points } => {
+                let hsw = sw * HIGHLIGHTER_WIDTH_MULTIPLIER;
+                let hcolor = stroke_color.opacity(stroke_color.a * HIGHLIGHTER_OPACITY);
+                match points.as_slice() {
+                    [] => {}
+                    [only] => {
+                        let p = to_screen(*only);
+                        let half = (hsw * 0.5).max(1.5);
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(p.x - px(half), p.y - px(half)),
+                                size(px(half * 2.0), px(half * 2.0)),
+                            ),
+                            hcolor,
+                        ));
+                    }
+                    pts => {
+                        let curves = smooth_freehand_curves(pts);
+                        if !curves.is_empty() {
+                            let mut pb = square_stroke_builder(hsw);
+                            pb.move_to(to_screen(curves[0].0));
+                            for (_, ctrl, p1) in curves {
+                                pb.curve_to(to_screen(p1), to_screen(ctrl));
+                            }
+                            if let Ok(path) = pb.build() {
+                                window.paint_path(path, hcolor);
+                            }
+                        }
+                    }
+                }
+            }
+            ElementKind::Image {
+                origin, size: sz, ..
+            } => {
+                let r = RectF::new(origin.x, origin.y, sz.x, sz.y).normalized();
+                let tl = to_screen(Vec2::new(r.left(), r.top()));
+                let br = to_screen(Vec2::new(r.right(), r.bottom()));
+                let img_bounds = Bounds::new(
+                    tl,
+                    size((br.x - tl.x).max(px(1.0)), (br.y - tl.y).max(px(1.0))),
+                );
+                let radii = Corners::all(px(4.0));
+                if let Some(data) = self.image_cache.get(&el.id) {
+                    window
+                        .paint_image(img_bounds, img_bounds, radii, data.clone(), 0, false)
+                        .ok();
+                }
+                window.paint_quad(quad(
+                    img_bounds,
+                    radii,
+                    hsla(0.0, 0.0, 0.0, 0.0),
+                    Edges::all(px(1.0)),
+                    self.fg.opacity(0.14),
+                    BorderStyle::Solid,
+                ));
+            }
             ElementKind::Rect { .. }
             | ElementKind::Ellipse { .. }
             | ElementKind::Diamond { .. } => {
                 let paths = element_stroke_paths(el, self.doc.stroke_feel);
                 paint_polylines(&paths, sw, stroke_color, to_screen, window);
+                if let Some(label) = el.shape_label()
+                    && self.editing_target != Some(TextEditTarget::ShapeLabel(el.id))
+                {
+                    let r = element_bounds(el).normalized();
+                    let center = r.center();
+                    let font_size = SHAPE_LABEL_FONT_SIZE;
+                    let line_h = font_size * 1.35;
+                    let line_count = label.split('\n').count().max(1) as f32;
+                    let total_h = line_count * line_h;
+                    let label_origin = Vec2::new(center.x, center.y - total_h * 0.5);
+                    let mut label_color = if el.style.fill == FillStyle::Solid {
+                        rgba_to_hsla(el.style.stroke.solid_contrast_rgba(self.dark))
+                    } else {
+                        rgba_to_hsla(CanvasColor::Ink.stroke_rgba(self.dark))
+                    };
+                    label_color.a *= opacity;
+                    self.paint_text(
+                        TextPaint {
+                            origin: label_origin,
+                            content: label,
+                            font_size,
+                            align: CanvasTextAlign::Center,
+                            color: label_color,
+                        },
+                        to_screen,
+                        window,
+                        cx,
+                    );
+                }
             }
             ElementKind::Connector {
                 start,
@@ -654,6 +754,18 @@ impl CanvasPaintSnapshot {
         ));
     }
 
+    fn paint_smart_guides(&self, to_screen: &impl Fn(Vec2) -> Point<Pixels>, window: &mut Window) {
+        let guide_color = rgba_to_hsla(CanvasColor::Rose.stroke_rgba(self.dark)).opacity(0.85);
+        for guide in &self.smart_guides {
+            let mut pb = round_stroke_builder(1.1);
+            pb.move_to(to_screen(guide.start));
+            pb.line_to(to_screen(guide.end));
+            if let Ok(path) = pb.build() {
+                window.paint_path(path, guide_color);
+            }
+        }
+    }
+
     fn paint_marquee(
         &self,
         marquee: RectF,
@@ -718,6 +830,16 @@ fn round_stroke_builder(width: f32) -> PathBuilder {
         line_width: width.max(0.5),
         line_cap: LineCap::Round,
         line_join: LineJoin::Round,
+        miter_limit: 4.0,
+    }))
+}
+
+/// Builds a [`PathBuilder`] with square caps and bevel joins matching SVG `stroke-linecap="square" stroke-linejoin="bevel"`.
+fn square_stroke_builder(width: f32) -> PathBuilder {
+    PathBuilder::fill().with_style(PathStyle::Stroke(StrokeOptions {
+        line_width: width.max(0.5),
+        line_cap: LineCap::Square,
+        line_join: LineJoin::Bevel,
         miter_limit: 4.0,
     }))
 }

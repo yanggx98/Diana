@@ -12,28 +12,39 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use geometry::{
-    ArrowHeadGeometry, ConnectorSnap, FillGeometry, GRID_STEP, RectF, ResizeHandle, Vec2,
-    arrowhead_geometry, bring_to_front, connector_trimmed_endpoints, detach_bindings_for_deleted,
-    doc_bounds, element_bounds, element_stroke_paths, element_visual_bounds, elements_in_rect,
-    estimate_text_size, generate_fill_geometry, handle_position, handle_positions, hit_test,
-    hit_test_element, hit_test_handle, move_backward, move_forward, resize_element,
+    AlignOp, ArrowHeadGeometry, ConnectorSnap, DistributeOp, FillGeometry, GRID_STEP, RectF,
+    ResizeHandle, SmartGuideLine, SmartGuideSnap, Vec2, align_elements, arrowhead_geometry,
+    bring_to_front, compute_smart_guides, connector_trimmed_endpoints, detach_bindings_for_deleted,
+    distribute_elements, doc_bounds, duplicate_elements, element_bounds, element_stroke_paths,
+    element_visual_bounds, elements_in_rect, estimate_text_size, expand_selection_with_groups,
+    generate_fill_geometry, group_elements, handle_position, handle_positions, hit_test,
+    hit_test_element, hit_test_handle, move_backward, move_forward, paste_elements, resize_element,
     resize_element_from, resize_rect, resolve_anchor, send_to_back, shape_snap_points,
     simplify_freehand, smooth_freehand_curves, snap_connector_to_shapes, snap_point, snap_rect,
-    snap_scalar, split_dashed_polyline, text_bounds, translate_element, update_bound_connectors,
+    snap_scalar, split_dashed_polyline, text_bounds, translate_element, ungroup_elements,
+    update_bound_connectors,
 };
 pub use history::CanvasHistory;
-pub use svg::{METADATA_ID, from_svg, is_canvas_svg, to_svg};
+pub use svg::{METADATA_ID, decode_base64, encode_base64, from_svg, is_canvas_svg, to_svg};
 
 /// Current schema version embedded in SVG `<metadata id="diana-canvas-v1">`.
 pub const CANVAS_VERSION: u32 = 1;
-/// Maximum allowed canvas SVG byte size (4 MiB).
-pub const MAX_SVG_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum allowed canvas SVG byte size (8 MiB, accommodating embedded screenshot annotations).
+pub const MAX_SVG_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum allowed base64 payload bytes for a single embedded image element (4 MiB).
+pub const MAX_IMAGE_BASE64_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum allowed number of elements in one canvas document.
 pub const MAX_ELEMENTS: usize = 5_000;
 /// Maximum allowed total point count across all elements in one canvas document.
 pub const MAX_TOTAL_POINTS: usize = 200_000;
 /// Default font size (px) for text elements.
 pub const DEFAULT_FONT_SIZE: f32 = 16.0;
+/// Default font size (px) for centered labels inside closed shapes.
+pub const SHAPE_LABEL_FONT_SIZE: f32 = 14.0;
+/// Width multiplier applied to [`StrokeWidth`] for [`ElementKind::Highlighter`] strokes.
+pub const HIGHLIGHTER_WIDTH_MULTIPLIER: f32 = 6.0;
+/// Base opacity multiplier applied to [`ElementKind::Highlighter`] strokes.
+pub const HIGHLIGHTER_OPACITY: f32 = 0.32;
 
 fn default_version() -> u32 {
     CANVAS_VERSION
@@ -553,6 +564,10 @@ pub enum ElementKind {
     Freehand {
         points: Vec<Vec2>,
     },
+    /// Wide translucent marker stroke used for highlighting text, shapes, or pasted screenshots.
+    Highlighter {
+        points: Vec<Vec2>,
+    },
     Rect {
         origin: Vec2,
         size: Vec2,
@@ -587,6 +602,13 @@ pub enum ElementKind {
         #[serde(default)]
         align: TextAlign,
     },
+    /// Embedded raster screenshot/image for in-canvas annotation (`image/png`, `image/jpeg`, `image/webp`).
+    Image {
+        origin: Vec2,
+        size: Vec2,
+        mime: String,
+        data_base64: String,
+    },
 }
 
 impl ElementKind {
@@ -606,6 +628,33 @@ pub struct CanvasElement {
     pub kind: ElementKind,
     #[serde(default)]
     pub style: ElementStyle,
+    /// Optional centered text label inside fillable shapes (`Rect`, `Ellipse`, `Diamond`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Optional group identifier shared by elements grouped together via `Ctrl+G`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<u64>,
+}
+
+impl CanvasElement {
+    /// Creates an unlabelled, ungrouped element with the given `id`, `kind`, and `style`.
+    pub fn new(id: u64, kind: ElementKind, style: ElementStyle) -> Self {
+        Self {
+            id,
+            kind,
+            style,
+            label: None,
+            group_id: None,
+        }
+    }
+
+    /// Returns the non-empty centered shape label if this element is a fillable shape.
+    pub fn shape_label(&self) -> Option<&str> {
+        if !self.kind.is_fillable() {
+            return None;
+        }
+        self.label.as_deref().filter(|s| !s.is_empty())
+    }
 }
 
 /// Complete scene document for a Diana custom canvas.
@@ -649,6 +698,16 @@ impl CanvasDoc {
             .saturating_add(1)
     }
 
+    /// Returns a fresh unique group ID greater than every existing `group_id`.
+    pub fn next_group_id(&self) -> u64 {
+        self.elements
+            .iter()
+            .filter_map(|e| e.group_id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+    }
+
     pub fn get(&self, id: u64) -> Option<&CanvasElement> {
         self.elements.iter().find(|e| e.id == id)
     }
@@ -664,7 +723,7 @@ impl CanvasDoc {
     /// Appends a new element with an automatically assigned ID and returns that ID.
     pub fn push(&mut self, kind: ElementKind, style: ElementStyle) -> u64 {
         let id = self.next_id();
-        self.elements.push(CanvasElement { id, kind, style });
+        self.elements.push(CanvasElement::new(id, kind, style));
         id
     }
 
@@ -674,12 +733,14 @@ impl CanvasDoc {
         Some(self.elements.remove(idx))
     }
 
-    /// Counts total points across all elements (freehand sample points + 1 per non-freehand).
+    /// Counts total points across all elements (freehand/highlighter sample points + 1 per other).
     pub fn total_points(&self) -> usize {
         self.elements
             .iter()
             .map(|e| match &e.kind {
-                ElementKind::Freehand { points } => points.len(),
+                ElementKind::Freehand { points } | ElementKind::Highlighter { points } => {
+                    points.len()
+                }
                 _ => 1,
             })
             .sum()
@@ -711,10 +772,10 @@ impl CanvasDoc {
                 )));
             }
             match &el.kind {
-                ElementKind::Freehand { points } => {
+                ElementKind::Freehand { points } | ElementKind::Highlighter { points } => {
                     if points.iter().any(|p| !p.is_finite()) {
                         return Err(CanvasError::InvalidData(format!(
-                            "freehand element {} has non-finite point",
+                            "stroke element {} has non-finite point",
                             el.id
                         )));
                     }
@@ -747,10 +808,48 @@ impl CanvasDoc {
                         )));
                     }
                 }
+                ElementKind::Image {
+                    origin,
+                    size,
+                    mime,
+                    data_base64,
+                } => {
+                    if !origin.is_finite() || !size.is_finite() || size.x <= 0.0 || size.y <= 0.0 {
+                        return Err(CanvasError::InvalidData(format!(
+                            "image element {} has invalid bounds",
+                            el.id
+                        )));
+                    }
+                    if !is_allowed_image_mime(mime) {
+                        return Err(CanvasError::UnsafeSvg(format!(
+                            "unsupported embedded image MIME type: {mime}"
+                        )));
+                    }
+                    if data_base64.is_empty() || data_base64.len() > MAX_IMAGE_BASE64_BYTES {
+                        return Err(CanvasError::TooLarge {
+                            bytes: data_base64.len(),
+                            limit: MAX_IMAGE_BASE64_BYTES,
+                        });
+                    }
+                    if !data_base64
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+                    {
+                        return Err(CanvasError::InvalidData(format!(
+                            "image element {} has invalid base64 payload",
+                            el.id
+                        )));
+                    }
+                }
             }
         }
         Ok(())
     }
+}
+
+/// Allowed safe raster MIME types for embedded [`ElementKind::Image`] annotations.
+pub fn is_allowed_image_mime(mime: &str) -> bool {
+    matches!(mime, "image/png" | "image/jpeg" | "image/webp")
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 //! Pure 2D geometry, hit-testing, transforms, freehand simplification/smoothing, dash splitting,
 //! and deterministic crisp/sketch stroke and fill generators shared by GPUI and SVG rendering.
 
+use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
 use std::ops::{Add, Mul, Sub};
 
@@ -8,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     ArrowHead, CanvasDoc, CanvasElement, ConnectorBinding, CornerRadius, ElementKind, FillStyle,
-    ShapeAnchor, StrokeFeel, TextAlign,
+    HIGHLIGHTER_WIDTH_MULTIPLIER, ShapeAnchor, StrokeFeel, TextAlign,
 };
 
 /// Default canvas grid spacing in world pixels (matches the visual dot/line grid).
@@ -285,7 +286,7 @@ pub fn text_bounds(origin: Vec2, content: &str, font_size: f32, align: TextAlign
 /// Logical geometric bounding box of an element (used for selection frame and resize handles).
 pub fn element_bounds(el: &CanvasElement) -> RectF {
     match &el.kind {
-        ElementKind::Freehand { points } => {
+        ElementKind::Freehand { points } | ElementKind::Highlighter { points } => {
             let Some((&first, rest)) = points.split_first() else {
                 return RectF::new(0.0, 0.0, 0.0, 0.0);
             };
@@ -303,7 +304,8 @@ pub fn element_bounds(el: &CanvasElement) -> RectF {
         }
         ElementKind::Rect { origin, size, .. }
         | ElementKind::Ellipse { origin, size }
-        | ElementKind::Diamond { origin, size } => {
+        | ElementKind::Diamond { origin, size }
+        | ElementKind::Image { origin, size, .. } => {
             RectF::new(origin.x, origin.y, size.x, size.y).normalized()
         }
         ElementKind::Connector { start, end, .. } => RectF::from_points(*start, *end),
@@ -325,7 +327,8 @@ pub fn element_visual_bounds(el: &CanvasElement, feel: StrokeFeel) -> RectF {
         StrokeFeel::Sketch => 3.5,
     };
     match &el.kind {
-        ElementKind::Text { .. } => base.expand(2.0),
+        ElementKind::Text { .. } | ElementKind::Image { .. } => base.expand(2.0),
+        ElementKind::Highlighter { .. } => base.expand(sw * HIGHLIGHTER_WIDTH_MULTIPLIER * 0.5),
         ElementKind::Connector {
             start,
             end,
@@ -352,7 +355,7 @@ pub fn element_visual_bounds(el: &CanvasElement, feel: StrokeFeel) -> RectF {
 pub fn doc_bounds(doc: &CanvasDoc) -> Option<RectF> {
     let mut acc: Option<RectF> = None;
     for el in &doc.elements {
-        if let ElementKind::Freehand { points } = &el.kind
+        if let ElementKind::Freehand { points } | ElementKind::Highlighter { points } = &el.kind
             && points.is_empty()
         {
             continue;
@@ -392,6 +395,20 @@ pub fn hit_test_element(el: &CanvasElement, point: Vec2, tolerance: f32) -> bool
                 .windows(2)
                 .any(|w| point_to_segment_distance(point, w[0], w[1]) <= pad),
         },
+        ElementKind::Highlighter { points } => {
+            let hpad = tol + el.style.stroke_width.px() * HIGHLIGHTER_WIDTH_MULTIPLIER * 0.5;
+            match points.as_slice() {
+                [] => false,
+                [only] => point.distance(*only) <= hpad,
+                pts => pts
+                    .windows(2)
+                    .any(|w| point_to_segment_distance(point, w[0], w[1]) <= hpad),
+            }
+        }
+        ElementKind::Image { origin, size, .. } => RectF::new(origin.x, origin.y, size.x, size.y)
+            .normalized()
+            .expand(tol)
+            .contains_point(point),
         ElementKind::Rect {
             origin,
             size,
@@ -510,13 +527,15 @@ pub fn elements_in_rect(doc: &CanvasDoc, rect: RectF) -> Vec<u64> {
                 ElementKind::Connector { start, end, .. } => {
                     segment_intersects_rect(*start, *end, query)
                 }
-                ElementKind::Freehand { points } => match points.as_slice() {
-                    [] => false,
-                    [only] => query.contains_point(*only),
-                    pts => pts
-                        .windows(2)
-                        .any(|w| segment_intersects_rect(w[0], w[1], query)),
-                },
+                ElementKind::Freehand { points } | ElementKind::Highlighter { points } => {
+                    match points.as_slice() {
+                        [] => false,
+                        [only] => query.contains_point(*only),
+                        pts => pts
+                            .windows(2)
+                            .any(|w| segment_intersects_rect(w[0], w[1], query)),
+                    }
+                }
                 _ => true,
             }
         })
@@ -806,7 +825,8 @@ pub fn resize_element_from(
     match &mut out.kind {
         ElementKind::Rect { origin, size, .. }
         | ElementKind::Ellipse { origin, size }
-        | ElementKind::Diamond { origin, size } => {
+        | ElementKind::Diamond { origin, size }
+        | ElementKind::Image { origin, size, .. } => {
             let min_x = x0.min(x1);
             let min_y = y0.min(y1);
             let w = (x1 - x0).abs().max(MIN_SHAPE_SIZE);
@@ -826,7 +846,7 @@ pub fn resize_element_from(
             *start_binding = None;
             *end_binding = None;
         }
-        ElementKind::Freehand { points } => {
+        ElementKind::Freehand { points } | ElementKind::Highlighter { points } => {
             for p in points.iter_mut() {
                 *p = remap_point(*p, old, x0, y0, x1, y1);
             }
@@ -880,7 +900,7 @@ pub fn translate_element(el: &mut CanvasElement, dx: f32, dy: f32) {
     }
     let delta = Vec2::new(dx, dy);
     match &mut el.kind {
-        ElementKind::Freehand { points } => {
+        ElementKind::Freehand { points } | ElementKind::Highlighter { points } => {
             for p in points {
                 *p = *p + delta;
             }
@@ -888,7 +908,8 @@ pub fn translate_element(el: &mut CanvasElement, dx: f32, dy: f32) {
         ElementKind::Rect { origin, .. }
         | ElementKind::Ellipse { origin, .. }
         | ElementKind::Diamond { origin, .. }
-        | ElementKind::Text { origin, .. } => {
+        | ElementKind::Text { origin, .. }
+        | ElementKind::Image { origin, .. } => {
             *origin = *origin + delta;
         }
         ElementKind::Connector { start, end, .. } => {
@@ -1478,7 +1499,7 @@ pub fn sketch_open_arrowhead(
 /// Useful for GPUI stroke rendering and geometry inspection.
 pub fn element_stroke_paths(el: &CanvasElement, feel: StrokeFeel) -> Vec<Vec<Vec2>> {
     let raw: Vec<Vec<Vec2>> = match &el.kind {
-        ElementKind::Freehand { points } => {
+        ElementKind::Freehand { points } | ElementKind::Highlighter { points } => {
             if points.len() < 2 {
                 Vec::new()
             } else {
@@ -1515,7 +1536,7 @@ pub fn element_stroke_paths(el: &CanvasElement, feel: StrokeFeel) -> Vec<Vec<Vec
                 StrokeFeel::Sketch => sketch_line(s, e, el.id, 1.0),
             }
         }
-        ElementKind::Text { .. } => Vec::new(),
+        ElementKind::Text { .. } | ElementKind::Image { .. } => Vec::new(),
     };
 
     if let Some((dash, gap)) = el.style.stroke_style.dash_pattern() {
@@ -2174,9 +2195,11 @@ pub fn shape_snap_points(el: &CanvasElement) -> Vec<Vec2> {
                 Vec2::new(c.x - rx * diag, c.y - ry * diag),
             ]
         }
-        ElementKind::Freehand { .. } | ElementKind::Connector { .. } | ElementKind::Text { .. } => {
-            Vec::new()
-        }
+        ElementKind::Freehand { .. }
+        | ElementKind::Highlighter { .. }
+        | ElementKind::Connector { .. }
+        | ElementKind::Text { .. }
+        | ElementKind::Image { .. } => Vec::new(),
     }
 }
 
@@ -2450,24 +2473,393 @@ pub fn detach_bindings_for_deleted(doc: &mut CanvasDoc, deleted_ids: &[u64]) {
     }
 }
 
+// ============================================================================
+// Grouping, Cloning/Pasting, Alignment, Distribution & Smart Alignment Guides
+// ============================================================================
+
+/// Expands `ids` to include every sibling sharing a `group_id` with any selected element.
+pub fn expand_selection_with_groups(doc: &CanvasDoc, ids: &[u64]) -> Vec<u64> {
+    let mut group_ids: Vec<u64> = Vec::new();
+    for &id in ids {
+        if let Some(gid) = doc.get(id).and_then(|e| e.group_id)
+            && !group_ids.contains(&gid)
+        {
+            group_ids.push(gid);
+        }
+    }
+    if group_ids.is_empty() {
+        return ids.to_vec();
+    }
+    let mut out = ids.to_vec();
+    for el in &doc.elements {
+        if let Some(gid) = el.group_id
+            && group_ids.contains(&gid)
+            && !out.contains(&el.id)
+        {
+            out.push(el.id);
+        }
+    }
+    out
+}
+
+/// Assigns a fresh shared `group_id` to all elements in `ids` (requires at least 2 existing elements).
+pub fn group_elements(doc: &mut CanvasDoc, ids: &[u64]) -> Option<u64> {
+    let valid: Vec<u64> = ids
+        .iter()
+        .copied()
+        .filter(|id| doc.get(*id).is_some())
+        .collect();
+    if valid.len() < 2 {
+        return None;
+    }
+    let gid = doc.next_group_id();
+    for el in &mut doc.elements {
+        if valid.contains(&el.id) {
+            el.group_id = Some(gid);
+        }
+    }
+    Some(gid)
+}
+
+/// Clears `group_id` from all elements in `ids` (and any other members of those groups).
+pub fn ungroup_elements(doc: &mut CanvasDoc, ids: &[u64]) -> bool {
+    let mut gids: Vec<u64> = Vec::new();
+    for &id in ids {
+        if let Some(gid) = doc.get(id).and_then(|e| e.group_id)
+            && !gids.contains(&gid)
+        {
+            gids.push(gid);
+        }
+    }
+    if gids.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for el in &mut doc.elements {
+        if el.group_id.is_some_and(|g| gids.contains(&g)) {
+            el.group_id = None;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Clones `source` elements into `doc` shifted by `offset`, remapping element IDs, internal
+/// connector bindings, and group IDs so cloned diagrams keep their structure intact.
+pub fn paste_elements(doc: &mut CanvasDoc, source: &[CanvasElement], offset: Vec2) -> Vec<u64> {
+    if source.is_empty() {
+        return Vec::new();
+    }
+    let mut id_map: HashMap<u64, u64> = HashMap::with_capacity(source.len());
+    let mut group_map: HashMap<u64, u64> = HashMap::new();
+    let mut next_id = doc.next_id();
+    let mut next_gid = doc.next_group_id();
+
+    for el in source {
+        id_map.insert(el.id, next_id);
+        next_id = next_id.saturating_add(1);
+        if let Some(gid) = el.group_id {
+            group_map.entry(gid).or_insert_with(|| {
+                let assigned = next_gid;
+                next_gid = next_gid.saturating_add(1);
+                assigned
+            });
+        }
+    }
+
+    let mut inserted = Vec::with_capacity(source.len());
+    for orig in source {
+        let new_id = id_map[&orig.id];
+        let mut cloned = orig.clone();
+        cloned.id = new_id;
+        cloned.group_id = orig.group_id.and_then(|g| group_map.get(&g).copied());
+        translate_element(&mut cloned, offset.x, offset.y);
+        if let ElementKind::Connector {
+            start_binding,
+            end_binding,
+            ..
+        } = &mut cloned.kind
+        {
+            *start_binding = start_binding.and_then(|b| {
+                id_map.get(&b.element_id).map(|&mapped| ConnectorBinding {
+                    element_id: mapped,
+                    anchor: b.anchor,
+                })
+            });
+            *end_binding = end_binding.and_then(|b| {
+                id_map.get(&b.element_id).map(|&mapped| ConnectorBinding {
+                    element_id: mapped,
+                    anchor: b.anchor,
+                })
+            });
+        }
+        doc.elements.push(cloned);
+        inserted.push(new_id);
+    }
+    inserted
+}
+
+/// Duplicates the elements matching `ids` (preserving document z-order) shifted by `offset`.
+pub fn duplicate_elements(doc: &mut CanvasDoc, ids: &[u64], offset: Vec2) -> Vec<u64> {
+    let source: Vec<CanvasElement> = doc
+        .elements
+        .iter()
+        .filter(|e| ids.contains(&e.id))
+        .cloned()
+        .collect();
+    paste_elements(doc, &source, offset)
+}
+
+/// Alignment operation applied across 2 or more selected elements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlignOp {
+    Left,
+    CenterH,
+    Right,
+    Top,
+    CenterV,
+    Bottom,
+}
+
+/// Aligns all elements in `ids` to their combined bounding box edge or center, updating any bound
+/// connectors automatically. Returns `true` if any element moved.
+pub fn align_elements(doc: &mut CanvasDoc, ids: &[u64], op: AlignOp) -> bool {
+    let rects: Vec<(u64, RectF)> = doc
+        .elements
+        .iter()
+        .filter(|e| ids.contains(&e.id))
+        .map(|e| (e.id, element_bounds(e)))
+        .collect();
+    if rects.len() < 2 {
+        return false;
+    }
+    let mut union = rects[0].1;
+    for &(_, r) in &rects[1..] {
+        union = union.union(r);
+    }
+    let mut moved_ids = Vec::new();
+    for (id, r) in rects {
+        let (dx, dy) = match op {
+            AlignOp::Left => (union.left() - r.left(), 0.0),
+            AlignOp::CenterH => (union.center().x - r.center().x, 0.0),
+            AlignOp::Right => (union.right() - r.right(), 0.0),
+            AlignOp::Top => (0.0, union.top() - r.top()),
+            AlignOp::CenterV => (0.0, union.center().y - r.center().y),
+            AlignOp::Bottom => (0.0, union.bottom() - r.bottom()),
+        };
+        if (dx.abs() > 1e-3 || dy.abs() > 1e-3)
+            && let Some(el) = doc.get_mut(id)
+        {
+            translate_element(el, dx, dy);
+            moved_ids.push(id);
+        }
+    }
+    if moved_ids.is_empty() {
+        return false;
+    }
+    update_bound_connectors(doc, &moved_ids);
+    true
+}
+
+/// Equal-gap distribution axis applied across 3 or more selected elements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DistributeOp {
+    Horizontal,
+    Vertical,
+}
+
+/// Distributes 3 or more selected elements with equal gaps between their outer bounding boxes,
+/// updating bound connectors automatically. Returns `true` if any element moved.
+pub fn distribute_elements(doc: &mut CanvasDoc, ids: &[u64], op: DistributeOp) -> bool {
+    let mut items: Vec<(u64, RectF)> = doc
+        .elements
+        .iter()
+        .filter(|e| ids.contains(&e.id))
+        .map(|e| (e.id, element_bounds(e)))
+        .collect();
+    if items.len() < 3 {
+        return false;
+    }
+    match op {
+        DistributeOp::Horizontal => {
+            items.sort_by(|a, b| a.1.left().total_cmp(&b.1.left()));
+            let first_left = items.first().map_or(0.0, |i| i.1.left());
+            let last_right = items.last().map_or(0.0, |i| i.1.right());
+            let total_w: f32 = items.iter().map(|i| i.1.w).sum();
+            let gap = ((last_right - first_left) - total_w) / ((items.len() - 1) as f32);
+            let mut cursor = first_left;
+            let mut moved_ids = Vec::new();
+            for (id, r) in items {
+                let dx = cursor - r.left();
+                cursor += r.w + gap;
+                if dx.abs() > 1e-3
+                    && let Some(el) = doc.get_mut(id)
+                {
+                    translate_element(el, dx, 0.0);
+                    moved_ids.push(id);
+                }
+            }
+            if moved_ids.is_empty() {
+                return false;
+            }
+            update_bound_connectors(doc, &moved_ids);
+            true
+        }
+        DistributeOp::Vertical => {
+            items.sort_by(|a, b| a.1.top().total_cmp(&b.1.top()));
+            let first_top = items.first().map_or(0.0, |i| i.1.top());
+            let last_bottom = items.last().map_or(0.0, |i| i.1.bottom());
+            let total_h: f32 = items.iter().map(|i| i.1.h).sum();
+            let gap = ((last_bottom - first_top) - total_h) / ((items.len() - 1) as f32);
+            let mut cursor = first_top;
+            let mut moved_ids = Vec::new();
+            for (id, r) in items {
+                let dy = cursor - r.top();
+                cursor += r.h + gap;
+                if dy.abs() > 1e-3
+                    && let Some(el) = doc.get_mut(id)
+                {
+                    translate_element(el, 0.0, dy);
+                    moved_ids.push(id);
+                }
+            }
+            if moved_ids.is_empty() {
+                return false;
+            }
+            update_bound_connectors(doc, &moved_ids);
+            true
+        }
+    }
+}
+
+/// One visual alignment guide line segment in world coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SmartGuideLine {
+    pub start: Vec2,
+    pub end: Vec2,
+}
+
+/// Snap delta and guide segments produced by [`compute_smart_guides`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SmartGuideSnap {
+    /// Whether X was snapped by a vertical alignment guide.
+    pub snapped_x: bool,
+    /// Whether Y was snapped by a horizontal alignment guide.
+    pub snapped_y: bool,
+    /// Delta to add to the moving selection bounds to lock onto the best guides.
+    pub delta: Vec2,
+    /// World-space alignment guide lines to draw on the canvas.
+    pub guides: Vec<SmartGuideLine>,
+}
+
+/// Computes smart alignment snaps and visual guide lines between `moving_rect` and all other
+/// non-excluded elements in `doc` within `threshold` world pixels.
+pub fn compute_smart_guides(
+    doc: &CanvasDoc,
+    moving_rect: RectF,
+    exclude_ids: &[u64],
+    threshold: f32,
+) -> SmartGuideSnap {
+    let m = moving_rect.normalized();
+    let m_xs = [m.left(), m.center().x, m.right()];
+    let m_ys = [m.top(), m.center().y, m.bottom()];
+
+    let mut best_dx: Option<(f32, f32, RectF)> = None;
+    let mut best_dy: Option<(f32, f32, RectF)> = None;
+
+    for el in &doc.elements {
+        if exclude_ids.contains(&el.id) {
+            continue;
+        }
+        let r = element_bounds(el).normalized();
+        let t_xs = [r.left(), r.center().x, r.right()];
+        let t_ys = [r.top(), r.center().y, r.bottom()];
+
+        for &mx in &m_xs {
+            for &tx in &t_xs {
+                let d = tx - mx;
+                let ad = d.abs();
+                if ad <= threshold && best_dx.is_none_or(|(bd, _, _)| ad < bd) {
+                    best_dx = Some((ad, d, r));
+                }
+            }
+        }
+        for &my in &m_ys {
+            for &ty in &t_ys {
+                let d = ty - my;
+                let ad = d.abs();
+                if ad <= threshold && best_dy.is_none_or(|(bd, _, _)| ad < bd) {
+                    best_dy = Some((ad, d, r));
+                }
+            }
+        }
+    }
+
+    let mut out = SmartGuideSnap::default();
+    if let Some((_, dx, _)) = best_dx {
+        out.snapped_x = true;
+        out.delta.x = dx;
+    }
+    if let Some((_, dy, _)) = best_dy {
+        out.snapped_y = true;
+        out.delta.y = dy;
+    }
+
+    let final_m = RectF::new(m.x + out.delta.x, m.y + out.delta.y, m.w, m.h);
+    let guide_pad = 12.0_f32;
+    if let Some((_, _, tr)) = best_dx {
+        let fm_xs = [final_m.left(), final_m.center().x, final_m.right()];
+        let tr_xs = [tr.left(), tr.center().x, tr.right()];
+        if let Some(guide_x) = fm_xs
+            .iter()
+            .copied()
+            .find(|&fx| tr_xs.iter().any(|&tx| (fx - tx).abs() < 0.5))
+        {
+            let y0 = final_m.top().min(tr.top()) - guide_pad;
+            let y1 = final_m.bottom().max(tr.bottom()) + guide_pad;
+            out.guides.push(SmartGuideLine {
+                start: Vec2::new(guide_x, y0),
+                end: Vec2::new(guide_x, y1),
+            });
+        }
+    }
+    if let Some((_, _, tr)) = best_dy {
+        let fm_ys = [final_m.top(), final_m.center().y, final_m.bottom()];
+        let tr_ys = [tr.top(), tr.center().y, tr.bottom()];
+        if let Some(guide_y) = fm_ys
+            .iter()
+            .copied()
+            .find(|&fy| tr_ys.iter().any(|&ty| (fy - ty).abs() < 0.5))
+        {
+            let x0 = final_m.left().min(tr.left()) - guide_pad;
+            let x1 = final_m.right().max(tr.right()) + guide_pad;
+            out.guides.push(SmartGuideLine {
+                start: Vec2::new(x0, guide_y),
+                end: Vec2::new(x1, guide_y),
+            });
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::canvas::{CanvasColor, ElementStyle, StrokeStyle, StrokeWidth};
 
     fn make_rect(id: u64, x: f32, y: f32, w: f32, h: f32, fill: FillStyle) -> CanvasElement {
-        CanvasElement {
+        CanvasElement::new(
             id,
-            kind: ElementKind::Rect {
+            ElementKind::Rect {
                 origin: Vec2::new(x, y),
                 size: Vec2::new(w, h),
                 radius: CornerRadius::Medium,
             },
-            style: ElementStyle {
+            ElementStyle {
                 fill,
                 ..ElementStyle::default()
             },
-        }
+        )
     }
 
     #[test]
@@ -2487,39 +2879,39 @@ mod tests {
 
     #[test]
     fn hit_testing_covers_ellipse_diamond_connector_freehand_and_text() {
-        let ellipse = CanvasElement {
-            id: 1,
-            kind: ElementKind::Ellipse {
+        let ellipse = CanvasElement::new(
+            1,
+            ElementKind::Ellipse {
                 origin: Vec2::new(0.0, 0.0),
                 size: Vec2::new(100.0, 60.0),
             },
-            style: ElementStyle {
+            ElementStyle {
                 fill: FillStyle::None,
                 ..ElementStyle::default()
             },
-        };
+        );
         assert!(hit_test_element(&ellipse, Vec2::new(100.0, 30.0), 4.0));
         assert!(!hit_test_element(&ellipse, Vec2::new(50.0, 30.0), 4.0));
         assert!(!hit_test_element(&ellipse, Vec2::new(2.0, 2.0), 2.0));
 
-        let diamond = CanvasElement {
-            id: 2,
-            kind: ElementKind::Diamond {
+        let diamond = CanvasElement::new(
+            2,
+            ElementKind::Diamond {
                 origin: Vec2::new(0.0, 0.0),
                 size: Vec2::new(100.0, 100.0),
             },
-            style: ElementStyle {
+            ElementStyle {
                 fill: FillStyle::Tint,
                 ..ElementStyle::default()
             },
-        };
+        );
         assert!(hit_test_element(&diamond, Vec2::new(50.0, 50.0), 2.0));
         // Corner of bounding box is outside diamond
         assert!(!hit_test_element(&diamond, Vec2::new(5.0, 5.0), 2.0));
 
-        let conn = CanvasElement {
-            id: 3,
-            kind: ElementKind::Connector {
+        let conn = CanvasElement::new(
+            3,
+            ElementKind::Connector {
                 start: Vec2::new(0.0, 0.0),
                 end: Vec2::new(100.0, 100.0),
                 start_head: ArrowHead::None,
@@ -2527,35 +2919,35 @@ mod tests {
                 start_binding: None,
                 end_binding: None,
             },
-            style: ElementStyle::default(),
-        };
+            ElementStyle::default(),
+        );
         assert!(hit_test_element(&conn, Vec2::new(50.0, 51.0), 4.0));
         assert!(!hit_test_element(&conn, Vec2::new(10.0, 90.0), 4.0));
 
-        let freehand = CanvasElement {
-            id: 4,
-            kind: ElementKind::Freehand {
+        let freehand = CanvasElement::new(
+            4,
+            ElementKind::Freehand {
                 points: vec![
                     Vec2::new(0.0, 0.0),
                     Vec2::new(40.0, 0.0),
                     Vec2::new(40.0, 40.0),
                 ],
             },
-            style: ElementStyle::default(),
-        };
+            ElementStyle::default(),
+        );
         assert!(hit_test_element(&freehand, Vec2::new(20.0, 1.0), 4.0));
         assert!(!hit_test_element(&freehand, Vec2::new(10.0, 30.0), 4.0));
 
-        let text = CanvasElement {
-            id: 5,
-            kind: ElementKind::Text {
+        let text = CanvasElement::new(
+            5,
+            ElementKind::Text {
                 origin: Vec2::new(10.0, 20.0),
                 content: "Hello 世界".into(),
                 font_size: 16.0,
                 align: TextAlign::Left,
             },
-            style: ElementStyle::default(),
-        };
+            ElementStyle::default(),
+        );
         assert!(hit_test_element(&text, Vec2::new(25.0, 28.0), 2.0));
         assert!(!hit_test_element(&text, Vec2::new(25.0, 80.0), 2.0));
     }
@@ -2567,9 +2959,9 @@ mod tests {
             .push(make_rect(1, 0.0, 0.0, 40.0, 40.0, FillStyle::Tint));
         doc.elements
             .push(make_rect(2, 100.0, 100.0, 40.0, 40.0, FillStyle::Tint));
-        doc.elements.push(CanvasElement {
-            id: 3,
-            kind: ElementKind::Connector {
+        doc.elements.push(CanvasElement::new(
+            3,
+            ElementKind::Connector {
                 start: Vec2::new(0.0, 100.0),
                 end: Vec2::new(100.0, 0.0),
                 start_head: ArrowHead::None,
@@ -2577,8 +2969,8 @@ mod tests {
                 start_binding: None,
                 end_binding: None,
             },
-            style: ElementStyle::default(),
-        });
+            ElementStyle::default(),
+        ));
 
         // Small marquee near (5, 5) hits rect 1, misses diagonal connector 3 even though inside its AABB
         let ids = elements_in_rect(&doc, RectF::new(0.0, 0.0, 10.0, 10.0));
@@ -2613,13 +3005,13 @@ mod tests {
         assert!(b2.w >= MIN_SHAPE_SIZE && b2.w.is_finite());
 
         // Freehand vertical line (zero width) resizes cleanly without NaN
-        let mut line = CanvasElement {
-            id: 3,
-            kind: ElementKind::Freehand {
+        let mut line = CanvasElement::new(
+            3,
+            ElementKind::Freehand {
                 points: vec![Vec2::new(10.0, 0.0), Vec2::new(10.0, 40.0)],
             },
-            style: ElementStyle::default(),
-        };
+            ElementStyle::default(),
+        );
         resize_element(&mut line, ResizeHandle::Se, Vec2::new(20.0, 40.0));
         if let ElementKind::Freehand { points } = &line.kind {
             assert!(points.iter().all(|p| p.is_finite()));
@@ -2694,20 +3086,20 @@ mod tests {
             FillStyle::Zigzag,
             FillStyle::Marker,
         ] {
-            let el = CanvasElement {
-                id: 77,
-                kind: ElementKind::Ellipse {
+            let el = CanvasElement::new(
+                77,
+                ElementKind::Ellipse {
                     origin: Vec2::new(0.0, 0.0),
                     size: Vec2::new(120.0, 80.0),
                 },
-                style: ElementStyle {
+                ElementStyle {
                     stroke: CanvasColor::Blue,
                     fill,
                     stroke_width: StrokeWidth::Medium,
                     stroke_style: StrokeStyle::Solid,
                     opacity: 1.0,
                 },
-            };
+            );
             let g1 = generate_fill_geometry(&el, StrokeFeel::Sketch);
             let g2 = generate_fill_geometry(&el, StrokeFeel::Sketch);
             assert_eq!(g1, g2);
@@ -2867,5 +3259,107 @@ mod tests {
         } else {
             panic!("expected connector");
         }
+    }
+
+    #[test]
+    fn group_duplicate_align_distribute_and_smart_guides_work() {
+        let mut doc = CanvasDoc::default();
+        let a = doc.push(
+            ElementKind::Rect {
+                origin: Vec2::new(0.0, 0.0),
+                size: Vec2::new(40.0, 40.0),
+                radius: CornerRadius::Medium,
+            },
+            ElementStyle::default(),
+        );
+        let b = doc.push(
+            ElementKind::Rect {
+                origin: Vec2::new(100.0, 60.0),
+                size: Vec2::new(40.0, 40.0),
+                radius: CornerRadius::Medium,
+            },
+            ElementStyle::default(),
+        );
+        let c = doc.push(
+            ElementKind::Rect {
+                origin: Vec2::new(280.0, 120.0),
+                size: Vec2::new(40.0, 40.0),
+                radius: CornerRadius::Medium,
+            },
+            ElementStyle::default(),
+        );
+        let conn = doc.push(
+            ElementKind::Connector {
+                start: Vec2::new(40.0, 20.0),
+                end: Vec2::new(100.0, 80.0),
+                start_head: ArrowHead::None,
+                end_head: ArrowHead::OpenV,
+                start_binding: Some(ConnectorBinding {
+                    element_id: a,
+                    anchor: ShapeAnchor::Point { index: 5 },
+                }),
+                end_binding: Some(ConnectorBinding {
+                    element_id: b,
+                    anchor: ShapeAnchor::Point { index: 7 },
+                }),
+            },
+            ElementStyle::default(),
+        );
+
+        // Grouping expands selection and ungroups cleanly.
+        let gid = group_elements(&mut doc, &[a, b]).expect("group created");
+        assert_eq!(expand_selection_with_groups(&doc, &[a]), vec![a, b]);
+        assert_eq!(doc.get(a).unwrap().group_id, Some(gid));
+
+        // Duplicate remaps IDs, internal connector bindings, and group IDs.
+        let dup_ids = duplicate_elements(&mut doc, &[a, b, conn], Vec2::new(20.0, 20.0));
+        assert_eq!(dup_ids.len(), 3);
+        let dup_a = dup_ids[0];
+        let dup_b = dup_ids[1];
+        let dup_conn = dup_ids[2];
+        assert_ne!(doc.get(dup_a).unwrap().group_id, Some(gid));
+        assert_eq!(
+            doc.get(dup_a).unwrap().group_id,
+            doc.get(dup_b).unwrap().group_id
+        );
+        if let ElementKind::Connector {
+            start_binding,
+            end_binding,
+            ..
+        } = &doc.get(dup_conn).unwrap().kind
+        {
+            assert_eq!(start_binding.unwrap().element_id, dup_a);
+            assert_eq!(end_binding.unwrap().element_id, dup_b);
+        } else {
+            panic!("expected duplicated connector");
+        }
+
+        assert!(ungroup_elements(&mut doc, &[a]));
+        assert_eq!(doc.get(a).unwrap().group_id, None);
+        assert_eq!(doc.get(b).unwrap().group_id, None);
+
+        // Align Left moves b and c to x = 0.0 and updates bound connector endpoint.
+        assert!(align_elements(&mut doc, &[a, b, c], AlignOp::Top));
+        assert!((element_bounds(doc.get(b).unwrap()).top() - 0.0).abs() < 1e-3);
+        assert!((element_bounds(doc.get(c).unwrap()).top() - 0.0).abs() < 1e-3);
+
+        // Distribute Horizontal places b centered between a (x=0..40) and c (x=280..320) -> b.x = 140
+        assert!(distribute_elements(
+            &mut doc,
+            &[a, b, c],
+            DistributeOp::Horizontal
+        ));
+        assert!((element_bounds(doc.get(b).unwrap()).left() - 140.0).abs() < 1e-3);
+
+        // Smart guides snap near a's center X (20.0) when moving a shape at x = 3..43 (center 23.0).
+        let snap = compute_smart_guides(
+            &doc,
+            RectF::new(3.0, 200.0, 40.0, 40.0),
+            &[b, c, dup_a, dup_b, dup_conn, conn],
+            6.0,
+        );
+        assert!(snap.snapped_x);
+        assert!((snap.delta.x - (-3.0)).abs() < 1e-3);
+        assert!(!snap.guides.is_empty());
     }
 }

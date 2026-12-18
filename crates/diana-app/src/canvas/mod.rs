@@ -4,21 +4,22 @@ mod interaction;
 mod render;
 mod toolbar;
 
-use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
+use std::{cell::Cell, collections::HashMap, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 use diana_core::canvas::{
     ArrowHead, CanvasBackground, CanvasColor, CanvasDoc, CanvasElement, CanvasHistory,
     ConnectorBinding, ConnectorSnap, CornerRadius, ElementKind, ElementStyle, FillStyle, RectF,
-    ResizeHandle, StrokeFeel, StrokeWidth, TextAlign, Vec2, doc_bounds, element_bounds, to_svg,
+    ResizeHandle, SmartGuideLine, StrokeFeel, StrokeWidth, TextAlign, Vec2, decode_base64,
+    doc_bounds, element_bounds, to_svg,
 };
 use gpui::{
-    Bounds, ClipboardItem, Context, CursorStyle, Entity, EventEmitter, FocusHandle, Focusable,
-    Hsla, Image, ImageFormat, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Pixels, Point, Render, Styled as _, Subscription, SvgRenderer, SvgSize,
-    Window, canvas, div, hsla, px,
+    Bounds, ClipboardItem, Context, CursorStyle, Entity, EventEmitter, ExternalPaths, FocusHandle,
+    Focusable, Hsla, Image, ImageFormat, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, Pixels, Point, Render, RenderImage, Styled as _, Subscription, SvgRenderer,
+    SvgSize, Window, canvas, div, hsla, px,
 };
 use gpui_kit::{
-    component::{ActiveTheme as _, Sizable as _, input::Input, input::InputState},
+    component::{ActiveTheme as _, input::Input, input::InputState},
     prelude::FluentBuilder as _,
 };
 use image::{ColorType, ImageEncoder as _, codecs::png::PngEncoder};
@@ -60,6 +61,7 @@ pub enum CanvasTool {
     Select,
     Hand,
     Pen,
+    Highlighter,
     Rect,
     Ellipse,
     Diamond,
@@ -93,7 +95,7 @@ pub(crate) enum DragState {
     },
     Move {
         start_world: Vec2,
-        initial_origin: Vec2,
+        initial_bounds: RectF,
         originals: Vec<CanvasElement>,
         moved: bool,
     },
@@ -117,6 +119,7 @@ pub(crate) enum DragState {
     CreateFreehand {
         points: Vec<Vec2>,
         last_screen: Point<Pixels>,
+        highlighter: bool,
     },
     CreateShape {
         tool: CanvasTool,
@@ -132,9 +135,17 @@ pub(crate) enum DragState {
     },
 }
 
+/// What element a floating text input session is creating or editing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextEditTarget {
+    NewText,
+    ExistingText(u64),
+    ShapeLabel(u64),
+}
+
 /// Active floating text input session placed over canvas coordinates.
 pub(crate) struct TextEditState {
-    pub editing_id: Option<u64>,
+    pub target: TextEditTarget,
     pub origin: Vec2,
     pub font_size: f32,
     pub align: TextAlign,
@@ -171,6 +182,10 @@ pub struct CanvasView {
     pub(crate) hovered_handle: Option<ResizeHandle>,
     pub(crate) hovered_connector_endpoint: Option<ConnectorEndpoint>,
     pub(crate) snap_preview: Option<ConnectorSnap>,
+    pub(crate) smart_guides: Vec<SmartGuideLine>,
+    pub(crate) clipboard: Vec<CanvasElement>,
+    pub(crate) paste_step: u32,
+    pub(crate) image_cache: HashMap<u64, Arc<RenderImage>>,
     pub(crate) text_edit: Option<TextEditState>,
 
     pub(crate) canvas_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -218,6 +233,10 @@ impl CanvasView {
             hovered_handle: None,
             hovered_connector_endpoint: None,
             snap_preview: None,
+            smart_guides: Vec::new(),
+            clipboard: Vec::new(),
+            paste_step: 0,
+            image_cache: HashMap::new(),
             text_edit: None,
             canvas_bounds: Rc::new(Cell::new(None)),
             focus,
@@ -264,6 +283,10 @@ impl CanvasView {
             hovered_handle: None,
             hovered_connector_endpoint: None,
             snap_preview: None,
+            smart_guides: Vec::new(),
+            clipboard: Vec::new(),
+            paste_step: 0,
+            image_cache: HashMap::new(),
             text_edit: None,
             canvas_bounds: Rc::new(Cell::new(None)),
             focus,
@@ -505,6 +528,7 @@ impl CanvasView {
             CanvasTool::Hand => CursorStyle::OpenHand,
             CanvasTool::Text => CursorStyle::IBeam,
             CanvasTool::Pen
+            | CanvasTool::Highlighter
             | CanvasTool::Rect
             | CanvasTool::Ellipse
             | CanvasTool::Diamond
@@ -626,6 +650,7 @@ impl Render for CanvasView {
             .into()
         };
 
+        self.sync_image_cache(cx);
         let snapshot = render::CanvasPaintSnapshot::from_view(self, dark, bg, fg);
         let bounds_cell = self.canvas_bounds.clone();
 
@@ -702,6 +727,7 @@ impl Render for CanvasView {
                             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
                             .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
                             .on_scroll(cx.listener(Self::on_scroll_wheel))
+                            .on_drop::<ExternalPaths>(cx.listener(Self::on_files_dropped))
                             .child(drawing_surface),
                     )
                     // Floating text input overlay (when placing / editing Text element)
@@ -723,23 +749,120 @@ impl Render for CanvasView {
 }
 
 impl CanvasView {
+    /// Lazily decodes embedded [`ElementKind::Image`] elements into GPUI [`RenderImage`] handles
+    /// and prunes stale cache entries for deleted elements.
+    pub(crate) fn sync_image_cache(&mut self, cx: &mut Context<Self>) {
+        self.image_cache.retain(|id, _| {
+            self.doc
+                .get(*id)
+                .is_some_and(|e| matches!(e.kind, ElementKind::Image { .. }))
+        });
+        let svg_renderer = cx.svg_renderer();
+        for el in &self.doc.elements {
+            if self.image_cache.contains_key(&el.id) {
+                continue;
+            }
+            if let ElementKind::Image {
+                mime, data_base64, ..
+            } = &el.kind
+                && let Some(format) = image_format_from_mime(mime)
+                && let Some(bytes) = decode_base64(data_base64)
+                && let Ok(data) =
+                    Image::from_bytes(format, bytes).to_image_data(svg_renderer.clone())
+            {
+                self.image_cache.insert(el.id, data);
+            }
+        }
+    }
+
     fn render_text_input_overlay(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let edit = self.text_edit.as_ref()?;
         let bounds = self.canvas_bounds.get()?;
-        let (lx, ly) = self.canvas_to_local(bounds, edit.origin);
+        let vw = f32::from(bounds.size.width);
+        let vh = f32::from(bounds.size.height);
         let dark = cx.theme().is_dark();
-        let text_color = rgba_to_hsla(edit.style.stroke.stroke_rgba(dark));
-        let border = selection_accent_color(dark);
-        let bg = cx.theme().popover.opacity(0.96);
 
-        let w = 220.0_f32;
-        let left = match edit.align {
-            TextAlign::Left => lx,
-            TextAlign::Center => lx - w * 0.5,
-            TextAlign::Right => lx - w,
-        }
-        .clamp(12.0, (f32::from(bounds.size.width) - w - 12.0).max(12.0));
-        let top = ly.clamp(56.0, (f32::from(bounds.size.height) - 48.0).max(56.0));
+        let scaled_fs = (edit.font_size * self.zoom).clamp(8.0, 96.0);
+        let line_h = (scaled_fs * 1.35).max(18.0);
+        let opacity = edit.style.clamped_opacity();
+
+        let (left, top, w, text_color) = match edit.target {
+            TextEditTarget::ShapeLabel(id) => {
+                let (x0, y0, x1, y1, is_diamond, fill_style, stroke_col) = if let Some(el) =
+                    self.doc.get(id)
+                {
+                    let r = element_bounds(el).normalized();
+                    let (sx0, sy0) = self.canvas_to_local(bounds, Vec2::new(r.left(), r.top()));
+                    let (sx1, sy1) = self.canvas_to_local(bounds, Vec2::new(r.right(), r.bottom()));
+                    (
+                        sx0,
+                        sy0,
+                        sx1,
+                        sy1,
+                        matches!(el.kind, ElementKind::Diamond { .. }),
+                        el.style.fill,
+                        el.style.stroke.clone(),
+                    )
+                } else {
+                    let (cx_l, cy_l) = self.canvas_to_local(bounds, edit.origin);
+                    (
+                        cx_l - 80.0,
+                        cy_l - 24.0,
+                        cx_l + 80.0,
+                        cy_l + 24.0,
+                        false,
+                        edit.style.fill,
+                        edit.style.stroke.clone(),
+                    )
+                };
+                let shape_w = (x1 - x0).max(28.0);
+                let shape_cx = (x0 + x1) * 0.5;
+                let shape_cy = (y0 + y1) * 0.5;
+                let inset_x = if is_diamond {
+                    (shape_w * 0.18).min(24.0)
+                } else {
+                    10.0
+                };
+                let inner_w = (shape_w - inset_x * 2.0).max(28.0);
+                let mut color = if fill_style == FillStyle::Solid {
+                    rgba_to_hsla(stroke_col.solid_contrast_rgba(dark))
+                } else {
+                    rgba_to_hsla(CanvasColor::Ink.stroke_rgba(dark))
+                };
+                color.a *= opacity;
+                let l = (shape_cx - inner_w * 0.5).clamp(4.0, (vw - inner_w - 4.0).max(4.0));
+                let t = (shape_cy - line_h * 0.5).clamp(4.0, (vh - line_h - 4.0).max(4.0));
+                (l, t, inner_w, color)
+            }
+            TextEditTarget::NewText | TextEditTarget::ExistingText(_) => {
+                let (lx, ly) = self.canvas_to_local(bounds, edit.origin);
+                let mut color = rgba_to_hsla(edit.style.stroke.stroke_rgba(dark));
+                color.a *= opacity;
+                let w = 320.0_f32.min((vw - 24.0).max(80.0));
+                let l = match edit.align {
+                    TextAlign::Left => lx,
+                    TextAlign::Center => lx - w * 0.5,
+                    TextAlign::Right => lx - w,
+                }
+                .clamp(4.0, (vw - w - 4.0).max(4.0));
+                let t = ly.clamp(4.0, (vh - line_h - 4.0).max(4.0));
+                (l, t, w, color)
+            }
+        };
+
+        let input = Input::new(&edit.input)
+            .appearance(false)
+            .w_full()
+            .h(px(line_h))
+            .px_0()
+            .py_0()
+            .text_size(px(scaled_fs))
+            .text_color(text_color)
+            .map(|el| match edit.align {
+                TextAlign::Left => el.text_left(),
+                TextAlign::Center => el.text_center(),
+                TextAlign::Right => el.text_right(),
+            });
 
         Some(
             div()
@@ -748,12 +871,9 @@ impl CanvasView {
                 .left(px(left))
                 .top(px(top))
                 .w(px(w))
-                .rounded(px(6.0))
-                .bg(bg)
-                .border_1()
-                .border_color(border)
-                .shadow(popover::menu_shadows(dark))
-                .text_color(text_color)
+                .h(px(line_h))
+                .flex()
+                .items_center()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                     if event.keystroke.key == "escape" {
@@ -761,7 +881,7 @@ impl CanvasView {
                         this.cancel_text_edit(window, cx);
                     }
                 }))
-                .child(Input::new(&edit.input).small().appearance(false))
+                .child(input)
                 .into_any_element(),
         )
     }
@@ -779,6 +899,15 @@ pub(crate) fn color_label_key(color: &CanvasColor) -> &'static str {
         CanvasColor::Purple => "canvas_color_purple",
         CanvasColor::Teal => "canvas_color_teal",
         CanvasColor::Custom(_) => "canvas_color",
+    }
+}
+
+pub(crate) fn image_format_from_mime(mime: &str) -> Option<ImageFormat> {
+    match mime {
+        "image/png" => Some(ImageFormat::Png),
+        "image/jpeg" => Some(ImageFormat::Jpeg),
+        "image/webp" => Some(ImageFormat::Webp),
+        _ => None,
     }
 }
 
@@ -831,7 +960,7 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
-    use diana_core::canvas::{ElementKind, StrokeStyle, from_svg};
+    use diana_core::canvas::{AlignOp, DistributeOp, ElementKind, StrokeStyle, from_svg};
     use gpui::{TestAppContext, VisualTestContext};
 
     #[test]
@@ -992,6 +1121,202 @@ mod tests {
                         ..
                     }
                 ));
+            }
+            other => panic!("expected Saved event, got {other:?}"),
+        }
+    }
+
+    fn make_test_png_bytes(width: u32, height: u32) -> Vec<u8> {
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let r = ((x * 255) / width.max(1)) as u8;
+                let g = ((y * 255) / height.max(1)) as u8;
+                rgba.extend_from_slice(&[r, g, 180, 255]);
+            }
+        }
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&rgba, width, height, image::ExtendedColorType::Rgba8)
+            .expect("encode test PNG");
+        png
+    }
+
+    #[gpui::test]
+    fn phase2_shape_label_editing_and_undo_round_trip(cx: &mut TestAppContext) {
+        let (view, events, cx) =
+            setup_view(cx, |w, cx| CanvasView::new_blank(StrokeFeel::Crisp, w, cx));
+
+        let rect_id = view.update(cx, |v, _| {
+            v.doc.push(
+                ElementKind::Rect {
+                    origin: Vec2::new(40.0, 40.0),
+                    size: Vec2::new(160.0, 80.0),
+                    radius: CornerRadius::Medium,
+                },
+                ElementStyle::default(),
+            )
+        });
+
+        view.update_in(cx, |v, window, cx| {
+            v.open_shape_label_editor(rect_id, window, cx);
+            let input = v
+                .text_edit
+                .as_ref()
+                .expect("shape label editor opened")
+                .input
+                .clone();
+            input.update(cx, |state, cx| {
+                state.set_value("网关节点", window, cx);
+            });
+            v.commit_text_edit(cx);
+        });
+
+        view.read_with(cx, |v, _| {
+            assert_eq!(
+                v.doc.get(rect_id).and_then(|e| e.shape_label()),
+                Some("网关节点")
+            );
+            assert!(v.is_dirty());
+        });
+
+        view.update(cx, |v, cx| {
+            v.undo(cx);
+            assert_eq!(v.doc.get(rect_id).and_then(|e| e.shape_label()), None);
+            v.redo(cx);
+            assert_eq!(
+                v.doc.get(rect_id).and_then(|e| e.shape_label()),
+                Some("网关节点")
+            );
+            v.trigger_save(cx);
+        });
+
+        match events.borrow().last() {
+            Some(CanvasEvent::Saved { svg, doc, .. }) => {
+                assert!(svg.contains("网关节点"));
+                let parsed = from_svg(svg).expect("SVG with shape label round-trips");
+                assert_eq!(&parsed, doc);
+                assert_eq!(
+                    parsed.get(rect_id).and_then(|e| e.shape_label()),
+                    Some("网关节点")
+                );
+            }
+            other => panic!("expected Saved event, got {other:?}"),
+        }
+    }
+
+    #[gpui::test]
+    fn phase2_group_duplicate_paste_align_distribute_and_highlighter(cx: &mut TestAppContext) {
+        let (view, _events, cx) =
+            setup_view(cx, |w, cx| CanvasView::new_blank(StrokeFeel::Crisp, w, cx));
+
+        view.update(cx, |v, cx| {
+            // Switching to Highlighter with Ink defaults to Amber.
+            assert_eq!(v.current_style.stroke, CanvasColor::Ink);
+            v.set_tool(CanvasTool::Highlighter, cx);
+            assert_eq!(v.current_style.stroke, CanvasColor::Amber);
+
+            let r1 = v.doc.push(
+                ElementKind::Rect {
+                    origin: Vec2::new(0.0, 20.0),
+                    size: Vec2::new(60.0, 40.0),
+                    radius: CornerRadius::Small,
+                },
+                ElementStyle::default(),
+            );
+            let r2 = v.doc.push(
+                ElementKind::Rect {
+                    origin: Vec2::new(80.0, 100.0),
+                    size: Vec2::new(60.0, 40.0),
+                    radius: CornerRadius::Small,
+                },
+                ElementStyle::default(),
+            );
+            let r3 = v.doc.push(
+                ElementKind::Rect {
+                    origin: Vec2::new(240.0, 60.0),
+                    size: Vec2::new(60.0, 40.0),
+                    radius: CornerRadius::Small,
+                },
+                ElementStyle::default(),
+            );
+
+            // Align top & distribute horizontally
+            v.selected = vec![r1, r2, r3];
+            v.align_selected(AlignOp::Top, cx);
+            v.distribute_selected(DistributeOp::Horizontal, cx);
+            assert!(
+                (diana_core::canvas::element_bounds(v.doc.get(r2).unwrap()).x - 120.0).abs() < 0.01
+            );
+            assert!(
+                (diana_core::canvas::element_bounds(v.doc.get(r2).unwrap()).y - 20.0).abs() < 0.01
+            );
+
+            // Group -> Duplicate -> Copy/Paste -> Ungroup
+            v.selected = vec![r1, r2];
+            v.group_selected(cx);
+            assert!(v.selection_has_group());
+            let g1 = v.doc.get(r1).unwrap().group_id;
+            assert_eq!(g1, v.doc.get(r2).unwrap().group_id);
+
+            v.duplicate_selected(cx);
+            assert_eq!(v.doc.elements.len(), 5);
+            assert_eq!(v.selected.len(), 2);
+            let dup_g = v.doc.get(v.selected[0]).unwrap().group_id;
+            assert!(dup_g.is_some());
+            assert_ne!(dup_g, g1);
+
+            v.copy_selected();
+            v.paste_from_clipboard(cx);
+            assert_eq!(v.doc.elements.len(), 7);
+
+            v.ungroup_selected(cx);
+            assert!(!v.selection_has_group());
+        });
+    }
+
+    #[gpui::test]
+    fn phase2_embedded_image_inserts_round_trips_and_rasterizes_to_png(cx: &mut TestAppContext) {
+        let (view, events, cx) =
+            setup_view(cx, |w, cx| CanvasView::new_blank(StrokeFeel::Crisp, w, cx));
+
+        let png_bytes = make_test_png_bytes(48, 32);
+        view.update(cx, |v, cx| {
+            let ok = v.insert_image_bytes(
+                ImageFormat::Png,
+                png_bytes,
+                Some(Vec2::new(100.0, 80.0)),
+                cx,
+            );
+            assert!(ok, "PNG image insertion should succeed");
+            assert_eq!(v.doc.elements.len(), 1);
+            let id = v.doc.elements[0].id;
+            assert!(v.image_cache.contains_key(&id));
+            // Also add a highlighter stroke over the screenshot.
+            v.doc.push(
+                ElementKind::Highlighter {
+                    points: vec![Vec2::new(80.0, 80.0), Vec2::new(130.0, 80.0)],
+                },
+                ElementStyle {
+                    stroke: CanvasColor::Amber,
+                    ..ElementStyle::default()
+                },
+            );
+            v.trigger_save(cx);
+        });
+
+        match events.borrow().last() {
+            Some(CanvasEvent::Saved { svg, doc, .. }) => {
+                assert!(svg.contains("<image "));
+                assert!(svg.contains("data:image/png;base64,"));
+                let parsed = from_svg(svg).expect("inline-image SVG must round-trip safely");
+                assert_eq!(&parsed, doc);
+
+                // Verify usvg/resvg rasterizes the inline-image + highlighter SVG cleanly.
+                let exported_png =
+                    rasterize_doc_to_png(&parsed, false).expect("rasterize doc with inline image");
+                assert!(exported_png.len() > 24);
+                assert_eq!(&exported_png[..8], b"\x89PNG\r\n\x1a\n");
             }
             other => panic!("expected Saved event, got {other:?}"),
         }

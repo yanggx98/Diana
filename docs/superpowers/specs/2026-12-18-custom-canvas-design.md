@@ -1,14 +1,14 @@
 # Diana 自定义画板（Custom Canvas）设计文档
 
 - **日期**：2026-12-18
-- **状态**：Phase 1 已实现并通过自动化测试与规范审计（待真机窗口手工验证）；Phase 2 / Phase 3 规划待后续迭代。
+- **状态**：Phase 1 与 Phase 2 均已实现并通过自动化测试（待真机窗口手工验证）；Phase 3 独立白板规划待按需迭代。
 - **涉及模块**：
-  - `crates/diana-core/src/canvas/`（新建，零 UI 依赖）
+  - `crates/diana-core/src/canvas/`（零 UI 依赖：数据模型、几何与吸附/对齐/分布/分组、历史栈、SVG 编解码与安全校验）
   - `crates/diana-core/src/slash.rs`、`crates/diana-core/src/attachment.rs`
-  - `crates/diana-app/src/canvas/`（新建，GPUI 原生画板视图）
-  - `crates/diana-app/src/config.rs`、`crates/diana-app/src/settings/`（画板默认线条质感配置项）
-  - `crates/diana-app/src/workspace/overlays.rs`、`crates/diana-app/src/workspace/canvas.rs`（新建）
-  - `crates/diana-app/src/editor/`（最小接口扩展：单图缓存刷新与可编辑画板事件）
+  - `crates/diana-app/src/canvas/`（GPUI 原生画板视图）
+  - `crates/diana-app/src/config.rs`、`crates/diana-app/src/settings/`（`canvas_stroke_feel` 线条质感与 `canvas_frame_style` 笔记嵌图边框风格配置项）
+  - `crates/diana-app/src/workspace/overlays.rs`、`crates/diana-app/src/workspace/canvas.rs`
+  - `crates/diana-app/src/editor/`（最小接口扩展：单图缓存刷新、可编辑画板事件与透明画板 SVG 的主题卡片底板）
   - `crates/diana-app/locales/{en,zh-CN}.toml`
 
 ---
@@ -65,8 +65,8 @@
 1. **自动裁剪视口**：导出时计算全部可见图元的合并包围盒（AABB），四周加统一内边距（如 `24 px`）作为 `viewBox`，避免大片无意义空白。
 2. **往返无损**：Diana 打开该 SVG 时解析 `id="diana-canvas-v1"` 的 `<metadata>`，校验版本与字段后完整还原 `CanvasDoc`；无法识别的未知字段在未来版本间保持向后兼容，损坏或不含元数据的普通 SVG 只当作普通图片，不进入画板编辑。
 3. **安全与资源上限**：
-   - 拒绝包含 `<script>`、`<foreignObject>`、外链 `<image>`/`<feImage>` 的异常 SVG；
-   - 限制单画板文件体积（遵循附件上限或单独限定，如 `<= 4 MB`）与图元/采样点总数上限，防止恶意或超大文件卡死 UI。
+   - 拒绝包含 `<script>`、`<foreignObject>`、`<feImage>` 以及外链/非内联 `<image>` 的异常 SVG；仅放行严格限定为内联 `data:image/(png|jpeg|webp);base64,...` 的 `<image>`（用于画板内截图/图片批注），禁止 SVG-in-SVG 或外部 URL/文件路径引用；
+   - 限制单画板 SVG 体积（`<= 8 MiB`）、单张内嵌图片 Base64 上限（`<= 4 MiB`）与图元/采样点总数上限，防止恶意或超大文件卡死 UI。
 4. **亮暗主题语义色板**：
    - 颜色以语义枚举为主（如 `Ink` 默认前景色 + 固定调色板色名 `Gray / Red / Orange / Yellow / Green / Teal / Blue / Purple / Pink`），同时允许显式 Hex 色值扩展；
    - 导出 SVG 时默认按清晰可读的浅色（或用户选定背景）输出具体色值，保证外部工具可见；Diana 内部画板与预览根据当前亮/暗主题动态映射语义色板。
@@ -118,21 +118,31 @@ pub struct CanvasElement {
     pub id: u64,
     pub kind: ElementKind,
     pub style: ElementStyle,
+    /// 可选图形内居中文字（仅 Rect / Ellipse / Diamond 使用，向后兼容旧版 JSON）。
+    pub label: Option<String>,
+    /// 可选分组 ID（Group / Ungroup，选中任一成员即选中整组）。
+    pub group_id: Option<u64>,
 }
 
 pub enum ElementKind {
     Freehand { points: Vec<Vec2> },
+    /// 荧光笔宽幅半透明方头笔触（线宽倍率 6×，不透明度 0.32）。
+    Highlighter { points: Vec<Vec2> },
     Rect { origin: Vec2, size: Vec2, radius: CornerRadius }, // Sharp(0) | Small(4) | Medium(8) | Large(14)
     Ellipse { origin: Vec2, size: Vec2 },
     Diamond { origin: Vec2, size: Vec2 },
-    /// 统一表达纯直线与单/双向箭头（直线工具默认 start/end 均为 None；箭头工具默认 end = OpenV）。
+    /// 统一表达纯直线与单/双向箭头（支持起止端点磁吸绑定至图形边缘/顶点并动态跟随）。
     Connector {
         start: Vec2,
         end: Vec2,
         start_head: ArrowHead, // None | OpenV | SolidTriangle | Stealth
         end_head: ArrowHead,
+        start_binding: Option<ConnectorBinding>,
+        end_binding: Option<ConnectorBinding>,
     },
     Text { origin: Vec2, content: String, font_size: f32, align: TextAlign },
+    /// 粘贴或拖入的本地截图/位图批注（安全内联 data:image/(png|jpeg|webp);base64,...）。
+    Image { origin: Vec2, size: Vec2, mime: String, data_base64: String },
 }
 
 pub struct ElementStyle {
@@ -170,13 +180,17 @@ pub struct ElementStyle {
    - Slash / 工具栏新建、保存插入、可编辑 SVG 识别与二次编辑原位刷新、复制为 PNG；
    - 中英双语文案（`en.toml` & `zh-CN.toml`）。
 
-### 4.3 Phase 2（效率增强，后续迭代）
+### 4.3 Phase 2（效率增强，已完成）
 
-- 图形内部双击直接输入居中文字（流程图/架构图高频体验）；
-- 箭头端点吸附图形边界，拖动图形时连线自动跟随；
-- 多选成组（Group/Ungroup）、复制粘贴（`Ctrl+C/V/D`）、对齐与等距分布、智能参考线与吸附网格；
-- 荧光笔（半透明宽笔触）；
-- 画板内粘贴/拖入本地截图进行红框/箭头批注。
+- **图形内居中文字**：双击矩形 / 椭圆 / 菱形（或单选后按 `Enter`）打开中文 IME 居中输入框，自动居中渲染于图形内并导出至 SVG（`FillStyle::Solid` 自动切换高对比反色文字）；
+- **网格吸附与智能参考线**：默认开启 `20 px` 网格吸附（工具栏可一键开关，按住 `Alt` 临时关闭）；拖拽图元时自动吸附其他图元左/中/右与顶/中/底边线，显示玫红色智能对齐参考线；
+- **箭头端点磁吸与动态跟随**：绘制或拖拽连线端点时自动吸附图形四边与角点（及菱形四顶点），移动或缩放图形时绑定连线自动跟随，删除目标图形时安全解绑；
+- **分组、复制粘贴与对齐分布**：
+  - 成组 / 拆组（`Ctrl+G` / `Ctrl+Shift+G` 与工具栏按钮），单击/框选任一成员自动选中整组；
+  - 复制 / 粘贴 / 快速复制（`Ctrl+C` / `Ctrl+V` / `Ctrl+D`），按 `20 px` 步进偏移，自动重映射图元 ID、组内连线绑定与分组 ID；
+  - 6 向对齐（左/水平居中/右/顶/垂直居中/底）与水平/垂直等距分布（样式浮窗提供按钮）；
+- **荧光笔工具（`M` / `0`）**：宽幅半透明方头笔触（`6×` 线宽、`0.32` 透明度、`square` 笔头 + `bevel` 转角），未选中图元且当前为默认墨色时自动切换为琥珀黄，适合截图与架构图标注；
+- **截图 / 本地图片粘贴与拖入批注**：画板内 `Ctrl+V` 优先粘贴系统剪贴板截图或复制的图片文件，或直接将 PNG/JPEG/WebP/BMP/GIF 文件拖入画布，安全内联为 Base64 `<image>` 图元，支持缩放、移动、与荧光笔/箭头/文字同层批注并完整导出单文件 SVG。
 
 ### 4.4 Phase 3（独立白板扩展，按需）
 
@@ -224,8 +238,8 @@ crates/diana-app/src/
 画布四边全通透，零常驻侧边栏，所有控件以轻量半透明胶囊（`bg = popover/94%`、`1 px border`、轻阴影、`10 px` 圆角）贴边悬浮：
 
 1. **顶部居中 · 极简工具胶囊**：
-   - 工具图标顺序：`选择 (V/1)`、`抓手 (H)` `|` `画笔 (P/2)`、`矩形 (R/3)`、`椭圆 (O/4)`、`菱形 (D/5)`、`直线 (L/6)`、`箭头 (A/7)`、`文字 (T/8)`、`橡皮 (E/9)` `|` `样式触发按钮`（带当前描边色圆点）。
-   - 点击「样式」按钮在工具栏正下方按需弹出完整样式浮窗（描边色、9 种填充、圆角、线宽、线型、起止箭头、透明度、网格切换、图层与删除）；点击画布空白或按 `Esc` 收起。
+   - 工具图标顺序：`选择 (V/1)`、`抓手 (H)` `|` `画笔 (P/2)`、`荧光笔 (M/0)`、`矩形 (R/3)`、`椭圆 (O/4)`、`菱形 (D/5)`、`直线 (L/6)`、`箭头 (A/7)`、`文字 (T/8)`、`橡皮 (E/9)` `|` `网格吸附开关`、`样式触发按钮`（带当前描边色圆点）。
+   - 点击「样式」按钮在工具栏正下方按需弹出完整样式浮窗（描边色、9 种填充、圆角、线宽、线型、起止箭头、透明度、网格背景切换、6 向对齐与等距分布、成组/拆组、快速复制、图层置顶/置底与删除）；点击画布空白或按 `Esc` 收起。
 2. **顶部右侧 · 操作胶囊**：
    - 复制 PNG、全屏切换、「保存」（`primary` 主按钮）、关闭（`×`）；若有未保存改动，保存旁显示细微琥珀色圆点提示。
 3. **图元上方 · 上下文悬浮迷你样式条**：
@@ -280,7 +294,7 @@ crates/diana-app/src/
 
 ### 6.5 笔记正文内呈现与二次编辑入口
 
-- **常态**：完全沿用 Diana 普通图片的呈现规范（`1 px` `Palette::image_border`、微圆角与轻阴影），不破坏阅读流畅度。
+- **常态**：为透明底画板 SVG 提供不透明背景卡片容器，防止外部阴影透出变灰；在「设置 → 编辑器」提供 4 种可切换的嵌图画布边框风格（`canvas_frame_style`：`Card` 浅底卡片、`DottedCard` 点阵卡片默认、`DottedFlat` 纯平点阵框、`Tint` 极淡底色），并随笔记亮/暗主题动态重绘语义色板。
 - **悬停**：鼠标移至可编辑画板 SVG 上时，右上角柔和浮出「编辑画板」按钮（交互逻辑与代码块右上角复制按钮一致，在 `editor/` 中用原生 `paint_quad` + `PathBuilder` 绘制）。
 - **点击约定**：点击「编辑画板」或右键菜单「编辑画板」打开原位二次编辑；双击图片仍沿用灯箱放大查看。
 

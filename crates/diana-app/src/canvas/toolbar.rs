@@ -2,7 +2,8 @@
 //! confirmation dialog for [`CanvasView`].
 
 use diana_core::canvas::{
-    ArrowHead, CanvasColor, CornerRadius, ElementKind, FillStyle, StrokeStyle, StrokeWidth, Vec2,
+    AlignOp, ArrowHead, CanvasColor, CornerRadius, DistributeOp, ElementKind, FillStyle,
+    StrokeStyle, StrokeWidth, Vec2,
 };
 use gpui::{
     Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
@@ -109,6 +110,13 @@ impl CanvasView {
                         CanvasTool::Pen,
                         IconName::Pencil,
                         "canvas_tool_pen",
+                        cx,
+                    ))
+                    .child(tool_btn(
+                        "tool-highlighter",
+                        CanvasTool::Highlighter,
+                        IconName::Highlighter,
+                        "canvas_tool_highlighter",
                         cx,
                     ))
                     .child(tool_btn(
@@ -386,16 +394,134 @@ impl CanvasView {
                     })),
             );
 
-        // 8. Layer Front/Back & Delete
-        let layer_row = h_flex()
-            .gap_1()
+        // 8. Align & Distribute (enabled on multi-selection)
+        let can_align = self.selected.len() >= 2;
+        let can_distribute = self.selected.len() >= 3;
+        let align_row = h_flex()
+            .gap_0p5()
             .items_center()
+            .children(
+                [
+                    (
+                        "style-align-left",
+                        AlignOp::Left,
+                        IconName::AlignStartVertical,
+                        "canvas_align_left",
+                    ),
+                    (
+                        "style-align-center-h",
+                        AlignOp::CenterH,
+                        IconName::AlignCenterVertical,
+                        "canvas_align_center_h",
+                    ),
+                    (
+                        "style-align-right",
+                        AlignOp::Right,
+                        IconName::AlignEndVertical,
+                        "canvas_align_right",
+                    ),
+                    (
+                        "style-align-top",
+                        AlignOp::Top,
+                        IconName::AlignStartHorizontal,
+                        "canvas_align_top",
+                    ),
+                    (
+                        "style-align-center-v",
+                        AlignOp::CenterV,
+                        IconName::AlignCenterHorizontal,
+                        "canvas_align_center_v",
+                    ),
+                    (
+                        "style-align-bottom",
+                        AlignOp::Bottom,
+                        IconName::AlignEndHorizontal,
+                        "canvas_align_bottom",
+                    ),
+                ]
+                .into_iter()
+                .map(|(id, op, icon, tip)| {
+                    Button::new(id)
+                        .ghost()
+                        .xsmall()
+                        .icon(icon)
+                        .tooltip(tr(tip))
+                        .disabled(!can_align)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.align_selected(op, cx);
+                        }))
+                }),
+            )
+            .child(Self::pill_divider(cx))
+            .child(
+                Button::new("style-dist-h")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::AlignHorizontalDistributeCenter)
+                    .tooltip(tr("canvas_distribute_h"))
+                    .disabled(!can_distribute)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.distribute_selected(DistributeOp::Horizontal, cx);
+                    })),
+            )
+            .child(
+                Button::new("style-dist-v")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::AlignVerticalDistributeCenter)
+                    .tooltip(tr("canvas_distribute_v"))
+                    .disabled(!can_distribute)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.distribute_selected(DistributeOp::Vertical, cx);
+                    })),
+            );
+
+        // 9. Group, Duplicate, Layer Front/Back & Delete
+        let is_grouped = self.selection_has_group();
+        let layer_row = h_flex()
+            .gap_0p5()
+            .items_center()
+            .child(
+                Button::new("style-group")
+                    .ghost()
+                    .xsmall()
+                    .icon(if is_grouped {
+                        IconName::Ungroup
+                    } else {
+                        IconName::Group
+                    })
+                    .tooltip(tr(if is_grouped {
+                        "canvas_ungroup"
+                    } else {
+                        "canvas_group"
+                    }))
+                    .disabled(!is_grouped && !can_align)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if is_grouped {
+                            this.ungroup_selected(cx);
+                        } else {
+                            this.group_selected(cx);
+                        }
+                    })),
+            )
+            .child(
+                Button::new("style-duplicate")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::CopyPlus)
+                    .tooltip(tr("canvas_duplicate"))
+                    .disabled(!has_selection)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.duplicate_selected(cx);
+                    })),
+            )
+            .child(Self::pill_divider(cx))
             .child(
                 Button::new("style-bring-front")
                     .ghost()
                     .xsmall()
                     .icon(IconName::BringToFront)
-                    .label(tr("canvas_bring_front"))
+                    .tooltip(tr("canvas_bring_front"))
                     .disabled(!has_selection)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.bring_selected_to_front(cx);
@@ -406,7 +532,7 @@ impl CanvasView {
                     .ghost()
                     .xsmall()
                     .icon(IconName::SendToBack)
-                    .label(tr("canvas_send_back"))
+                    .tooltip(tr("canvas_send_back"))
                     .disabled(!has_selection)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.send_selected_to_back(cx);
@@ -490,6 +616,12 @@ impl CanvasView {
                         .gap_1()
                         .child(section_title("canvas_grid"))
                         .child(grid_row),
+                )
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(section_title("canvas_align"))
+                        .child(align_row),
                 )
                 .child(div().h(px(1.0)).w_full().bg(border))
                 .child(layer_row),
@@ -658,6 +790,7 @@ impl CanvasView {
                         | DragState::Marquee { .. }
                         | DragState::CreateFreehand { .. }
                         | DragState::CreateShape { .. }
+                        | DragState::DragConnectorEndpoint { .. }
                 )
             )
         {
@@ -690,10 +823,13 @@ impl CanvasView {
             .filter_map(|id| self.doc.get(*id))
             .any(|el| matches!(el.kind, ElementKind::Connector { .. }));
 
-        let est_w = 340.0_f32
+        let can_group = self.selected.len() >= 2;
+        let is_grouped = self.selection_has_group();
+        let est_w = 370.0_f32
             + if has_fillable { 64.0 } else { 0.0 }
             + if has_rect { 44.0 } else { 0.0 }
-            + if has_connector { 92.0 } else { 0.0 };
+            + if has_connector { 92.0 } else { 0.0 }
+            + if can_group || is_grouped { 32.0 } else { 0.0 };
         let bar_h = 34.0_f32;
 
         let center_x = (tl_x + br_x) * 0.5;
@@ -801,6 +937,40 @@ impl CanvasView {
                     )
             })
             .child(Self::pill_divider(cx))
+            .when(can_group || is_grouped, |d| {
+                d.child(
+                    Button::new("ctx-group")
+                        .ghost()
+                        .xsmall()
+                        .icon(if is_grouped {
+                            IconName::Ungroup
+                        } else {
+                            IconName::Group
+                        })
+                        .tooltip(tr(if is_grouped {
+                            "canvas_ungroup"
+                        } else {
+                            "canvas_group"
+                        }))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if is_grouped {
+                                this.ungroup_selected(cx);
+                            } else {
+                                this.group_selected(cx);
+                            }
+                        })),
+                )
+            })
+            .child(
+                Button::new("ctx-duplicate")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::CopyPlus)
+                    .tooltip(tr("canvas_duplicate"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.duplicate_selected(cx);
+                    })),
+            )
             .child(
                 Button::new("ctx-bring-front")
                     .ghost()

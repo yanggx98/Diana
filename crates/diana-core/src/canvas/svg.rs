@@ -9,9 +9,10 @@ use std::fmt::Write as _;
 
 use super::{
     ArrowHead, CanvasColor, CanvasDoc, CanvasElement, CanvasError, ElementKind, FillStyle,
-    MAX_SVG_BYTES, StrokeFeel, TextAlign,
+    HIGHLIGHTER_OPACITY, HIGHLIGHTER_WIDTH_MULTIPLIER, MAX_SVG_BYTES, SHAPE_LABEL_FONT_SIZE,
+    StrokeFeel, TextAlign,
     geometry::{
-        RectF, Vec2, arrowhead_geometry, connector_trimmed_endpoints, doc_bounds,
+        RectF, Vec2, arrowhead_geometry, connector_trimmed_endpoints, doc_bounds, element_bounds,
         generate_fill_geometry, sketch_diamond, sketch_ellipse, sketch_line, sketch_open_arrowhead,
         sketch_rect, smooth_freehand_curves,
     },
@@ -395,6 +396,63 @@ fn render_element(out: &mut String, el: &CanvasElement, idx: usize, feel: Stroke
                 }
             }
         },
+        ElementKind::Highlighter { points } => {
+            let hsw = sw * HIGHLIGHTER_WIDTH_MULTIPLIER;
+            let hop = fmt_num(HIGHLIGHTER_OPACITY);
+            match points.as_slice() {
+                [] => {}
+                [only] => {
+                    let half = hsw * 0.5;
+                    let _ = writeln!(
+                        out,
+                        r#"<rect x="{}" y="{}" width="{}" height="{}" fill="{stroke_hex}" fill-opacity="{hop}"/>"#,
+                        fmt_num(only.x - half),
+                        fmt_num(only.y - half),
+                        fmt_num(hsw),
+                        fmt_num(hsw),
+                    );
+                }
+                pts => {
+                    let curves = smooth_freehand_curves(pts);
+                    if !curves.is_empty() {
+                        let mut d = String::new();
+                        let first = curves[0].0;
+                        let _ = write!(d, "M {} {}", fmt_num(first.x), fmt_num(first.y));
+                        for (_, ctrl, p1) in curves {
+                            let _ = write!(
+                                d,
+                                " Q {} {} {} {}",
+                                fmt_num(ctrl.x),
+                                fmt_num(ctrl.y),
+                                fmt_num(p1.x),
+                                fmt_num(p1.y),
+                            );
+                        }
+                        let _ = writeln!(
+                            out,
+                            r#"<path d="{d}" fill="none" stroke="{stroke_hex}" stroke-width="{}" stroke-opacity="{hop}" stroke-linecap="square" stroke-linejoin="bevel"/>"#,
+                            fmt_num(hsw),
+                        );
+                    }
+                }
+            }
+        }
+        ElementKind::Image {
+            origin,
+            size,
+            mime,
+            data_base64,
+        } => {
+            let r = RectF::new(origin.x, origin.y, size.x, size.y).normalized();
+            let _ = writeln!(
+                out,
+                r#"<image x="{}" y="{}" width="{}" height="{}" href="data:{mime};base64,{data_base64}" preserveAspectRatio="none"/>"#,
+                fmt_num(r.x),
+                fmt_num(r.y),
+                fmt_num(r.w),
+                fmt_num(r.h),
+            );
+        }
         ElementKind::Text {
             origin,
             content,
@@ -428,6 +486,41 @@ fn render_element(out: &mut String, el: &CanvasElement, idx: usize, feel: Stroke
             }
             out.push_str("</text>\n");
         }
+    }
+
+    // Render optional centered label inside fillable shapes (`Rect`, `Ellipse`, `Diamond`).
+    if let Some(label) = el.shape_label() {
+        let r = element_bounds(el).normalized();
+        let center = r.center();
+        let font_size = SHAPE_LABEL_FONT_SIZE;
+        let line_h = font_size * 1.35;
+        let lines: Vec<&str> = label.split('\n').collect();
+        let total_h = lines.len() as f32 * line_h;
+        let first_y = center.y - total_h * 0.5 + font_size * 0.92;
+        let text_hex = if el.style.fill == FillStyle::Solid {
+            el.style.stroke.solid_contrast_rgba(dark).to_hex()
+        } else {
+            CanvasColor::Ink.stroke_hex(dark)
+        };
+        let _ = write!(
+            out,
+            r#"<text x="{}" y="{}" fill="{text_hex}" font-family="{}" font-size="{}" text-anchor="middle" xml:space="preserve">"#,
+            fmt_num(center.x),
+            fmt_num(first_y),
+            escape_xml_attr(SVG_FONT_FAMILY),
+            fmt_num(font_size),
+        );
+        for (line_idx, line) in lines.iter().enumerate() {
+            let dy = if line_idx == 0 { 0.0 } else { line_h };
+            let _ = write!(
+                out,
+                r#"<tspan x="{}" dy="{}">{}</tspan>"#,
+                fmt_num(center.x),
+                fmt_num(dy),
+                escape_xml_text(line),
+            );
+        }
+        out.push_str("</text>\n");
     }
 
     if wrap_opacity {
@@ -706,10 +799,10 @@ fn unescape_xml(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
-/// Rejects dangerous SVG elements (`<script>`, `<foreignObject>`, `<image>`, `<feImage>`),
-/// matched case-insensitively on tag boundaries.
+/// Rejects dangerous SVG elements (`<script>`, `<foreignObject>`, `<feImage>`), and rejects
+/// `<image>` unless it carries exclusively an inline `data:image/(png|jpeg|webp);base64,` URI.
 fn find_unsafe_tag(svg: &str) -> Option<&'static str> {
-    const FORBIDDEN: [&str; 4] = ["script", "foreignobject", "image", "feimage"];
+    const ALWAYS_FORBIDDEN: [&str; 3] = ["script", "foreignobject", "feimage"];
     let bytes = svg.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -718,7 +811,8 @@ fn find_unsafe_tag(svg: &str) -> Option<&'static str> {
             while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                 j += 1;
             }
-            if j < bytes.len() && bytes[j] == b'/' {
+            let is_closing = j < bytes.len() && bytes[j] == b'/';
+            if is_closing {
                 j += 1;
                 while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                     j += 1;
@@ -734,10 +828,21 @@ fn find_unsafe_tag(svg: &str) -> Option<&'static str> {
                 j += 1;
             }
             let name = &svg[start..j];
-            for forbidden in FORBIDDEN {
+            for forbidden in ALWAYS_FORBIDDEN {
                 if name.eq_ignore_ascii_case(forbidden) {
                     return Some(forbidden);
                 }
+            }
+            if !is_closing && name.eq_ignore_ascii_case("image") {
+                let tag_end = svg[j..].find('>').map(|rel| j + rel);
+                let Some(end_idx) = tag_end else {
+                    return Some("image");
+                };
+                if !is_safe_inline_image_tag(&svg[j..end_idx]) {
+                    return Some("image");
+                }
+                i = end_idx + 1;
+                continue;
             }
             i = j;
         } else {
@@ -745,6 +850,116 @@ fn find_unsafe_tag(svg: &str) -> Option<&'static str> {
         }
     }
     None
+}
+
+fn is_safe_inline_image_tag(attrs: &str) -> bool {
+    let mut found_href = false;
+    let mut rest = attrs;
+    while let Some(eq) = rest.find('=') {
+        let name = rest[..eq]
+            .split_ascii_whitespace()
+            .next_back()
+            .unwrap_or("");
+        let after_eq = rest[eq + 1..].trim_start();
+        let Some(quote) = after_eq.as_bytes().first().copied() else {
+            return false;
+        };
+        if quote != b'"' && quote != b'\'' {
+            return false;
+        }
+        let val_start = 1;
+        let Some(val_end) = after_eq[val_start..].find(quote as char) else {
+            return false;
+        };
+        let value = &after_eq[val_start..val_start + val_end];
+        if name.eq_ignore_ascii_case("href") || name.eq_ignore_ascii_case("xlink:href") {
+            let safe_prefix = value.starts_with("data:image/png;base64,")
+                || value.starts_with("data:image/jpeg;base64,")
+                || value.starts_with("data:image/webp;base64,");
+            if !safe_prefix {
+                return false;
+            }
+            found_href = true;
+        }
+        rest = &after_eq[val_start + val_end + 1..];
+    }
+    found_href
+}
+
+/// Encodes raw bytes to standard RFC 4648 base64 (without line breaks).
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Decodes standard RFC 4648 base64 (ignoring ASCII whitespace), returning `None` on invalid input.
+pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.is_empty() || !clean.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
+    for chunk in clean.as_chunks::<4>().0 {
+        let v0 = u32::from(val(chunk[0])?);
+        let v1 = u32::from(val(chunk[1])?);
+        if chunk[2] == b'=' {
+            if chunk[3] != b'=' {
+                return None;
+            }
+            let n = (v0 << 18) | (v1 << 12);
+            out.push(((n >> 16) & 0xff) as u8);
+        } else if chunk[3] == b'=' {
+            let v2 = u32::from(val(chunk[2])?);
+            let n = (v0 << 18) | (v1 << 12) | (v2 << 6);
+            out.push(((n >> 16) & 0xff) as u8);
+            out.push(((n >> 8) & 0xff) as u8);
+        } else {
+            let v2 = u32::from(val(chunk[2])?);
+            let v3 = u32::from(val(chunk[3])?);
+            let n = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+            out.push(((n >> 16) & 0xff) as u8);
+            out.push(((n >> 8) & 0xff) as u8);
+            out.push((n & 0xff) as u8);
+        }
+    }
+    Some(out)
 }
 
 fn contains_svg_root(svg: &str) -> bool {
@@ -1037,5 +1252,66 @@ mod tests {
         );
         assert!(is_canvas_svg(&svg));
         assert_eq!(from_svg(&svg).unwrap(), doc);
+    }
+
+    #[test]
+    fn phase2_shape_labels_highlighter_groups_and_inline_image_round_trip() {
+        let png_stub = b"\x89PNG\r\n\x1a\nfake-png-bytes";
+        let b64 = encode_base64(png_stub);
+        assert_eq!(decode_base64(&b64).as_deref(), Some(png_stub.as_slice()));
+
+        let mut doc = CanvasDoc::new(StrokeFeel::Crisp);
+        let r_id = doc.push(
+            ElementKind::Rect {
+                origin: Vec2::new(20.0, 20.0),
+                size: Vec2::new(140.0, 60.0),
+                radius: CornerRadius::Medium,
+            },
+            ElementStyle {
+                stroke: CanvasColor::Blue,
+                fill: FillStyle::Solid,
+                ..ElementStyle::default()
+            },
+        );
+        doc.get_mut(r_id).unwrap().label = Some("节点 A\n第二行".into());
+        doc.get_mut(r_id).unwrap().group_id = Some(1);
+
+        let h_id = doc.push(
+            ElementKind::Highlighter {
+                points: vec![Vec2::new(10.0, 100.0), Vec2::new(180.0, 105.0)],
+            },
+            ElementStyle {
+                stroke: CanvasColor::Amber,
+                ..ElementStyle::default()
+            },
+        );
+        doc.get_mut(h_id).unwrap().group_id = Some(1);
+
+        doc.push(
+            ElementKind::Image {
+                origin: Vec2::new(200.0, 20.0),
+                size: Vec2::new(160.0, 100.0),
+                mime: "image/png".into(),
+                data_base64: b64.clone(),
+            },
+            ElementStyle::default(),
+        );
+
+        let svg = to_svg(&doc, false).expect("serialize phase 2 doc");
+        assert!(svg.contains("节点 A"));
+        assert!(svg.contains(r#"stroke-linecap="square""#));
+        assert!(svg.contains("data:image/png;base64,"));
+        assert!(is_canvas_svg(&svg));
+        let restored = from_svg(&svg).expect("round-trip phase 2 doc");
+        assert_eq!(restored, doc);
+
+        // External/file/svg <image> tags must still be rejected as unsafe.
+        for bad in [
+            r#"<svg><image href="file:///etc/passwd"/><metadata id="diana-canvas-v1">{}</metadata></svg>"#,
+            r#"<svg><image href="data:image/svg+xml;base64,PHN2Zz4="/><metadata id="diana-canvas-v1">{}</metadata></svg>"#,
+        ] {
+            assert!(!is_canvas_svg(bad));
+            assert!(matches!(from_svg(bad), Err(CanvasError::UnsafeSvg(_))));
+        }
     }
 }
