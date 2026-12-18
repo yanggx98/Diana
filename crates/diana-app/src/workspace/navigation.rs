@@ -208,6 +208,9 @@ impl Workspace {
         self.scroll_velocity = 0.0;
         self.indexes.clear_backlinks();
         self.overlays.dialog = None;
+        self.overlays.canvas = None;
+        self.overlays.pending_drawing = false;
+        self.overlays.pending_edit_drawing = None;
         self.animation.reset_indicator();
         cx.notify();
     }
@@ -338,6 +341,9 @@ impl Workspace {
                 self.overlays.menu = None;
                 self.overlays.emoji_picker = None;
                 self.overlays.search_panel = None;
+                self.overlays.canvas = None;
+                self.overlays.pending_drawing = false;
+                self.overlays.pending_edit_drawing = None;
                 self.git_panel = None;
                 self.git_open = false;
                 self.git_toggled = false;
@@ -377,6 +383,9 @@ impl Workspace {
         self.overlays.dismiss_handle_menus();
         self.prop_edit = None;
         self.overlays.lightbox = None;
+        self.overlays.canvas = None;
+        self.overlays.pending_drawing = false;
+        self.overlays.pending_edit_drawing = None;
         self.animation.reset_indicator();
         self.overlays.dialog = None;
         self.find_bar = None;

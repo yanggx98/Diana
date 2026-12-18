@@ -7,6 +7,10 @@ may change behaviour).
 
 ## [Unreleased]
 
+### Added
+
+- Add a native vector **Custom Canvas** drawing modal (`/draw`, `/canvas`, `/画板`, or the note header button) that saves standalone, single-file editable `.svg` drawings in `assets/` using standard `![](assets/...)` Markdown image syntax with embedded `diana-canvas-v1` metadata. Includes an infinite pan/zoom canvas (`25%`–`400%`) with dots/lines/blank guides and toggleable `20 px` grid snapping (`Alt` bypass), 10 tools (Select with marquee, 8 circular resize handles, and direct connector endpoint handles; Hand; smoothed Freehand Pen; Rectangle with 4 corner radii; Ellipse; Diamond; Line and Arrow with 4 independent start/end arrowheads and magnetic shape edge/vertex snapping that follows moves and resizes; floating Chinese IME Text; and sweep Eraser), an 8-color light/dark semantic palette, 9 flat fill styles (`None`, `Tint`, `Card`, `Hatch`, `CrossHatch`, `Dots`, `Solid`, `Zigzag`, `Marker`), 3 stroke widths, solid/dashed lines, deterministic `Crisp` and `Sketch` stroke feels (`canvas_stroke_feel`) and 4 embedded drawing frame styles (`canvas_frame_style`: Paper card, Dotted card, Dotted flat, Subtle tint) in **Settings > Editor**, undo/redo, minimal floating pill controls with a contextual selection bar and fullscreen toggle, unsaved-changes confirmation, PNG clipboard export, theme-aware note previews, and conflict-safe in-place re-editing (via hover button or image right-click menu) without modifying the `.md` file.
+
 ## [0.11.1] - 2026-12-17
 
 ### Changed

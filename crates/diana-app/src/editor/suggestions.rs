@@ -250,7 +250,10 @@ impl Editor {
         }
         if matches!(
             action,
-            SlashAction::Emoji | SlashAction::Attachment | SlashAction::Properties
+            SlashAction::Emoji
+                | SlashAction::Drawing
+                | SlashAction::Attachment
+                | SlashAction::Properties
         ) {
             if trigger.start < caret {
                 self.edit(cx, |d, now| {

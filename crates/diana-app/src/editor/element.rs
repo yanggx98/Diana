@@ -406,16 +406,19 @@ fn visible_range(editor: &Editor, top: Option<Pixels>) -> Visible {
 }
 
 /// Asks gpui to load the local images in `wanted` and records what came back. Addresses that
-/// are not local files fail at once without any I/O. Returns whether any state changed (the
-/// layout then needs another pass).
+/// are not local files fail at once without any I/O. Local `.svg` files are returned in
+/// `svg_loads` so `Editor::queue_svg_images` can read, inspect for Diana canvas metadata, and
+/// rasterize them off the UI thread without stale asset-cache retention.
 fn load_images(
     images: &Rc<std::cell::RefCell<ImageStore>>,
     wanted: Vec<String>,
+    dark: bool,
     window: &mut Window,
     cx: &mut gpui::App,
-) -> bool {
+) -> (bool, Vec<(String, std::path::PathBuf, u64)>) {
     let base = images.borrow().base_dir.clone();
-    let mut changed = false;
+    let mut changed = images.borrow_mut().sync_theme(dark);
+    let mut svg_loads = Vec::new();
     for source in wanted {
         if matches!(
             images.borrow().get(&source),
@@ -423,11 +426,20 @@ fn load_images(
         ) {
             continue;
         }
-        let state = match base.as_deref().and_then(|b| image::resolve(b, &source)) {
-            None => ImageState::Failed,
+        match base.as_deref().and_then(|b| image::resolve(b, &source)) {
+            None => {
+                changed |= images.borrow_mut().set(&source, ImageState::Failed);
+            }
+            Some(path) if image::is_svg_path(&path) => {
+                if !matches!(images.borrow().get(&source), Some(ImageState::Loading)) {
+                    let generation = images.borrow_mut().begin_svg_load(&source);
+                    svg_loads.push((source, path, generation));
+                    changed = true;
+                }
+            }
             Some(path) => {
                 let resource = Resource::Path(Arc::from(path.as_path()));
-                match window.use_asset::<ImageAssetLoader>(&resource, cx) {
+                let state = match window.use_asset::<ImageAssetLoader>(&resource, cx) {
                     Some(Ok(data)) => {
                         let natural = data.size(0);
                         let scale = window.scale_factor();
@@ -437,16 +449,18 @@ fn load_images(
                                 natural.height.0 as f32 / scale,
                             ),
                             data,
+                            is_svg: false,
+                            editable_canvas: false,
                         }
                     }
                     Some(Err(_)) => ImageState::Failed,
                     None => ImageState::Loading,
-                }
+                };
+                changed |= images.borrow_mut().set(&source, state);
             }
-        };
-        changed |= images.borrow_mut().set(&source, state);
+        }
     }
-    changed
+    (changed, svg_loads)
 }
 
 fn text_setup(window: &Window, editor: &Editor, cx: &gpui::App) -> TextSetup {
@@ -785,7 +799,13 @@ impl Element for EditorElement {
         let font = setup.font.clone();
         let mono_font = setup.mono_font.clone();
         // start loading images (the editor is not borrowed any more)
-        let mut needs_refresh = load_images(&images, wanted, window, cx);
+        let (mut needs_refresh, svg_loads) = load_images(&images, wanted, palette.dark, window, cx);
+        if !svg_loads.is_empty() {
+            let scale = window.scale_factor();
+            let dark = palette.dark;
+            self.editor
+                .update(cx, |e, cx| e.queue_svg_images(svg_loads, scale, dark, cx));
+        }
         let mut card_downloads = Vec::new();
         for url in wanted_card_urls {
             let need_dl = cards_store.borrow_mut().ensure_image_path(&url);

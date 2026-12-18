@@ -6,6 +6,12 @@ pub(crate) fn editor_palette(cx: &App) -> Palette {
     let t = cx.theme();
     // a code block is a faint veil of the text color over the page, so it shows on any theme
     let veil = if t.is_dark() { 0.07 } else { 0.045 };
+    let canvas_card_background = if t.is_dark() {
+        t.background.blend(t.foreground.opacity(0.035))
+    } else {
+        t.background
+    };
+    let canvas_dot_color = t.foreground.opacity(if t.is_dark() { 0.11 } else { 0.09 });
     Palette {
         dark: t.is_dark(),
         background: t.background,
@@ -13,6 +19,9 @@ pub(crate) fn editor_palette(cx: &App) -> Palette {
         highlight_style: crate::settings::highlight_style(cx),
         highlight_color: crate::settings::highlight_color(cx),
         card_style: crate::settings::card_style(cx),
+        canvas_frame_style: crate::settings::canvas_frame_style(cx),
+        canvas_card_background,
+        canvas_dot_color,
         link: t.link,
         code_background: t.muted,
         marker: t.muted_foreground,

@@ -37,6 +37,9 @@ pub enum EditorEvent {
     Images,
     /// A picture was clicked: read it with [`Editor::take_enlarged`] to show it larger.
     ImageClick,
+    /// The user clicked "Edit drawing" on an editable Diana canvas SVG; read its path with
+    /// [`Editor::take_edit_drawing`].
+    EditDrawing,
     /// A table cell was right-clicked: read where with [`Editor::take_table_menu`] to show the
     /// table menu there. The caret is in that cell.
     TableMenu,

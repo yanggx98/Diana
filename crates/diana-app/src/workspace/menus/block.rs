@@ -3,6 +3,8 @@ use super::*;
 /// One keyboard-selectable row inside the open block menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum BlockMenuItem {
+    EditDrawing(PathBuf),
+    EnlargeImage(usize),
     CardOpen(String),
     CardCopy(String),
     CardEdit(usize),
@@ -190,6 +192,7 @@ impl Workspace {
         let convertible = editor.block_can_turn_into(index);
         let callout = editor.callout_for_block(index);
         let card = editor.card_for_block(index);
+        let drawing = editor.editable_canvas_for_block(index);
         match self.overlays.block_menu_page {
             BlockMenuPage::Convert if convertible => {
                 let mut items = vec![BlockMenuItem::Back(BlockMenuPage::Actions)];
@@ -217,6 +220,10 @@ impl Workspace {
             }
             _ => {
                 let mut items = Vec::new();
+                if let Some(path) = drawing {
+                    items.push(BlockMenuItem::EditDrawing(path));
+                    items.push(BlockMenuItem::EnlargeImage(index));
+                }
                 if let Some(card) = card {
                     items.push(BlockMenuItem::CardOpen(card.data.url.clone()));
                     items.push(BlockMenuItem::CardCopy(card.data.url));
@@ -252,6 +259,24 @@ impl Workspace {
     ) {
         let mut closed = false;
         match item {
+            BlockMenuItem::EditDrawing(path) => {
+                self.overlays.block_menu = None;
+                closed = true;
+                if let Some(window) = window {
+                    self.open_existing_canvas(path, window, cx);
+                } else {
+                    self.overlays.pending_edit_drawing = Some(path);
+                }
+            }
+            BlockMenuItem::EnlargeImage(idx) => {
+                self.overlays.block_menu = None;
+                closed = true;
+                if let Some(editor) = self.session.editor().cloned() {
+                    editor.update(cx, |e, cx| {
+                        e.enlarge_block(idx, cx);
+                    });
+                }
+            }
             BlockMenuItem::CardOpen(url) => {
                 self.overlays.block_menu = None;
                 closed = true;
@@ -463,6 +488,7 @@ impl Workspace {
         let convertible = editor.block_can_turn_into(index);
         let callout = editor.callout_for_block(index);
         let card = editor.card_for_block(index);
+        let drawing = editor.editable_canvas_for_block(index);
         let t = cx.theme();
         let (border, muted, hover) = (t.border, t.muted_foreground, t.list_hover);
         let selected_row = self.overlays.block_menu_selected;
@@ -493,6 +519,48 @@ impl Workspace {
                 is_sel
             };
             v_flex()
+                .when_some(drawing.clone(), |menu, path| {
+                    let f_edit = next_focused();
+                    let f_enlarge = next_focused();
+                    menu.child(
+                        block_menu_row(
+                            "block-edit-drawing",
+                            IconName::PenTool,
+                            tr("canvas_edit_drawing"),
+                            cx,
+                        )
+                        .when(f_edit, |row| row.bg(hover))
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.overlays.block_menu = None;
+                                if let Some(editor) = this.session.editor() {
+                                    editor.update(cx, |e, cx| e.set_highlighted_block(None, cx));
+                                }
+                                this.open_existing_canvas(path.clone(), window, cx);
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        block_menu_row(
+                            "block-enlarge-drawing",
+                            IconName::Maximize2,
+                            tr("canvas_view_lightbox"),
+                            cx,
+                        )
+                        .when(f_enlarge, |row| row.bg(hover))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.overlays.block_menu = None;
+                            if let Some(editor) = this.session.editor().cloned() {
+                                editor.update(cx, |e, cx| {
+                                    e.set_highlighted_block(None, cx);
+                                    e.enlarge_block(index, cx);
+                                });
+                            }
+                            cx.notify();
+                        })),
+                    )
+                })
                 .when_some(card.clone(), |menu, card| {
                     let start = card.range.start;
                     let url_open = card.data.url.clone();
@@ -635,9 +703,10 @@ impl Workspace {
                             })),
                     )
                 })
-                .when(convertible || callout.is_some() || card.is_some(), |menu| {
-                    menu.child(div().my_1().h(px(1.0)).bg(border))
-                })
+                .when(
+                    convertible || callout.is_some() || card.is_some() || drawing.is_some(),
+                    |menu| menu.child(div().my_1().h(px(1.0)).bg(border)),
+                )
                 .when(up, |menu| {
                     let focused = next_focused();
                     menu.child(action_row(

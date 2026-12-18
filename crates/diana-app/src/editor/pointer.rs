@@ -81,6 +81,25 @@ impl Editor {
                     return;
                 }
             }
+            if let Some(line_idx) = layout.image_at(local)
+                && self
+                    .editable_canvas_path_for_line(&layout.lines[line_idx])
+                    .is_some()
+            {
+                let start = layout.lines[line_idx].start;
+                if let Some(index) = self
+                    .blocks()
+                    .and_then(|blocks| blocks.iter().position(|block| block.range.start == start))
+                {
+                    window.focus(&self.focus, cx);
+                    self.unmark();
+                    self.doc.set_selection(Selection::caret(start));
+                    self.moved(cx);
+                    self.block_menu_at = Some((index, event.position));
+                    cx.emit(EditorEvent::BlockMenu);
+                    return;
+                }
+            }
             if let Some(callout) = layout
                 .callout_box_at(local, bounds.size.width)
                 .filter(|b| local.y >= b.top && local.y <= b.header_bottom)

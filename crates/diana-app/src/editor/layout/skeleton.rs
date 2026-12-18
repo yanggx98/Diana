@@ -102,6 +102,8 @@ impl LayoutCache {
                         data: data.clone(),
                         width,
                         height,
+                        transparent_svg: true,
+                        editable_canvas: false,
                     })
                 } else {
                     None
@@ -211,7 +213,12 @@ impl LayoutCache {
             let (mut image, mut placeholder) = (None, None);
             if let Some(img) = block.and_then(|b| b.image.as_ref()) {
                 match input.images.and_then(|s| s.get(&img.source)) {
-                    Some(ImageState::Ready { data, size }) => {
+                    Some(ImageState::Ready {
+                        data,
+                        size,
+                        is_svg,
+                        editable_canvas,
+                    }) => {
                         let (w, h) = fit(
                             *size,
                             input.width - px(2.0 * crate::editor::image::INSET),
@@ -221,6 +228,8 @@ impl LayoutCache {
                             data: data.clone(),
                             width: w,
                             height: h,
+                            transparent_svg: *is_svg,
+                            editable_canvas: *editable_canvas,
                         });
                     }
                     _ => {
@@ -244,6 +253,8 @@ impl LayoutCache {
                     data: data.clone(),
                     width,
                     height,
+                    transparent_svg: true,
+                    editable_canvas: false,
                 });
             }
             let card_slot = active_card

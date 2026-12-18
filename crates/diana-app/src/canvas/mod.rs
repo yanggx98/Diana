@@ -1,0 +1,999 @@
+//! Interactive vector drawing canvas modal view painted natively with GPUI.
+
+mod interaction;
+mod render;
+mod toolbar;
+
+use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
+
+use diana_core::canvas::{
+    ArrowHead, CanvasBackground, CanvasColor, CanvasDoc, CanvasElement, CanvasHistory,
+    ConnectorBinding, ConnectorSnap, CornerRadius, ElementKind, ElementStyle, FillStyle, RectF,
+    ResizeHandle, StrokeFeel, StrokeWidth, TextAlign, Vec2, doc_bounds, element_bounds, to_svg,
+};
+use gpui::{
+    Bounds, ClipboardItem, Context, CursorStyle, Entity, EventEmitter, FocusHandle, Focusable,
+    Hsla, Image, ImageFormat, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, Pixels, Point, Render, Styled as _, Subscription, SvgRenderer, SvgSize,
+    Window, canvas, div, hsla, px,
+};
+use gpui_kit::{
+    component::{ActiveTheme as _, Sizable as _, input::Input, input::InputState},
+    prelude::FluentBuilder as _,
+};
+use image::{ColorType, ImageEncoder as _, codecs::png::PngEncoder};
+
+use crate::popover;
+
+/// Minimum zoom factor (`25%`).
+pub(crate) const MIN_ZOOM: f32 = 0.25;
+/// Maximum zoom factor (`400%`).
+pub(crate) const MAX_ZOOM: f32 = 4.0;
+/// Selection frame padding around logical element bounds in screen pixels.
+pub(crate) const SELECTION_PAD_PX: f32 = 6.0;
+/// Radius of each of the 8 circular resize handles in screen pixels.
+pub(crate) const HANDLE_RADIUS_PX: f32 = 4.0;
+
+/// Events emitted by [`CanvasView`] to the hosting workspace.
+#[derive(Clone, Debug)]
+pub enum CanvasEvent {
+    /// The user requested saving the current drawing.
+    Saved {
+        #[cfg(test)]
+        doc: CanvasDoc,
+        svg: String,
+        target_path: Option<PathBuf>,
+        expected_hash: Option<[u8; 32]>,
+    },
+    /// Serializing the canvas to SVG failed (e.g. exceeded size or element limit).
+    SaveFailed(String),
+    /// The user closed the canvas without saving (or after discarding).
+    Closed,
+    /// The current drawing was rasterized and copied to the system clipboard as PNG.
+    CopiedPng,
+}
+
+/// Active drawing or manipulation tool in [`CanvasView`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CanvasTool {
+    #[default]
+    Select,
+    Hand,
+    Pen,
+    Rect,
+    Ellipse,
+    Diamond,
+    Line,
+    Arrow,
+    Text,
+    Eraser,
+}
+
+/// Background guide grid style shown behind canvas elements (UI-only, not exported to SVG).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GridMode {
+    #[default]
+    Dots,
+    Lines,
+    None,
+}
+
+/// Which end of a selected [`ElementKind::Connector`] is being hovered or dragged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConnectorEndpoint {
+    Start,
+    End,
+}
+
+/// Active pointer gesture on the canvas surface.
+pub(crate) enum DragState {
+    Pan {
+        start_screen: Point<Pixels>,
+        start_pan: (f32, f32),
+    },
+    Move {
+        start_world: Vec2,
+        initial_origin: Vec2,
+        originals: Vec<CanvasElement>,
+        moved: bool,
+    },
+    Resize {
+        handle: ResizeHandle,
+        initial_bounds: RectF,
+        originals: Vec<CanvasElement>,
+        moved: bool,
+    },
+    DragConnectorEndpoint {
+        element_id: u64,
+        endpoint: ConnectorEndpoint,
+        moved: bool,
+    },
+    Marquee {
+        start_world: Vec2,
+        current_world: Vec2,
+        additive: bool,
+        base_selection: Vec<u64>,
+    },
+    CreateFreehand {
+        points: Vec<Vec2>,
+        last_screen: Point<Pixels>,
+    },
+    CreateShape {
+        tool: CanvasTool,
+        start_world: Vec2,
+        current_world: Vec2,
+        start_binding: Option<ConnectorBinding>,
+        end_binding: Option<ConnectorBinding>,
+        shift: bool,
+    },
+    Erase {
+        snapshot_taken: bool,
+        trail: Vec<Vec2>,
+    },
+}
+
+/// Active floating text input session placed over canvas coordinates.
+pub(crate) struct TextEditState {
+    pub editing_id: Option<u64>,
+    pub origin: Vec2,
+    pub font_size: f32,
+    pub align: TextAlign,
+    pub style: ElementStyle,
+    pub input: Entity<InputState>,
+    pub _sub: Subscription,
+}
+
+/// Native GPUI vector drawing canvas overlay view.
+pub struct CanvasView {
+    pub(crate) doc: CanvasDoc,
+    pub(crate) history: CanvasHistory,
+    pub(crate) target_path: Option<PathBuf>,
+    pub(crate) expected_hash: Option<[u8; 32]>,
+
+    pub(crate) tool: CanvasTool,
+    pub(crate) grid_mode: GridMode,
+    pub(crate) snap_to_grid: bool,
+    pub(crate) fullscreen: bool,
+    pub(crate) style_popover_open: bool,
+    pub(crate) confirm_close: bool,
+    pub(crate) copied_png: bool,
+
+    pub(crate) current_style: ElementStyle,
+    pub(crate) current_radius: CornerRadius,
+    pub(crate) current_start_head: ArrowHead,
+    pub(crate) current_end_head: ArrowHead,
+
+    pub(crate) pan: (f32, f32),
+    pub(crate) zoom: f32,
+    pub(crate) selected: Vec<u64>,
+    pub(crate) drag: Option<DragState>,
+    pub(crate) space_held: bool,
+    pub(crate) hovered_handle: Option<ResizeHandle>,
+    pub(crate) hovered_connector_endpoint: Option<ConnectorEndpoint>,
+    pub(crate) snap_preview: Option<ConnectorSnap>,
+    pub(crate) text_edit: Option<TextEditState>,
+
+    pub(crate) canvas_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(crate) focus: FocusHandle,
+}
+
+impl EventEmitter<CanvasEvent> for CanvasView {}
+
+impl Focusable for CanvasView {
+    fn focus_handle(&self, _: &gpui::App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl CanvasView {
+    /// Opens a fresh blank canvas initialized with the configured default [`StrokeFeel`].
+    pub fn new_blank(
+        default_feel: StrokeFeel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        Self {
+            doc: CanvasDoc::new(default_feel),
+            history: CanvasHistory::new(),
+            target_path: None,
+            expected_hash: None,
+            tool: CanvasTool::Pen,
+            grid_mode: GridMode::Dots,
+            snap_to_grid: true,
+            fullscreen: false,
+            style_popover_open: false,
+            confirm_close: false,
+            copied_png: false,
+            current_style: ElementStyle::default(),
+            current_radius: CornerRadius::Medium,
+            current_start_head: ArrowHead::None,
+            current_end_head: ArrowHead::OpenV,
+            pan: (0.0, 0.0),
+            zoom: 1.0,
+            selected: Vec::new(),
+            drag: None,
+            space_held: false,
+            hovered_handle: None,
+            hovered_connector_endpoint: None,
+            snap_preview: None,
+            text_edit: None,
+            canvas_bounds: Rc::new(Cell::new(None)),
+            focus,
+        }
+    }
+
+    /// Reopens an existing Diana canvas SVG document for lossless in-place editing.
+    pub fn open_existing(
+        path: PathBuf,
+        expected_hash: [u8; 32],
+        doc: CanvasDoc,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let initial_pan = doc_bounds(&doc)
+            .map(|b| {
+                let c = b.center();
+                (-c.x, -c.y)
+            })
+            .unwrap_or((0.0, 0.0));
+        Self {
+            doc,
+            history: CanvasHistory::new(),
+            target_path: Some(path),
+            expected_hash: Some(expected_hash),
+            tool: CanvasTool::Select,
+            grid_mode: GridMode::Dots,
+            snap_to_grid: true,
+            fullscreen: false,
+            style_popover_open: false,
+            confirm_close: false,
+            copied_png: false,
+            current_style: ElementStyle::default(),
+            current_radius: CornerRadius::Medium,
+            current_start_head: ArrowHead::None,
+            current_end_head: ArrowHead::OpenV,
+            pan: initial_pan,
+            zoom: 1.0,
+            selected: Vec::new(),
+            drag: None,
+            space_held: false,
+            hovered_handle: None,
+            hovered_connector_endpoint: None,
+            snap_preview: None,
+            text_edit: None,
+            canvas_bounds: Rc::new(Cell::new(None)),
+            focus,
+        }
+    }
+
+    /// Whether the document has unsaved edits since opening or last save.
+    pub fn is_dirty(&self) -> bool {
+        self.history.is_dirty()
+    }
+
+    /// Target `.svg` path when editing an existing drawing, or `None` for a new drawing.
+    #[cfg(test)]
+    pub fn target_path(&self) -> Option<&PathBuf> {
+        self.target_path.as_ref()
+    }
+
+    /// Read-only access to the current [`CanvasDoc`].
+    #[cfg(test)]
+    pub fn doc(&self) -> &CanvasDoc {
+        &self.doc
+    }
+
+    /// Marks the canvas dirty again if background disk persistence fails so closing still prompts.
+    pub(crate) fn mark_save_failed(&mut self, cx: &mut Context<Self>) {
+        self.history.mark_dirty();
+        cx.notify();
+    }
+
+    /// Requests closing the canvas, showing the unsaved-changes confirmation when dirty.
+    pub fn request_close(&mut self, cx: &mut Context<Self>) {
+        if self.text_edit.is_some() {
+            self.commit_text_edit(cx);
+        }
+        if self.is_dirty() {
+            self.style_popover_open = false;
+            self.confirm_close = true;
+            cx.notify();
+        } else {
+            cx.emit(CanvasEvent::Closed);
+        }
+    }
+
+    /// Serializes the current document to SVG and emits [`CanvasEvent::Saved`].
+    pub fn trigger_save(&mut self, cx: &mut Context<Self>) {
+        if self.text_edit.is_some() {
+            self.commit_text_edit(cx);
+        }
+        let export_dark = self.export_dark_theme(cx.theme().is_dark());
+        match to_svg(&self.doc, export_dark) {
+            Ok(svg) => {
+                self.history.mark_saved();
+                self.confirm_close = false;
+                cx.emit(CanvasEvent::Saved {
+                    #[cfg(test)]
+                    doc: self.doc.clone(),
+                    svg,
+                    target_path: self.target_path.clone(),
+                    expected_hash: self.expected_hash,
+                });
+                cx.notify();
+            }
+            Err(err) => {
+                eprintln!("canvas SVG export failed: {err}");
+                self.confirm_close = false;
+                cx.emit(CanvasEvent::SaveFailed(err.to_string()));
+                cx.notify();
+            }
+        }
+    }
+
+    /// Rasterizes the current canvas to PNG via GPUI's [`SvgRenderer`] and writes it to clipboard.
+    pub(crate) fn copy_as_png(&mut self, cx: &mut Context<Self>) {
+        if self.text_edit.is_some() {
+            self.commit_text_edit(cx);
+        }
+        let export_dark = self.export_dark_theme(cx.theme().is_dark());
+        let doc = self.doc.clone();
+        let Ok(png_bytes) = rasterize_doc_to_png(&doc, export_dark) else {
+            return;
+        };
+        let image = Image::from_bytes(ImageFormat::Png, png_bytes);
+        cx.write_to_clipboard(ClipboardItem::new_image(&image));
+        cx.emit(CanvasEvent::CopiedPng);
+        self.copied_png = true;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1500))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.copied_png = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn export_dark_theme(&self, ui_is_dark: bool) -> bool {
+        match self.doc.background {
+            CanvasBackground::Dark => true,
+            CanvasBackground::Theme => ui_is_dark,
+            CanvasBackground::Light | CanvasBackground::Transparent => false,
+        }
+    }
+
+    /// Converts canvas world coordinates into coordinates local to the canvas container (`0, 0` at top-left).
+    pub(crate) fn canvas_to_local(&self, bounds: Bounds<Pixels>, p: Vec2) -> (f32, f32) {
+        let w = f32::from(bounds.size.width);
+        let h = f32::from(bounds.size.height);
+        (
+            w * 0.5 + self.pan.0 + p.x * self.zoom,
+            h * 0.5 + self.pan.1 + p.y * self.zoom,
+        )
+    }
+
+    /// Converts screen coordinates into canvas world coordinates.
+    pub(crate) fn screen_to_canvas(&self, bounds: Bounds<Pixels>, pos: Point<Pixels>) -> Vec2 {
+        let x =
+            (f32::from(pos.x - bounds.origin.x) - f32::from(bounds.size.width) * 0.5 - self.pan.0)
+                / self.zoom;
+        let y =
+            (f32::from(pos.y - bounds.origin.y) - f32::from(bounds.size.height) * 0.5 - self.pan.1)
+                / self.zoom;
+        Vec2::new(x, y)
+    }
+
+    /// Computes the union logical bounding box of all currently selected elements.
+    pub(crate) fn selection_bounds(&self) -> Option<RectF> {
+        let mut acc: Option<RectF> = None;
+        for id in &self.selected {
+            let Some(el) = self.doc.get(*id) else {
+                continue;
+            };
+            let b = element_bounds(el);
+            acc = Some(match acc {
+                Some(prev) => prev.union(b),
+                None => b,
+            });
+        }
+        acc
+    }
+
+    /// Selection bounding box expanded by [`SELECTION_PAD_PX`] in screen space.
+    pub(crate) fn selection_frame_world(&self) -> Option<RectF> {
+        let pad = SELECTION_PAD_PX / self.zoom;
+        self.selection_bounds().map(|b| b.expand(pad))
+    }
+
+    /// If exactly one element is selected and it is a `Connector`, returns `(id, start, end)`.
+    pub(crate) fn selected_single_connector(&self) -> Option<(u64, Vec2, Vec2)> {
+        if self.selected.len() != 1 {
+            return None;
+        }
+        let el = self.doc.get(self.selected[0])?;
+        if let ElementKind::Connector { start, end, .. } = el.kind {
+            Some((el.id, start, end))
+        } else {
+            None
+        }
+    }
+
+    /// Multiplies the current zoom by `factor` (clamped to `25%..=400%`) around the viewport center.
+    pub(crate) fn step_zoom(&mut self, factor: f32, cx: &mut Context<Self>) {
+        let old_zoom = self.zoom;
+        let new_zoom = (old_zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        if (new_zoom - old_zoom).abs() < 0.001 {
+            return;
+        }
+        let ratio = new_zoom / old_zoom;
+        self.pan.0 *= ratio;
+        self.pan.1 *= ratio;
+        self.zoom = new_zoom;
+        cx.notify();
+    }
+
+    /// Resets zoom to `100%` (or fits all content when already near `100%` and content exists).
+    pub(crate) fn reset_or_fit_zoom(&mut self, cx: &mut Context<Self>) {
+        if (self.zoom - 1.0).abs() < 0.02 && !self.doc.elements.is_empty() {
+            self.fit_to_content(cx);
+        } else {
+            self.zoom = 1.0;
+            if let Some(b) = doc_bounds(&self.doc) {
+                let c = b.center();
+                self.pan = (-c.x, -c.y);
+            } else {
+                self.pan = (0.0, 0.0);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Fits all elements comfortably inside the current canvas viewport.
+    pub(crate) fn fit_to_content(&mut self, cx: &mut Context<Self>) {
+        let Some(content) = doc_bounds(&self.doc) else {
+            self.pan = (0.0, 0.0);
+            self.zoom = 1.0;
+            cx.notify();
+            return;
+        };
+        let center = content.center();
+        if let Some(bounds) = self.canvas_bounds.get() {
+            let vw = (f32::from(bounds.size.width) - 120.0).max(120.0);
+            let vh = (f32::from(bounds.size.height) - 140.0).max(120.0);
+            let sx = vw / content.w.max(40.0);
+            let sy = vh / content.h.max(40.0);
+            self.zoom = sx.min(sy).clamp(MIN_ZOOM, 2.0);
+        } else {
+            self.zoom = 1.0;
+        }
+        self.pan = (-center.x * self.zoom, -center.y * self.zoom);
+        cx.notify();
+    }
+
+    /// Current cursor style for the interactive canvas area.
+    pub(crate) fn active_cursor(&self) -> CursorStyle {
+        if matches!(self.drag, Some(DragState::Pan { .. })) {
+            return CursorStyle::ClosedHand;
+        }
+        if self.space_held || self.tool == CanvasTool::Hand {
+            return CursorStyle::OpenHand;
+        }
+        if self.hovered_connector_endpoint.is_some()
+            || matches!(self.drag, Some(DragState::DragConnectorEndpoint { .. }))
+        {
+            return CursorStyle::Crosshair;
+        }
+        if let Some(handle) = self.hovered_handle {
+            return match handle {
+                ResizeHandle::N | ResizeHandle::S => CursorStyle::ResizeUpDown,
+                ResizeHandle::E | ResizeHandle::W => CursorStyle::ResizeLeftRight,
+                ResizeHandle::Nw | ResizeHandle::Se => CursorStyle::ResizeUpLeftDownRight,
+                ResizeHandle::Ne | ResizeHandle::Sw => CursorStyle::ResizeUpRightDownLeft,
+            };
+        }
+        match self.tool {
+            CanvasTool::Select => CursorStyle::Arrow,
+            CanvasTool::Hand => CursorStyle::OpenHand,
+            CanvasTool::Text => CursorStyle::IBeam,
+            CanvasTool::Pen
+            | CanvasTool::Rect
+            | CanvasTool::Ellipse
+            | CanvasTool::Diamond
+            | CanvasTool::Line
+            | CanvasTool::Arrow
+            | CanvasTool::Eraser => CursorStyle::Crosshair,
+        }
+    }
+}
+
+/// Converts a UI-free [`diana_core::canvas::Rgba`] into GPUI [`Hsla`].
+pub(crate) fn rgba_to_hsla(c: diana_core::canvas::Rgba) -> Hsla {
+    let (r, g, b, a) = c.to_f32_tuple();
+    gpui::Rgba { r, g, b, a }.into()
+}
+
+/// Primary accent blue used for canvas selection box and handles (`#3b82f6` light / `#60a5fa` dark).
+pub(crate) fn selection_accent_color(dark: bool) -> Hsla {
+    rgba_to_hsla(CanvasColor::Blue.stroke_rgba(dark))
+}
+
+/// Rasterizes `doc` to a 2x-scaled PNG byte buffer using GPUI's [`SvgRenderer`] and `image`.
+pub(crate) fn rasterize_doc_to_png(doc: &CanvasDoc, dark: bool) -> anyhow::Result<Vec<u8>> {
+    let svg = to_svg(doc, dark)?;
+    let (vw, vh) = svg_dimensions(&svg).unwrap_or((320.0, 200.0));
+    let scale = (2048.0 / vw.max(vh).max(1.0)).clamp(0.5, 2.0);
+    let target_w = ((vw * scale).ceil() as i32).max(1);
+    let target_h = ((vh * scale).ceil() as i32).max(1);
+
+    let renderer = SvgRenderer::new(Arc::new(()));
+    let parsed = renderer
+        .parse_svg(svg.as_bytes())
+        .map_err(|e| anyhow::anyhow!("failed to parse SVG: {e}"))?;
+    let rendered = renderer
+        .render_parsed(
+            &parsed,
+            SvgSize::ExactSize(gpui::size(target_w.into(), target_h.into())),
+        )
+        .map_err(|e| anyhow::anyhow!("failed to rasterize SVG: {e}"))?;
+
+    let bytes = rendered
+        .as_bytes(0)
+        .ok_or_else(|| anyhow::anyhow!("empty rasterized SVG frame"))?;
+    let dim = rendered.size(0);
+    let width = u32::try_from(dim.width.0).unwrap_or(0);
+    let height = u32::try_from(dim.height.0).unwrap_or(0);
+    if width == 0 || height == 0 {
+        anyhow::bail!("zero-sized rasterized PNG");
+    }
+
+    // `RenderImage` holds premultiplied BGRA bytes; convert to straight RGBA for standard PNG.
+    let mut rgba = Vec::with_capacity(bytes.len());
+    for px_bgra in bytes.as_chunks::<4>().0 {
+        let a = px_bgra[3];
+        if a == 0 {
+            rgba.extend_from_slice(&[0, 0, 0, 0]);
+        } else if a == 255 {
+            rgba.extend_from_slice(&[px_bgra[2], px_bgra[1], px_bgra[0], 255]);
+        } else {
+            let af = f32::from(a) / 255.0;
+            let r = (f32::from(px_bgra[2]) / af).round().clamp(0.0, 255.0) as u8;
+            let g = (f32::from(px_bgra[1]) / af).round().clamp(0.0, 255.0) as u8;
+            let b = (f32::from(px_bgra[0]) / af).round().clamp(0.0, 255.0) as u8;
+            rgba.extend_from_slice(&[r, g, b, a]);
+        }
+    }
+
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png).write_image(&rgba, width, height, ColorType::Rgba8.into())?;
+    Ok(png)
+}
+
+fn svg_dimensions(svg: &str) -> Option<(f32, f32)> {
+    let doc = roxmltree::Document::parse(svg).ok()?;
+    let root = doc.root_element();
+    if let Some(vb) = root.attribute("viewBox") {
+        let mut parts = vb.split_ascii_whitespace().skip(2);
+        let w: f32 = parts.next()?.parse().ok()?;
+        let h: f32 = parts.next()?.parse().ok()?;
+        if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
+            return Some((w, h));
+        }
+    }
+    let w: f32 = root
+        .attribute("width")?
+        .trim_end_matches("px")
+        .parse()
+        .ok()?;
+    let h: f32 = root
+        .attribute("height")?
+        .trim_end_matches("px")
+        .parse()
+        .ok()?;
+    if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
+impl Render for CanvasView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = cx.theme();
+        let dark = t.is_dark();
+        let bg = t.background;
+        let fg = t.foreground;
+        let border = t.border;
+        let fullscreen = self.fullscreen;
+
+        let backdrop_color = if dark {
+            hsla(0.0, 0.0, 0.0, 0.56)
+        } else {
+            gpui::Rgba {
+                r: 15.0 / 255.0,
+                g: 23.0 / 255.0,
+                b: 42.0 / 255.0,
+                a: 0.34,
+            }
+            .into()
+        };
+
+        let snapshot = render::CanvasPaintSnapshot::from_view(self, dark, bg, fg);
+        let bounds_cell = self.canvas_bounds.clone();
+
+        let drawing_surface = canvas(
+            move |bounds, _, _| {
+                bounds_cell.set(Some(bounds));
+                bounds
+            },
+            move |bounds, _, window, cx| {
+                snapshot.paint(bounds, window, cx);
+            },
+        )
+        .size_full();
+
+        let cursor = self.active_cursor();
+        let text_overlay = self.render_text_input_overlay(cx);
+        let top_center_pill = self.render_top_center_pill(cx);
+        let style_popover = self
+            .style_popover_open
+            .then(|| self.render_style_popover(cx));
+        let top_right_pill = self.render_top_right_pill(cx);
+        let bottom_left_pill = self.render_bottom_left_pill(cx);
+        let context_bar = self.render_context_mini_bar(cx);
+        let confirm_dialog = self.confirm_close.then(|| self.render_confirm_close(cx));
+
+        div()
+            .id("canvas-backdrop")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_key_up(cx.listener(Self::on_key_up))
+            .absolute()
+            .inset_0()
+            .bg(backdrop_color)
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(!fullscreen, |d| d.p(px(24.0)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.request_close(cx);
+                }),
+            )
+            .child(
+                div()
+                    .id("canvas-modal")
+                    .relative()
+                    .w_full()
+                    .h_full()
+                    .bg(bg)
+                    .overflow_hidden()
+                    .when(!fullscreen, |d| {
+                        d.rounded(px(popover::DIALOG_RADIUS))
+                            .border_1()
+                            .border_color(border)
+                            .shadow(popover::dialog_shadows(dark))
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    // Interactive drawing surface
+                    .child(
+                        div()
+                            .id("canvas-surface-wrap")
+                            .absolute()
+                            .inset_0()
+                            .cursor(cursor)
+                            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_left_mouse_down))
+                            .on_mouse_down(
+                                MouseButton::Middle,
+                                cx.listener(Self::on_middle_mouse_down),
+                            )
+                            .on_mouse_move(cx.listener(Self::on_mouse_move))
+                            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+                            .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
+                            .on_scroll(cx.listener(Self::on_scroll_wheel))
+                            .child(drawing_surface),
+                    )
+                    // Floating text input overlay (when placing / editing Text element)
+                    .when_some(text_overlay, |d, overlay| d.child(overlay))
+                    // Contextual floating mini-bar above selected element(s)
+                    .when_some(context_bar, |d, bar| d.child(bar))
+                    // Top-center compact tool pill
+                    .child(top_center_pill)
+                    // On-demand full style popover below top-center pill
+                    .when_some(style_popover, |d, pop| d.child(pop))
+                    // Top-right action pill
+                    .child(top_right_pill)
+                    // Bottom-left undo/redo + zoom pill
+                    .child(bottom_left_pill)
+                    // In-view unsaved changes confirmation overlay
+                    .when_some(confirm_dialog, |d, dlg| d.child(dlg)),
+            )
+    }
+}
+
+impl CanvasView {
+    fn render_text_input_overlay(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let edit = self.text_edit.as_ref()?;
+        let bounds = self.canvas_bounds.get()?;
+        let (lx, ly) = self.canvas_to_local(bounds, edit.origin);
+        let dark = cx.theme().is_dark();
+        let text_color = rgba_to_hsla(edit.style.stroke.stroke_rgba(dark));
+        let border = selection_accent_color(dark);
+        let bg = cx.theme().popover.opacity(0.96);
+
+        let w = 220.0_f32;
+        let left = match edit.align {
+            TextAlign::Left => lx,
+            TextAlign::Center => lx - w * 0.5,
+            TextAlign::Right => lx - w,
+        }
+        .clamp(12.0, (f32::from(bounds.size.width) - w - 12.0).max(12.0));
+        let top = ly.clamp(56.0, (f32::from(bounds.size.height) - 48.0).max(56.0));
+
+        Some(
+            div()
+                .id("canvas-text-input-wrap")
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(w))
+                .rounded(px(6.0))
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .shadow(popover::menu_shadows(dark))
+                .text_color(text_color)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        this.cancel_text_edit(window, cx);
+                    }
+                }))
+                .child(Input::new(&edit.input).small().appearance(false))
+                .into_any_element(),
+        )
+    }
+}
+
+/// Helper label for a [`CanvasColor`] swatch tooltip.
+pub(crate) fn color_label_key(color: &CanvasColor) -> &'static str {
+    match color {
+        CanvasColor::Ink => "canvas_color_ink",
+        CanvasColor::Gray => "canvas_color_gray",
+        CanvasColor::Blue => "canvas_color_blue",
+        CanvasColor::Green => "canvas_color_green",
+        CanvasColor::Amber => "canvas_color_amber",
+        CanvasColor::Rose => "canvas_color_rose",
+        CanvasColor::Purple => "canvas_color_purple",
+        CanvasColor::Teal => "canvas_color_teal",
+        CanvasColor::Custom(_) => "canvas_color",
+    }
+}
+
+/// Helper label key for a [`FillStyle`].
+pub(crate) fn fill_label_key(fill: FillStyle) -> &'static str {
+    match fill {
+        FillStyle::None => "canvas_fill_none",
+        FillStyle::Tint => "canvas_fill_tint",
+        FillStyle::Card => "canvas_fill_card",
+        FillStyle::Hatch => "canvas_fill_hatch",
+        FillStyle::CrossHatch => "canvas_fill_cross_hatch",
+        FillStyle::Dots => "canvas_fill_dots",
+        FillStyle::Solid => "canvas_fill_solid",
+        FillStyle::Zigzag => "canvas_fill_zigzag",
+        FillStyle::Marker => "canvas_fill_marker",
+    }
+}
+
+/// Helper label key for a [`CornerRadius`].
+pub(crate) fn radius_label_key(radius: CornerRadius) -> &'static str {
+    match radius {
+        CornerRadius::Sharp => "canvas_radius_sharp",
+        CornerRadius::Small => "canvas_radius_small",
+        CornerRadius::Medium => "canvas_radius_medium",
+        CornerRadius::Large => "canvas_radius_large",
+    }
+}
+
+/// Helper label key for a [`StrokeWidth`].
+pub(crate) fn width_label_key(width: StrokeWidth) -> &'static str {
+    match width {
+        StrokeWidth::Thin => "canvas_width_thin",
+        StrokeWidth::Medium => "canvas_width_medium",
+        StrokeWidth::Bold => "canvas_width_bold",
+    }
+}
+
+/// Helper label key for an [`ArrowHead`].
+pub(crate) fn arrow_label_key(head: ArrowHead) -> &'static str {
+    match head {
+        ArrowHead::None => "canvas_arrow_none",
+        ArrowHead::OpenV => "canvas_arrow_open_v",
+        ArrowHead::SolidTriangle => "canvas_arrow_triangle",
+        ArrowHead::Stealth => "canvas_arrow_stealth",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+    use diana_core::canvas::{ElementKind, StrokeStyle, from_svg};
+    use gpui::{TestAppContext, VisualTestContext};
+
+    #[test]
+    fn png_rasterization_produces_valid_png_signature() {
+        let mut doc = CanvasDoc::new(StrokeFeel::Crisp);
+        doc.push(
+            ElementKind::Rect {
+                origin: Vec2::new(10.0, 10.0),
+                size: Vec2::new(120.0, 80.0),
+                radius: CornerRadius::Medium,
+            },
+            ElementStyle {
+                stroke: CanvasColor::Blue,
+                fill: FillStyle::Tint,
+                stroke_width: StrokeWidth::Medium,
+                stroke_style: StrokeStyle::Solid,
+                opacity: 1.0,
+            },
+        );
+        let png = rasterize_doc_to_png(&doc, false).expect("valid PNG bytes");
+        assert!(png.len() > 24);
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    fn setup_view(
+        cx: &mut TestAppContext,
+        make: impl FnOnce(&mut Window, &mut Context<CanvasView>) -> CanvasView + 'static,
+    ) -> (
+        Entity<CanvasView>,
+        Rc<RefCell<Vec<CanvasEvent>>>,
+        &mut VisualTestContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let events: Rc<RefCell<Vec<CanvasEvent>>> = Rc::new(RefCell::new(Vec::new()));
+        let events_sub = events.clone();
+        let (view, cx) = cx.add_window_view(make);
+        cx.update(|_, app| {
+            app.subscribe(&view, move |_, event: &CanvasEvent, _| {
+                events_sub.borrow_mut().push(event.clone());
+            })
+            .detach();
+        });
+        (view, events, cx)
+    }
+
+    #[gpui::test]
+    fn blank_canvas_closes_cleanly_and_confirm_guards_dirty_close(cx: &mut TestAppContext) {
+        let (view, events, cx) =
+            setup_view(cx, |w, cx| CanvasView::new_blank(StrokeFeel::Sketch, w, cx));
+
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.doc().stroke_feel, StrokeFeel::Sketch);
+            assert!(!v.is_dirty());
+            assert!(v.target_path().is_none());
+        });
+
+        // Clean close immediately emits Closed.
+        view.update(cx, |v, cx| v.request_close(cx));
+        assert_eq!(events.borrow().len(), 1);
+        assert!(matches!(events.borrow()[0], CanvasEvent::Closed));
+
+        // Add an element + mutate style -> dirty -> close opens confirmation instead of closing.
+        view.update(cx, |v, cx| {
+            v.history.push(v.doc.clone());
+            let id = v.doc.push(
+                ElementKind::Rect {
+                    origin: Vec2::new(0.0, 0.0),
+                    size: Vec2::new(80.0, 50.0),
+                    radius: CornerRadius::Small,
+                },
+                ElementStyle::default(),
+            );
+            v.selected = vec![id];
+            v.apply_color(CanvasColor::Green, cx);
+            v.apply_fill(FillStyle::Hatch, cx);
+            v.request_close(cx);
+        });
+        view.read_with(cx, |v, _| {
+            assert!(v.is_dirty());
+            assert!(v.confirm_close);
+        });
+        assert_eq!(events.borrow().len(), 1);
+
+        // Save emits CanvasEvent::Saved with valid round-trippable SVG and clears dirty/confirm.
+        view.update(cx, |v, cx| v.trigger_save(cx));
+        view.read_with(cx, |v, _| {
+            assert!(!v.is_dirty());
+            assert!(!v.confirm_close);
+        });
+        assert_eq!(events.borrow().len(), 2);
+        match &events.borrow()[1] {
+            CanvasEvent::Saved {
+                doc,
+                svg,
+                target_path,
+                expected_hash,
+            } => {
+                assert!(target_path.is_none());
+                assert!(expected_hash.is_none());
+                let parsed = from_svg(svg).expect("exported SVG round-trips");
+                assert_eq!(&parsed, doc);
+                assert_eq!(parsed.elements[0].style.stroke, CanvasColor::Green);
+                assert_eq!(parsed.elements[0].style.fill, FillStyle::Hatch);
+            }
+            other => panic!("expected Saved event, got {other:?}"),
+        }
+    }
+
+    #[gpui::test]
+    fn open_existing_preserves_target_path_hash_and_supports_undo_redo(cx: &mut TestAppContext) {
+        let mut doc = CanvasDoc::new(StrokeFeel::Crisp);
+        let id = doc.push(
+            ElementKind::Connector {
+                start: Vec2::new(10.0, 20.0),
+                end: Vec2::new(110.0, 60.0),
+                start_head: ArrowHead::None,
+                end_head: ArrowHead::OpenV,
+                start_binding: None,
+                end_binding: None,
+            },
+            ElementStyle::default(),
+        );
+        let hash = [7u8; 32];
+        let path = PathBuf::from("assets/Drawing 20261218-120000.svg");
+        let path_clone = path.clone();
+
+        let (view, events, cx) = setup_view(cx, move |w, cx| {
+            CanvasView::open_existing(path_clone, hash, doc, w, cx)
+        });
+
+        view.update(cx, |v, cx| {
+            assert_eq!(v.target_path(), Some(&path));
+            assert_eq!(v.expected_hash, Some(hash));
+            v.selected = vec![id];
+            v.apply_end_head(ArrowHead::Stealth, cx);
+            assert!(v.is_dirty());
+            v.undo(cx);
+            assert!(!v.is_dirty());
+            v.redo(cx);
+            assert!(v.is_dirty());
+            v.trigger_save(cx);
+        });
+
+        assert_eq!(events.borrow().len(), 1);
+        match &events.borrow()[0] {
+            CanvasEvent::Saved {
+                target_path,
+                expected_hash,
+                doc,
+                ..
+            } => {
+                assert_eq!(target_path.as_ref(), Some(&path));
+                assert_eq!(*expected_hash, Some(hash));
+                assert!(matches!(
+                    doc.elements[0].kind,
+                    ElementKind::Connector {
+                        end_head: ArrowHead::Stealth,
+                        ..
+                    }
+                ));
+            }
+            other => panic!("expected Saved event, got {other:?}"),
+        }
+    }
+}

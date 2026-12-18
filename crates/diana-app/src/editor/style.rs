@@ -169,6 +169,37 @@ impl HighlightColor {
     }
 }
 
+/// Visual container frame drawn behind an embedded Diana canvas SVG in Live mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CanvasFrameStyle {
+    /// Opaque paper card + soft outer shadow + 1 px border.
+    Card,
+    /// Opaque paper card + subtle 16 px dot grid + 1 px border + soft outer shadow.
+    #[default]
+    DottedCard,
+    /// Flat opaque paper card + subtle 16 px dot grid + 1 px border (no shadow).
+    DottedFlat,
+    /// Code-block sibling: faint surface tint + 1 px border (flat, no shadow).
+    Tint,
+}
+
+impl CanvasFrameStyle {
+    pub const ALL: &'static [Self] = &[Self::Card, Self::DottedCard, Self::DottedFlat, Self::Tint];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Card => "card",
+            Self::DottedCard => "dotted_card",
+            Self::DottedFlat => "dotted_flat",
+            Self::Tint => "tint",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|s| s.id() == id)
+    }
+}
+
 /// The colors the editor draws with besides the text color (which it takes from the text style
 /// it is placed in). The code that hosts the editor builds this from whatever theme or UI
 /// library it uses; the editor itself knows nothing about them.
@@ -181,6 +212,11 @@ pub struct Palette {
     pub highlight_style: HighlightStyle,
     pub highlight_color: HighlightColor,
     pub card_style: CardStyle,
+    pub canvas_frame_style: CanvasFrameStyle,
+    /// Opaque surface behind embedded Diana canvas SVGs so outer drop shadows never bleed through.
+    pub canvas_card_background: Hsla,
+    /// Subtle dot color painted inside `DottedCard` / `DottedFlat` embedded canvas frames.
+    pub canvas_dot_color: Hsla,
     pub link: Hsla,
     pub code_background: Hsla,
     /// Revealed markers and frontmatter.
@@ -244,6 +280,9 @@ impl Palette {
             highlight_style: self.highlight_style,
             highlight_color: self.highlight_color,
             card_style: self.card_style,
+            canvas_frame_style: self.canvas_frame_style,
+            canvas_card_background: f(self.canvas_card_background),
+            canvas_dot_color: f(self.canvas_dot_color),
             link: f(self.link),
             code_background: f(self.code_background),
             marker: f(self.marker),
@@ -289,6 +328,9 @@ impl Default for Palette {
             highlight_style: HighlightStyle::default(),
             highlight_color: HighlightColor::default(),
             card_style: CardStyle::default(),
+            canvas_frame_style: CanvasFrameStyle::default(),
+            canvas_card_background: hsla(0.0, 0.0, 1.0, 1.0),
+            canvas_dot_color: hsla(0.0, 0.0, 0.1, 0.09),
             link: hsla(0.6, 0.8, 0.45, 1.0),
             code_background: hsla(0.0, 0.0, 0.5, 0.15),
             marker: hsla(0.0, 0.0, 0.5, 1.0),

@@ -19,6 +19,7 @@ pub(super) enum Action {
     CalloutFold(usize),
     CalloutIcon(usize),
     Card(usize, CardAction),
+    EditDrawing(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -61,6 +62,7 @@ pub(super) struct HoveredBlocks {
     code: Option<usize>,
     diagram: Option<usize>,
     card: Option<usize>,
+    image: Option<usize>,
 }
 
 impl HoveredBlocks {
@@ -71,6 +73,7 @@ impl HoveredBlocks {
             code: layout.code_box_at(local, width).map(|block| block.first),
             diagram: layout.diagram_box_at(local).map(|block| block.start),
             card: layout.card_box_at(local).map(|block| block.start),
+            image: layout.image_at(local),
         }
     }
 }
@@ -226,6 +229,25 @@ impl Controls {
                 }
             }
         }
+        if let Some(line_idx) = hovered_blocks.image
+            && let Some(line) = layout.lines.get(line_idx)
+            && let Some(slot) = &line.image
+            && editor.editable_canvas_path_for_line(line).is_some()
+        {
+            let btn_size = px(24.0);
+            let inset = px(8.0);
+            let left = line.x + px(crate::editor::image::INSET);
+            let top = line.y + line.pad_top;
+            let btn_x = left + (slot.width - btn_size - inset).max(px(4.0));
+            let btn_y = top + inset.min((slot.height - btn_size).max(px(0.0)));
+            let rect = Bounds::new(point(btn_x, btn_y), size(btn_size, btn_size));
+            controls.buttons.push(Button::new(
+                Action::EditDrawing(line_idx),
+                rect,
+                bounds.origin,
+                "canvas_edit_drawing",
+            ));
+        }
         controls
             .buttons
             .retain(|button| button.bounds.intersects(&clip));
@@ -252,7 +274,8 @@ impl Controls {
                 | Action::Diagram(block, _)
                 | Action::CalloutFold(block)
                 | Action::CalloutIcon(block)
-                | Action::Card(block, _) => block,
+                | Action::Card(block, _)
+                | Action::EditDrawing(block) => block,
             };
             let mut input = div()
                 .id((button.label, block))
@@ -376,6 +399,7 @@ impl Controls {
                     }
                 }
                 Action::CalloutIcon(_) => {}
+                Action::EditDrawing(_) => paint_pencil_button(window, bounds, color),
             }
         }
         if let Some(input) = &mut self.input {
@@ -562,4 +586,27 @@ fn paint_eye_button(window: &mut Window, button: Bounds<Pixels>, color: gpui::Hs
     }
     let pupil = Bounds::new(at(9.8, 9.8), size(unit * 4.4, unit * 4.4));
     window.paint_quad(fill(pupil, color).corner_radii(Corners::all(unit * 2.2)));
+}
+
+/// Lucide-style diagonal pencil icon for editing a Diana canvas drawing in place.
+fn paint_pencil_button(window: &mut Window, button: Bounds<Pixels>, color: gpui::Hsla) {
+    let unit = button.size.width / 24.0;
+    let at = |x: f32, y: f32| point(button.origin.x + unit * x, button.origin.y + unit * y);
+    let stroke = px(1.35);
+    let mut body = PathBuilder::stroke(stroke);
+    body.move_to(at(15.2, 6.2));
+    body.line_to(at(17.8, 8.8));
+    body.line_to(at(9.2, 17.4));
+    body.line_to(at(5.8, 18.2));
+    body.line_to(at(6.6, 14.8));
+    body.close();
+    if let Ok(path) = body.build() {
+        window.paint_path(path, color);
+    }
+    let mut collar = PathBuilder::stroke(stroke);
+    collar.move_to(at(13.4, 8.0));
+    collar.line_to(at(16.0, 10.6));
+    if let Ok(path) = collar.build() {
+        window.paint_path(path, color);
+    }
 }
