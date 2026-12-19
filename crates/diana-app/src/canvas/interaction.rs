@@ -35,6 +35,10 @@ const ERASER_TRAIL_MAX_POINTS: usize = 24;
 const CONNECTOR_VERTEX_SNAP_PX: f32 = 14.0;
 /// Screen-pixel snap radius for continuous shape edges when placing connector endpoints.
 const CONNECTOR_EDGE_SNAP_PX: f32 = 12.0;
+/// Screen-pixel snap radius for hovering shape vertices/midpoints in Select mode to start a connector.
+const SELECT_EDGE_VERTEX_SNAP_PX: f32 = 10.0;
+/// Screen-pixel snap radius for hovering continuous shape edges in Select mode to start a connector.
+const SELECT_EDGE_SNAP_PX: f32 = 7.5;
 /// Screen-pixel snap threshold for smart alignment guides during drag movement.
 const SMART_GUIDE_SNAP_PX: f32 = 6.0;
 /// Maximum initial world dimension (px) for pasted or dropped annotation screenshots.
@@ -73,6 +77,35 @@ impl CanvasView {
             }
         }
         (raw_world, None)
+    }
+
+    /// Detects a magnetic edge/anchor point on a connectable shape while in Select mode so the
+    /// user can drag directly from any shape edge to create a bound connector.
+    pub(crate) fn select_edge_snap(&self, world: Vec2, alt: bool) -> Option<ConnectorSnap> {
+        if self.tool != CanvasTool::Select || self.space_held || alt {
+            return None;
+        }
+        let snap = snap_connector_to_shapes(
+            &self.doc,
+            world,
+            None,
+            SELECT_EDGE_VERTEX_SNAP_PX / self.zoom,
+            SELECT_EDGE_SNAP_PX / self.zoom,
+        )?;
+        // Keep a NoteCard's top-right jump icon ("↗") clickable instead of starting a connector.
+        if let Some(el) = self.doc.get(snap.binding.element_id)
+            && let ElementKind::NoteCard { origin, size, .. } = &el.kind
+        {
+            let r = RectF::new(origin.x, origin.y, size.x, size.y).normalized();
+            if world.x >= r.right() - 32.0
+                && world.x <= r.right()
+                && world.y >= r.top()
+                && world.y <= r.top() + 34.0
+            {
+                return None;
+            }
+        }
+        Some(snap)
     }
 
     /// Builds the transient preview element for an in-progress creation gesture, if any.
@@ -208,6 +241,9 @@ impl CanvasView {
         self.focus.focus(window, cx);
         if self.style_popover_open {
             self.style_popover_open = false;
+        }
+        if self.context_menu_pos.is_some() {
+            self.context_menu_pos = None;
         }
         if self.note_picker_open {
             self.close_note_picker(cx);
@@ -385,6 +421,25 @@ impl CanvasView {
             }
         }
 
+        // 1c. Hovering a shape edge or anchor point in Select mode starts a quick connector drag.
+        if event.click_count == 1
+            && !event.modifiers.shift
+            && !event.modifiers.alt
+            && let Some(snap) = self.select_edge_snap(world, false)
+        {
+            self.snap_preview = Some(snap);
+            self.drag = Some(DragState::CreateShape {
+                tool: CanvasTool::Arrow,
+                start_world: snap.point,
+                current_world: snap.point,
+                start_binding: Some(snap.binding),
+                end_binding: None,
+                shift: event.modifiers.shift,
+            });
+            cx.notify();
+            return;
+        }
+
         // 2. Hit test elements from top to bottom.
         let tol = 6.0 / self.zoom;
         if let Some(hit_id) = hit_test(&self.doc, world, tol) {
@@ -506,11 +561,51 @@ impl CanvasView {
             return;
         }
         self.focus.focus(window, cx);
+        self.context_menu_pos = None;
         self.drag = Some(DragState::Pan {
             start_screen: event.position,
             start_pan: self.pan,
         });
         self.sync_change_notification(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn on_right_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.confirm_close {
+            return;
+        }
+        self.focus.focus(window, cx);
+        if self.style_popover_open {
+            self.style_popover_open = false;
+        }
+        if self.note_picker_open {
+            self.close_note_picker(cx);
+        }
+        if self.text_edit.is_some() {
+            self.commit_text_edit(cx);
+        }
+        if self.card_edit.is_some() {
+            self.commit_card_edit(cx);
+        }
+        let Some(bounds) = self.canvas_bounds.get() else {
+            return;
+        };
+        let world = self.screen_to_canvas(bounds, event.position);
+        let tol = 6.0 / self.zoom;
+        if let Some(hit_id) = hit_test(&self.doc, world, tol) {
+            if !self.selected.contains(&hit_id) {
+                self.selected = expand_selection_with_groups(&self.doc, &[hit_id]);
+                self.sync_style_from_selection();
+            }
+            self.context_menu_pos = Some(event.position - bounds.origin);
+        } else {
+            self.context_menu_pos = None;
+        }
         cx.notify();
     }
 
@@ -571,6 +666,11 @@ impl CanvasView {
                     CONNECTOR_VERTEX_SNAP_PX / self.zoom,
                     CONNECTOR_EDGE_SNAP_PX / self.zoom,
                 )
+            } else if self.tool == CanvasTool::Select
+                && next_endpoint.is_none()
+                && next_handle.is_none()
+            {
+                self.select_edge_snap(world, event.modifiers.alt)
             } else {
                 None
             };
@@ -898,7 +998,16 @@ impl CanvasView {
                     )
                 {
                     self.history.push(self.doc.clone());
-                    self.doc.push(kind, self.current_style.clone());
+                    let id = self.doc.push(kind, self.current_style.clone());
+                    if self.tool == CanvasTool::Select {
+                        self.selected = vec![id];
+                        self.sync_style_from_selection();
+                    }
+                } else if self.tool == CanvasTool::Select
+                    && let Some(binding) = start_binding
+                {
+                    self.selected = expand_selection_with_groups(&self.doc, &[binding.element_id]);
+                    self.sync_style_from_selection();
                 }
             }
             DragState::DragConnectorEndpoint { .. } => {
@@ -926,6 +1035,9 @@ impl CanvasView {
     ) {
         if self.confirm_close {
             return;
+        }
+        if self.context_menu_pos.is_some() {
+            self.context_menu_pos = None;
         }
         let (dx, dy) = match event.delta {
             ScrollDelta::Lines(p) => (p.x * 28.0, p.y * 28.0),
@@ -1094,6 +1206,8 @@ impl CanvasView {
                     cx.notify();
                 } else if self.note_picker_open {
                     self.close_note_picker(cx);
+                } else if self.context_menu_pos.take().is_some() {
+                    cx.notify();
                 } else if self.style_popover_open {
                     self.style_popover_open = false;
                     cx.notify();
@@ -1150,6 +1264,7 @@ impl CanvasView {
     // -----------------------------------------------------------------------
 
     pub(crate) fn set_tool(&mut self, tool: CanvasTool, cx: &mut Context<Self>) {
+        self.context_menu_pos = None;
         if self.tool != tool {
             self.tool = tool;
             if tool == CanvasTool::Highlighter
@@ -1413,6 +1528,9 @@ impl CanvasView {
 
     fn prune_selection(&mut self) {
         self.selected.retain(|id| self.doc.get(*id).is_some());
+        if self.selected.is_empty() {
+            self.context_menu_pos = None;
+        }
         self.sync_style_from_selection();
     }
 
@@ -1440,6 +1558,7 @@ impl CanvasView {
         }
         detach_bindings_for_deleted(&mut self.doc, &to_remove);
         self.hovered_handle = None;
+        self.context_menu_pos = None;
         self.hovered_connector_endpoint = None;
         self.sync_change_notification(cx);
         cx.notify();

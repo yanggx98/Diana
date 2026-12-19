@@ -19,8 +19,6 @@ impl SettingsView {
         let outline_scroll = cx
             .try_global::<OutlineScroll>()
             .map_or_else(OutlineScrollStyle::default, |s| s.0);
-        let stroke_feel = canvas_stroke_feel(cx);
-        let frame_style = canvas_frame_style(cx);
         let blink_control = Switch::new("caret-blink")
             .checked(blink)
             .accessibility_label(tr("cursor_blink"))
@@ -87,50 +85,6 @@ impl SettingsView {
                         set_outline_scroll(style, cx);
                     })
             }));
-
-        let canvas_stroke_feel_control = Self::segmented_box(cx).children(
-            [
-                diana_core::canvas::StrokeFeel::Crisp,
-                diana_core::canvas::StrokeFeel::Sketch,
-            ]
-            .into_iter()
-            .map(|feel| {
-                let label = tr(match feel {
-                    diana_core::canvas::StrokeFeel::Crisp => "canvas_stroke_feel_crisp",
-                    diana_core::canvas::StrokeFeel::Sketch => "canvas_stroke_feel_sketch",
-                });
-                Button::new(format!("canvas-stroke-feel-{}", feel.as_str()))
-                    .ghost()
-                    .xsmall()
-                    .label(label)
-                    .selected(stroke_feel == feel)
-                    .on_click(move |_, _, cx| {
-                        set_canvas_stroke_feel(feel, cx);
-                    })
-            }),
-        );
-
-        let canvas_frame_style_control = Self::segmented_box(cx).children(
-            crate::editor::CanvasFrameStyle::ALL
-                .iter()
-                .copied()
-                .map(|style| {
-                    let label = tr(match style {
-                        crate::editor::CanvasFrameStyle::Card => "canvas_frame_card",
-                        crate::editor::CanvasFrameStyle::DottedCard => "canvas_frame_dotted_card",
-                        crate::editor::CanvasFrameStyle::DottedFlat => "canvas_frame_dotted_flat",
-                        crate::editor::CanvasFrameStyle::Tint => "canvas_frame_tint",
-                    });
-                    Button::new(format!("canvas-frame-style-{}", style.id()))
-                        .ghost()
-                        .xsmall()
-                        .label(label)
-                        .selected(frame_style == style)
-                        .on_click(move |_, _, cx| {
-                            set_canvas_frame_style(style, cx);
-                        })
-                }),
-        );
 
         let typing_sound = sound::settings(cx);
         let typing_sound_switch = Switch::new("typing-sound")
@@ -468,20 +422,6 @@ impl SettingsView {
                             tr("outline_scroll"),
                             tr("outline_scroll_hint"),
                             outline_scroll_control,
-                            cx,
-                        )
-                        .into_any_element(),
-                        Self::row(
-                            tr("canvas_stroke_feel"),
-                            tr("canvas_stroke_feel_hint"),
-                            canvas_stroke_feel_control,
-                            cx,
-                        )
-                        .into_any_element(),
-                        Self::row(
-                            tr("canvas_frame_style"),
-                            tr("canvas_frame_style_hint"),
-                            canvas_frame_style_control,
                             cx,
                         )
                         .into_any_element(),

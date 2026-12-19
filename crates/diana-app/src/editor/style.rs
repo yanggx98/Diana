@@ -213,6 +213,8 @@ pub struct Palette {
     pub highlight_color: HighlightColor,
     pub card_style: CardStyle,
     pub canvas_frame_style: CanvasFrameStyle,
+    pub canvas_stroke_feel: diana_core::canvas::StrokeFeel,
+    pub canvas_stroke_brush: diana_core::canvas::StrokeBrush,
     /// Opaque surface behind embedded Diana canvas SVGs so outer drop shadows never bleed through.
     pub canvas_card_background: Hsla,
     /// Subtle dot color painted inside `DottedCard` / `DottedFlat` embedded canvas frames.
@@ -281,6 +283,8 @@ impl Palette {
             highlight_color: self.highlight_color,
             card_style: self.card_style,
             canvas_frame_style: self.canvas_frame_style,
+            canvas_stroke_feel: self.canvas_stroke_feel,
+            canvas_stroke_brush: self.canvas_stroke_brush,
             canvas_card_background: f(self.canvas_card_background),
             canvas_dot_color: f(self.canvas_dot_color),
             link: f(self.link),
@@ -329,6 +333,8 @@ impl Default for Palette {
             highlight_color: HighlightColor::default(),
             card_style: CardStyle::default(),
             canvas_frame_style: CanvasFrameStyle::default(),
+            canvas_stroke_feel: diana_core::canvas::StrokeFeel::default(),
+            canvas_stroke_brush: diana_core::canvas::StrokeBrush::default(),
             canvas_card_background: hsla(0.0, 0.0, 1.0, 1.0),
             canvas_dot_color: hsla(0.0, 0.0, 0.1, 0.09),
             link: hsla(0.6, 0.8, 0.45, 1.0),

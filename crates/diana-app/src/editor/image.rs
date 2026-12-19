@@ -54,6 +54,10 @@ pub struct ImageStore {
     next_gen: u64,
     /// Last theme brightness used to render editable Diana canvas SVGs.
     theme_dark: Option<bool>,
+    /// Last global stroke feel used to render editable Diana canvas SVGs.
+    stroke_feel: Option<diana_core::canvas::StrokeFeel>,
+    /// Last global brush tip used to render editable Diana canvas SVGs.
+    stroke_brush: Option<diana_core::canvas::StrokeBrush>,
     /// Bumped whenever a state changes, so layouts built from older states are redone.
     pub revision: u64,
 }
@@ -161,14 +165,25 @@ impl ImageStore {
         paths
     }
 
-    /// Invalidates cached editable Diana canvas SVGs when the app switches between light and dark
-    /// themes so their semantic colors re-render for the active theme.
-    pub fn sync_theme(&mut self, dark: bool) -> bool {
-        if self.theme_dark == Some(dark) {
+    /// Invalidates cached editable Diana canvas SVGs when the app switches between light/dark
+    /// themes, global canvas stroke feel, or brush tip so embedded diagrams re-render immediately.
+    pub fn sync_theme(
+        &mut self,
+        dark: bool,
+        stroke_feel: diana_core::canvas::StrokeFeel,
+        stroke_brush: diana_core::canvas::StrokeBrush,
+    ) -> bool {
+        if self.theme_dark == Some(dark)
+            && self.stroke_feel == Some(stroke_feel)
+            && self.stroke_brush == Some(stroke_brush)
+        {
             return false;
         }
-        let had_prev = self.theme_dark.is_some();
+        let had_prev =
+            self.theme_dark.is_some() || self.stroke_feel.is_some() || self.stroke_brush.is_some();
         self.theme_dark = Some(dark);
+        self.stroke_feel = Some(stroke_feel);
+        self.stroke_brush = Some(stroke_brush);
         if !had_prev {
             return false;
         }

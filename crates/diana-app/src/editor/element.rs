@@ -413,11 +413,15 @@ fn load_images(
     images: &Rc<std::cell::RefCell<ImageStore>>,
     wanted: Vec<String>,
     dark: bool,
+    stroke_feel: diana_core::canvas::StrokeFeel,
+    stroke_brush: diana_core::canvas::StrokeBrush,
     window: &mut Window,
     cx: &mut gpui::App,
 ) -> (bool, Vec<(String, std::path::PathBuf, u64)>) {
     let base = images.borrow().base_dir.clone();
-    let mut changed = images.borrow_mut().sync_theme(dark);
+    let mut changed = images
+        .borrow_mut()
+        .sync_theme(dark, stroke_feel, stroke_brush);
     let mut svg_loads = Vec::new();
     for source in wanted {
         if matches!(
@@ -799,12 +803,23 @@ impl Element for EditorElement {
         let font = setup.font.clone();
         let mono_font = setup.mono_font.clone();
         // start loading images (the editor is not borrowed any more)
-        let (mut needs_refresh, svg_loads) = load_images(&images, wanted, palette.dark, window, cx);
+        let (mut needs_refresh, svg_loads) = load_images(
+            &images,
+            wanted,
+            palette.dark,
+            palette.canvas_stroke_feel,
+            palette.canvas_stroke_brush,
+            window,
+            cx,
+        );
         if !svg_loads.is_empty() {
             let scale = window.scale_factor();
             let dark = palette.dark;
-            self.editor
-                .update(cx, |e, cx| e.queue_svg_images(svg_loads, scale, dark, cx));
+            let stroke_feel = palette.canvas_stroke_feel;
+            let stroke_brush = palette.canvas_stroke_brush;
+            self.editor.update(cx, |e, cx| {
+                e.queue_svg_images(svg_loads, scale, dark, stroke_feel, stroke_brush, cx)
+            });
         }
         let mut card_downloads = Vec::new();
         for url in wanted_card_urls {

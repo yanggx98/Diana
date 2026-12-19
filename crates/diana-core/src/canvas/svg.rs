@@ -10,11 +10,13 @@ use std::fmt::Write as _;
 use super::{
     ArrowHead, CanvasColor, CanvasDoc, CanvasElement, CanvasError, ElementKind, FillStyle,
     HIGHLIGHTER_OPACITY, HIGHLIGHTER_WIDTH_MULTIPLIER, MAX_SVG_BYTES, SHAPE_LABEL_FONT_SIZE,
-    StrokeFeel, TextAlign,
+    StrokeBrush, StrokeFeel, TextAlign,
     geometry::{
-        RectF, Vec2, arrowhead_geometry, connector_trimmed_endpoints, doc_bounds, element_bounds,
-        generate_fill_geometry, sketch_diamond, sketch_ellipse, sketch_line, sketch_open_arrowhead,
-        sketch_rect, smooth_freehand_curves,
+        RectF, StrokePass, Vec2, arrowhead_geometry, build_brush_geometry,
+        connector_trimmed_endpoints, doc_bounds, element_bounds, element_fill_polygon,
+        element_stroke_passes, generate_fill_geometry, sketch_diamond_passes,
+        sketch_ellipse_passes, sketch_filled_arrowhead_polygon, sketch_line_passes,
+        sketch_open_arrowhead_passes, sketch_rect_passes, smooth_freehand_curves,
     },
 };
 
@@ -43,6 +45,27 @@ pub fn is_canvas_svg(svg: &str) -> bool {
 /// `dark` controls which semantic color theme (`light` vs `dark`) is baked into the visible SVG
 /// presentation attributes (the embedded metadata preserves the semantic color IDs losslessly).
 pub fn to_svg(doc: &CanvasDoc, dark: bool) -> Result<String, CanvasError> {
+    to_svg_with_style(doc, doc.stroke_feel, StrokeBrush::Default, dark)
+}
+
+/// Serializes `doc` into a standalone SVG 1.1 document using an explicit [`StrokeFeel`] override
+/// for the visible vector paths while preserving `doc`'s lossless metadata.
+pub fn to_svg_with_feel(
+    doc: &CanvasDoc,
+    feel: StrokeFeel,
+    dark: bool,
+) -> Result<String, CanvasError> {
+    to_svg_with_style(doc, feel, StrokeBrush::Default, dark)
+}
+
+/// Serializes `doc` into a standalone SVG 1.1 document using explicit [`StrokeFeel`] and
+/// [`StrokeBrush`] overrides for the visible vector paths while preserving `doc`'s metadata.
+pub fn to_svg_with_style(
+    doc: &CanvasDoc,
+    feel: StrokeFeel,
+    brush: StrokeBrush,
+    dark: bool,
+) -> Result<String, CanvasError> {
     doc.validate()?;
 
     let (vx, vy, vw, vh) = match doc_bounds(doc) {
@@ -106,7 +129,7 @@ pub fn to_svg(doc: &CanvasDoc, dark: bool) -> Result<String, CanvasError> {
     }
 
     for (idx, el) in doc.elements.iter().enumerate() {
-        render_element(&mut out, el, idx, doc.stroke_feel, dark);
+        render_element(&mut out, el, idx, feel, brush, dark);
     }
 
     out.push_str("</svg>\n");
@@ -226,7 +249,14 @@ fn write_shape_clip_primitive(out: &mut String, kind: &ElementKind) {
     }
 }
 
-fn render_element(out: &mut String, el: &CanvasElement, idx: usize, feel: StrokeFeel, dark: bool) {
+fn render_element(
+    out: &mut String,
+    el: &CanvasElement,
+    idx: usize,
+    feel: StrokeFeel,
+    brush: StrokeBrush,
+    dark: bool,
+) {
     let opacity = el.style.clamped_opacity();
     let wrap_opacity = opacity < 0.999;
     if wrap_opacity {
@@ -253,75 +283,111 @@ fn render_element(out: &mut String, el: &CanvasElement, idx: usize, feel: Stroke
             size,
             radius,
         } => {
-            let r = RectF::new(origin.x, origin.y, size.x, size.y).normalized();
-            match feel {
-                StrokeFeel::Crisp => {
-                    let rad = radius.px().min(r.w * 0.5).min(r.h * 0.5).max(0.0);
-                    if rad > 0.0 {
-                        let _ = writeln!(
+            if brush != StrokeBrush::Default {
+                let passes = element_stroke_passes(el, feel);
+                write_brushed_stroke_passes(out, &passes, &stroke_hex, sw, brush, el.id, dark);
+            } else {
+                let r = RectF::new(origin.x, origin.y, size.x, size.y).normalized();
+                match feel {
+                    StrokeFeel::Crisp => {
+                        let rad = radius.px().min(r.w * 0.5).min(r.h * 0.5).max(0.0);
+                        if rad > 0.0 {
+                            let _ = writeln!(
+                                out,
+                                r#"<rect x="{}" y="{}" width="{}" height="{}" rx="{}" ry="{}" fill="none" stroke="{stroke_hex}" stroke-width="{}" stroke-linecap="round" stroke-linejoin="round"{dash_attr}/>"#,
+                                fmt_num(r.x),
+                                fmt_num(r.y),
+                                fmt_num(r.w),
+                                fmt_num(r.h),
+                                fmt_num(rad),
+                                fmt_num(rad),
+                                fmt_num(sw),
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                r#"<rect x="{}" y="{}" width="{}" height="{}" fill="none" stroke="{stroke_hex}" stroke-width="{}" stroke-linecap="round" stroke-linejoin="round"{dash_attr}/>"#,
+                                fmt_num(r.x),
+                                fmt_num(r.y),
+                                fmt_num(r.w),
+                                fmt_num(r.h),
+                                fmt_num(sw),
+                            );
+                        }
+                    }
+                    StrokeFeel::Sketch => {
+                        let passes = sketch_rect_passes(*origin, *size, *radius, el.id);
+                        write_stroke_passes(
                             out,
-                            r#"<rect x="{}" y="{}" width="{}" height="{}" rx="{}" ry="{}" fill="none" stroke="{stroke_hex}" stroke-width="{}" stroke-linecap="round" stroke-linejoin="round"{dash_attr}/>"#,
-                            fmt_num(r.x),
-                            fmt_num(r.y),
-                            fmt_num(r.w),
-                            fmt_num(r.h),
-                            fmt_num(rad),
-                            fmt_num(rad),
-                            fmt_num(sw),
-                        );
-                    } else {
-                        let _ = writeln!(
-                            out,
-                            r#"<rect x="{}" y="{}" width="{}" height="{}" fill="none" stroke="{stroke_hex}" stroke-width="{}" stroke-linecap="round" stroke-linejoin="round"{dash_attr}/>"#,
-                            fmt_num(r.x),
-                            fmt_num(r.y),
-                            fmt_num(r.w),
-                            fmt_num(r.h),
-                            fmt_num(sw),
+                            &passes,
+                            &stroke_hex,
+                            sw,
+                            &dash_attr,
+                            el.style.stroke_style.dash_pattern().is_some(),
                         );
                     }
-                }
-                StrokeFeel::Sketch => {
-                    let paths = sketch_rect(*origin, *size, *radius, el.id);
-                    write_polylines_path(out, &paths, &stroke_hex, sw, 1.0, &dash_attr);
                 }
             }
         }
         ElementKind::Ellipse { origin, size } => {
-            let r = RectF::new(origin.x, origin.y, size.x, size.y).normalized();
-            let c = r.center();
-            match feel {
-                StrokeFeel::Crisp => {
-                    let _ = writeln!(
-                        out,
-                        r#"<ellipse cx="{}" cy="{}" rx="{}" ry="{}" fill="none" stroke="{stroke_hex}" stroke-width="{}" stroke-linecap="round" stroke-linejoin="round"{dash_attr}/>"#,
-                        fmt_num(c.x),
-                        fmt_num(c.y),
-                        fmt_num(r.w * 0.5),
-                        fmt_num(r.h * 0.5),
-                        fmt_num(sw),
-                    );
-                }
-                StrokeFeel::Sketch => {
-                    let paths = sketch_ellipse(*origin, *size, el.id);
-                    write_polylines_path(out, &paths, &stroke_hex, sw, 1.0, &dash_attr);
+            if brush != StrokeBrush::Default {
+                let passes = element_stroke_passes(el, feel);
+                write_brushed_stroke_passes(out, &passes, &stroke_hex, sw, brush, el.id, dark);
+            } else {
+                let r = RectF::new(origin.x, origin.y, size.x, size.y).normalized();
+                let c = r.center();
+                match feel {
+                    StrokeFeel::Crisp => {
+                        let _ = writeln!(
+                            out,
+                            r#"<ellipse cx="{}" cy="{}" rx="{}" ry="{}" fill="none" stroke="{stroke_hex}" stroke-width="{}" stroke-linecap="round" stroke-linejoin="round"{dash_attr}/>"#,
+                            fmt_num(c.x),
+                            fmt_num(c.y),
+                            fmt_num(r.w * 0.5),
+                            fmt_num(r.h * 0.5),
+                            fmt_num(sw),
+                        );
+                    }
+                    StrokeFeel::Sketch => {
+                        let passes = sketch_ellipse_passes(*origin, *size, el.id);
+                        write_stroke_passes(
+                            out,
+                            &passes,
+                            &stroke_hex,
+                            sw,
+                            &dash_attr,
+                            el.style.stroke_style.dash_pattern().is_some(),
+                        );
+                    }
                 }
             }
         }
         ElementKind::Diamond { origin, size } => {
-            let r = RectF::new(origin.x, origin.y, size.x, size.y).normalized();
-            match feel {
-                StrokeFeel::Crisp => {
-                    let pts = diamond_points_attr(r);
-                    let _ = writeln!(
-                        out,
-                        r#"<polygon points="{pts}" fill="none" stroke="{stroke_hex}" stroke-width="{}" stroke-linecap="round" stroke-linejoin="round"{dash_attr}/>"#,
-                        fmt_num(sw),
-                    );
-                }
-                StrokeFeel::Sketch => {
-                    let paths = sketch_diamond(*origin, *size, el.id);
-                    write_polylines_path(out, &paths, &stroke_hex, sw, 1.0, &dash_attr);
+            if brush != StrokeBrush::Default {
+                let passes = element_stroke_passes(el, feel);
+                write_brushed_stroke_passes(out, &passes, &stroke_hex, sw, brush, el.id, dark);
+            } else {
+                let r = RectF::new(origin.x, origin.y, size.x, size.y).normalized();
+                match feel {
+                    StrokeFeel::Crisp => {
+                        let pts = diamond_points_attr(r);
+                        let _ = writeln!(
+                            out,
+                            r#"<polygon points="{pts}" fill="none" stroke="{stroke_hex}" stroke-width="{}" stroke-linecap="round" stroke-linejoin="round"{dash_attr}/>"#,
+                            fmt_num(sw),
+                        );
+                    }
+                    StrokeFeel::Sketch => {
+                        let passes = sketch_diamond_passes(*origin, *size, el.id);
+                        write_stroke_passes(
+                            out,
+                            &passes,
+                            &stroke_hex,
+                            sw,
+                            &dash_attr,
+                            el.style.stroke_style.dash_pattern().is_some(),
+                        );
+                    }
                 }
             }
         }
@@ -332,22 +398,34 @@ fn render_element(out: &mut String, el: &CanvasElement, idx: usize, feel: Stroke
             end_head,
             ..
         } => {
-            let (s, e) = connector_trimmed_endpoints(*start, *end, *start_head, *end_head, sw);
-            match feel {
-                StrokeFeel::Crisp => {
-                    let _ = writeln!(
-                        out,
-                        r#"<line x1="{}" y1="{}" x2="{}" y2="{}" stroke="{stroke_hex}" stroke-width="{}" stroke-linecap="round"{dash_attr}/>"#,
-                        fmt_num(s.x),
-                        fmt_num(s.y),
-                        fmt_num(e.x),
-                        fmt_num(e.y),
-                        fmt_num(sw),
-                    );
-                }
-                StrokeFeel::Sketch => {
-                    let paths = sketch_line(s, e, el.id, 1.0);
-                    write_polylines_path(out, &paths, &stroke_hex, sw, 1.0, &dash_attr);
+            if brush != StrokeBrush::Default {
+                let passes = element_stroke_passes(el, feel);
+                write_brushed_stroke_passes(out, &passes, &stroke_hex, sw, brush, el.id, dark);
+            } else {
+                let (s, e) = connector_trimmed_endpoints(*start, *end, *start_head, *end_head, sw);
+                match feel {
+                    StrokeFeel::Crisp => {
+                        let _ = writeln!(
+                            out,
+                            r#"<line x1="{}" y1="{}" x2="{}" y2="{}" stroke="{stroke_hex}" stroke-width="{}" stroke-linecap="round"{dash_attr}/>"#,
+                            fmt_num(s.x),
+                            fmt_num(s.y),
+                            fmt_num(e.x),
+                            fmt_num(e.y),
+                            fmt_num(sw),
+                        );
+                    }
+                    StrokeFeel::Sketch => {
+                        let passes = sketch_line_passes(s, e, el.id, 1.0, false, false);
+                        write_stroke_passes(
+                            out,
+                            &passes,
+                            &stroke_hex,
+                            sw,
+                            &dash_attr,
+                            el.style.stroke_style.dash_pattern().is_some(),
+                        );
+                    }
                 }
             }
             render_arrowhead(
@@ -359,7 +437,9 @@ fn render_element(out: &mut String, el: &CanvasElement, idx: usize, feel: Stroke
                     width: sw,
                     hex: &stroke_hex,
                     feel,
+                    brush,
                     seed: el.id ^ 0x101,
+                    dark,
                 },
             );
             render_arrowhead(
@@ -371,7 +451,9 @@ fn render_element(out: &mut String, el: &CanvasElement, idx: usize, feel: Stroke
                     width: sw,
                     hex: &stroke_hex,
                     feel,
+                    brush,
                     seed: el.id ^ 0x202,
+                    dark,
                 },
             );
         }
@@ -387,26 +469,31 @@ fn render_element(out: &mut String, el: &CanvasElement, idx: usize, feel: Stroke
                 );
             }
             pts => {
-                let curves = smooth_freehand_curves(pts);
-                if !curves.is_empty() {
-                    let mut d = String::new();
-                    let first = curves[0].0;
-                    let _ = write!(d, "M {} {}", fmt_num(first.x), fmt_num(first.y));
-                    for (_, ctrl, p1) in curves {
-                        let _ = write!(
-                            d,
-                            " Q {} {} {} {}",
-                            fmt_num(ctrl.x),
-                            fmt_num(ctrl.y),
-                            fmt_num(p1.x),
-                            fmt_num(p1.y),
+                if brush != StrokeBrush::Default {
+                    let passes = element_stroke_passes(el, feel);
+                    write_brushed_stroke_passes(out, &passes, &stroke_hex, sw, brush, el.id, dark);
+                } else {
+                    let curves = smooth_freehand_curves(pts);
+                    if !curves.is_empty() {
+                        let mut d = String::new();
+                        let first = curves[0].0;
+                        let _ = write!(d, "M {} {}", fmt_num(first.x), fmt_num(first.y));
+                        for (_, ctrl, p1) in curves {
+                            let _ = write!(
+                                d,
+                                " Q {} {} {} {}",
+                                fmt_num(ctrl.x),
+                                fmt_num(ctrl.y),
+                                fmt_num(p1.x),
+                                fmt_num(p1.y),
+                            );
+                        }
+                        let _ = writeln!(
+                            out,
+                            r#"<path d="{d}" fill="none" stroke="{stroke_hex}" stroke-width="{}" stroke-linecap="round" stroke-linejoin="round"{dash_attr}/>"#,
+                            fmt_num(sw),
                         );
                     }
-                    let _ = writeln!(
-                        out,
-                        r#"<path d="{d}" fill="none" stroke="{stroke_hex}" stroke-width="{}" stroke-linecap="round" stroke-linejoin="round"{dash_attr}/>"#,
-                        fmt_num(sw),
-                    );
                 }
             }
         },
@@ -593,14 +680,14 @@ fn render_fill(
         FillStyle::None => {}
         FillStyle::Tint => {
             let tint = el.style.stroke.tint_rgba(dark);
-            write_filled_shape(out, &el.kind, &tint.to_hex(), tint.a);
+            write_filled_shape(out, el, feel, &tint.to_hex(), tint.a);
         }
         FillStyle::Card => {
             let card = CanvasColor::card_fill_rgba(dark);
-            write_filled_shape(out, &el.kind, &card.to_hex(), 1.0);
+            write_filled_shape(out, el, feel, &card.to_hex(), 1.0);
         }
         FillStyle::Solid => {
-            write_filled_shape(out, &el.kind, stroke_hex, 1.0);
+            write_filled_shape(out, el, feel, stroke_hex, 1.0);
         }
         FillStyle::Hatch
         | FillStyle::CrossHatch
@@ -786,13 +873,27 @@ fn write_card_svg(out: &mut String, card: CardSvg<'_>) {
     );
 }
 
-fn write_filled_shape(out: &mut String, kind: &ElementKind, fill_hex: &str, fill_opacity: f32) {
+fn write_filled_shape(
+    out: &mut String,
+    el: &CanvasElement,
+    feel: StrokeFeel,
+    fill_hex: &str,
+    fill_opacity: f32,
+) {
     let op_attr = if fill_opacity < 0.999 {
         format!(r#" fill-opacity="{}""#, fmt_alpha(fill_opacity))
     } else {
         String::new()
     };
-    match kind {
+    if let Some(poly) = element_fill_polygon(el, feel) {
+        let pts = points_attr(&poly);
+        let _ = writeln!(
+            out,
+            r#"<polygon points="{pts}" fill="{fill_hex}"{op_attr} stroke="none"/>"#,
+        );
+        return;
+    }
+    match &el.kind {
         ElementKind::Rect {
             origin,
             size,
@@ -857,7 +958,13 @@ fn render_arrowhead(
         return;
     };
     if geom.filled {
-        let pts = points_attr(&geom.points);
+        let pts_vec = if stroke.feel == StrokeFeel::Sketch {
+            sketch_filled_arrowhead_polygon(tip, from, head, stroke.width, stroke.seed)
+                .unwrap_or(geom.points)
+        } else {
+            geom.points
+        };
+        let pts = points_attr(&pts_vec);
         let _ = writeln!(
             out,
             r#"<polygon points="{pts}" fill="{}" stroke="{}" stroke-width="{}" stroke-linejoin="round"/>"#,
@@ -865,9 +972,27 @@ fn render_arrowhead(
             stroke.hex,
             fmt_num((stroke.width * 0.5).max(1.0)),
         );
+    } else if stroke.brush != StrokeBrush::Default {
+        let passes = if stroke.feel == StrokeFeel::Sketch {
+            sketch_open_arrowhead_passes(tip, from, stroke.width, stroke.seed)
+        } else {
+            vec![
+                StrokePass::primary(vec![geom.points[0], geom.points[1]]),
+                StrokePass::primary(vec![geom.points[1], geom.points[2]]),
+            ]
+        };
+        write_brushed_stroke_passes(
+            out,
+            &passes,
+            stroke.hex,
+            stroke.width,
+            stroke.brush,
+            stroke.seed,
+            stroke.dark,
+        );
     } else if stroke.feel == StrokeFeel::Sketch {
-        let strokes = sketch_open_arrowhead(tip, from, stroke.width, stroke.seed);
-        write_polylines_path(out, &strokes, stroke.hex, stroke.width, 1.0, "");
+        let passes = sketch_open_arrowhead_passes(tip, from, stroke.width, stroke.seed);
+        write_stroke_passes(out, &passes, stroke.hex, stroke.width, "", false);
     } else {
         let pts = points_attr(&geom.points);
         let _ = writeln!(
@@ -879,12 +1004,136 @@ fn render_arrowhead(
     }
 }
 
+fn write_brushed_stroke_passes(
+    out: &mut String,
+    passes: &[StrokePass],
+    stroke_hex: &str,
+    base_width: f32,
+    brush: StrokeBrush,
+    seed: u64,
+    _dark: bool,
+) {
+    for (idx, pass) in passes.iter().enumerate() {
+        // Crayon and oil pastel already carry rich textured volume; keep only primary passes so
+        // shapes stay crisp rather than muddy.
+        if matches!(brush, StrokeBrush::Crayon | StrokeBrush::OilPastel) && !pass.is_primary() {
+            continue;
+        }
+        let geom = build_brush_geometry(
+            &pass.points,
+            (base_width * pass.width_scale).max(0.5),
+            brush,
+            seed.wrapping_add((idx as u64).wrapping_mul(997)),
+        );
+        for (poly, op) in geom.polygons {
+            if poly.len() < 3 {
+                continue;
+            }
+            let alpha = (pass.opacity_scale * op).clamp(0.0, 1.0);
+            let op_attr = if alpha < 0.999 {
+                format!(r#" fill-opacity="{}""#, fmt_alpha(alpha))
+            } else {
+                String::new()
+            };
+            let pts = points_attr(&poly);
+            let _ = writeln!(
+                out,
+                r#"<polygon points="{pts}" fill="{stroke_hex}"{op_attr} stroke="none"/>"#,
+            );
+        }
+        for (line, ws, op) in geom.polylines {
+            let sw = (base_width * pass.width_scale * ws).max(0.4);
+            let alpha = (pass.opacity_scale * op).clamp(0.0, 1.0);
+            write_polylines_path(out, &[line], stroke_hex, sw, alpha, "");
+        }
+        if !geom.dots.is_empty() {
+            // Bucket dots into 3 opacity tiers (light dust / mid grain / dark ridge) so SVG export
+            // preserves crayon granule depth without repeating fill-opacity on every circle.
+            let mut buckets: [Vec<(Vec2, f32)>; 3] = Default::default();
+            for (center, r, op) in geom.dots {
+                let tier = if op < 0.50 {
+                    0
+                } else if op < 0.72 {
+                    1
+                } else {
+                    2
+                };
+                buckets[tier].push((center, r));
+            }
+            let tier_alphas = [0.44_f32, 0.64_f32, 0.96_f32];
+            for (tier, dots) in buckets.into_iter().enumerate() {
+                if dots.is_empty() {
+                    continue;
+                }
+                let alpha = (pass.opacity_scale * tier_alphas[tier]).clamp(0.0, 1.0);
+                let _ = writeln!(
+                    out,
+                    r#"<g fill="{stroke_hex}" fill-opacity="{}">"#,
+                    fmt_alpha(alpha)
+                );
+                for (center, r) in dots {
+                    let size = r * 2.0;
+                    let rx = r * 0.35;
+                    let _ = writeln!(
+                        out,
+                        r#"<rect x="{}" y="{}" width="{}" height="{}" rx="{}"/>"#,
+                        fmt_num(center.x - r),
+                        fmt_num(center.y - r),
+                        fmt_num(size),
+                        fmt_num(size),
+                        fmt_num(rx),
+                    );
+                }
+                out.push_str("</g>\n");
+            }
+        }
+    }
+}
+
+fn write_stroke_passes(
+    out: &mut String,
+    passes: &[StrokePass],
+    stroke_hex: &str,
+    base_width: f32,
+    dash_attr: &str,
+    dashed: bool,
+) {
+    let mut primary = Vec::new();
+    let mut secondary = Vec::new();
+    let mut sec_w_scale = 0.78_f32;
+    let mut sec_op_scale = 0.72_f32;
+    for pass in passes {
+        if pass.is_primary() {
+            primary.push(pass.points.clone());
+        } else if !dashed {
+            sec_w_scale = pass.width_scale;
+            sec_op_scale = pass.opacity_scale;
+            secondary.push(pass.points.clone());
+        }
+    }
+    if !primary.is_empty() {
+        write_polylines_path(out, &primary, stroke_hex, base_width, 1.0, dash_attr);
+    }
+    if !secondary.is_empty() {
+        write_polylines_path(
+            out,
+            &secondary,
+            stroke_hex,
+            (base_width * sec_w_scale).max(0.6),
+            sec_op_scale,
+            "",
+        );
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ArrowStroke<'a> {
     width: f32,
     hex: &'a str,
     feel: StrokeFeel,
+    brush: StrokeBrush,
     seed: u64,
+    dark: bool,
 }
 
 fn write_polylines_path(
@@ -1601,5 +1850,45 @@ mod tests {
             }
             other => panic!("expected NoteCard, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn to_svg_with_feel_overrides_visible_paths_without_mutating_doc() {
+        let mut doc = CanvasDoc::new(StrokeFeel::Crisp);
+        doc.push(
+            ElementKind::Rect {
+                origin: Vec2::new(10.0, 10.0),
+                size: Vec2::new(120.0, 70.0),
+                radius: CornerRadius::Medium,
+            },
+            ElementStyle {
+                fill: FillStyle::Tint,
+                ..ElementStyle::default()
+            },
+        );
+        let crisp_svg = to_svg_with_feel(&doc, StrokeFeel::Crisp, false).expect("crisp svg");
+        let sketch_svg = to_svg_with_feel(&doc, StrokeFeel::Sketch, false).expect("sketch svg");
+        assert!(crisp_svg.contains("<rect "));
+        assert!(sketch_svg.contains("<path "));
+        assert!(sketch_svg.contains("<polygon "));
+        assert!(sketch_svg.contains("stroke-opacity="));
+        // Metadata still preserves the original document cleanly.
+        assert_eq!(from_svg(&sketch_svg).unwrap(), doc);
+
+        // Crayon, oil pastel, and marker brush overrides emit pure-vector primitives.
+        let crayon_svg = to_svg_with_style(&doc, StrokeFeel::Sketch, StrokeBrush::Crayon, false)
+            .expect("crayon svg");
+        assert!(crayon_svg.contains("<rect "));
+        assert_eq!(from_svg(&crayon_svg).unwrap(), doc);
+
+        let pastel_svg = to_svg_with_style(&doc, StrokeFeel::Sketch, StrokeBrush::OilPastel, false)
+            .expect("oil pastel svg");
+        assert!(pastel_svg.contains("<polygon "));
+        assert_eq!(from_svg(&pastel_svg).unwrap(), doc);
+
+        let marker_svg = to_svg_with_style(&doc, StrokeFeel::Crisp, StrokeBrush::Marker, false)
+            .expect("marker svg");
+        assert!(marker_svg.contains("<polygon "));
+        assert_eq!(from_svg(&marker_svg).unwrap(), doc);
     }
 }

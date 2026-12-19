@@ -484,16 +484,28 @@ pub fn card_cache_rev(cx: &App) -> u64 {
     cx.try_global::<CardAppearance>().map_or(0, |c| c.cache_rev)
 }
 
-/// Default stroke feel (`Crisp` or `Sketch`) for newly created drawing canvases.
+/// Global stroke feel (`Crisp` or `Sketch`) for drawing canvases.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CanvasStrokeFeel(pub diana_core::canvas::StrokeFeel);
 
 impl Global for CanvasStrokeFeel {}
 
-/// The default stroke feel used when opening a blank drawing canvas.
+/// The active global stroke feel for drawing canvases and embedded previews.
 pub fn canvas_stroke_feel(cx: &App) -> diana_core::canvas::StrokeFeel {
     cx.try_global::<CanvasStrokeFeel>()
         .map_or_else(diana_core::canvas::StrokeFeel::default, |f| f.0)
+}
+
+/// Global brush tip texture (`Default`, `Crayon`, `OilPastel`, or `Marker`) for drawing canvases.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CanvasStrokeBrush(pub diana_core::canvas::StrokeBrush);
+
+impl Global for CanvasStrokeBrush {}
+
+/// The active global brush tip texture for drawing canvases and embedded previews.
+pub fn canvas_stroke_brush(cx: &App) -> diana_core::canvas::StrokeBrush {
+    cx.try_global::<CanvasStrokeBrush>()
+        .map_or_else(diana_core::canvas::StrokeBrush::default, |b| b.0)
 }
 
 /// Visual container frame drawn behind embedded Diana canvas SVGs in Live mode.
@@ -691,6 +703,12 @@ pub fn init(cx: &mut App) {
         .map(diana_core::canvas::StrokeFeel::from_str_lossy)
         .unwrap_or_default();
     cx.set_global(CanvasStrokeFeel(stroke_feel));
+    let stroke_brush = config
+        .canvas_stroke_brush
+        .as_deref()
+        .map(diana_core::canvas::StrokeBrush::from_str_lossy)
+        .unwrap_or_default();
+    cx.set_global(CanvasStrokeBrush(stroke_brush));
     let frame_style = config
         .canvas_frame_style
         .as_deref()
@@ -1049,6 +1067,18 @@ fn set_canvas_stroke_feel(feel: diana_core::canvas::StrokeFeel, cx: &mut App) {
         saved.canvas_stroke_feel = Some(feel.as_str().to_owned());
         if let Err(e) = saved.save_to(&path) {
             eprintln!("cannot save canvas_stroke_feel: {e}");
+        }
+    }
+    cx.refresh_windows();
+}
+
+fn set_canvas_stroke_brush(brush: diana_core::canvas::StrokeBrush, cx: &mut App) {
+    cx.set_global(CanvasStrokeBrush(brush));
+    if let Some(path) = config::default_path() {
+        let mut saved = Config::load_from(&path);
+        saved.canvas_stroke_brush = Some(brush.as_str().to_owned());
+        if let Err(e) = saved.save_to(&path) {
+            eprintln!("cannot save canvas_stroke_brush: {e}");
         }
     }
     cx.refresh_windows();

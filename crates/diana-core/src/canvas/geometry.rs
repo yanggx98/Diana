@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     ArrowHead, CARD_MIN_HEIGHT, CARD_MIN_WIDTH, CanvasDoc, CanvasElement, ConnectorBinding,
-    CornerRadius, ElementKind, FillStyle, HIGHLIGHTER_WIDTH_MULTIPLIER, ShapeAnchor, StrokeFeel,
-    TextAlign,
+    CornerRadius, ElementKind, FillStyle, HIGHLIGHTER_WIDTH_MULTIPLIER, ShapeAnchor, StrokeBrush,
+    StrokeFeel, TextAlign,
 };
 
 /// Default canvas grid spacing in world pixels (matches the visual dot/line grid).
@@ -391,7 +391,6 @@ pub fn point_to_segment_distance(p: Vec2, a: Vec2, b: Vec2) -> f32 {
 pub fn hit_test_element(el: &CanvasElement, point: Vec2, tolerance: f32) -> bool {
     let tol = tolerance.max(0.0);
     let pad = tol + el.style.stroke_width.px() * 0.5;
-    let filled = el.style.fill != FillStyle::None;
 
     match &el.kind {
         ElementKind::Freehand { points } => match points.as_slice() {
@@ -427,15 +426,7 @@ pub fn hit_test_element(el: &CanvasElement, point: Vec2, tolerance: f32) -> bool
             let r = RectF::new(origin.x, origin.y, size.x, size.y).normalized();
             let rad = radius.px().min(r.w * 0.5).min(r.h * 0.5);
             let outer = r.expand(pad);
-            if !point_in_rounded_rect(outer, rad + pad, point) {
-                return false;
-            }
-            if filled || r.w <= 2.0 * pad || r.h <= 2.0 * pad {
-                return true;
-            }
-            let inner = RectF::new(r.x + pad, r.y + pad, r.w - 2.0 * pad, r.h - 2.0 * pad);
-            let inner_rad = (rad - pad).max(0.0);
-            !point_in_rounded_rect(inner, inner_rad, point)
+            point_in_rounded_rect(outer, rad + pad, point)
         }
         ElementKind::Ellipse { origin, size } => {
             let r = RectF::new(origin.x, origin.y, size.x, size.y).normalized();
@@ -448,30 +439,14 @@ pub fn hit_test_element(el: &CanvasElement, point: Vec2, tolerance: f32) -> bool
             let ox = rx + pad;
             let oy = ry + pad;
             let outer_val = ((point.x - c.x) / ox).powi(2) + ((point.y - c.y) / oy).powi(2);
-            if outer_val > 1.0 {
-                return false;
-            }
-            if filled || rx <= pad || ry <= pad {
-                return true;
-            }
-            let ix = rx - pad;
-            let iy = ry - pad;
-            let inner_val = ((point.x - c.x) / ix).powi(2) + ((point.y - c.y) / iy).powi(2);
-            inner_val >= 1.0
+            outer_val <= 1.0
         }
         ElementKind::Diamond { origin, size } => {
             let r = RectF::new(origin.x, origin.y, size.x, size.y).normalized();
             let verts = diamond_vertices(r);
             let on_edge = (0..4)
                 .any(|i| point_to_segment_distance(point, verts[i], verts[(i + 1) % 4]) <= pad);
-            if on_edge {
-                return true;
-            }
-            if filled {
-                point_in_diamond(r, point)
-            } else {
-                false
-            }
+            on_edge || point_in_diamond(r, point)
         }
         ElementKind::Connector {
             start,
@@ -1066,6 +1041,26 @@ pub fn sample_quad_bezier(p0: Vec2, ctrl: Vec2, p1: Vec2, steps: usize) -> Vec<V
     out
 }
 
+/// Samples a cubic Bezier curve `(p0, c1, c2, p3)` into `steps + 1` points.
+pub fn sample_cubic_bezier(p0: Vec2, c1: Vec2, c2: Vec2, p3: Vec2, steps: usize) -> Vec<Vec2> {
+    let steps = steps.max(1);
+    let mut out = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let mt = 1.0 - t;
+        let mt2 = mt * mt;
+        let t2 = t * t;
+        let b0 = mt2 * mt;
+        let b1 = 3.0 * mt2 * t;
+        let b2 = 3.0 * mt * t2;
+        let b3 = t2 * t;
+        let x = b0 * p0.x + b1 * c1.x + b2 * c2.x + b3 * p3.x;
+        let y = b0 * p0.y + b1 * c1.y + b2 * c2.y + b3 * p3.y;
+        out.push(Vec2::new(x, y));
+    }
+    out
+}
+
 /// Evaluates [`smooth_freehand_curves`] into a dense polyline (useful for dashed freehand strokes).
 pub fn freehand_polyline(points: &[Vec2], steps_per_seg: usize) -> Vec<Vec2> {
     let curves = smooth_freehand_curves(points);
@@ -1246,37 +1241,243 @@ pub fn diamond_outline_polyline(origin: Vec2, size: Vec2) -> Vec<Vec2> {
     vec![v[0], v[1], v[2], v[3], v[0]]
 }
 
-/// Deterministic double-pass sketchy line between `a` and `b`.
-pub fn sketch_line(a: Vec2, b: Vec2, seed: u64, roughness: f32) -> Vec<Vec<Vec2>> {
+/// One styled polyline pass emitted by a stroke generator.
+///
+/// In [`StrokeFeel::Sketch`] mode, primary and secondary passes carry distinct width and opacity
+/// multipliers so double-pass hand-drawn strokes read as organic ink rather than heavy ghosting.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StrokePass {
+    pub points: Vec<Vec2>,
+    /// Multiplier applied to the element's base stroke width (`1.0` for primary pass).
+    pub width_scale: f32,
+    /// Multiplier applied to the element's base stroke opacity (`1.0` for primary pass).
+    pub opacity_scale: f32,
+}
+
+impl StrokePass {
+    #[inline]
+    pub fn primary(points: Vec<Vec2>) -> Self {
+        Self {
+            points,
+            width_scale: 1.0,
+            opacity_scale: 1.0,
+        }
+    }
+
+    #[inline]
+    pub fn secondary(points: Vec<Vec2>) -> Self {
+        Self {
+            points,
+            width_scale: 0.78,
+            opacity_scale: 0.72,
+        }
+    }
+
+    #[inline]
+    pub fn is_primary(&self) -> bool {
+        self.width_scale >= 0.99
+    }
+}
+
+fn sketch_adaptive_offset(dist: f32, roughness: f32) -> f32 {
+    let base = if dist < 64.0 {
+        (dist / 64.0).powf(0.85) * 1.1
+    } else {
+        (1.1 + (dist - 64.0).sqrt() * 0.08).min(2.25)
+    };
+    base * roughness.max(0.1)
+}
+
+fn sketch_cubic_segment(
+    a: Vec2,
+    b: Vec2,
+    max_offset: f32,
+    scale: f32,
+    overshoot_start: bool,
+    overshoot_end: bool,
+    rng: &mut SeededRng,
+) -> Vec<Vec2> {
     let dist = a.distance(b);
     if dist <= 1e-4 {
         return Vec::new();
     }
     let dir = (b - a) * (1.0 / dist);
     let normal = dir.perp();
-    let rough = roughness.max(0.1);
-    let max_offset = (dist * 0.015).clamp(0.4, 2.2) * rough;
-    let mut rng = SeededRng::new(seed ^ 0x517c_c1b7_2722_0a95);
 
-    let mut passes = Vec::with_capacity(2);
-    for pass in 0..2 {
-        let scale = if pass == 0 { 1.0 } else { 0.85 };
-        let j_start = Vec2::new(rng.signed(), rng.signed()) * (max_offset * 0.55 * scale);
-        let j_end = Vec2::new(rng.signed(), rng.signed()) * (max_offset * 0.55 * scale);
-        let p0 = a + j_start;
-        let p3 = b + j_end;
+    let ov_max = (max_offset * 0.85 * scale).min(dist * 0.055);
+    let start_along = if overshoot_start {
+        -rng.range(0.2, 1.0) * ov_max
+    } else {
+        rng.signed() * (max_offset * 0.18 * scale)
+    };
+    let end_along = if overshoot_end {
+        rng.range(0.2, 1.0) * ov_max
+    } else {
+        rng.signed() * (max_offset * 0.18 * scale)
+    };
+    let start_perp = rng.signed() * (max_offset * 0.28 * scale);
+    let end_perp = rng.signed() * (max_offset * 0.28 * scale);
 
-        let bow = rng.signed() * max_offset * 1.15 * scale;
-        let mid_t = rng.range(0.42, 0.58);
-        let ctrl = p0.lerp(p3, mid_t) + normal * bow;
-        let steps = ((dist / 18.0).ceil() as usize).clamp(4, 20);
-        passes.push(sample_quad_bezier(p0, ctrl, p3, steps));
-    }
-    passes
+    let p0 = a + dir * start_along + normal * start_perp;
+    let p3 = b + dir * end_along + normal * end_perp;
+
+    let t1 = rng.range(0.38, 0.52);
+    let t2 = rng.range(0.68, 0.84);
+    let bow1 = rng.signed() * max_offset * 0.95 * scale;
+    let bow2 = bow1 * rng.range(-0.45, 0.72) + rng.signed() * max_offset * 0.35 * scale;
+    let c1 = p0.lerp(p3, t1) + normal * bow1;
+    let c2 = p0.lerp(p3, t2) + normal * bow2;
+    let steps = ((dist / 16.0).ceil() as usize).clamp(5, 24);
+    sample_cubic_bezier(p0, c1, c2, p3, steps)
 }
 
-/// Deterministic double-pass sketchy rounded rectangle.
-pub fn sketch_rect(origin: Vec2, size: Vec2, radius: CornerRadius, seed: u64) -> Vec<Vec<Vec2>> {
+/// Deterministic primary/secondary sketchy line passes between `a` and `b`.
+pub fn sketch_line_passes(
+    a: Vec2,
+    b: Vec2,
+    seed: u64,
+    roughness: f32,
+    overshoot_start: bool,
+    overshoot_end: bool,
+) -> Vec<StrokePass> {
+    let dist = a.distance(b);
+    if dist <= 1e-4 {
+        return Vec::new();
+    }
+    let max_offset = sketch_adaptive_offset(dist, roughness);
+    let mut rng = SeededRng::new(seed ^ 0x517c_c1b7_2722_0a95);
+
+    let p0 = sketch_cubic_segment(
+        a,
+        b,
+        max_offset,
+        1.0,
+        overshoot_start,
+        overshoot_end,
+        &mut rng,
+    );
+    let p1 = sketch_cubic_segment(
+        a,
+        b,
+        max_offset,
+        0.76,
+        overshoot_start,
+        overshoot_end,
+        &mut rng,
+    );
+    vec![StrokePass::primary(p0), StrokePass::secondary(p1)]
+}
+
+/// Deterministic double-pass sketchy line between `a` and `b`.
+pub fn sketch_line(a: Vec2, b: Vec2, seed: u64, roughness: f32) -> Vec<Vec<Vec2>> {
+    sketch_line_passes(a, b, seed, roughness, false, false)
+        .into_iter()
+        .map(|p| p.points)
+        .collect()
+}
+
+fn sketch_rounded_rect_loop(
+    r: RectF,
+    rad: f32,
+    scale: f32,
+    include_overshoot: bool,
+    rng: &mut SeededRng,
+) -> Vec<Vec2> {
+    // 4 straight edges + 4 corner quarter-arcs, keeping straight edges taut and corners organic.
+    let seg_endpoints = [
+        (Vec2::new(r.x + rad, r.y), Vec2::new(r.x + r.w - rad, r.y)),
+        (
+            Vec2::new(r.x + r.w, r.y + rad),
+            Vec2::new(r.x + r.w, r.y + r.h - rad),
+        ),
+        (
+            Vec2::new(r.x + r.w - rad, r.y + r.h),
+            Vec2::new(r.x + rad, r.y + r.h),
+        ),
+        (Vec2::new(r.x, r.y + r.h - rad), Vec2::new(r.x, r.y + rad)),
+    ];
+    let corners = [
+        (Vec2::new(r.x + r.w - rad, r.y + rad), -PI * 0.5, 0.0),
+        (Vec2::new(r.x + r.w - rad, r.y + r.h - rad), 0.0, PI * 0.5),
+        (Vec2::new(r.x + rad, r.y + r.h - rad), PI * 0.5, PI),
+        (Vec2::new(r.x + rad, r.y + rad), PI, PI * 1.5),
+    ];
+
+    let min_dim = r.w.min(r.h);
+    let corner_jitter = (min_dim * 0.014).clamp(0.22, 1.15) * scale;
+    let arc_steps = 6usize;
+
+    // Slight shared anchor jitter at each straight-to-arc junction so edges and arcs meet cleanly.
+    let mut junction_offsets = [Vec2::ZERO; 8];
+    for off in &mut junction_offsets {
+        *off = Vec2::new(rng.signed(), rng.signed()) * (corner_jitter * 0.55);
+    }
+
+    let mut pts = Vec::with_capacity(64);
+    for side in 0..4 {
+        let (a_base, b_base) = seg_endpoints[side];
+        let a = a_base + junction_offsets[side * 2];
+        let b = b_base + junction_offsets[side * 2 + 1];
+        let seg_len = a.distance(b);
+        if seg_len > 1e-3 {
+            let dir = (b - a) * (1.0 / seg_len);
+            let normal = dir.perp();
+            let max_off = sketch_adaptive_offset(seg_len, 0.82) * scale;
+            let t1 = rng.range(0.36, 0.52);
+            let t2 = rng.range(0.68, 0.84);
+            let bow1 = rng.signed() * max_off * 0.82;
+            let bow2 = bow1 * rng.range(-0.35, 0.65) + rng.signed() * max_off * 0.28;
+            let c1 = a.lerp(b, t1) + normal * bow1;
+            let c2 = a.lerp(b, t2) + normal * bow2;
+            let steps = ((seg_len / 20.0).ceil() as usize).clamp(3, 14);
+            let sampled = sample_cubic_bezier(a, c1, c2, b, steps);
+            if pts.is_empty() {
+                pts.extend(sampled);
+            } else {
+                pts.extend(sampled.into_iter().skip(1));
+            }
+        } else if pts.is_empty() {
+            pts.push(a);
+        }
+
+        // Corner arc from junction `side * 2 + 1` to `((side + 1) % 4) * 2`.
+        let (center, start_a, end_a) = corners[side];
+        let off_start = junction_offsets[side * 2 + 1];
+        let off_end = junction_offsets[((side + 1) % 4) * 2];
+        let arc_bulge = rng.signed() * corner_jitter * 0.45;
+        for i in 1..=arc_steps {
+            let t = i as f32 / arc_steps as f32;
+            let angle = start_a + (end_a - start_a) * t;
+            let radial = Vec2::new(angle.cos(), angle.sin());
+            let base = center + radial * rad;
+            let endpoint_blend = off_start.lerp(off_end, t);
+            let mid_wobble = radial * (arc_bulge * (t * PI).sin());
+            pts.push(base + endpoint_blend + mid_wobble);
+        }
+    }
+
+    if include_overshoot && pts.len() >= 4 {
+        // Gentle hand-drawn closure overshoot along the start of the top edge.
+        let p0 = pts[0];
+        let p1 = pts[1];
+        let dir = (p1 - p0).normalized();
+        if dir.length_sq() > 1e-6 {
+            let extra = (min_dim * 0.045 * scale).clamp(1.5, 5.5);
+            let normal = dir.perp();
+            pts.push(p0 + dir * extra + normal * (rng.signed() * corner_jitter * 0.35));
+        }
+    }
+
+    pts
+}
+
+/// Deterministic primary/secondary sketchy rounded rectangle passes.
+pub fn sketch_rect_passes(
+    origin: Vec2,
+    size: Vec2,
+    radius: CornerRadius,
+    seed: u64,
+) -> Vec<StrokePass> {
     let r = RectF::new(origin.x, origin.y, size.x, size.y).normalized();
     let rad = radius.px().min(r.w * 0.5).min(r.h * 0.5).max(0.0);
     if rad <= 1e-4 {
@@ -1289,25 +1490,68 @@ pub fn sketch_rect(origin: Vec2, size: Vec2, radius: CornerRadius, seed: u64) ->
         let mut strokes = Vec::with_capacity(8);
         for i in 0..4 {
             let edge_seed = seed.wrapping_mul(31).wrapping_add(i as u64 + 1);
-            strokes.extend(sketch_line(
+            strokes.extend(sketch_line_passes(
                 corners[i],
                 corners[(i + 1) % 4],
                 edge_seed,
                 1.0,
+                true,
+                true,
             ));
         }
         return strokes;
     }
 
-    // Rounded rectangle: 2 continuous organic closed passes with subtle normal perturbation.
-    let base = rect_outline_polyline(origin, size, radius);
-    sketch_closed_loop(&base, seed ^ 0x1a2b_3c4d_5e6f_7788, r.w.min(r.h))
+    let mut rng = SeededRng::new(seed ^ 0x1a2b_3c4d_5e6f_7788);
+    let pass0 = sketch_rounded_rect_loop(r, rad, 1.0, true, &mut rng);
+    let pass1 = sketch_rounded_rect_loop(r, rad, 0.76, true, &mut rng);
+    vec![StrokePass::primary(pass0), StrokePass::secondary(pass1)]
 }
 
-/// Deterministic double-pass sketchy ellipse (with gentle overshoot like hand-drawn circles).
-pub fn sketch_ellipse(origin: Vec2, size: Vec2, seed: u64) -> Vec<Vec<Vec2>> {
-    let r = RectF::new(origin.x, origin.y, size.x, size.y).normalized();
+/// Deterministic double-pass sketchy rounded rectangle.
+pub fn sketch_rect(origin: Vec2, size: Vec2, radius: CornerRadius, seed: u64) -> Vec<Vec<Vec2>> {
+    sketch_rect_passes(origin, size, radius, seed)
+        .into_iter()
+        .map(|p| p.points)
+        .collect()
+}
+
+fn sketch_ellipse_loop(
+    r: RectF,
+    jitter: f32,
+    steps: usize,
+    scale: f32,
+    overshoot: f32,
+    rng: &mut SeededRng,
+) -> Vec<Vec2> {
     let c = r.center();
+    let rx = r.w * 0.5;
+    let ry = r.h * 0.5;
+    let phase_a = rng.range(0.0, TAU);
+    let phase_b = rng.range(0.0, TAU);
+    let start_angle = rng.range(0.0, TAU);
+    let rx_scale = 1.0 + rng.signed() * 0.012 * scale;
+    let ry_scale = 1.0 + rng.signed() * 0.012 * scale;
+    let cx_off = rng.signed() * jitter * 0.35 * scale;
+    let cy_off = rng.signed() * jitter * 0.35 * scale;
+    let amp1 = jitter * rng.range(0.4, 0.85) * scale;
+    let amp2 = jitter * rng.range(0.2, 0.45) * scale;
+
+    let mut pts = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let a = start_angle + t * (TAU + overshoot);
+        let wobble = amp1 * (2.0 * a + phase_a).sin() + amp2 * (3.0 * a + phase_b).cos();
+        let x = c.x + cx_off + (rx * rx_scale + wobble) * a.cos();
+        let y = c.y + cy_off + (ry * ry_scale + wobble) * a.sin();
+        pts.push(Vec2::new(x, y));
+    }
+    pts
+}
+
+/// Deterministic primary/secondary sketchy ellipse passes (with gentle hand-drawn overshoot).
+pub fn sketch_ellipse_passes(origin: Vec2, size: Vec2, seed: u64) -> Vec<StrokePass> {
+    let r = RectF::new(origin.x, origin.y, size.x, size.y).normalized();
     let rx = r.w * 0.5;
     let ry = r.h * 0.5;
     if rx <= 1e-3 || ry <= 1e-3 {
@@ -1315,80 +1559,47 @@ pub fn sketch_ellipse(origin: Vec2, size: Vec2, seed: u64) -> Vec<Vec<Vec2>> {
     }
     let mut rng = SeededRng::new(seed ^ 0x2b3c_4d5e_6f70_8192);
     let min_dim = rx.min(ry);
-    let jitter = (min_dim * 0.025).clamp(0.45, 2.0);
+    let jitter = (min_dim * 0.022).clamp(0.35, 1.75);
     let steps = ((rx.max(ry) * 0.9).ceil() as usize).clamp(28, 64);
 
-    let mut passes = Vec::with_capacity(2);
-    for pass in 0..2 {
-        let phase_a = rng.range(0.0, TAU);
-        let phase_b = rng.range(0.0, TAU);
-        let start_angle = rng.range(0.0, TAU);
-        let overshoot = if pass == 0 { 0.14 } else { 0.09 };
-        let rx_scale = 1.0 + rng.signed() * 0.015;
-        let ry_scale = 1.0 + rng.signed() * 0.015;
-        let cx_off = rng.signed() * jitter * 0.4;
-        let cy_off = rng.signed() * jitter * 0.4;
-        let amp1 = jitter * rng.range(0.45, 0.95);
-        let amp2 = jitter * rng.range(0.25, 0.55);
-
-        let mut pts = Vec::with_capacity(steps + 1);
-        for i in 0..=steps {
-            let t = i as f32 / steps as f32;
-            let a = start_angle + t * (TAU + overshoot);
-            let wobble = amp1 * (2.0 * a + phase_a).sin() + amp2 * (3.0 * a + phase_b).cos();
-            let x = c.x + cx_off + (rx * rx_scale + wobble) * a.cos();
-            let y = c.y + cy_off + (ry * ry_scale + wobble) * a.sin();
-            pts.push(Vec2::new(x, y));
-        }
-        passes.push(pts);
-    }
-    passes
+    let pass0 = sketch_ellipse_loop(r, jitter, steps, 1.0, 0.16, &mut rng);
+    let pass1 = sketch_ellipse_loop(r, jitter, steps, 0.78, 0.09, &mut rng);
+    vec![StrokePass::primary(pass0), StrokePass::secondary(pass1)]
 }
 
-/// Deterministic double-pass sketchy diamond.
-pub fn sketch_diamond(origin: Vec2, size: Vec2, seed: u64) -> Vec<Vec<Vec2>> {
+/// Deterministic double-pass sketchy ellipse (with gentle overshoot like hand-drawn circles).
+pub fn sketch_ellipse(origin: Vec2, size: Vec2, seed: u64) -> Vec<Vec<Vec2>> {
+    sketch_ellipse_passes(origin, size, seed)
+        .into_iter()
+        .map(|p| p.points)
+        .collect()
+}
+
+/// Deterministic primary/secondary sketchy diamond passes.
+pub fn sketch_diamond_passes(origin: Vec2, size: Vec2, seed: u64) -> Vec<StrokePass> {
     let r = RectF::new(origin.x, origin.y, size.x, size.y).normalized();
     let v = diamond_vertices(r);
     let mut strokes = Vec::with_capacity(8);
     for i in 0..4 {
         let edge_seed = seed.wrapping_mul(37).wrapping_add(i as u64 + 11);
-        strokes.extend(sketch_line(v[i], v[(i + 1) % 4], edge_seed, 1.0));
+        strokes.extend(sketch_line_passes(
+            v[i],
+            v[(i + 1) % 4],
+            edge_seed,
+            1.0,
+            true,
+            true,
+        ));
     }
     strokes
 }
 
-fn sketch_closed_loop(base: &[Vec2], seed: u64, min_dim: f32) -> Vec<Vec<Vec2>> {
-    if base.len() < 3 {
-        return Vec::new();
-    }
-    let mut rng = SeededRng::new(seed);
-    let jitter = (min_dim * 0.02).clamp(0.4, 1.8);
-    let n = base.len() - 1; // last point repeats first
-
-    let mut passes = Vec::with_capacity(2);
-    for pass in 0..2 {
-        let p1 = rng.range(0.0, TAU);
-        let p2 = rng.range(0.0, TAU);
-        let amp1 = jitter * rng.range(0.5, 0.95);
-        let amp2 = jitter * rng.range(0.25, 0.5);
-        let shift = Vec2::new(rng.signed(), rng.signed()) * (jitter * 0.35);
-        let extra = if pass == 0 { 2 } else { 1 };
-
-        let mut pts = Vec::with_capacity(n + extra + 1);
-        for i in 0..=(n + extra) {
-            let idx = i % n;
-            let prev = base[(idx + n - 1) % n];
-            let curr = base[idx];
-            let next = base[(idx + 1) % n];
-            let tangent = (next - prev).normalized();
-            let normal = tangent.perp();
-            let t = (i as f32) / (n as f32);
-            let wobble = amp1 * (t * TAU * 2.0 + p1).sin() + amp2 * (t * TAU * 3.0 + p2).cos();
-            pts.push(curr + shift + normal * wobble);
-        }
-        passes.push(pts);
-    }
-    passes
+/// Deterministic double-pass sketchy diamond.
+pub fn sketch_diamond(origin: Vec2, size: Vec2, seed: u64) -> Vec<Vec<Vec2>> {
+    sketch_diamond_passes(origin, size, seed)
+        .into_iter()
+        .map(|p| p.points)
+        .collect()
 }
 
 /// Pure geometric representation of one connector arrowhead.
@@ -1489,6 +1700,36 @@ pub fn connector_trimmed_endpoints(
     (start + dir * s_trim, end - dir * e_trim)
 }
 
+/// Deterministic primary/secondary sketchy strokes for an [`ArrowHead::OpenV`] arrowhead.
+pub fn sketch_open_arrowhead_passes(
+    tip: Vec2,
+    from: Vec2,
+    stroke_width: f32,
+    seed: u64,
+) -> Vec<StrokePass> {
+    let Some(geom) = arrowhead_geometry(tip, from, ArrowHead::OpenV, stroke_width) else {
+        return Vec::new();
+    };
+    let mut strokes = Vec::with_capacity(4);
+    strokes.extend(sketch_line_passes(
+        geom.points[0],
+        geom.points[1],
+        seed ^ 0xaa01,
+        0.72,
+        false,
+        false,
+    ));
+    strokes.extend(sketch_line_passes(
+        geom.points[1],
+        geom.points[2],
+        seed ^ 0xbb02,
+        0.72,
+        false,
+        false,
+    ));
+    strokes
+}
+
 /// Deterministic sketchy strokes for an [`ArrowHead::OpenV`] arrowhead (2 wing strokes).
 pub fn sketch_open_arrowhead(
     tip: Vec2,
@@ -1496,34 +1737,154 @@ pub fn sketch_open_arrowhead(
     stroke_width: f32,
     seed: u64,
 ) -> Vec<Vec<Vec2>> {
-    let Some(geom) = arrowhead_geometry(tip, from, ArrowHead::OpenV, stroke_width) else {
-        return Vec::new();
-    };
-    let mut strokes = Vec::with_capacity(4);
-    strokes.extend(sketch_line(
-        geom.points[0],
-        geom.points[1],
-        seed ^ 0xaa01,
-        0.8,
-    ));
-    strokes.extend(sketch_line(
-        geom.points[1],
-        geom.points[2],
-        seed ^ 0xbb02,
-        0.8,
-    ));
-    strokes
+    sketch_open_arrowhead_passes(tip, from, stroke_width, seed)
+        .into_iter()
+        .map(|p| p.points)
+        .collect()
 }
 
-/// Returns the stroke polylines for `el` under `feel` (including dash splitting when `Dashed`).
-/// Useful for GPUI stroke rendering and geometry inspection.
-pub fn element_stroke_paths(el: &CanvasElement, feel: StrokeFeel) -> Vec<Vec<Vec2>> {
-    let raw: Vec<Vec<Vec2>> = match &el.kind {
+/// Deterministic slightly organic polygon for filled arrowheads (`SolidTriangle` / `Stealth`)
+/// in [`StrokeFeel::Sketch`] mode.
+pub fn sketch_filled_arrowhead_polygon(
+    tip: Vec2,
+    from: Vec2,
+    head: ArrowHead,
+    stroke_width: f32,
+    seed: u64,
+) -> Option<Vec<Vec2>> {
+    let geom = arrowhead_geometry(tip, from, head, stroke_width)?;
+    if !geom.filled || geom.points.len() < 3 {
+        return None;
+    }
+    let mut rng = SeededRng::new(seed ^ 0xcc03_dd04);
+    let jitter = (arrowhead_length(stroke_width) * 0.055).clamp(0.45, 1.1);
+    let verts: Vec<Vec2> = geom
+        .points
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| {
+            // Keep the tip anchored; gently perturb the wings/notch.
+            if i == 0 {
+                p
+            } else {
+                p + Vec2::new(rng.signed(), rng.signed()) * jitter
+            }
+        })
+        .collect();
+
+    let mut out = Vec::with_capacity(verts.len() * 3);
+    for i in 0..verts.len() {
+        let a = verts[i];
+        let b = verts[(i + 1) % verts.len()];
+        let dir = (b - a).normalized();
+        let normal = dir.perp();
+        let mid = a.lerp(b, 0.5) + normal * (rng.signed() * jitter * 0.65);
+        let sampled = sample_quad_bezier(a, mid, b, 3);
+        if i == 0 {
+            out.extend(sampled);
+        } else {
+            out.extend(sampled.into_iter().skip(1));
+        }
+    }
+    Some(out)
+}
+
+/// Returns an organic closed fill polygon matching the primary sketchy contour of `el` when
+/// `feel == StrokeFeel::Sketch`, or `None` for crisp mode / non-fillable elements.
+pub fn element_fill_polygon(el: &CanvasElement, feel: StrokeFeel) -> Option<Vec<Vec2>> {
+    if feel != StrokeFeel::Sketch || !el.kind.is_fillable() {
+        return None;
+    }
+    match &el.kind {
+        ElementKind::Rect {
+            origin,
+            size,
+            radius,
+        } => {
+            let r = RectF::new(origin.x, origin.y, size.x, size.y).normalized();
+            if r.w <= 0.5 || r.h <= 0.5 {
+                return None;
+            }
+            let rad = radius.px().min(r.w * 0.5).min(r.h * 0.5).max(0.0);
+            if rad <= 1e-4 {
+                let corners = [
+                    Vec2::new(r.x, r.y),
+                    Vec2::new(r.x + r.w, r.y),
+                    Vec2::new(r.x + r.w, r.y + r.h),
+                    Vec2::new(r.x, r.y + r.h),
+                ];
+                let mut pts = Vec::with_capacity(48);
+                for i in 0..4 {
+                    let edge_seed = el.id.wrapping_mul(31).wrapping_add(i as u64 + 1);
+                    let mut rng = SeededRng::new(edge_seed ^ 0x517c_c1b7_2722_0a95);
+                    let a = corners[i];
+                    let b = corners[(i + 1) % 4];
+                    let max_offset = sketch_adaptive_offset(a.distance(b), 1.0);
+                    let seg = sketch_cubic_segment(a, b, max_offset, 0.9, false, false, &mut rng);
+                    if pts.is_empty() {
+                        pts.extend(seg);
+                    } else {
+                        pts.extend(seg.into_iter().skip(1));
+                    }
+                }
+                (pts.len() >= 3).then_some(pts)
+            } else {
+                let mut rng = SeededRng::new(el.id ^ 0x1a2b_3c4d_5e6f_7788);
+                let pts = sketch_rounded_rect_loop(r, rad, 1.0, false, &mut rng);
+                (pts.len() >= 3).then_some(pts)
+            }
+        }
+        ElementKind::Ellipse { origin, size } => {
+            let r = RectF::new(origin.x, origin.y, size.x, size.y).normalized();
+            let rx = r.w * 0.5;
+            let ry = r.h * 0.5;
+            if rx <= 0.5 || ry <= 0.5 {
+                return None;
+            }
+            let mut rng = SeededRng::new(el.id ^ 0x2b3c_4d5e_6f70_8192);
+            let min_dim = rx.min(ry);
+            let jitter = (min_dim * 0.022).clamp(0.35, 1.75);
+            let steps = ((rx.max(ry) * 0.9).ceil() as usize).clamp(28, 64);
+            let pts = sketch_ellipse_loop(r, jitter, steps, 1.0, 0.0, &mut rng);
+            (pts.len() >= 3).then_some(pts)
+        }
+        ElementKind::Diamond { origin, size } => {
+            let r = RectF::new(origin.x, origin.y, size.x, size.y).normalized();
+            if r.w <= 0.5 || r.h <= 0.5 {
+                return None;
+            }
+            let v = diamond_vertices(r);
+            let mut pts = Vec::with_capacity(48);
+            for i in 0..4 {
+                let edge_seed = el.id.wrapping_mul(37).wrapping_add(i as u64 + 11);
+                let mut rng = SeededRng::new(edge_seed ^ 0x517c_c1b7_2722_0a95);
+                let a = v[i];
+                let b = v[(i + 1) % 4];
+                let max_offset = sketch_adaptive_offset(a.distance(b), 1.0);
+                let seg = sketch_cubic_segment(a, b, max_offset, 0.9, false, false, &mut rng);
+                if pts.is_empty() {
+                    pts.extend(seg);
+                } else {
+                    pts.extend(seg.into_iter().skip(1));
+                }
+            }
+            (pts.len() >= 3).then_some(pts)
+        }
+        _ => None,
+    }
+}
+
+/// Returns styled stroke passes for `el` under `feel` (including dash splitting when `Dashed`).
+///
+/// In [`StrokeFeel::Sketch`] mode, dashed strokes use only the primary pass so overlapping passes
+/// never produce cluttered out-of-phase dashes.
+pub fn element_stroke_passes(el: &CanvasElement, feel: StrokeFeel) -> Vec<StrokePass> {
+    let raw: Vec<StrokePass> = match &el.kind {
         ElementKind::Freehand { points } | ElementKind::Highlighter { points } => {
             if points.len() < 2 {
                 Vec::new()
             } else {
-                vec![freehand_polyline(points, 8)]
+                vec![StrokePass::primary(freehand_polyline(points, 8))]
             }
         }
         ElementKind::Rect {
@@ -1531,16 +1892,22 @@ pub fn element_stroke_paths(el: &CanvasElement, feel: StrokeFeel) -> Vec<Vec<Vec
             size,
             radius,
         } => match feel {
-            StrokeFeel::Crisp => vec![rect_outline_polyline(*origin, *size, *radius)],
-            StrokeFeel::Sketch => sketch_rect(*origin, *size, *radius, el.id),
+            StrokeFeel::Crisp => vec![StrokePass::primary(rect_outline_polyline(
+                *origin, *size, *radius,
+            ))],
+            StrokeFeel::Sketch => sketch_rect_passes(*origin, *size, *radius, el.id),
         },
         ElementKind::Ellipse { origin, size } => match feel {
-            StrokeFeel::Crisp => vec![ellipse_outline_polyline(*origin, *size, 48)],
-            StrokeFeel::Sketch => sketch_ellipse(*origin, *size, el.id),
+            StrokeFeel::Crisp => vec![StrokePass::primary(ellipse_outline_polyline(
+                *origin, *size, 48,
+            ))],
+            StrokeFeel::Sketch => sketch_ellipse_passes(*origin, *size, el.id),
         },
         ElementKind::Diamond { origin, size } => match feel {
-            StrokeFeel::Crisp => vec![diamond_outline_polyline(*origin, *size)],
-            StrokeFeel::Sketch => sketch_diamond(*origin, *size, el.id),
+            StrokeFeel::Crisp => vec![StrokePass::primary(diamond_outline_polyline(
+                *origin, *size,
+            ))],
+            StrokeFeel::Sketch => sketch_diamond_passes(*origin, *size, el.id),
         },
         ElementKind::Connector {
             start,
@@ -1552,22 +1919,717 @@ pub fn element_stroke_paths(el: &CanvasElement, feel: StrokeFeel) -> Vec<Vec<Vec
             let sw = el.style.stroke_width.px();
             let (s, e) = connector_trimmed_endpoints(*start, *end, *start_head, *end_head, sw);
             match feel {
-                StrokeFeel::Crisp => vec![vec![s, e]],
-                StrokeFeel::Sketch => sketch_line(s, e, el.id, 1.0),
+                StrokeFeel::Crisp => vec![StrokePass::primary(vec![s, e])],
+                StrokeFeel::Sketch => sketch_line_passes(s, e, el.id, 1.0, false, false),
             }
         }
         ElementKind::NoteCard { origin, size, .. } | ElementKind::TextCard { origin, size, .. } => {
-            vec![rect_outline_polyline(*origin, *size, CornerRadius::Medium)]
+            vec![StrokePass::primary(rect_outline_polyline(
+                *origin,
+                *size,
+                CornerRadius::Medium,
+            ))]
         }
         ElementKind::Text { .. } | ElementKind::Image { .. } => Vec::new(),
     };
 
     if let Some((dash, gap)) = el.style.stroke_style.dash_pattern() {
         raw.into_iter()
-            .flat_map(|poly| split_dashed_polyline(&poly, dash, gap))
+            .filter(|pass| feel == StrokeFeel::Crisp || pass.is_primary())
+            .flat_map(|pass| {
+                let width_scale = pass.width_scale;
+                let opacity_scale = pass.opacity_scale;
+                split_dashed_polyline(&pass.points, dash, gap)
+                    .into_iter()
+                    .map(move |pts| StrokePass {
+                        points: pts,
+                        width_scale,
+                        opacity_scale,
+                    })
+            })
             .collect()
     } else {
         raw
+    }
+}
+
+/// Returns the stroke polylines for `el` under `feel` (including dash splitting when `Dashed`).
+/// Useful for GPUI stroke rendering and geometry inspection.
+pub fn element_stroke_paths(el: &CanvasElement, feel: StrokeFeel) -> Vec<Vec<Vec2>> {
+    element_stroke_passes(el, feel)
+        .into_iter()
+        .map(|p| p.points)
+        .collect()
+}
+
+/// Pure vector geometry produced by applying a [`StrokeBrush`] to a polyline pass.
+///
+/// Shared by both GPUI canvas rendering and standalone SVG export so brush tips look identical
+/// everywhere without raster textures or SVG filters.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BrushGeometry {
+    /// Closed filled polygons `(points, opacity_scale)`.
+    pub polygons: Vec<(Vec<Vec2>, f32)>,
+    /// Open stroked polylines `(points, width_scale, opacity_scale)`.
+    pub polylines: Vec<(Vec<Vec2>, f32, f32)>,
+    /// Small filled pigment flecks/crumbs `(center, radius, opacity_scale)`.
+    pub dots: Vec<(Vec2, f32, f32)>,
+}
+
+fn resample_polyline_uniform(pts: &[Vec2], step_px: f32, max_points: usize) -> Vec<Vec2> {
+    if pts.len() < 2 {
+        return pts.to_vec();
+    }
+    let total_len: f32 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
+    if total_len <= 1e-4 {
+        return pts.to_vec();
+    }
+    let min_step = total_len / (max_points.max(4) as f32);
+    let step = step_px.max(min_step).max(0.5);
+
+    let mut out = Vec::with_capacity(((total_len / step).ceil() as usize + 2).min(max_points + 2));
+    out.push(pts[0]);
+    let mut acc = 0.0_f32;
+    for w in pts.windows(2) {
+        let mut a = w[0];
+        let b = w[1];
+        let mut dist = a.distance(b);
+        if dist <= 1e-4 {
+            continue;
+        }
+        let dir = (b - a) * (1.0 / dist);
+        while acc + dist >= step && out.len() < max_points {
+            let need = step - acc;
+            a = a + dir * need;
+            out.push(a);
+            dist -= need;
+            acc = 0.0;
+        }
+        acc += dist;
+    }
+    if let (Some(&last), Some(&prev)) = (pts.last(), out.last())
+        && last.distance(prev) > 0.35
+    {
+        out.push(last);
+    }
+    out
+}
+
+fn round_cap_arc(center: Vec2, from: Vec2, to: Vec2, steps: usize) -> Vec<Vec2> {
+    let a1 = (from.y - center.y).atan2(from.x - center.x);
+    let a2 = (to.y - center.y).atan2(to.x - center.x);
+    let mut diff = a2 - a1;
+    while diff > PI {
+        diff -= TAU;
+    }
+    while diff < -PI {
+        diff += TAU;
+    }
+    let r = from.distance(center);
+    let mut out = Vec::with_capacity(steps.saturating_sub(1));
+    for k in 1..steps {
+        let a = a1 + diff * (k as f32 / steps as f32);
+        out.push(Vec2::new(center.x + r * a.cos(), center.y + r * a.sin()));
+    }
+    out
+}
+
+/// Converts a single polyline pass into deterministic [`BrushGeometry`] for `brush`.
+pub fn build_brush_geometry(
+    pts: &[Vec2],
+    base_width: f32,
+    brush: StrokeBrush,
+    seed: u64,
+) -> BrushGeometry {
+    if pts.len() < 2 || base_width <= 0.05 {
+        return BrushGeometry::default();
+    }
+    match brush {
+        StrokeBrush::Default => BrushGeometry {
+            polygons: Vec::new(),
+            polylines: vec![(pts.to_vec(), 1.0, 1.0)],
+            dots: Vec::new(),
+        },
+        StrokeBrush::Marker => build_chisel_marker_geometry(pts, base_width),
+        StrokeBrush::Crayon => build_crayon_geometry(pts, base_width, seed),
+        StrokeBrush::OilPastel => build_oil_pastel_geometry(pts, base_width, seed),
+    }
+}
+
+fn build_chisel_marker_geometry(pts: &[Vec2], base_width: f32) -> BrushGeometry {
+    let dense = resample_polyline_uniform(pts, 3.0, 420);
+    if dense.len() < 2 {
+        return BrushGeometry::default();
+    }
+    let n = dense.len();
+    let is_exact_closed = n >= 4 && dense[0].distance(dense[n - 1]) <= 1.2;
+
+    let mut cum = Vec::with_capacity(n);
+    cum.push(0.0_f32);
+    for i in 1..n {
+        cum.push(cum[i - 1] + dense[i].distance(dense[i - 1]));
+    }
+    let total_len = cum[n - 1].max(1e-4);
+
+    // 40-degree chisel nib vector: horizontal strokes stay crisp/slimmer, verticals fuller.
+    let nib_rad = (-40.0_f32).to_radians();
+    let nib_x = nib_rad.cos();
+    let nib_y = nib_rad.sin();
+
+    let mut left = Vec::with_capacity(n);
+    let mut right = Vec::with_capacity(n);
+    let mut centers = Vec::with_capacity(n);
+    for i in 0..n {
+        let t = cum[i] / total_len;
+        let (prev, next) = if is_exact_closed && (i == 0 || i == n - 1) {
+            (dense[n - 2], dense[1])
+        } else {
+            (dense[i.saturating_sub(1)], dense[(i + 1).min(n - 1)])
+        };
+        let tangent = (next - prev).normalized();
+        if tangent.length_sq() <= 1e-6 {
+            continue;
+        }
+        let normal = tangent.perp();
+        let cross = (tangent.x * nib_y - tangent.y * nib_x).abs();
+        let (start_taper, end_taper) = if is_exact_closed {
+            (1.0, 1.0)
+        } else {
+            let st = if t < 0.05 {
+                0.78 + 0.22 * (t / 0.05)
+            } else {
+                1.0
+            };
+            let et = if t > 0.90 {
+                1.0 - 0.35 * ((t - 0.90) / 0.10)
+            } else {
+                1.0
+            };
+            (st, et)
+        };
+        let hw = (base_width * 0.52 * (0.56 + 0.86 * cross) * start_taper * end_taper).max(0.25);
+        centers.push(dense[i]);
+        left.push(dense[i] + normal * hw);
+        right.push(dense[i] - normal * hw);
+    }
+    let m = left.len();
+    if m < 2 {
+        return BrushGeometry::default();
+    }
+
+    // Split long or looping ribbons into non-self-intersecting chunks with a 1-segment overlap
+    // so closed loops and hand-drawn overshoots never cancel out under even-odd polygon fill.
+    let max_chunk = if m >= 16 { (m / 2).clamp(8, 48) } else { m };
+    let mut polygons = Vec::new();
+    let mut start = 0usize;
+    while start < m - 1 {
+        let end = (start + max_chunk).min(m - 1);
+        let is_first_chunk = start == 0;
+        let is_last_chunk = end == m - 1;
+
+        let mut poly = Vec::with_capacity((end - start + 1) * 2 + 8);
+        poly.extend_from_slice(&left[start..=end]);
+        if is_last_chunk && !is_exact_closed {
+            poly.extend(round_cap_arc(centers[end], left[end], right[end], 4));
+        }
+        for k in (start..=end).rev() {
+            poly.push(right[k]);
+        }
+        if is_first_chunk && !is_exact_closed {
+            poly.extend(round_cap_arc(centers[start], right[start], left[start], 4));
+        }
+        polygons.push((poly, 1.0));
+
+        if is_last_chunk {
+            break;
+        }
+        // Step back by 1 segment when possible to eliminate hairline AA seams between chunks.
+        start = end.saturating_sub(1).max(start + 1);
+    }
+
+    BrushGeometry {
+        polygons,
+        polylines: Vec::new(),
+        dots: Vec::new(),
+    }
+}
+
+/// Stateless deterministic hash in `0.0..1.0` keyed by `(seed, tag, a, b)`.
+/// Because it never consumes sequential RNG state, appending points during live drawing
+/// never perturbs already-generated segments.
+fn crayon_hash(seed: u64, tag: u64, a: u64, b: u64) -> f32 {
+    let mut h = seed
+        ^ tag.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ a.wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        ^ b.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    ((h >> 40) as f32) / ((1u64 << 24) as f32)
+}
+
+fn crayon_signed(seed: u64, tag: u64, a: u64, b: u64) -> f32 {
+    crayon_hash(seed, tag, a, b) * 2.0 - 1.0
+}
+
+fn lattice_noise(ix: i64, iy: i64) -> f32 {
+    let mut h = (ix as u64)
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        .wrapping_add((iy as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9))
+        ^ 0x94d0_49bb_1331_11eb;
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    ((h >> 40) as f32) / ((1u64 << 24) as f32)
+}
+
+/// Smooth bilinearly-interpolated 2D value noise in `0.0..1.0`.
+fn value_noise_2d(x: f32, y: f32) -> f32 {
+    let ix = x.floor() as i64;
+    let iy = y.floor() as i64;
+    let fx = x - ix as f32;
+    let fy = y - iy as f32;
+    let ux = fx * fx * (3.0 - 2.0 * fx);
+    let uy = fy * fy * (3.0 - 2.0 * fy);
+    let n00 = lattice_noise(ix, iy);
+    let n10 = lattice_noise(ix + 1, iy);
+    let n01 = lattice_noise(ix, iy + 1);
+    let n11 = lattice_noise(ix + 1, iy + 1);
+    let nx0 = n00 + (n10 - n00) * ux;
+    let nx1 = n01 + (n11 - n01) * ux;
+    nx0 + (nx1 - nx0) * uy
+}
+
+/// Per-stroke rotated 2-octave paper-tooth sampler.
+/// Rotating the noise lattice by a seed-derived angle eliminates periodic Moiré aliasing on
+/// diagonal strokes, while the seed-derived phase offset lets overpainted strokes fill in pores.
+struct PaperTooth {
+    cos_a: f32,
+    sin_a: f32,
+    cos_b: f32,
+    sin_b: f32,
+    ox: f32,
+    oy: f32,
+    inv_fine: f32,
+    inv_coarse: f32,
+}
+
+impl PaperTooth {
+    fn new(seed: u64, base_width: f32) -> Self {
+        let a = crayon_hash(seed, 1, 2, 0) * TAU;
+        // Rotate the coarse octave by a golden-angle offset so the two lattices never align.
+        let b = a + 2.399_963_1;
+        let fine_cell = (base_width * 0.30).clamp(1.2, 2.4);
+        let coarse_cell = fine_cell * 2.5;
+        Self {
+            cos_a: a.cos(),
+            sin_a: a.sin(),
+            cos_b: b.cos(),
+            sin_b: b.sin(),
+            ox: crayon_hash(seed, 1, 0, 0) * 32.0,
+            oy: crayon_hash(seed, 1, 1, 0) * 32.0,
+            inv_fine: 1.0 / fine_cell,
+            inv_coarse: 1.0 / coarse_cell,
+        }
+    }
+
+    fn sample(&self, p: Vec2) -> f32 {
+        let fx = (p.x * self.cos_a - p.y * self.sin_a + self.ox) * self.inv_fine;
+        let fy = (p.x * self.sin_a + p.y * self.cos_a + self.oy) * self.inv_fine;
+        let cx = (p.x * self.cos_b - p.y * self.sin_b + self.ox * 0.5) * self.inv_coarse;
+        let cy = (p.x * self.sin_b + p.y * self.cos_b + self.oy * 0.5) * self.inv_coarse;
+        let fine = value_noise_2d(fx, fy);
+        let coarse = value_noise_2d(cx, cy);
+        let combined = fine * 0.65 + coarse * 0.35;
+        ((combined - 0.5) * 1.55 + 0.5).clamp(0.0, 1.0)
+    }
+}
+
+/// Dry wax crayon: deposits 3-tier opacity (`1.0 / 0.84 / 0.46`) pigment strips across transverse
+/// lanes wherever stroke pressure overcomes rotated 2-octave value-noise paper tooth. Uncovered
+/// pores remain true transparent negative space, so overpainting, fills, and SVG export compose
+/// cleanly without background-colored cutouts.
+fn build_crayon_geometry(pts: &[Vec2], base_width: f32, seed: u64) -> BrushGeometry {
+    let step = (base_width * 0.28).clamp(0.85, 1.4);
+    let dense = resample_polyline_uniform(pts, step, 640);
+    if dense.len() < 2 {
+        return BrushGeometry::default();
+    }
+    let n = dense.len();
+    let is_exact_closed = n >= 4 && dense[0].distance(dense[n - 1]) <= 1.2;
+
+    let mut tangents = Vec::with_capacity(n);
+    let mut normals = Vec::with_capacity(n);
+    let mut cum = Vec::with_capacity(n);
+    cum.push(0.0_f32);
+    for i in 1..n {
+        cum.push(cum[i - 1] + dense[i].distance(dense[i - 1]));
+    }
+    let total_len = cum[n - 1].max(1e-4);
+
+    for i in 0..n {
+        let (prev, next) = if is_exact_closed && (i == 0 || i == n - 1) {
+            (dense[n - 2], dense[1])
+        } else {
+            (dense[i.saturating_sub(1)], dense[(i + 1).min(n - 1)])
+        };
+        let t = (next - prev).normalized();
+        let tangent = if t.length_sq() > 1e-6 {
+            t
+        } else {
+            Vec2::new(1.0, 0.0)
+        };
+        tangents.push(tangent);
+        normals.push(tangent.perp());
+    }
+
+    let tooth = PaperTooth::new(seed, base_width);
+    let base_hw = (base_width * 0.84).max(1.0);
+    let target_lane_w = (base_width * 0.24).clamp(0.82, 1.35);
+    let lanes = ((2.0 * base_hw) / target_lane_w).ceil().clamp(3.0, 12.0) as usize;
+    let lane_w = (2.0 * base_hw) / lanes as f32;
+    let seam_pad = (lane_w * 0.08).min(0.18);
+    let taper_len = (base_width * 1.4).clamp(4.0, 14.0);
+    let pressure_phase = crayon_hash(seed, 3, 0, 0) * 64.0;
+    // Thin strokes get a slight deposit boost so they keep waxy tonal variation without snapping.
+    let thin_boost = (1.0 - ((base_width - 2.0).clamp(0.0, 4.0) / 4.0)) * 0.06;
+
+    let mut pressures = Vec::with_capacity(n);
+    for &arc in &cum {
+        let slow = value_noise_2d(arc * 0.035 + pressure_phase, 0.5) * 0.18 - 0.09;
+        let end_taper = if is_exact_closed {
+            1.0
+        } else {
+            let start_t = (arc / taper_len).clamp(0.0, 1.0);
+            let end_t = ((total_len - arc) / taper_len).clamp(0.0, 1.0);
+            let t = start_t.min(end_t);
+            0.92 + 0.08 * t
+        };
+        pressures.push((0.99 + slow + thin_boost) * end_taper);
+    }
+
+    // Tier opacity levels: 0 = uncovered pore, 1 = light glaze, 2 = medium wax, 3 = dense ridge.
+    const TIER_OPS: [f32; 4] = [0.0, 0.46, 0.84, 1.0];
+
+    // 1. Collect contiguous same-tier pigment runs per transverse lane; isolated single-sample
+    // hits become small pigment flecks so outer-edge texture stays crisp.
+    let mut dots = Vec::with_capacity(n / 2);
+    let mut lane_runs: Vec<Vec<(usize, usize, u8)>> = Vec::with_capacity(lanes);
+
+    for lane in 0..lanes {
+        let u = -base_hw + (lane as f32 + 0.5) * lane_w;
+        let u_norm = (u.abs() / base_hw).min(1.0);
+        let edge = 1.0 - 0.55 * u_norm.powi(4);
+        // Per-lane pressure bias produces natural along-stroke wax striations.
+        let lane_bias = crayon_signed(seed, 2, lane as u64, 0) * 0.09;
+
+        let mut runs = Vec::new();
+        let mut active: Option<(usize, u8)> = None;
+        let flush_run = |s: usize,
+                         e: usize,
+                         tier: u8,
+                         runs: &mut Vec<(usize, usize, u8)>,
+                         dots: &mut Vec<(Vec2, f32, f32)>| {
+            if e > s {
+                runs.push((s, e, tier));
+            } else {
+                let r = (lane_w * 0.48).clamp(0.45, 1.05);
+                dots.push((dense[s] + normals[s] * u, r, TIER_OPS[tier as usize]));
+            }
+        };
+
+        for i in 0..n {
+            let world = dense[i] + normals[i] * u;
+            let deposit = pressures[i] * edge + lane_bias;
+            // Local breaks in the wax expose paper even inside a dense stroke.
+            let grain = crayon_hash(
+                seed,
+                8,
+                lane as u64,
+                if is_exact_closed && i == n - 1 {
+                    0
+                } else {
+                    i as u64
+                },
+            );
+            let margin = deposit - tooth.sample(world) - 0.32 * grain.powi(8);
+            let tier: u8 = if margin > 0.14 {
+                3
+            } else if margin > 0.04 {
+                2
+            } else if margin > -0.04 {
+                1
+            } else {
+                0
+            };
+
+            match (tier, active) {
+                (0, Some((s, t))) => {
+                    flush_run(s, i - 1, t, &mut runs, &mut dots);
+                    active = None;
+                }
+                (0, None) => {}
+                (t, None) => active = Some((i, t)),
+                (t, Some((s, cur))) if t != cur => {
+                    // Overlap by 1 sample at tier transitions so adjacent opacity bands meet cleanly.
+                    flush_run(s, i, cur, &mut runs, &mut dots);
+                    active = Some((i, t));
+                }
+                _ => {}
+            }
+        }
+        if let Some((s, t)) = active {
+            flush_run(s, n - 1, t, &mut runs, &mut dots);
+        }
+        lane_runs.push(runs);
+    }
+
+    // 2. Merge identical `(s, e, tier)` runs across adjacent lanes into wider ribbons.
+    struct MergedStrip {
+        l0: usize,
+        l1: usize,
+        s: usize,
+        e: usize,
+        tier: u8,
+    }
+    let mut merged: Vec<MergedStrip> = Vec::new();
+    for (lane, runs) in lane_runs.into_iter().enumerate() {
+        for (s, e, tier) in runs {
+            if let Some(strip) = merged
+                .iter_mut()
+                .rev()
+                .find(|m| m.l1 + 1 == lane && m.s == s && m.e == e && m.tier == tier)
+            {
+                strip.l1 = lane;
+            } else {
+                merged.push(MergedStrip {
+                    l0: lane,
+                    l1: lane,
+                    s,
+                    e,
+                    tier,
+                });
+            }
+        }
+    }
+
+    // 3. Emit each merged strip as non-self-intersecting polygon chunks (lighter tiers first so
+    // dense ridges paint cleanly on top).
+    merged.sort_by_key(|m| m.tier);
+    let mut polygons = Vec::with_capacity(merged.len());
+    // Share each displaced vertex across opacity changes. Independent insets
+    // on both sides of a transition would leave regular gaps across the stroke.
+    let boundary = |k: usize, lane: usize, pad: f32| {
+        let sample = if is_exact_closed && k == n - 1 { 0 } else { k };
+        let u = -base_hw + lane as f32 * lane_w;
+        let edge = (u / base_hw).powi(2).min(1.0);
+        let noise = |tag| crayon_signed(seed, tag, lane as u64, sample as u64);
+        let across = lane_w * (0.10 + 0.33 * edge) * noise(4);
+        let along = if !is_exact_closed && (k == 0 || k == n - 1) {
+            // Keep a broken, flat end across the width of the wax stick.
+            let sign = if k == 0 { -1.0 } else { 1.0 };
+            sign * lane_w * (0.38 + 0.36 * noise(5))
+        } else {
+            step * 0.19 * noise(5)
+        };
+        dense[k] + normals[k] * (u + across + pad) + tangents[k] * along
+    };
+    for strip in merged {
+        let op = TIER_OPS[strip.tier as usize];
+        let run_len = strip.e - strip.s;
+        let max_chunk = if run_len >= 16 {
+            (run_len / 2).clamp(8, 48)
+        } else {
+            run_len.max(1)
+        };
+        let mut c_start = strip.s;
+        while c_start < strip.e {
+            let c_end = (c_start + max_chunk).min(strip.e);
+            let mut poly = Vec::with_capacity((c_end - c_start + 1) * 2);
+            for k in c_start..=c_end {
+                poly.push(boundary(k, strip.l1 + 1, seam_pad));
+            }
+            for k in (c_start..=c_end).rev() {
+                poly.push(boundary(k, strip.l0, -seam_pad));
+            }
+            polygons.push((poly, op));
+
+            if c_end == strip.e {
+                break;
+            }
+            c_start = c_end.saturating_sub(1).max(c_start + 1);
+        }
+    }
+
+    // 4. Fine wax crumbs scattered only on prominent paper ridges along
+    // the outer margin (stateless per-point hash).
+    for i in 0..n {
+        let p = dense[i];
+        let n_dir = normals[i];
+        let t_dir = tangents[i];
+
+        for (side_idx, side_sign) in [-1.0_f32, 1.0_f32].into_iter().enumerate() {
+            let probe = p + n_dir * (side_sign * base_hw * 1.04);
+            let ridge = tooth.sample(probe);
+            let idx = (i as u64) * 2 + side_idx as u64;
+            if ridge > 0.37 && crayon_hash(seed, 10, idx, 0) < 0.46 {
+                let offset = side_sign * base_hw * (0.94 + 0.22 * crayon_hash(seed, 11, idx, 0));
+                let center =
+                    p + n_dir * offset + t_dir * (crayon_signed(seed, 12, idx, 0) * step * 0.45);
+                let r =
+                    (base_width * (0.07 + 0.09 * crayon_hash(seed, 13, idx, 0))).clamp(0.32, 0.90);
+                let op = if ridge > 0.72 { 0.96 } else { 0.64 };
+                dots.push((center, r, op));
+                if crayon_hash(seed, 14, idx, 0) < 0.25 {
+                    let c2 = center
+                        + n_dir * (side_sign * r * (0.55 + 0.75 * crayon_hash(seed, 15, idx, 0)))
+                        + t_dir * (crayon_signed(seed, 16, idx, 0) * r * 1.3);
+                    let r2 = (r * (0.65 + 0.25 * crayon_hash(seed, 17, idx, 0))).max(0.24);
+                    dots.push((c2, r2, 0.44));
+                }
+            }
+        }
+    }
+
+    BrushGeometry {
+        polygons,
+        polylines: Vec::new(),
+        dots,
+    }
+}
+
+/// Rich, buttery oil pastel: chunky creamy body with gentle organic edge swell and a soft
+/// painterly halo — smooth and rich rather than dry/crumbly.
+fn build_oil_pastel_geometry(pts: &[Vec2], base_width: f32, seed: u64) -> BrushGeometry {
+    let dense = resample_polyline_uniform(pts, 1.8, 512);
+    if dense.len() < 2 {
+        return BrushGeometry::default();
+    }
+    let n = dense.len();
+    let is_exact_closed = n >= 4 && dense[0].distance(dense[n - 1]) <= 1.2;
+    let mut rng = SeededRng::new(seed ^ 0x011a_57e1_9988_4321);
+
+    let mut normals = Vec::with_capacity(n);
+    for i in 0..n {
+        let (prev, next) = if is_exact_closed && (i == 0 || i == n - 1) {
+            (dense[n - 2], dense[1])
+        } else {
+            (dense[i.saturating_sub(1)], dense[(i + 1).min(n - 1)])
+        };
+        let t = (next - prev).normalized();
+        let tangent = if t.length_sq() > 1e-6 {
+            t
+        } else {
+            Vec2::new(1.0, 0.0)
+        };
+        normals.push(tangent.perp());
+    }
+
+    let base_hw = (base_width * 0.83).max(1.0);
+    let phase_l = rng.range(0.0, TAU);
+    let phase_r = rng.range(0.0, TAU);
+    let mut core_l = Vec::with_capacity(n);
+    let mut core_r = Vec::with_capacity(n);
+    let mut halo_l = Vec::with_capacity(n);
+    let mut halo_r = Vec::with_capacity(n);
+    // Anchor pressure to distance so extending the stroke keeps earlier marks stable.
+    let mut arc = vec![0.0_f32];
+    for pair in dense.windows(2) {
+        arc.push(arc[arc.len() - 1] + pair[0].distance(pair[1]));
+    }
+    for i in 0..n {
+        let d = arc[i];
+        let end_scale = if is_exact_closed {
+            1.0
+        } else {
+            0.84 + 0.16 * (d.min(arc[n - 1] - d) / (2.0 * base_hw)).min(1.0)
+        };
+        let swell = |phase| {
+            0.88 + 0.22 * value_noise_2d(d * 0.065, phase)
+                + 0.12 * (value_noise_2d(d * 0.38, phase + 7.0) - 0.5)
+        };
+        let swell_l = swell(phase_l);
+        let swell_r = swell(phase_r);
+        let l_hw = (base_hw * end_scale * swell_l).max(0.45);
+        let r_hw = (base_hw * end_scale * swell_r).max(0.45);
+        core_l.push(dense[i] + normals[i] * l_hw);
+        core_r.push(dense[i] - normals[i] * r_hw);
+        halo_l.push(dense[i] + normals[i] * (l_hw * rng.range(1.03, 1.21)));
+        halo_r.push(dense[i] - normals[i] * (r_hw * rng.range(1.03, 1.21)));
+    }
+    if is_exact_closed {
+        core_l[n - 1] = core_l[0];
+        core_r[n - 1] = core_r[0];
+        halo_l[n - 1] = halo_l[0];
+        halo_r[n - 1] = halo_r[0];
+    }
+
+    let max_chunk = if n >= 16 { (n / 2).clamp(8, 48) } else { n };
+    let mut polygons = Vec::new();
+    for (left, right, alpha) in [(&halo_l, &halo_r, 0.32_f32), (&core_l, &core_r, 0.77_f32)] {
+        let mut start = 0usize;
+        while start < n - 1 {
+            let end = (start + max_chunk).min(n - 1);
+            let is_first = start == 0;
+            let is_last = end == n - 1;
+
+            let mut poly = Vec::with_capacity((end - start + 1) * 2 + 8);
+            poly.extend_from_slice(&left[start..=end]);
+            if is_last && !is_exact_closed {
+                poly.extend(round_cap_arc(dense[end], left[end], right[end], 4));
+            }
+            for k in (start..=end).rev() {
+                poly.push(right[k]);
+            }
+            if is_first && !is_exact_closed {
+                poly.extend(round_cap_arc(dense[start], right[start], left[start], 4));
+            }
+            polygons.push((poly, alpha));
+
+            if is_last {
+                break;
+            }
+            start = end.saturating_sub(1).max(start + 1);
+        }
+    }
+
+    // Broken, tapered deposits follow the local normal. Outer deposits
+    // spill past the body while the inner ones leave narrow lighter channels.
+    let mut drag = SeededRng::new(seed ^ 0x82de_b471);
+    for lane in [-0.94_f32, -0.48, 0.04, 0.51, 0.95] {
+        let mut start = drag.range(0.0, 4.0) as usize;
+        while start + 2 < n {
+            let length = drag.range(5.0, 16.0) as usize;
+            let end = (start + length).min(n - 1);
+            let offset = lane + drag.signed() * 0.09;
+            let width = drag.range(0.14, 0.31);
+            let vertex = |k: usize, side: f32| {
+                let t = (k - start) as f32 / length as f32;
+                let half = width * (4.0 * t * (1.0 - t)).sqrt();
+                let axis = (core_l[k] - core_r[k]) * 0.5;
+                dense[k] + axis * (offset + side * half)
+            };
+            let mut ribbon = Vec::with_capacity(2 * length);
+            ribbon.extend((start..=end).map(|k| vertex(k, 1.0)));
+            ribbon.extend(
+                (start + 1..=end)
+                    .rev()
+                    .filter(|&k| k != start + length)
+                    .map(|k| vertex(k, -1.0)),
+            );
+            polygons.push((ribbon, drag.range(0.52, 0.94)));
+            start = end + drag.range(1.0, 4.0) as usize;
+        }
+    }
+
+    BrushGeometry {
+        polygons,
+        polylines: Vec::new(),
+        dots: Vec::new(),
     }
 }
 
@@ -2890,16 +3952,18 @@ mod tests {
     }
 
     #[test]
-    fn hit_testing_respects_z_order_and_fill_vs_stroke() {
+    fn hit_testing_respects_z_order_for_both_filled_and_unfilled_shapes() {
         let mut doc = CanvasDoc::default();
         let bottom = make_rect(1, 0.0, 0.0, 100.0, 100.0, FillStyle::Tint);
-        let top_hollow = make_rect(2, 20.0, 20.0, 60.0, 60.0, FillStyle::None);
-        doc.elements = vec![bottom, top_hollow];
+        let top_unfilled = make_rect(2, 20.0, 20.0, 60.0, 60.0, FillStyle::None);
+        doc.elements = vec![bottom, top_unfilled];
 
-        // Center of hollow top rect falls through to bottom filled rect
-        assert_eq!(hit_test(&doc, Vec2::new(50.0, 50.0), 4.0), Some(1));
-        // Border of top hollow rect hits top rect first
+        // Interior of unfilled top rect hits top rect just like a filled shape
+        assert_eq!(hit_test(&doc, Vec2::new(50.0, 50.0), 4.0), Some(2));
+        // Border of top unfilled rect hits top rect first
         assert_eq!(hit_test(&doc, Vec2::new(20.0, 50.0), 4.0), Some(2));
+        // Area of bottom rect outside top rect still hits bottom rect
+        assert_eq!(hit_test(&doc, Vec2::new(10.0, 10.0), 4.0), Some(1));
         // Outside both
         assert_eq!(hit_test(&doc, Vec2::new(200.0, 200.0), 4.0), None);
     }
@@ -2918,7 +3982,7 @@ mod tests {
             },
         );
         assert!(hit_test_element(&ellipse, Vec2::new(100.0, 30.0), 4.0));
-        assert!(!hit_test_element(&ellipse, Vec2::new(50.0, 30.0), 4.0));
+        assert!(hit_test_element(&ellipse, Vec2::new(50.0, 30.0), 4.0));
         assert!(!hit_test_element(&ellipse, Vec2::new(2.0, 2.0), 2.0));
 
         let diamond = CanvasElement::new(
@@ -2928,7 +3992,7 @@ mod tests {
                 size: Vec2::new(100.0, 100.0),
             },
             ElementStyle {
-                fill: FillStyle::Tint,
+                fill: FillStyle::None,
                 ..ElementStyle::default()
             },
         );
@@ -3388,5 +4452,136 @@ mod tests {
         assert!(snap.snapped_x);
         assert!((snap.delta.x - (-3.0)).abs() < 1e-3);
         assert!(!snap.guides.is_empty());
+    }
+
+    #[test]
+    fn sketch_passes_distinguish_primary_secondary_and_dashed_uses_primary_only() {
+        let solid_rect = CanvasElement::new(
+            10,
+            ElementKind::Rect {
+                origin: Vec2::new(0.0, 0.0),
+                size: Vec2::new(120.0, 80.0),
+                radius: CornerRadius::Medium,
+            },
+            ElementStyle::default(),
+        );
+        let passes = element_stroke_passes(&solid_rect, StrokeFeel::Sketch);
+        assert_eq!(passes.len(), 2);
+        assert!(passes[0].is_primary());
+        assert!(!passes[1].is_primary());
+        assert!(passes[1].width_scale < passes[0].width_scale);
+        assert!(passes[1].opacity_scale < passes[0].opacity_scale);
+
+        let mut dashed_rect = solid_rect.clone();
+        dashed_rect.style.stroke_style = StrokeStyle::Dashed;
+        let dashed_passes = element_stroke_passes(&dashed_rect, StrokeFeel::Sketch);
+        assert!(!dashed_passes.is_empty());
+        assert!(dashed_passes.iter().all(StrokePass::is_primary));
+
+        // Organic fill polygon is produced only in Sketch mode for fillable shapes.
+        assert!(element_fill_polygon(&solid_rect, StrokeFeel::Crisp).is_none());
+        let fill_poly = element_fill_polygon(&solid_rect, StrokeFeel::Sketch)
+            .expect("rounded rect fill polygon in sketch mode");
+        assert!(fill_poly.len() >= 16);
+
+        let diamond = CanvasElement::new(
+            11,
+            ElementKind::Diamond {
+                origin: Vec2::new(0.0, 0.0),
+                size: Vec2::new(100.0, 100.0),
+            },
+            ElementStyle::default(),
+        );
+        assert!(element_fill_polygon(&diamond, StrokeFeel::Sketch).is_some());
+
+        let ellipse = CanvasElement::new(
+            12,
+            ElementKind::Ellipse {
+                origin: Vec2::new(0.0, 0.0),
+                size: Vec2::new(100.0, 60.0),
+            },
+            ElementStyle::default(),
+        );
+        assert!(element_fill_polygon(&ellipse, StrokeFeel::Sketch).is_some());
+    }
+
+    #[test]
+    fn marker_closed_rounded_rect_splits_into_non_self_intersecting_chunks_and_crayon_emits_grain()
+    {
+        let outline =
+            rect_outline_polyline(Vec2::ZERO, Vec2::new(160.0, 120.0), CornerRadius::Large);
+        let marker = build_brush_geometry(&outline, 3.0, StrokeBrush::Marker, 42);
+        assert!(
+            marker.polygons.len() >= 2,
+            "closed marker loop should split into multiple polygons to avoid self-intersection cutouts"
+        );
+        assert!(marker.polygons.iter().all(|(p, _)| p.len() >= 4));
+
+        let crayon = build_brush_geometry(&outline, 3.0, StrokeBrush::Crayon, 42);
+        assert!(
+            crayon.polygons.len() >= 2,
+            "crayon emits porous lane-based pigment strips"
+        );
+        assert!(
+            crayon.polygons.iter().any(|(_, op)| *op < 0.99)
+                && crayon.polygons.iter().any(|(_, op)| *op > 0.99),
+            "crayon emits multi-tier wax opacity layers"
+        );
+        assert!(
+            !crayon.dots.is_empty(),
+            "crayon emits clinging solid outer crumbs"
+        );
+
+        // Overpainting: different seeds on the same stroke produce different grain patterns.
+        let crayon_b = build_brush_geometry(&outline, 3.0, StrokeBrush::Crayon, 99);
+        assert_ne!(crayon.polygons, crayon_b.polygons);
+
+        // Live drawing stability: extending a stroke keeps earlier outer crumbs deterministic.
+        let short: Vec<Vec2> = (0..12).map(|i| Vec2::new(i as f32 * 4.0, 0.0)).collect();
+        let long: Vec<Vec2> = (0..24).map(|i| Vec2::new(i as f32 * 4.0, 0.0)).collect();
+        let g_short = build_brush_geometry(&short, 6.0, StrokeBrush::Crayon, 7);
+        let g_long = build_brush_geometry(&long, 6.0, StrokeBrush::Crayon, 7);
+        let early_short: Vec<_> = g_short
+            .dots
+            .iter()
+            .filter(|(p, _, _)| p.x < 24.0)
+            .copied()
+            .collect();
+        let early_long: Vec<_> = g_long
+            .dots
+            .iter()
+            .filter(|(p, _, _)| p.x < 24.0)
+            .copied()
+            .collect();
+        assert_eq!(early_short, early_long);
+
+        let oil = |seed| build_brush_geometry(&long, 6.0, StrokeBrush::OilPastel, seed);
+        let stroke = oil(7);
+        assert_eq!(stroke.polygons, oil(7).polygons);
+        assert_ne!(stroke.polygons, oil(8).polygons);
+        assert!(
+            stroke
+                .polygons
+                .iter()
+                .any(|(_, opacity)| (0.52..0.76).contains(opacity))
+        );
+        assert!(stroke.polygons.iter().all(|(points, _)| points.len() >= 3
+            && points.iter().all(|p| p.x.is_finite() && p.y.is_finite())));
+
+        let pastel = build_brush_geometry(&outline, 3.0, StrokeBrush::OilPastel, 42);
+        assert!(
+            pastel.polygons.len() >= 4,
+            "closed oil pastel loop emits halo + core non-self-intersecting chunks"
+        );
+        assert!(
+            pastel.polylines.is_empty(),
+            "oil pastel has no internal scribble wires"
+        );
+
+        assert_eq!(
+            StrokeBrush::from_str_lossy("oil_pastel"),
+            StrokeBrush::OilPastel,
+        );
+        assert_eq!(StrokeBrush::from_str_lossy("crayon"), StrokeBrush::Crayon);
     }
 }

@@ -204,6 +204,7 @@ impl CanvasView {
                             .when(style_open, |d| d.bg(cx.theme().sidebar_accent))
                             .hover(|d| d.bg(cx.theme().list_hover))
                             .on_click(cx.listener(|this, _, _, cx| {
+                                this.context_menu_pos = None;
                                 this.style_popover_open = !this.style_popover_open;
                                 cx.notify();
                             }))
@@ -804,6 +805,7 @@ impl CanvasView {
     ) -> Option<gpui::AnyElement> {
         if self.selected.is_empty()
             || self.style_popover_open
+            || self.context_menu_pos.is_some()
             || self.note_picker_open
             || self.confirm_close
             || self.text_edit.is_some()
@@ -1067,6 +1069,339 @@ impl CanvasView {
                 .child(bar)
                 .into_any_element(),
         )
+    }
+
+    /// Right-click context menu anchored at the pointer for changing the style of selected shape(s).
+    pub(crate) fn render_shape_context_menu(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let pos = self.context_menu_pos?;
+        if self.selected.is_empty() || self.confirm_close {
+            return None;
+        }
+        let bounds = self.canvas_bounds.get()?;
+        let vw = f32::from(bounds.size.width);
+        let vh = f32::from(bounds.size.height);
+
+        let has_fillable = self
+            .selected
+            .iter()
+            .filter_map(|id| self.doc.get(*id))
+            .any(|el| el.kind.is_fillable());
+        let has_rect = self
+            .selected
+            .iter()
+            .filter_map(|id| self.doc.get(*id))
+            .any(|el| matches!(el.kind, ElementKind::Rect { .. }));
+        let has_connector = self
+            .selected
+            .iter()
+            .filter_map(|id| self.doc.get(*id))
+            .any(|el| matches!(el.kind, ElementKind::Connector { .. }));
+
+        let menu_w = 286.0_f32;
+        let est_h = 186.0_f32
+            + if has_fillable { 94.0 } else { 0.0 }
+            + if has_rect { 46.0 } else { 0.0 }
+            + if has_connector { 88.0 } else { 0.0 };
+        let left = f32::from(pos.x).clamp(8.0, (vw - menu_w - 8.0).max(8.0));
+        let top = if f32::from(pos.y) + est_h + 12.0 <= vh {
+            f32::from(pos.y).max(8.0)
+        } else {
+            (f32::from(pos.y) - est_h).clamp(8.0, (vh - est_h - 8.0).max(8.0))
+        };
+
+        let t = cx.theme();
+        let dark = t.is_dark();
+        let muted = t.muted_foreground;
+        let border = t.border;
+        let accent_bg = t.sidebar_accent;
+        let hover_bg = t.list_hover;
+        let can_group = self.selected.len() >= 2;
+        let is_grouped = self.selection_has_group();
+
+        let section_title = |key: &'static str| div().text_xs().text_color(muted).child(tr(key));
+
+        let colors_row = h_flex().gap_1p5().items_center().children(
+            CanvasColor::PALETTE.iter().enumerate().map(|(i, col)| {
+                let is_active = self.current_style.stroke == *col;
+                let swatch = rgba_to_hsla(col.stroke_rgba(dark));
+                let col_clone = col.clone();
+                div()
+                    .id(("ctx-menu-color", i))
+                    .size(px(22.0))
+                    .rounded(px(11.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .when(is_active, |d| d.border_2().border_color(t.primary))
+                    .when(!is_active, |d| d.border_1().border_color(border))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.apply_color(col_clone.clone(), cx);
+                    }))
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(tr(color_label_key(&CanvasColor::PALETTE[i])))
+                            .build(window, cx)
+                    })
+                    .child(div().size(px(14.0)).rounded(px(7.0)).bg(swatch))
+            }),
+        );
+
+        let fills_grid =
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .children(FillStyle::ALL.into_iter().enumerate().map(|(i, fill)| {
+                    let active = self.current_style.fill == fill;
+                    div()
+                        .id(("ctx-menu-fill", i))
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(6.0))
+                        .text_xs()
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(if active { t.primary } else { border })
+                        .when(active, |d| d.bg(accent_bg))
+                        .when(!active, |d| d.hover(move |d| d.bg(hover_bg)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.apply_fill(fill, cx);
+                        }))
+                        .child(tr(fill_label_key(fill)))
+                }));
+
+        let radius_row = h_flex()
+            .gap_1()
+            .children(CornerRadius::ALL.into_iter().enumerate().map(|(i, r)| {
+                let active = self.current_radius == r;
+                Button::new(("ctx-menu-radius", i))
+                    .ghost()
+                    .xsmall()
+                    .selected(active)
+                    .label(tr(radius_label_key(r)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.apply_corner_radius(r, cx);
+                    }))
+            }));
+
+        let stroke_row = h_flex()
+            .gap_1()
+            .items_center()
+            .children(StrokeWidth::ALL.into_iter().enumerate().map(|(i, w)| {
+                let active = self.current_style.stroke_width == w;
+                Button::new(("ctx-menu-width", i))
+                    .ghost()
+                    .xsmall()
+                    .selected(active)
+                    .label(tr(width_label_key(w)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.apply_stroke_width(w, cx);
+                    }))
+            }))
+            .child(div().w(px(1.0)).h(px(16.0)).mx_1().bg(border))
+            .child(
+                Button::new("ctx-menu-solid")
+                    .ghost()
+                    .xsmall()
+                    .selected(self.current_style.stroke_style == StrokeStyle::Solid)
+                    .label(tr("canvas_stroke_solid"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.apply_stroke_style(StrokeStyle::Solid, cx);
+                    })),
+            )
+            .child(
+                Button::new("ctx-menu-dashed")
+                    .ghost()
+                    .xsmall()
+                    .selected(self.current_style.stroke_style == StrokeStyle::Dashed)
+                    .label(tr("canvas_stroke_dashed"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.apply_stroke_style(StrokeStyle::Dashed, cx);
+                    })),
+            );
+
+        let start_arrows = h_flex()
+            .gap_1()
+            .children(ArrowHead::ALL.into_iter().enumerate().map(|(i, head)| {
+                Button::new(("ctx-menu-start-arrow", i))
+                    .ghost()
+                    .xsmall()
+                    .selected(self.current_start_head == head)
+                    .label(tr(arrow_label_key(head)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.apply_start_head(head, cx);
+                    }))
+            }));
+
+        let end_arrows = h_flex()
+            .gap_1()
+            .children(ArrowHead::ALL.into_iter().enumerate().map(|(i, head)| {
+                Button::new(("ctx-menu-end-arrow", i))
+                    .ghost()
+                    .xsmall()
+                    .selected(self.current_end_head == head)
+                    .label(tr(arrow_label_key(head)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.apply_end_head(head, cx);
+                    }))
+            }));
+
+        let opacity_row =
+            h_flex()
+                .gap_1()
+                .children(
+                    [0.25_f32, 0.50, 0.75, 1.00]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, op)| {
+                            let active = (self.current_style.opacity - op).abs() < 0.05;
+                            Button::new(("ctx-menu-opacity", i))
+                                .ghost()
+                                .xsmall()
+                                .selected(active)
+                                .label(format!("{}%", (op * 100.0) as u32))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.apply_opacity(op, cx);
+                                }))
+                        }),
+                );
+
+        let actions_row = h_flex()
+            .gap_0p5()
+            .items_center()
+            .child(
+                Button::new("ctx-menu-group")
+                    .ghost()
+                    .xsmall()
+                    .icon(if is_grouped {
+                        IconName::Ungroup
+                    } else {
+                        IconName::Group
+                    })
+                    .tooltip(tr(if is_grouped {
+                        "canvas_ungroup"
+                    } else {
+                        "canvas_group"
+                    }))
+                    .disabled(!is_grouped && !can_group)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if is_grouped {
+                            this.ungroup_selected(cx);
+                        } else {
+                            this.group_selected(cx);
+                        }
+                    })),
+            )
+            .child(
+                Button::new("ctx-menu-duplicate")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::CopyPlus)
+                    .tooltip(tr("canvas_duplicate"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.context_menu_pos = None;
+                        this.duplicate_selected(cx);
+                    })),
+            )
+            .child(Self::pill_divider(cx))
+            .child(
+                Button::new("ctx-menu-bring-front")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::BringToFront)
+                    .tooltip(tr("canvas_bring_front"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.bring_selected_to_front(cx);
+                    })),
+            )
+            .child(
+                Button::new("ctx-menu-send-back")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::SendToBack)
+                    .tooltip(tr("canvas_send_back"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.send_selected_to_back(cx);
+                    })),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new("ctx-menu-delete")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Trash)
+                    .tooltip(tr("canvas_delete"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.delete_selected(cx);
+                    })),
+            );
+
+        let menu = popover::surface(
+            v_flex()
+                .id("canvas-shape-context-menu")
+                .w(px(menu_w))
+                .p_3()
+                .gap_2p5()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation()),
+            cx,
+        )
+        .child(
+            v_flex()
+                .gap_1()
+                .child(section_title("canvas_color"))
+                .child(colors_row),
+        )
+        .when(has_fillable, |d| {
+            d.child(
+                v_flex()
+                    .gap_1()
+                    .child(section_title("canvas_fill"))
+                    .child(fills_grid),
+            )
+        })
+        .when(has_rect, |d| {
+            d.child(
+                v_flex()
+                    .gap_1()
+                    .child(section_title("canvas_corner_radius"))
+                    .child(radius_row),
+            )
+        })
+        .child(
+            v_flex()
+                .gap_1()
+                .child(section_title("canvas_stroke"))
+                .child(stroke_row),
+        )
+        .when(has_connector, |d| {
+            d.child(
+                v_flex()
+                    .gap_1()
+                    .child(section_title("canvas_arrow_start"))
+                    .child(start_arrows),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(section_title("canvas_arrow_end"))
+                    .child(end_arrows),
+            )
+        })
+        .child(
+            v_flex()
+                .gap_1()
+                .child(section_title("canvas_opacity"))
+                .child(opacity_row),
+        )
+        .child(div().h(px(1.0)).w_full().bg(border))
+        .child(actions_row);
+
+        Some(div().absolute().left(px(left)).top(px(top)).child(menu))
     }
 
     /// In-view confirmation dialog shown when attempting to close a dirty canvas.

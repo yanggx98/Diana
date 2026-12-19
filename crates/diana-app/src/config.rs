@@ -112,8 +112,10 @@ pub struct Config {
     pub weather_avoid_text: Option<bool>,
     /// Whether a storm flashes lightning; `None` means on.
     pub weather_lightning: Option<bool>,
-    /// Default drawing canvas stroke feel (`"crisp"` or `"sketch"`); `None` means `"crisp"`.
+    /// Global drawing canvas shape style (`"crisp"` or `"sketch"`); `None` means `"crisp"`.
     pub canvas_stroke_feel: Option<String>,
+    /// Global drawing canvas brush tip (`"default"`, `"crayon"`, `"oil_pastel"`, or `"marker"`); `None` means `"default"`.
+    pub canvas_stroke_brush: Option<String>,
     /// Embedded canvas frame style in Live mode (`"card"`, `"dotted_card"`, `"dotted_flat"`, `"tint"`); `None` means `"dotted_card"`.
     pub canvas_frame_style: Option<String>,
 }
@@ -268,6 +270,7 @@ mod tests {
             weather_avoid_text: Some(false),
             weather_lightning: Some(false),
             canvas_stroke_feel: Some("sketch".into()),
+            canvas_stroke_brush: Some("crayon".into()),
             canvas_frame_style: Some("dotted_card".into()),
         };
         config.save_to(&path).unwrap();

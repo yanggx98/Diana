@@ -468,3 +468,189 @@ fn phase3_renaming_note_rewrites_note_card_links_in_standalone_boards(cx: &mut T
             if note_path == "beta.md" && title == "beta"
     )));
 }
+
+#[gpui::test]
+fn right_click_shape_opens_style_context_menu_and_edge_drag_connects(cx: &mut TestAppContext) {
+    use crate::canvas::{CanvasTool, CanvasView};
+    use diana_core::canvas::{CanvasColor, CornerRadius, FillStyle};
+    use gpui::{
+        Bounds, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, point, px, size,
+    };
+
+    cx.update(gpui_kit::init);
+
+    let mut doc = diana_core::canvas::CanvasDoc::new(StrokeFeel::Crisp);
+    let left_id = doc.push(
+        ElementKind::Rect {
+            origin: Vec2::new(-180.0, -40.0),
+            size: Vec2::new(100.0, 80.0),
+            radius: CornerRadius::default(),
+        },
+        ElementStyle::default(),
+    );
+    let right_id = doc.push(
+        ElementKind::Rect {
+            origin: Vec2::new(80.0, -40.0),
+            size: Vec2::new(100.0, 80.0),
+            radius: CornerRadius::default(),
+        },
+        ElementStyle::default(),
+    );
+
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        CanvasView::open_board(
+            std::path::PathBuf::from("test.svg"),
+            std::path::PathBuf::from("."),
+            doc,
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    let bounds = view.read_with(cx, |v, _| {
+        v.canvas_bounds
+            .get()
+            .unwrap_or_else(|| Bounds::new(point(px(0.0), px(0.0)), size(px(800.0), px(600.0))))
+    });
+    view.update(cx, |v, _| {
+        v.canvas_bounds.set(Some(bounds));
+        v.pan = (0.0, 0.0);
+        v.zoom = 1.0;
+        v.tool = CanvasTool::Select;
+    });
+
+    let world_to_screen = |w: Vec2| {
+        point(
+            bounds.origin.x + px(f32::from(bounds.size.width) * 0.5 + w.x),
+            bounds.origin.y + px(f32::from(bounds.size.height) * 0.5 + w.y),
+        )
+    };
+
+    // 1. Right-click inside left_id selects it and opens the shape style context menu.
+    let inside_left = world_to_screen(Vec2::new(-130.0, 0.0));
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.on_right_mouse_down(
+                &MouseDownEvent {
+                    button: MouseButton::Right,
+                    position: inside_left,
+                    ..Default::default()
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.selected, vec![left_id]);
+        assert!(v.context_menu_pos.is_some());
+    });
+
+    // Applying a style change updates the right-clicked shape.
+    view.update(cx, |v, cx| {
+        v.apply_color(CanvasColor::Blue, cx);
+        v.apply_fill(FillStyle::Hatch, cx);
+    });
+    view.read_with(cx, |v, _| {
+        let el = v.doc.get(left_id).expect("left rect exists");
+        assert_eq!(el.style.stroke, CanvasColor::Blue);
+        assert_eq!(el.style.fill, FillStyle::Hatch);
+    });
+
+    // Right-clicking empty canvas dismisses the context menu.
+    let empty_pt = world_to_screen(Vec2::new(0.0, 220.0));
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.on_right_mouse_down(
+                &MouseDownEvent {
+                    button: MouseButton::Right,
+                    position: empty_pt,
+                    ..Default::default()
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    view.read_with(cx, |v, _| {
+        assert!(v.context_menu_pos.is_none());
+    });
+
+    // 2. Hovering the right edge of left_id in Select mode highlights an edge anchor point.
+    let left_right_edge = world_to_screen(Vec2::new(-80.0, 0.0));
+    let right_left_edge = world_to_screen(Vec2::new(80.0, 0.0));
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.selected.clear();
+            v.on_mouse_move(
+                &MouseMoveEvent {
+                    position: left_right_edge,
+                    ..Default::default()
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    view.read_with(cx, |v, _| {
+        let snap = v
+            .snap_preview
+            .expect("edge snap preview shown in Select mode");
+        assert_eq!(snap.binding.element_id, left_id);
+        assert_eq!(v.active_cursor(), gpui::CursorStyle::Crosshair);
+    });
+
+    // Dragging from left_id's edge to right_id's edge creates a bound connector.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.on_left_mouse_down(
+                &MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: left_right_edge,
+                    click_count: 1,
+                    ..Default::default()
+                },
+                window,
+                cx,
+            );
+            v.on_mouse_move(
+                &MouseMoveEvent {
+                    position: right_left_edge,
+                    pressed_button: Some(MouseButton::Left),
+                    ..Default::default()
+                },
+                window,
+                cx,
+            );
+            v.on_mouse_up(
+                &MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: right_left_edge,
+                    click_count: 1,
+                    ..Default::default()
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.tool, CanvasTool::Select);
+        let conn = v
+            .doc
+            .elements
+            .iter()
+            .find(|el| matches!(el.kind, ElementKind::Connector { .. }))
+            .expect("connector created from edge drag");
+        match conn.kind {
+            ElementKind::Connector {
+                start_binding,
+                end_binding,
+                ..
+            } => {
+                assert_eq!(start_binding.map(|b| b.element_id), Some(left_id));
+                assert_eq!(end_binding.map(|b| b.element_id), Some(right_id));
+            }
+            _ => unreachable!(),
+        }
+    });
+}

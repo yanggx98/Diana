@@ -20,6 +20,8 @@ pub(crate) fn editor_palette(cx: &App) -> Palette {
         highlight_color: crate::settings::highlight_color(cx),
         card_style: crate::settings::card_style(cx),
         canvas_frame_style: crate::settings::canvas_frame_style(cx),
+        canvas_stroke_feel: crate::settings::canvas_stroke_feel(cx),
+        canvas_stroke_brush: crate::settings::canvas_stroke_brush(cx),
         canvas_card_background,
         canvas_dot_color,
         link: t.link,

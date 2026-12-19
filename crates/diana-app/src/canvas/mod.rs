@@ -16,9 +16,9 @@ use std::{
 use diana_core::canvas::{
     ArrowHead, CanvasBackground, CanvasColor, CanvasDoc, CanvasElement, CanvasHistory,
     ConnectorBinding, ConnectorSnap, CornerRadius, DEFAULT_NOTE_CARD_SIZE, ElementKind,
-    ElementStyle, FillStyle, RectF, ResizeHandle, SmartGuideLine, StrokeFeel, StrokeWidth,
-    TextAlign, Vec2, decode_base64, doc_bounds, element_bounds, relative_board_note_path,
-    resolve_board_note_path, rewrite_board_note_links, to_svg,
+    ElementStyle, FillStyle, RectF, ResizeHandle, SmartGuideLine, StrokeBrush, StrokeFeel,
+    StrokeWidth, TextAlign, Vec2, decode_base64, doc_bounds, element_bounds,
+    relative_board_note_path, resolve_board_note_path, rewrite_board_note_links, to_svg_with_style,
 };
 use gpui::{
     AppContext as _, Bounds, ClipboardItem, Context, CursorStyle, Entity, EventEmitter,
@@ -225,6 +225,7 @@ pub struct CanvasView {
     pub(crate) snap_to_grid: bool,
     pub(crate) fullscreen: bool,
     pub(crate) style_popover_open: bool,
+    pub(crate) context_menu_pos: Option<Point<Pixels>>,
     pub(crate) note_picker_open: bool,
     pub(crate) note_picker_input: Option<Entity<InputState>>,
     pub(crate) _note_picker_sub: Option<Subscription>,
@@ -288,6 +289,7 @@ impl CanvasView {
             snap_to_grid: true,
             fullscreen: false,
             style_popover_open: false,
+            context_menu_pos: None,
             note_picker_open: false,
             note_picker_input: None,
             _note_picker_sub: None,
@@ -348,6 +350,7 @@ impl CanvasView {
             snap_to_grid: true,
             fullscreen: false,
             style_popover_open: false,
+            context_menu_pos: None,
             note_picker_open: false,
             note_picker_input: None,
             _note_picker_sub: None,
@@ -406,6 +409,7 @@ impl CanvasView {
             snap_to_grid: true,
             fullscreen: false,
             style_popover_open: false,
+            context_menu_pos: None,
             note_picker_open: false,
             note_picker_input: None,
             _note_picker_sub: None,
@@ -598,7 +602,10 @@ impl CanvasView {
             self.commit_card_edit(cx);
         }
         let export_dark = self.export_dark_theme(cx.theme().is_dark());
-        to_svg(&self.doc, export_dark)
+        let feel = crate::settings::canvas_stroke_feel(cx);
+        let brush = crate::settings::canvas_stroke_brush(cx);
+        self.doc.stroke_feel = feel;
+        to_svg_with_style(&self.doc, feel, brush, export_dark)
             .map(String::into_bytes)
             .map_err(|e| e.to_string())
     }
@@ -686,7 +693,10 @@ impl CanvasView {
             self.commit_card_edit(cx);
         }
         let export_dark = self.export_dark_theme(cx.theme().is_dark());
-        match to_svg(&self.doc, export_dark) {
+        let feel = crate::settings::canvas_stroke_feel(cx);
+        let brush = crate::settings::canvas_stroke_brush(cx);
+        self.doc.stroke_feel = feel;
+        match to_svg_with_style(&self.doc, feel, brush, export_dark) {
             Ok(svg) => {
                 self.history.mark_saved();
                 self.confirm_close = false;
@@ -717,8 +727,10 @@ impl CanvasView {
             self.commit_card_edit(cx);
         }
         let export_dark = self.export_dark_theme(cx.theme().is_dark());
-        let doc = self.doc.clone();
-        let Ok(png_bytes) = rasterize_doc_to_png(&doc, export_dark) else {
+        let mut doc = self.doc.clone();
+        doc.stroke_feel = crate::settings::canvas_stroke_feel(cx);
+        let brush = crate::settings::canvas_stroke_brush(cx);
+        let Ok(png_bytes) = rasterize_doc_to_png_with_brush(&doc, brush, export_dark) else {
             return;
         };
         let image = Image::from_bytes(ImageFormat::Png, png_bytes);
@@ -864,7 +876,11 @@ impl CanvasView {
             return CursorStyle::OpenHand;
         }
         if self.hovered_connector_endpoint.is_some()
-            || matches!(self.drag, Some(DragState::DragConnectorEndpoint { .. }))
+            || matches!(
+                self.drag,
+                Some(DragState::DragConnectorEndpoint { .. } | DragState::CreateShape { .. })
+            )
+            || (self.tool == CanvasTool::Select && self.snap_preview.is_some())
         {
             return CursorStyle::Crosshair;
         }
@@ -905,8 +921,18 @@ pub(crate) fn selection_accent_color(dark: bool) -> Hsla {
 }
 
 /// Rasterizes `doc` to a 2x-scaled PNG byte buffer using GPUI's [`SvgRenderer`] and `image`.
+#[cfg(test)]
 pub(crate) fn rasterize_doc_to_png(doc: &CanvasDoc, dark: bool) -> anyhow::Result<Vec<u8>> {
-    let svg = to_svg(doc, dark)?;
+    rasterize_doc_to_png_with_brush(doc, StrokeBrush::Default, dark)
+}
+
+/// Rasterizes `doc` with an explicit [`StrokeBrush`] to a 2x-scaled PNG byte buffer.
+pub(crate) fn rasterize_doc_to_png_with_brush(
+    doc: &CanvasDoc,
+    brush: StrokeBrush,
+    dark: bool,
+) -> anyhow::Result<Vec<u8>> {
+    let svg = to_svg_with_style(doc, doc.stroke_feel, brush, dark)?;
     let (vw, vh) = svg_dimensions(&svg).unwrap_or((320.0, 200.0));
     let scale = (2048.0 / vw.max(vh).max(1.0)).clamp(0.5, 2.0);
     let target_w = ((vw * scale).ceil() as i32).max(1);
@@ -1005,7 +1031,10 @@ impl Render for CanvasView {
         };
 
         self.sync_image_cache(cx);
-        let snapshot = render::CanvasPaintSnapshot::from_view(self, dark, bg, fg);
+        let stroke_feel = crate::settings::canvas_stroke_feel(cx);
+        let stroke_brush = crate::settings::canvas_stroke_brush(cx);
+        let snapshot =
+            render::CanvasPaintSnapshot::from_view(self, stroke_feel, stroke_brush, dark, bg, fg);
         let bounds_cell = self.canvas_bounds.clone();
 
         let drawing_surface = canvas(
@@ -1032,6 +1061,7 @@ impl Render for CanvasView {
         let top_right_pill = self.render_top_right_pill(cx);
         let bottom_left_pill = self.render_bottom_left_pill(cx);
         let context_bar = self.render_context_mini_bar(cx);
+        let shape_context_menu = self.render_shape_context_menu(cx);
         let confirm_dialog = (self.host_mode == CanvasHostMode::Modal && self.confirm_close)
             .then(|| self.render_confirm_close(cx));
 
@@ -1063,6 +1093,7 @@ impl Render for CanvasView {
                     .cursor(cursor)
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_left_mouse_down))
                     .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_middle_mouse_down))
+                    .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
                     .on_mouse_move(cx.listener(Self::on_mouse_move))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
                     .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
@@ -1076,6 +1107,8 @@ impl Render for CanvasView {
             .when_some(card_overlay, |d, overlay| d.child(overlay))
             // Contextual floating mini-bar above selected element(s)
             .when_some(context_bar, |d, bar| d.child(bar))
+            // Right-click context menu for changing shape styles
+            .when_some(shape_context_menu, |d, menu| d.child(menu))
             // Top-center compact tool pill
             .child(top_center_pill)
             // On-demand full style popover below top-center pill

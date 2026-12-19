@@ -10,11 +10,12 @@ use std::{collections::HashMap, sync::Arc};
 use diana_core::canvas::{
     ArrowHead, CanvasColor, CanvasDoc, CanvasElement, ConnectorSnap, ElementKind, FillStyle,
     GRID_STEP, HIGHLIGHTER_OPACITY, HIGHLIGHTER_WIDTH_MULTIPLIER, RectF, SHAPE_LABEL_FONT_SIZE,
-    SmartGuideLine, StrokeFeel, TextAlign as CanvasTextAlign, Vec2, arrowhead_geometry,
-    element_bounds, element_stroke_paths, element_visual_bounds, generate_fill_geometry,
+    SmartGuideLine, StrokeBrush, StrokeFeel, StrokePass, TextAlign as CanvasTextAlign, Vec2,
+    arrowhead_geometry, build_brush_geometry, element_bounds, element_fill_polygon,
+    element_stroke_passes, element_stroke_paths, element_visual_bounds, generate_fill_geometry,
     geometry::{
-        diamond_outline_polyline, ellipse_outline_polyline, sketch_open_arrowhead,
-        smooth_freehand_curves,
+        diamond_outline_polyline, ellipse_outline_polyline, sketch_filled_arrowhead_polygon,
+        sketch_open_arrowhead_passes, smooth_freehand_curves,
     },
     handle_positions, shape_snap_points,
 };
@@ -32,6 +33,8 @@ use super::{
 /// Immutable frame snapshot captured during `Render` and painted inside the GPUI `canvas` callback.
 pub(crate) struct CanvasPaintSnapshot {
     doc: CanvasDoc,
+    stroke_feel: StrokeFeel,
+    stroke_brush: StrokeBrush,
     pan: (f32, f32),
     zoom: f32,
     grid_mode: GridMode,
@@ -52,7 +55,14 @@ pub(crate) struct CanvasPaintSnapshot {
 }
 
 impl CanvasPaintSnapshot {
-    pub(crate) fn from_view(view: &CanvasView, dark: bool, bg: Hsla, fg: Hsla) -> Self {
+    pub(crate) fn from_view(
+        view: &CanvasView,
+        stroke_feel: StrokeFeel,
+        stroke_brush: StrokeBrush,
+        dark: bool,
+        bg: Hsla,
+        fg: Hsla,
+    ) -> Self {
         let editing_target = view.text_edit.as_ref().map(|e| e.target);
         let editing_card_id = view.card_edit.as_ref().map(|c| c.element_id);
         let preview_element = view.active_preview_element();
@@ -89,6 +99,8 @@ impl CanvasPaintSnapshot {
 
         Self {
             doc: view.doc.clone(),
+            stroke_feel,
+            stroke_brush,
             pan: view.pan,
             zoom: view.zoom,
             grid_mode: view.grid_mode,
@@ -140,7 +152,7 @@ impl CanvasPaintSnapshot {
             if self.editing_target == Some(TextEditTarget::ExistingText(el.id)) {
                 continue;
             }
-            if !element_visual_bounds(el, self.doc.stroke_feel).intersects(viewport_world) {
+            if !element_visual_bounds(el, self.stroke_feel).intersects(viewport_world) {
                 continue;
             }
             self.paint_element(el, &to_screen, window, cx);
@@ -302,7 +314,9 @@ impl CanvasPaintSnapshot {
                     window.paint_quad(dot);
                 }
                 pts => {
-                    if el.style.stroke_style.dash_pattern().is_none() {
+                    if self.stroke_brush == StrokeBrush::Default
+                        && el.style.stroke_style.dash_pattern().is_none()
+                    {
                         let curves = smooth_freehand_curves(pts);
                         if !curves.is_empty() {
                             let mut pb = round_stroke_builder(sw);
@@ -315,8 +329,15 @@ impl CanvasPaintSnapshot {
                             }
                         }
                     } else {
-                        let paths = element_stroke_paths(el, self.doc.stroke_feel);
-                        paint_polylines(&paths, sw, stroke_color, to_screen, window);
+                        let passes = element_stroke_passes(el, self.stroke_feel);
+                        self.paint_stroke_passes(
+                            &passes,
+                            el.style.stroke_width.px(),
+                            stroke_color,
+                            el.id,
+                            to_screen,
+                            window,
+                        );
                     }
                 }
             },
@@ -430,8 +451,15 @@ impl CanvasPaintSnapshot {
             ElementKind::Rect { .. }
             | ElementKind::Ellipse { .. }
             | ElementKind::Diamond { .. } => {
-                let paths = element_stroke_paths(el, self.doc.stroke_feel);
-                paint_polylines(&paths, sw, stroke_color, to_screen, window);
+                let passes = element_stroke_passes(el, self.stroke_feel);
+                self.paint_stroke_passes(
+                    &passes,
+                    el.style.stroke_width.px(),
+                    stroke_color,
+                    el.id,
+                    to_screen,
+                    window,
+                );
                 if let Some(label) = el.shape_label()
                     && self.editing_target != Some(TextEditTarget::ShapeLabel(el.id))
                 {
@@ -469,8 +497,15 @@ impl CanvasPaintSnapshot {
                 end_head,
                 ..
             } => {
-                let paths = element_stroke_paths(el, self.doc.stroke_feel);
-                paint_polylines(&paths, sw, stroke_color, to_screen, window);
+                let passes = element_stroke_passes(el, self.stroke_feel);
+                self.paint_stroke_passes(
+                    &passes,
+                    el.style.stroke_width.px(),
+                    stroke_color,
+                    el.id,
+                    to_screen,
+                    window,
+                );
                 self.paint_arrowhead(
                     ArrowPaint {
                         tip: *start,
@@ -531,22 +566,22 @@ impl CanvasPaintSnapshot {
             FillStyle::None => {}
             FillStyle::Tint => {
                 let color = rgba_to_hsla(el.style.stroke.tint_rgba(self.dark)).opacity(opacity);
-                self.paint_solid_shape_fill(&el.kind, color, to_screen, window);
+                self.paint_solid_shape_fill(el, color, to_screen, window);
             }
             FillStyle::Card => {
                 let color = rgba_to_hsla(CanvasColor::card_fill_rgba(self.dark)).opacity(opacity);
-                self.paint_solid_shape_fill(&el.kind, color, to_screen, window);
+                self.paint_solid_shape_fill(el, color, to_screen, window);
             }
             FillStyle::Solid => {
                 let color = rgba_to_hsla(el.style.stroke.stroke_rgba(self.dark)).opacity(opacity);
-                self.paint_solid_shape_fill(&el.kind, color, to_screen, window);
+                self.paint_solid_shape_fill(el, color, to_screen, window);
             }
             FillStyle::Hatch
             | FillStyle::CrossHatch
             | FillStyle::Dots
             | FillStyle::Zigzag
             | FillStyle::Marker => {
-                let geom = generate_fill_geometry(el, self.doc.stroke_feel);
+                let geom = generate_fill_geometry(el, self.stroke_feel);
                 if geom.strokes.is_empty() && geom.dots.is_empty() {
                     return;
                 }
@@ -577,12 +612,16 @@ impl CanvasPaintSnapshot {
 
     fn paint_solid_shape_fill(
         &self,
-        kind: &ElementKind,
+        el: &CanvasElement,
         color: Hsla,
         to_screen: &impl Fn(Vec2) -> Point<Pixels>,
         window: &mut Window,
     ) {
-        match kind {
+        if let Some(poly) = element_fill_polygon(el, self.stroke_feel) {
+            paint_filled_polygon(&poly, color, to_screen, window);
+            return;
+        }
+        match &el.kind {
             ElementKind::Rect {
                 origin,
                 size: sz,
@@ -630,16 +669,53 @@ impl CanvasPaintSnapshot {
             return;
         };
         if geom.filled {
-            paint_filled_polygon(&geom.points, arrow.color, to_screen, window);
-            let mut closed = geom.points;
+            let pts = if self.stroke_feel == StrokeFeel::Sketch {
+                sketch_filled_arrowhead_polygon(
+                    arrow.tip,
+                    arrow.from,
+                    arrow.head,
+                    arrow.world_sw,
+                    arrow.seed,
+                )
+                .unwrap_or(geom.points)
+            } else {
+                geom.points
+            };
+            paint_filled_polygon(&pts, arrow.color, to_screen, window);
+            let mut closed = pts;
             if let Some(&first) = closed.first() {
                 closed.push(first);
             }
             let edge_w = (arrow.screen_sw * 0.45).max(0.8);
             paint_polylines(&[closed], edge_w, arrow.color, to_screen, window);
-        } else if self.doc.stroke_feel == StrokeFeel::Sketch {
-            let strokes = sketch_open_arrowhead(arrow.tip, arrow.from, arrow.world_sw, arrow.seed);
-            paint_polylines(&strokes, arrow.screen_sw, arrow.color, to_screen, window);
+        } else if self.stroke_brush != StrokeBrush::Default {
+            let passes = if self.stroke_feel == StrokeFeel::Sketch {
+                sketch_open_arrowhead_passes(arrow.tip, arrow.from, arrow.world_sw, arrow.seed)
+            } else {
+                vec![
+                    StrokePass::primary(vec![geom.points[0], geom.points[1]]),
+                    StrokePass::primary(vec![geom.points[1], geom.points[2]]),
+                ]
+            };
+            self.paint_stroke_passes(
+                &passes,
+                arrow.world_sw,
+                arrow.color,
+                arrow.seed,
+                to_screen,
+                window,
+            );
+        } else if self.stroke_feel == StrokeFeel::Sketch {
+            let passes =
+                sketch_open_arrowhead_passes(arrow.tip, arrow.from, arrow.world_sw, arrow.seed);
+            self.paint_stroke_passes(
+                &passes,
+                arrow.world_sw,
+                arrow.color,
+                arrow.seed,
+                to_screen,
+                window,
+            );
         } else {
             paint_polylines(
                 &[geom.points],
@@ -648,6 +724,73 @@ impl CanvasPaintSnapshot {
                 to_screen,
                 window,
             );
+        }
+    }
+
+    fn paint_stroke_passes(
+        &self,
+        passes: &[StrokePass],
+        world_stroke_width: f32,
+        base_color: Hsla,
+        seed: u64,
+        to_screen: &impl Fn(Vec2) -> Point<Pixels>,
+        window: &mut Window,
+    ) {
+        if self.stroke_brush == StrokeBrush::Default {
+            let screen_base = (world_stroke_width * self.zoom).max(0.6);
+            paint_stroke_passes(passes, screen_base, base_color, to_screen, window);
+            return;
+        }
+        for (idx, pass) in passes.iter().enumerate() {
+            if pass.points.len() < 2 {
+                continue;
+            }
+            if matches!(
+                self.stroke_brush,
+                StrokeBrush::Crayon | StrokeBrush::OilPastel
+            ) && !pass.is_primary()
+            {
+                continue;
+            }
+            let pass_world_sw = (world_stroke_width * pass.width_scale).max(0.5);
+            let geom = build_brush_geometry(
+                &pass.points,
+                pass_world_sw,
+                self.stroke_brush,
+                seed.wrapping_add((idx as u64).wrapping_mul(997)),
+            );
+            for (poly, op) in geom.polygons {
+                let c = Hsla {
+                    a: (base_color.a * pass.opacity_scale * op).clamp(0.0, 1.0),
+                    ..base_color
+                };
+                paint_filled_polygon(&poly, c, to_screen, window);
+            }
+            for (line, ws, op) in geom.polylines {
+                let sw = (pass_world_sw * ws * self.zoom).max(0.5);
+                let c = Hsla {
+                    a: (base_color.a * pass.opacity_scale * op).clamp(0.0, 1.0),
+                    ..base_color
+                };
+                paint_polylines(&[line], sw, c, to_screen, window);
+            }
+            for (center, radius, op) in geom.dots {
+                let p = to_screen(center);
+                let r = (radius * self.zoom).max(0.55);
+                let c = Hsla {
+                    a: (base_color.a * pass.opacity_scale * op).clamp(0.0, 1.0),
+                    ..base_color
+                };
+                let mut dot = fill(
+                    Bounds::new(
+                        point(p.x - px(r), p.y - px(r)),
+                        size(px(r * 2.0), px(r * 2.0)),
+                    ),
+                    c,
+                );
+                dot.corner_radii = Corners::all(px(r * 0.35));
+                window.paint_quad(dot);
+            }
         }
     }
 
@@ -1143,6 +1286,33 @@ fn square_stroke_builder(width: f32) -> PathBuilder {
         line_join: LineJoin::Bevel,
         miter_limit: 4.0,
     }))
+}
+
+fn paint_stroke_passes(
+    passes: &[StrokePass],
+    base_stroke_width: f32,
+    base_color: Hsla,
+    to_screen: &impl Fn(Vec2) -> Point<Pixels>,
+    window: &mut Window,
+) {
+    for pass in passes {
+        if pass.points.len() < 2 {
+            continue;
+        }
+        let sw = (base_stroke_width * pass.width_scale).max(0.5);
+        let color = Hsla {
+            a: (base_color.a * pass.opacity_scale).clamp(0.0, 1.0),
+            ..base_color
+        };
+        let mut pb = round_stroke_builder(sw);
+        pb.move_to(to_screen(pass.points[0]));
+        for &pt in &pass.points[1..] {
+            pb.line_to(to_screen(pt));
+        }
+        if let Ok(path) = pb.build() {
+            window.paint_path(path, color);
+        }
+    }
 }
 
 fn paint_polylines(

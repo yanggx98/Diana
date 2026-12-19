@@ -171,6 +171,8 @@ impl Editor {
         loads: Vec<(String, std::path::PathBuf, u64)>,
         scale: f32,
         dark: bool,
+        stroke_feel: diana_core::canvas::StrokeFeel,
+        stroke_brush: diana_core::canvas::StrokeBrush,
         cx: &mut Context<Self>,
     ) {
         let render_scale = scale.max(1.0);
@@ -180,11 +182,19 @@ impl Editor {
                 let bytes = std::fs::read(&path).ok()?;
                 let text = std::str::from_utf8(&bytes).ok();
                 let editable_canvas = text.is_some_and(diana_core::canvas::svg::is_canvas_svg);
-                // Re-render editable Diana canvases for the active light/dark theme so semantic
-                // strokes remain crisp after theme switches.
+                // Re-render editable Diana canvases for the active light/dark theme, global
+                // stroke feel, and brush tip so embedded drawings reflect style changes immediately.
                 let themed_svg = if editable_canvas {
                     text.and_then(|s| diana_core::canvas::svg::from_svg(s).ok())
-                        .and_then(|doc| diana_core::canvas::svg::to_svg(&doc, dark).ok())
+                        .and_then(|doc| {
+                            diana_core::canvas::svg::to_svg_with_style(
+                                &doc,
+                                stroke_feel,
+                                stroke_brush,
+                                dark,
+                            )
+                            .ok()
+                        })
                 } else {
                     None
                 };

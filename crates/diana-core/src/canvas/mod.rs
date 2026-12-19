@@ -18,20 +18,24 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use geometry::{
-    AlignOp, ArrowHeadGeometry, ConnectorSnap, DistributeOp, FillGeometry, GRID_STEP, RectF,
-    ResizeHandle, SmartGuideLine, SmartGuideSnap, Vec2, align_elements, arrowhead_geometry,
-    bring_to_front, compute_smart_guides, connector_trimmed_endpoints, detach_bindings_for_deleted,
-    distribute_elements, doc_bounds, duplicate_elements, element_bounds, element_stroke_paths,
-    element_visual_bounds, elements_in_rect, estimate_text_size, expand_selection_with_groups,
-    generate_fill_geometry, group_elements, handle_position, handle_positions, hit_test,
-    hit_test_element, hit_test_handle, move_backward, move_forward, paste_elements, resize_element,
-    resize_element_from, resize_rect, resolve_anchor, send_to_back, shape_snap_points,
-    simplify_freehand, smooth_freehand_curves, snap_connector_to_shapes, snap_point, snap_rect,
-    snap_scalar, split_dashed_polyline, text_bounds, translate_element, ungroup_elements,
-    update_bound_connectors,
+    AlignOp, ArrowHeadGeometry, BrushGeometry, ConnectorSnap, DistributeOp, FillGeometry,
+    GRID_STEP, RectF, ResizeHandle, SmartGuideLine, SmartGuideSnap, StrokePass, Vec2,
+    align_elements, arrowhead_geometry, bring_to_front, build_brush_geometry, compute_smart_guides,
+    connector_trimmed_endpoints, detach_bindings_for_deleted, distribute_elements, doc_bounds,
+    duplicate_elements, element_bounds, element_fill_polygon, element_stroke_passes,
+    element_stroke_paths, element_visual_bounds, elements_in_rect, estimate_text_size,
+    expand_selection_with_groups, generate_fill_geometry, group_elements, handle_position,
+    handle_positions, hit_test, hit_test_element, hit_test_handle, move_backward, move_forward,
+    paste_elements, resize_element, resize_element_from, resize_rect, resolve_anchor, send_to_back,
+    shape_snap_points, simplify_freehand, smooth_freehand_curves, snap_connector_to_shapes,
+    snap_point, snap_rect, snap_scalar, split_dashed_polyline, text_bounds, translate_element,
+    ungroup_elements, update_bound_connectors,
 };
 pub use history::CanvasHistory;
-pub use svg::{METADATA_ID, decode_base64, encode_base64, from_svg, is_canvas_svg, to_svg};
+pub use svg::{
+    METADATA_ID, decode_base64, encode_base64, from_svg, is_canvas_svg, to_svg, to_svg_with_feel,
+    to_svg_with_style,
+};
 
 /// Current schema version embedded in SVG `<metadata id="diana-canvas-v1">`.
 pub const CANVAS_VERSION: u32 = 1;
@@ -212,6 +216,43 @@ impl StrokeFeel {
             Self::Sketch
         } else {
             Self::Crisp
+        }
+    }
+}
+
+/// Global brush tip texture applied to canvas strokes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StrokeBrush {
+    /// Clean uniform round-cap pen stroke.
+    #[default]
+    Default,
+    /// Grainy dry crayon with dense paper-tooth pigment stippling and fine chalky edges.
+    Crayon,
+    /// Rich, thick oil pastel with creamy opaque body, serrated paper edges, and tight edge flecks.
+    OilPastel,
+    /// 40-degree chisel-nib marker with calligraphic thin/thick directional contrast.
+    Marker,
+}
+
+impl StrokeBrush {
+    pub const ALL: [Self; 4] = [Self::Default, Self::Crayon, Self::OilPastel, Self::Marker];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Crayon => "crayon",
+            Self::OilPastel => "oil_pastel",
+            Self::Marker => "marker",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "crayon" => Self::Crayon,
+            "oil_pastel" | "oil-pastel" | "pastel" => Self::OilPastel,
+            "marker" | "chisel" => Self::Marker,
+            _ => Self::Default,
         }
     }
 }
