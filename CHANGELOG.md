@@ -7,6 +7,8 @@ may change behaviour).
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-20
+
 ### Added
 
 - Add a native vector **Custom Canvas** drawing modal (`/draw`, `/canvas`, `/画板`, or the note header button) that saves standalone, single-file editable `.svg` drawings in `assets/` using standard `![](assets/...)` Markdown image syntax with embedded `diana-canvas-v1` metadata. Includes an infinite pan/zoom canvas (`25%`–`400%`) with dots/lines/blank guides, toggleable `20 px` grid snapping and live smart alignment guides (`Alt` bypass), 11 tools (Select with marquee, group-aware selection, 8 circular resize handles, and direct connector endpoint handles; Hand; smoothed Freehand Pen; translucent wide-stroke square-nib Highlighter; Rectangle with 4 corner radii; Ellipse; Diamond; Line and Arrow with 4 independent start/end arrowheads and magnetic shape edge/vertex snapping that follows moves and resizes; transparent inline Chinese IME Text; multi-line Text Card; and sweep Eraser), transparent inline double-click / `Enter` centered shape labels on fillable shapes, grouping/ungrouping (`Ctrl+G` / `Ctrl+Shift+G`), copy/paste/duplicate (`Ctrl+C`/`V`/`D`), 6-way alignment and horizontal/vertical distribution, OS clipboard screenshot paste and drag-and-drop local image annotation (stored safely as inline Base64 raster `<image>` inside the SVG), an 8-color light/dark semantic palette, 9 flat fill styles (`None`, `Tint`, `Card`, `Hatch`, `CrossHatch`, `Dots`, `Solid`, `Zigzag`, `Marker`), 3 stroke widths, solid/dashed lines, deterministic `Crisp` and `Sketch` stroke feels (`canvas_stroke_feel`) and 4 embedded drawing frame styles (`canvas_frame_style`: Paper card, Dotted card, Dotted flat, Subtle tint) in **Settings > Editor**, undo/redo, minimal floating pill controls with a contextual selection bar and fullscreen toggle, unsaved-changes confirmation, PNG clipboard export, theme-aware note previews, and conflict-safe in-place re-editing (via hover button or image right-click menu) without modifying the `.md` file.
@@ -16,9 +18,7 @@ may change behaviour).
 ### Changed
 
 - Give oil pastel strokes uneven edges and tapered streaks of pigment that follow the drawing direction.
-
 - Give canvas crayon strokes broader, flat tips, denser pigment and fine, irregular gaps that reveal the paper.
-
 - Move canvas shape style (`canvas_stroke_feel`) and embedded drawing frame style (`canvas_frame_style`) into **Settings > Rendering style** with a live preview, add a global canvas brush selector (`canvas_stroke_brush`: Default, Crayon, Oil pastel, Marker), and apply both shape style and brush globally to all existing drawings, boards, and embedded note previews.
 - Upgrade `Sketch` canvas stroke rendering with cubic-Bézier lines, corner overshoots, primary/secondary pass weight and opacity differentiation, organic straight-plus-arc rounded rectangles, contour-matched solid fills, single-pass dashed strokes, and sketchy filled arrowheads.
 - Treat unfilled canvas shapes (`FillStyle::None`) identically to filled shapes during hit testing so clicking anywhere inside them selects or drags them.
@@ -321,7 +321,8 @@ built on gpui and gpui-kit.
 - Two fenced code blocks with nothing between them are drawn as two boxes.
 - The border and shadow of a picture as wide as the editor are no longer clipped at its edges.
 
-[Unreleased]: https://github.com/yanggx98/Diana/compare/v0.11.1...HEAD
+[Unreleased]: https://github.com/yanggx98/Diana/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/yanggx98/Diana/compare/v0.11.1...v0.12.0
 [0.11.1]: https://github.com/yanggx98/Diana/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/yanggx98/Diana/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/yanggx98/Diana/compare/v0.9.0...v0.10.0
