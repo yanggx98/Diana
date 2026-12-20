@@ -643,6 +643,16 @@ impl Editor {
                 CardAction::Refresh => self.refresh_card(start, cx),
                 CardAction::Copy => self.copy_card_url(start, cx),
             },
+            BlockAction::EditDrawing(line_idx) => {
+                if let Some(path) = self
+                    .layout
+                    .as_ref()
+                    .and_then(|layout| layout.lines.get(line_idx))
+                    .and_then(|line| self.editable_canvas_path_for_line(line))
+                {
+                    self.request_edit_drawing(path, cx);
+                }
+            }
         }
         true
     }

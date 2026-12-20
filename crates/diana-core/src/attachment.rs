@@ -4,11 +4,13 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    fs, io,
-    path::{Path, PathBuf},
+    fs,
+    io::{self, Write as _},
+    path::{Component, Path, PathBuf},
 };
 
 use chrono::{DateTime, Local};
+use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
 /// The folder (inside the note's folder) the images go in.
@@ -26,6 +28,10 @@ pub enum AttachmentError {
     OutsideVault,
     #[error("refusing to remove file outside an assets folder: {0}")]
     NotInAssets(PathBuf),
+    #[error("not an SVG file: {0}")]
+    NotSvg(PathBuf),
+    #[error("file changed on disk: {0}")]
+    Conflict(PathBuf),
     #[error("cannot move {path} to trash: {message}")]
     Trash { path: PathBuf, message: String },
     #[error("io error at {path}: {source}")]
@@ -94,6 +100,16 @@ pub fn image_extension(path: &Path) -> Option<String> {
 /// `Pasted image 20261128-153045` for a paste at `now` (the extension is added by the caller).
 pub fn pasted_name(now: DateTime<Local>) -> String {
     format!("Pasted image {}", now.format("%Y%m%d-%H%M%S"))
+}
+
+/// `Drawing 20261218-105000` for a canvas drawing saved at `now`.
+pub fn drawing_name(now: DateTime<Local>) -> String {
+    format!("Drawing {}", now.format("%Y%m%d-%H%M%S"))
+}
+
+/// SHA-256 digest of raw file bytes, used for conflict-checked drawing overwrites.
+pub fn hash_bytes(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
 }
 
 /// Escapes what would end or break a link destination (`%20` for a space), the way
@@ -228,6 +244,171 @@ pub fn store_all(
         .iter()
         .map(|source| store(vault_root, note_dir, source, now))
         .collect()
+}
+
+/// Atomically stores a new canvas SVG drawing in `note_dir/assets/` as
+/// `Drawing YYYYMMDD-HHMMSS.svg` (appending ` 2`, ` 3`, ... on collision, never overwriting an
+/// existing file). Writes to a temporary file first and links/renames without clobbering.
+pub fn store_drawing(
+    vault_root: &Path,
+    note_dir: &Path,
+    svg_bytes: &[u8],
+    now: DateTime<Local>,
+) -> Result<Stored, AttachmentError> {
+    if !note_dir.starts_with(vault_root)
+        || note_dir
+            .strip_prefix(vault_root)
+            .ok()
+            .is_some_and(|rel| rel.components().any(|c| matches!(c, Component::ParentDir)))
+    {
+        return Err(AttachmentError::OutsideVault);
+    }
+    if svg_bytes.len() as u64 > MAX_BYTES {
+        return Err(AttachmentError::TooBig(
+            (svg_bytes.len() as u64).div_ceil(1024 * 1024),
+        ));
+    }
+    let folder = note_dir.join(ASSETS_FOLDER);
+    fs::create_dir_all(&folder).map_err(|source| AttachmentError::Io {
+        path: folder.clone(),
+        source,
+    })?;
+
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".diana-drawing-")
+        .suffix(".tmp")
+        .tempfile_in(&folder)
+        .map_err(|source| AttachmentError::Io {
+            path: folder.clone(),
+            source,
+        })?;
+    tmp.write_all(svg_bytes)
+        .and_then(|()| tmp.flush())
+        .map_err(|source| AttachmentError::Io {
+            path: tmp.path().to_path_buf(),
+            source,
+        })?;
+
+    let stem = drawing_name(now);
+    for n in 1u32.. {
+        let name = if n == 1 {
+            format!("{stem}.svg")
+        } else {
+            format!("{stem} {n}.svg")
+        };
+        let path = folder.join(&name);
+        match tmp.persist_noclobber(&path) {
+            Ok(_) => {
+                return Ok(Stored {
+                    link: format!("{ASSETS_FOLDER}/{}", encode_link(&name)),
+                    alt: String::new(),
+                    path,
+                    is_image: true,
+                });
+            }
+            Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => {
+                tmp = err.file;
+                continue;
+            }
+            Err(err) => {
+                return Err(AttachmentError::Io {
+                    path,
+                    source: err.error,
+                });
+            }
+        }
+    }
+    unreachable!("the loop only ends by returning")
+}
+
+/// Atomically stores a new canvas SVG drawing in `note_dir/assets/` using the current local time
+/// (see [`store_drawing`]).
+pub fn store_drawing_now(
+    vault_root: &Path,
+    note_dir: &Path,
+    svg_bytes: &[u8],
+) -> Result<Stored, AttachmentError> {
+    store_drawing(vault_root, note_dir, svg_bytes, Local::now())
+}
+
+/// Atomically overwrites an existing `.svg` drawing inside a vault `assets/` folder, but only if
+/// the current file on disk still matches `expected_hash`. Returns the new SHA-256 hash on
+/// success, or [`AttachmentError::Conflict`] if the file changed or disappeared on disk.
+pub fn overwrite_drawing_checked(
+    vault_root: &Path,
+    path: &Path,
+    expected_hash: [u8; 32],
+    svg_bytes: &[u8],
+) -> Result<[u8; 32], AttachmentError> {
+    if !path.starts_with(vault_root) {
+        return Err(AttachmentError::OutsideVault);
+    }
+    let rel = path
+        .strip_prefix(vault_root)
+        .map_err(|_| AttachmentError::OutsideVault)?;
+    if rel.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(AttachmentError::OutsideVault);
+    }
+    let in_assets = rel.parent().is_some_and(|p| {
+        p.components().any(|c| {
+            matches!(
+                c,
+                Component::Normal(s) if s.to_string_lossy().eq_ignore_ascii_case(ASSETS_FOLDER)
+            )
+        })
+    });
+    if !in_assets {
+        return Err(AttachmentError::NotInAssets(path.to_path_buf()));
+    }
+    if !path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+    {
+        return Err(AttachmentError::NotSvg(path.to_path_buf()));
+    }
+    if svg_bytes.len() as u64 > MAX_BYTES {
+        return Err(AttachmentError::TooBig(
+            (svg_bytes.len() as u64).div_ceil(1024 * 1024),
+        ));
+    }
+
+    match fs::read(path) {
+        Ok(current) if hash_bytes(&current) == expected_hash => {}
+        Ok(_) => return Err(AttachmentError::Conflict(path.to_path_buf())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(AttachmentError::Conflict(path.to_path_buf()));
+        }
+        Err(source) => {
+            return Err(AttachmentError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    }
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| AttachmentError::NotInAssets(path.to_path_buf()))?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".diana-drawing-")
+        .suffix(".tmp")
+        .tempfile_in(parent)
+        .map_err(|source| AttachmentError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    tmp.write_all(svg_bytes)
+        .and_then(|()| tmp.flush())
+        .map_err(|source| AttachmentError::Io {
+            path: tmp.path().to_path_buf(),
+            source,
+        })?;
+    tmp.persist(path).map_err(|err| AttachmentError::Io {
+        path: path.to_path_buf(),
+        source: err.error,
+    })?;
+
+    Ok(hash_bytes(svg_bytes))
 }
 
 /// An image file inside an `assets/` folder that no Markdown note in the vault references.
@@ -586,6 +767,95 @@ mod tests {
         assert!(matches!(
             trash_attachments(root, &[non_assets]),
             Err(AttachmentError::NotInAssets(_))
+        ));
+    }
+
+    #[test]
+    fn store_drawing_uses_timestamp_naming_never_overwrites_and_returns_image_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let svg1 = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><!-- v1 --></svg>";
+        let svg2 = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><!-- v2 --></svg>";
+
+        let first = store_drawing(root, root, svg1, at()).unwrap();
+        assert!(first.is_image);
+        assert!(first.alt.is_empty());
+        assert_eq!(first.path, root.join("assets/Drawing 20261128-153045.svg"));
+        assert_eq!(first.link, "assets/Drawing%2020261128-153045.svg");
+        assert_eq!(
+            first.markdown(),
+            "![](assets/Drawing%2020261128-153045.svg)"
+        );
+        assert_eq!(fs::read(&first.path).unwrap(), svg1);
+
+        let second = store_drawing(root, root, svg2, at()).unwrap();
+        assert_eq!(
+            second.path,
+            root.join("assets/Drawing 20261128-153045 2.svg")
+        );
+        assert_eq!(fs::read(&first.path).unwrap(), svg1);
+        assert_eq!(fs::read(&second.path).unwrap(), svg2);
+
+        // Outside vault is refused
+        let outside = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            store_drawing(root, outside.path(), svg1, at()),
+            Err(AttachmentError::OutsideVault)
+        ));
+    }
+
+    #[test]
+    fn overwrite_drawing_checked_enforces_hash_and_location_safety() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let svg_v1 = b"<svg><!-- v1 --></svg>";
+        let svg_v2 = b"<svg><!-- v2 --></svg>";
+        let svg_v3 = b"<svg><!-- v3 --></svg>";
+
+        let stored = store_drawing(root, root, svg_v1, at()).unwrap();
+        let h1 = hash_bytes(svg_v1);
+        let h2 = overwrite_drawing_checked(root, &stored.path, h1, svg_v2).unwrap();
+        assert_eq!(h2, hash_bytes(svg_v2));
+        assert_eq!(fs::read(&stored.path).unwrap(), svg_v2);
+
+        // Stale hash is refused without modifying disk
+        assert!(matches!(
+            overwrite_drawing_checked(root, &stored.path, h1, svg_v3),
+            Err(AttachmentError::Conflict(_))
+        ));
+        assert_eq!(fs::read(&stored.path).unwrap(), svg_v2);
+
+        // Missing file returns Conflict
+        let missing = root.join("assets/missing.svg");
+        assert!(matches!(
+            overwrite_drawing_checked(root, &missing, h2, svg_v3),
+            Err(AttachmentError::Conflict(_))
+        ));
+
+        // File outside assets/ is refused
+        let outside_assets = root.join("root.svg");
+        fs::write(&outside_assets, svg_v1).unwrap();
+        assert!(matches!(
+            overwrite_drawing_checked(root, &outside_assets, h1, svg_v2),
+            Err(AttachmentError::NotInAssets(_))
+        ));
+
+        // Non-SVG inside assets/ is refused
+        let png = root.join("assets/pic.png");
+        fs::write(&png, b"png").unwrap();
+        assert!(matches!(
+            overwrite_drawing_checked(root, &png, hash_bytes(b"png"), svg_v2),
+            Err(AttachmentError::NotSvg(_))
+        ));
+
+        // Outside vault is refused
+        let outside = tempfile::tempdir().unwrap();
+        let outside_svg = outside.path().join("assets/a.svg");
+        fs::create_dir_all(outside_svg.parent().unwrap()).unwrap();
+        fs::write(&outside_svg, svg_v1).unwrap();
+        assert!(matches!(
+            overwrite_drawing_checked(root, &outside_svg, h1, svg_v2),
+            Err(AttachmentError::OutsideVault)
         ));
     }
 }

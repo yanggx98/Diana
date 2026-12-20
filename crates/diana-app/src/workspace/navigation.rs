@@ -101,12 +101,12 @@ impl Workspace {
         }
     }
 
-    /// Opens the note at `path` (and unfolds the folders above it) if the tree has it.
+    /// Opens the note or standalone board at `path` (and unfolds the folders above it) if the tree has it.
     pub(super) fn restore_note(&mut self, path: &Path, cx: &mut Context<Self>) {
         let Some(note) = self
             .tree
             .as_ref()
-            .and_then(|tree| tree.find_note(path))
+            .and_then(|tree| tree.find_entry(path))
             .cloned()
         else {
             return;
@@ -162,6 +162,8 @@ impl Workspace {
                         }
                         this.refresh_backlinks(cx);
                         this.refresh_tag_index(cx);
+                        this.refresh_board_available_notes(cx);
+                        this.refresh_board_note_previews(cx);
                         if let Some(path) = this.restore.take() {
                             this.restore_note(&path, cx);
                         }
@@ -188,9 +190,7 @@ impl Workspace {
             self.session.pending_select = Some(note);
             return;
         }
-        if let Some(editor) = self.session.editor()
-            && editor.read(cx).doc().is_modified()
-        {
+        if self.session.is_modified(cx) {
             if self.session.save.blocks_switching() {
                 self.status = Some(tr("unsaved_switch").into());
                 cx.notify();
@@ -208,6 +208,9 @@ impl Workspace {
         self.scroll_velocity = 0.0;
         self.indexes.clear_backlinks();
         self.overlays.dialog = None;
+        self.overlays.canvas = None;
+        self.overlays.pending_drawing = false;
+        self.overlays.pending_edit_drawing = None;
         self.animation.reset_indicator();
         cx.notify();
     }
@@ -338,6 +341,9 @@ impl Workspace {
                 self.overlays.menu = None;
                 self.overlays.emoji_picker = None;
                 self.overlays.search_panel = None;
+                self.overlays.canvas = None;
+                self.overlays.pending_drawing = false;
+                self.overlays.pending_edit_drawing = None;
                 self.git_panel = None;
                 self.git_open = false;
                 self.git_toggled = false;
@@ -377,6 +383,9 @@ impl Workspace {
         self.overlays.dismiss_handle_menus();
         self.prop_edit = None;
         self.overlays.lightbox = None;
+        self.overlays.canvas = None;
+        self.overlays.pending_drawing = false;
+        self.overlays.pending_edit_drawing = None;
         self.animation.reset_indicator();
         self.overlays.dialog = None;
         self.find_bar = None;

@@ -14,8 +14,12 @@ impl Editor {
             });
         }
         let image = line.display.as_ref()?.block.image.as_ref()?;
-        let image::ImageState::Ready { data, size } =
-            self.images.borrow().get(&image.source).cloned()?
+        let image::ImageState::Ready {
+            data,
+            size,
+            is_svg,
+            editable_canvas,
+        } = self.images.borrow().get(&image.source).cloned()?
         else {
             return None;
         };
@@ -23,7 +27,7 @@ impl Editor {
             data,
             size,
             alt: image.alt.clone(),
-            surface: false,
+            surface: is_svg || editable_canvas,
         })
     }
 
@@ -157,5 +161,168 @@ impl Editor {
     /// The picture that was just clicked (see [`EditorEvent::ImageClick`]).
     pub fn take_enlarged(&mut self) -> Option<Enlarged> {
         self.enlarged.take()
+    }
+
+    /// Loads local `.svg` files off the UI thread, detecting Diana canvas metadata and
+    /// rasterizing via GPUI's `SvgRenderer` at `scale` so updated drawings refresh immediately
+    /// without stale asset-cache entries.
+    pub(super) fn queue_svg_images(
+        &mut self,
+        loads: Vec<(String, std::path::PathBuf, u64)>,
+        scale: f32,
+        dark: bool,
+        stroke_feel: diana_core::canvas::StrokeFeel,
+        stroke_brush: diana_core::canvas::StrokeBrush,
+        cx: &mut Context<Self>,
+    ) {
+        let render_scale = scale.max(1.0);
+        for (source, path, generation) in loads {
+            let svg_renderer = cx.svg_renderer();
+            let task = cx.background_executor().spawn(async move {
+                let bytes = std::fs::read(&path).ok()?;
+                let text = std::str::from_utf8(&bytes).ok();
+                let editable_canvas = text.is_some_and(diana_core::canvas::svg::is_canvas_svg);
+                // Re-render editable Diana canvases for the active light/dark theme, global
+                // stroke feel, and brush tip so embedded drawings reflect style changes immediately.
+                let themed_svg = if editable_canvas {
+                    text.and_then(|s| diana_core::canvas::svg::from_svg(s).ok())
+                        .and_then(|doc| {
+                            diana_core::canvas::svg::to_svg_with_style(
+                                &doc,
+                                stroke_feel,
+                                stroke_brush,
+                                dark,
+                            )
+                            .ok()
+                        })
+                } else {
+                    None
+                };
+                let render_bytes = themed_svg
+                    .as_deref()
+                    .map_or(bytes.as_slice(), str::as_bytes);
+                let data = svg_renderer
+                    .render_single_frame(render_bytes, render_scale)
+                    .ok()?;
+                let natural = data.size(0);
+                let size = (
+                    natural.width.0 as f32 / render_scale,
+                    natural.height.0 as f32 / render_scale,
+                );
+                Some((data, size, editable_canvas))
+            });
+            cx.spawn(async move |this, cx| {
+                let result = task.await;
+                let _ = this.update(cx, |editor, cx| {
+                    let state = match result {
+                        Some((data, size, editable_canvas)) => image::ImageState::Ready {
+                            data,
+                            size,
+                            is_svg: true,
+                            editable_canvas,
+                        },
+                        None => image::ImageState::Failed,
+                    };
+                    if editor
+                        .images
+                        .borrow_mut()
+                        .finish_svg_load(&source, generation, state)
+                    {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Drops any cached image matching `target` (either a Markdown source string such as
+    /// `"assets/Drawing%201.svg"` or a resolved filesystem path) from the editor's image store
+    /// and GPUI's asset cache so the next paint re-reads it from disk without touching the note.
+    pub fn invalidate_image(
+        &mut self,
+        target: impl AsRef<std::path::Path>,
+        cx: &mut Context<Self>,
+    ) {
+        let target = target.as_ref();
+        let paths = {
+            let mut store = self.images.borrow_mut();
+            let before = store.revision;
+            let paths = store.invalidate(target);
+            if store.revision == before {
+                store.revision += 1;
+            }
+            paths
+        };
+        if paths.is_empty() && target.is_absolute() {
+            let resource = gpui::Resource::Path(std::sync::Arc::from(target));
+            cx.remove_asset::<gpui::ImageAssetLoader>(&resource);
+        } else {
+            for path in paths {
+                let resource = gpui::Resource::Path(std::sync::Arc::from(path.as_path()));
+                cx.remove_asset::<gpui::ImageAssetLoader>(&resource);
+            }
+        }
+        self.version += 1;
+        cx.notify();
+    }
+
+    /// If `line` displays a decoded local Diana canvas SVG, returns its resolved path on disk.
+    pub(super) fn editable_canvas_path_for_line(
+        &self,
+        line: &layout::LineLayout,
+    ) -> Option<std::path::PathBuf> {
+        if line.diagram_start.is_some() || line.image.is_none() {
+            return None;
+        }
+        let img = line.display.as_ref()?.block.image.as_ref()?;
+        let store = self.images.borrow();
+        if !store.editable_canvas(&img.source) {
+            return None;
+        }
+        let base = store.base_dir.as_deref()?;
+        image::resolve(base, &img.source)
+    }
+
+    /// If the top-level block at `block_index` is an editable Diana canvas SVG picture, returns
+    /// its resolved path on disk (for the block context menu).
+    pub fn editable_canvas_for_block(&self, block_index: usize) -> Option<std::path::PathBuf> {
+        let blocks = self.blocks()?;
+        let block = blocks.get(block_index)?;
+        let layout = self.layout.as_ref()?;
+        let line_idx = layout.line_for_index(block.range.start)?;
+        self.editable_canvas_path_for_line(layout.lines.get(line_idx)?)
+    }
+
+    /// Requests opening the lightbox for the image block at `block_index`, if decoded.
+    pub fn enlarge_block(&mut self, block_index: usize, cx: &mut Context<Self>) -> bool {
+        let Some(picture) = (|| {
+            let blocks = self.blocks()?;
+            let block = blocks.get(block_index)?;
+            let layout = self.layout.as_ref()?;
+            let line_idx = layout.line_for_index(block.range.start)?;
+            self.enlarged_for_line(layout.lines.get(line_idx)?)
+        })() else {
+            return false;
+        };
+        self.enlarged = Some(picture);
+        cx.emit(EditorEvent::ImageClick);
+        true
+    }
+
+    /// Records the editable canvas path requested by the user and notifies the host.
+    pub(crate) fn request_edit_drawing(
+        &mut self,
+        path: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_edit_drawing = Some(path);
+        cx.emit(EditorEvent::EditDrawing);
+    }
+
+    /// The editable canvas SVG path whose "Edit" button was clicked (see
+    /// [`EditorEvent::EditDrawing`]).
+    pub fn take_edit_drawing(&mut self) -> Option<std::path::PathBuf> {
+        self.pending_edit_drawing.take()
     }
 }

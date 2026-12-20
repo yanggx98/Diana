@@ -192,7 +192,8 @@ impl Workspace {
                 .child(icon(name))
                 .child(label)
         };
-        let (note_in, folder_in, rename_folder, icon_folder, delete_folder) = (
+        let (note_in, board_in, folder_in, rename_folder, icon_folder, delete_folder) = (
+            folder.clone(),
             folder.clone(),
             folder.clone(),
             folder.clone(),
@@ -224,6 +225,14 @@ impl Workspace {
                             this.create_note_in(note_in.clone(), cx)
                         }),
                     ))
+                    .child(
+                        item("fmenu-board", IconName::LayoutDashboard, tr("new_board")).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.sidebar.expanded.insert(board_in.clone());
+                                this.create_board_in(board_in.clone(), cx)
+                            }),
+                        ),
+                    )
                     .child(
                         item("fmenu-folder", IconName::Folder, tr("new_folder")).on_click(
                             cx.listener(move |this, _, window, cx| {

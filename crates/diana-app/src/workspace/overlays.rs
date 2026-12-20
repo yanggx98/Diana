@@ -11,6 +11,10 @@ pub(super) struct OverlayState {
     /// The slash menu's Emoji command ran: open the picker at the next frame (it needs the
     /// window, which the editor's events do not carry).
     pub(super) pending_emoji: bool,
+    /// The slash menu's Drawing command ran: open a new canvas on the next frame.
+    pub(super) pending_drawing: bool,
+    /// An editable canvas SVG's Edit button was clicked: open it on the next frame.
+    pub(super) pending_edit_drawing: Option<PathBuf>,
     pub(super) pending_callout_icon: Option<usize>,
     /// The note the user is asked to confirm moving to the trash.
     pub(super) delete: Option<Note>,
@@ -30,6 +34,8 @@ pub(super) struct OverlayState {
     pub(super) dialog: Option<ConflictDialog>,
     /// Open link graph overlay, if any.
     pub(super) graph: Option<OpenGraph>,
+    /// Open vector drawing canvas overlay, if any.
+    pub(super) canvas: Option<OpenCanvas>,
     /// A picture shown large over the note (clicked in the text), and whether it still has to
     /// take the focus (that needs the window, so it is done at the next frame).
     pub(super) lightbox: Option<Lightbox>,
@@ -47,6 +53,7 @@ impl OverlayState {
             || self.emoji_picker.is_some()
             || self.search_panel.is_some()
             || self.graph.is_some()
+            || self.canvas.is_some()
             || self.delete.is_some()
             || self.delete_folder.is_some()
             || self.lightbox.is_some()

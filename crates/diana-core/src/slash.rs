@@ -62,6 +62,8 @@ pub enum SlashAction {
     Table,
     Divider,
     Image,
+    /// Not a text edit: the app opens the vector drawing canvas overlay.
+    Drawing,
     /// Not a text edit: the app opens a file picker to upload and link attachments.
     Attachment,
     Link,
@@ -80,6 +82,7 @@ impl SlashAction {
         !matches!(
             self,
             Self::Image
+                | Self::Drawing
                 | Self::Attachment
                 | Self::Link
                 | Self::Properties
@@ -231,6 +234,13 @@ static COMMANDS: &[SlashCommand] = &[
         hint: "![]()",
         keywords: &["image", "picture", "img", "图片"],
         action: SlashAction::Image,
+    },
+    SlashCommand {
+        id: "drawing",
+        title: "Drawing",
+        hint: "canvas",
+        keywords: &["draw", "canvas", "board", "画板", "涂鸦"],
+        action: SlashAction::Drawing,
     },
     SlashCommand {
         id: "attachment",
@@ -519,7 +529,8 @@ pub fn apply(
 ) -> Option<FormatEdit> {
     if matches!(
         action,
-        SlashAction::Emoji
+        SlashAction::Drawing
+            | SlashAction::Emoji
             | SlashAction::Attachment
             | SlashAction::Properties
             | SlashAction::FormatSpacing
@@ -591,7 +602,8 @@ pub fn apply(
         SlashAction::Divider => return Some(divider(text, trigger, caret, &line, p)),
         SlashAction::Image => ("![]()".into(), 2..2),
         SlashAction::Link => ("[]()".into(), 1..1),
-        SlashAction::Emoji
+        SlashAction::Drawing
+        | SlashAction::Emoji
         | SlashAction::Attachment
         | SlashAction::Properties
         | SlashAction::FormatSpacing => return None,
@@ -862,7 +874,14 @@ mod tests {
         let inline: Vec<_> = filter("", false).iter().map(|c| c.id).collect();
         assert_eq!(
             inline,
-            ["image", "attachment", "link", "properties", "emoji"]
+            [
+                "image",
+                "drawing",
+                "attachment",
+                "link",
+                "properties",
+                "emoji"
+            ]
         );
     }
 
@@ -969,6 +988,31 @@ mod tests {
         assert_eq!(
             run("> [!tip] Title\n> /co‸", "code"),
             "> [!tip] Title\n> ```\n> ‸\n> ```"
+        );
+    }
+
+    #[test]
+    fn drawing_command_matches_keywords_and_is_non_block_non_text_edit() {
+        assert!(!SlashAction::Drawing.is_block());
+        for query in ["draw", "canvas", "board", "画板", "涂鸦"] {
+            let input = format!("/{query}");
+            let t = trigger(&input, input.len(), &[]).expect("trigger");
+            let hits = filter_for(&t);
+            assert!(
+                hits.iter().any(|c| c.action == SlashAction::Drawing),
+                "expected Drawing for query {query:?}, got {hits:?}"
+            );
+            assert_eq!(hits[0].action, SlashAction::Drawing, "query {query:?}");
+            assert_eq!(apply(&input, &t, input.len(), SlashAction::Drawing), None);
+        }
+        // Works mid-sentence too because it is not a block command
+        let (text, caret) = split("see /draw‸");
+        let t = trigger(&text, caret, &[]).expect("trigger");
+        assert!(!t.block_ok);
+        assert!(
+            filter_for(&t)
+                .iter()
+                .any(|c| c.action == SlashAction::Drawing)
         );
     }
 }

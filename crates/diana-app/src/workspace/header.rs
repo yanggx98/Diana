@@ -21,6 +21,7 @@ impl Workspace {
             .and_then(|n| self.note_icons.get(&n.path))
             .cloned();
         let subtitle = self.subtitle();
+        let is_board = self.session.is_board();
         let view = self.view;
         let t = cx.theme();
 
@@ -124,30 +125,32 @@ impl Workspace {
                                 .child(subtitle),
                         ),
                 )
-                .child(
-                    h_flex()
-                        .relative()
-                        .occlude()
-                        .p(seg_pad)
-                        .gap(seg_gap)
-                        .rounded(t.radius)
-                        .border_1()
-                        .border_color(t.border)
-                        .child(pill)
-                        .child(mode_button(
-                            "view-source",
-                            tr("source_view"),
-                            IconName::Code,
-                            ViewMode::Source,
-                        ))
-                        .child(mode_button(
-                            "view-live",
-                            tr("live_view"),
-                            IconName::Eye,
-                            ViewMode::Live,
-                        )),
-                )
-                .when(crate::sound::settings(cx).enabled, |d| {
+                .when(!is_board, |d| {
+                    d.child(
+                        h_flex()
+                            .relative()
+                            .occlude()
+                            .p(seg_pad)
+                            .gap(seg_gap)
+                            .rounded(t.radius)
+                            .border_1()
+                            .border_color(t.border)
+                            .child(pill)
+                            .child(mode_button(
+                                "view-source",
+                                tr("source_view"),
+                                IconName::Code,
+                                ViewMode::Source,
+                            ))
+                            .child(mode_button(
+                                "view-live",
+                                tr("live_view"),
+                                IconName::Eye,
+                                ViewMode::Live,
+                            )),
+                    )
+                })
+                .when(!is_board && crate::sound::settings(cx).enabled, |d| {
                     let muted = crate::sound::settings(cx).muted;
                     let sound_icon = if muted {
                         IconName::VolumeX
@@ -170,20 +173,32 @@ impl Workspace {
                         ),
                     )
                 })
-                .child(
-                    div().occlude().child(
-                        icon_button("find-in-note", IconName::Search)
-                            .tooltip(tr("find_in_note"))
-                            .selected(self.find_bar.is_some())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if this.find_bar.is_some() {
-                                    this.close_find(window, cx);
-                                } else {
-                                    this.open_find(window, cx);
-                                }
-                            })),
-                    ),
-                )
+                .when(!is_board, |d| {
+                    d.child(
+                        div().occlude().child(
+                            icon_button("insert-drawing", IconName::PenTool)
+                                .tooltip(tr("canvas_insert_drawing"))
+                                .selected(self.overlays.canvas.is_some())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_new_canvas(window, cx);
+                                })),
+                        ),
+                    )
+                    .child(
+                        div().occlude().child(
+                            icon_button("find-in-note", IconName::Search)
+                                .tooltip(tr("find_in_note"))
+                                .selected(self.find_bar.is_some())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if this.find_bar.is_some() {
+                                        this.close_find(window, cx);
+                                    } else {
+                                        this.open_find(window, cx);
+                                    }
+                                })),
+                        ),
+                    )
+                })
                 .child(
                     div().occlude().child(
                         icon_button("toggle-graph", IconName::Link)
@@ -194,18 +209,20 @@ impl Workspace {
                             })),
                     ),
                 )
-                .child(
-                    div().occlude().child(
-                        icon_button("toggle-outline", IconName::List)
-                            .tooltip(tr("outline"))
-                            .selected(self.animation.outline.target_on())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let next = !this.animation.outline.target_on();
-                                this.animation.outline.set_target(next);
-                                this.kick_animation(window, cx);
-                            })),
-                    ),
-                )
+                .when(!is_board, |d| {
+                    d.child(
+                        div().occlude().child(
+                            icon_button("toggle-outline", IconName::List)
+                                .tooltip(tr("outline"))
+                                .selected(self.animation.outline.target_on())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let next = !this.animation.outline.target_on();
+                                    this.animation.outline.set_target(next);
+                                    this.kick_animation(window, cx);
+                                })),
+                        ),
+                    )
+                })
                 .when(!peek, |d| {
                     d.child(
                         div().occlude().child(
@@ -291,9 +308,15 @@ impl Workspace {
             return div().into_any_element();
         };
         let icon = self.note_icons.get(&note.path).cloned();
+        let left_inset = if self.view == ViewMode::Live {
+            crate::editor::BlockMetrics::HANDLE_WIDTH
+        } else {
+            0.0
+        };
         v_flex()
             .h(px(TITLE_BLOCK_HEIGHT))
             .flex_none()
+            .pl(px(left_inset))
             .child(
                 h_flex()
                     .h(px(48.0))

@@ -3155,3 +3155,137 @@ fn callout_visual_span_and_nested_code_selection_bounds(cx: &mut TestAppContext)
         ));
     });
 }
+
+#[gpui::test]
+fn editable_canvas_svg_shows_hover_edit_button_while_plain_svg_does_not(cx: &mut TestAppContext) {
+    use diana_core::canvas::{
+        CanvasDoc, CornerRadius, ElementKind, ElementStyle, StrokeFeel, Vec2, to_svg,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = CanvasDoc::new(StrokeFeel::Crisp);
+    doc.push(
+        ElementKind::Rect {
+            origin: Vec2::new(0.0, 0.0),
+            size: Vec2::new(120.0, 80.0),
+            radius: CornerRadius::Medium,
+        },
+        ElementStyle::default(),
+    );
+    let canvas_svg = to_svg(&doc, false).unwrap();
+    let plain_svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"><rect width="120" height="80" fill="red"/></svg>"#;
+
+    let canvas_path = dir.path().join("drawing.svg");
+    let plain_path = dir.path().join("plain.svg");
+    std::fs::write(&canvas_path, &canvas_svg).unwrap();
+    std::fs::write(&plain_path, plain_svg).unwrap();
+
+    let (editor, cx) = setup_live("![](drawing.svg)\n\n![](plain.svg)\n\nbelow", cx);
+    let edited_events = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let seen = edited_events.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(&editor, move |_, event: &EditorEvent, _| {
+            if *event == EditorEvent::EditDrawing {
+                seen.set(seen.get() + 1);
+            }
+        })
+        .detach();
+    });
+    editor.update(cx, |e, cx| {
+        e.set_base_dir(Some(dir.path().to_path_buf()), cx)
+    });
+    let end = editor.read_with(cx, |e, _| e.doc().text().len());
+    caret_to(&editor, end, cx);
+    settle(cx);
+
+    // Verify metadata detection differentiates Diana canvas SVGs from ordinary SVGs.
+    editor.read_with(cx, |e, _| {
+        let store = e.images.borrow();
+        assert!(store.editable_canvas("drawing.svg"));
+        assert!(!store.editable_canvas("plain.svg"));
+    });
+
+    // Hovering the plain SVG produces no EditDrawing control.
+    let plain_center = editor.read_with(cx, |e, _| {
+        let bounds = e.last_bounds.unwrap();
+        let line = &e.layout.as_ref().unwrap().lines[2];
+        let slot = line.image.as_ref().unwrap();
+        bounds.origin
+            + point(
+                line.x + px(image::INSET) + slot.width * 0.5,
+                line.y + line.pad_top + slot.height * 0.5,
+            )
+    });
+    cx.simulate_mouse_move(plain_center, None, gpui::Modifiers::default());
+    redraw(cx);
+    editor.read_with(cx, |e, _| {
+        assert!(
+            !e.block_controls
+                .iter()
+                .any(|b| matches!(b.action, BlockAction::EditDrawing(_))),
+            "plain SVGs must not show an Edit drawing button"
+        );
+    });
+
+    // Hovering the Diana canvas SVG shows the EditDrawing button at its top-right corner;
+    // clicking it emits EditorEvent::EditDrawing without moving the caret.
+    let canvas_center = editor.read_with(cx, |e, _| {
+        let bounds = e.last_bounds.unwrap();
+        let line = &e.layout.as_ref().unwrap().lines[0];
+        let slot = line.image.as_ref().unwrap();
+        bounds.origin
+            + point(
+                line.x + px(image::INSET) + slot.width * 0.5,
+                line.y + line.pad_top + slot.height * 0.5,
+            )
+    });
+    cx.simulate_mouse_move(canvas_center, None, gpui::Modifiers::default());
+    redraw(cx);
+    let btn_center = editor.read_with(cx, |e, _| {
+        e.block_controls
+            .iter()
+            .find(|b| matches!(b.action, BlockAction::EditDrawing(0)))
+            .expect("canvas SVG must show an Edit drawing button on hover")
+            .bounds
+            .center()
+    });
+    cx.simulate_mouse_move(btn_center, None, gpui::Modifiers::default());
+    redraw(cx);
+    cx.simulate_mouse_down(
+        btn_center,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.simulate_mouse_up(
+        btn_center,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.run_until_parked();
+
+    assert_eq!(edited_events.get(), 1);
+    assert_eq!(
+        editor.update(cx, |e, _| e.take_edit_drawing()),
+        Some(canvas_path.clone())
+    );
+    assert_eq!(
+        editor.read_with(cx, |e, _| e.doc().selection().head),
+        end,
+        "clicking Edit drawing must not move the caret"
+    );
+
+    // Double-clicking the canvas SVG (away from the Edit button) still opens the lightbox.
+    let dbl = gpui::MouseDownEvent {
+        button: gpui::MouseButton::Left,
+        position: canvas_center,
+        modifiers: gpui::Modifiers::default(),
+        click_count: 2,
+        first_mouse: false,
+    };
+    cx.update(|window, cx| editor.update(cx, |e, cx| e.on_mouse_down(&dbl, window, cx)));
+    cx.run_until_parked();
+    assert!(
+        editor.update(cx, |e, _| e.take_enlarged()).is_some(),
+        "double-click on a canvas picture must still open the lightbox"
+    );
+}

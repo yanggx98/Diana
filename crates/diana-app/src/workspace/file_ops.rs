@@ -38,11 +38,7 @@ impl Workspace {
             return;
         };
         if change.affects_current {
-            if self
-                .session
-                .editor()
-                .is_some_and(|e| e.read(cx).doc().is_modified())
-            {
+            if self.session.is_modified(cx) {
                 self.flush_save(cx);
             } else {
                 if self.session.save == SaveState::Dirty {
@@ -75,13 +71,34 @@ impl Workspace {
                 .into_owned();
         }
         if let Some(old) = self.session.note().cloned() {
-            if let Some(target) = target {
+            if let Some(target) = target.clone() {
                 self.remember(|config| config.last_note = Some(target.path.clone()));
                 self.session.relocate(target, cx);
             }
-            let (ef, el) = self.rewrite_open_editor_links(&old.path, renames, cx);
-            files += ef;
-            links += el;
+            if let Some(board) = self.session.board().cloned() {
+                let new_path = target.as_ref().map_or(&old.path, |t| &t.path);
+                let old_dir = old
+                    .path
+                    .parent()
+                    .or_else(|| self.vault.as_ref().map(Vault::root));
+                let new_dir = new_path
+                    .parent()
+                    .or_else(|| self.vault.as_ref().map(Vault::root));
+                if let (Some(old_dir), Some(new_dir)) = (old_dir, new_dir) {
+                    let count = board.update(cx, |v, cx| {
+                        v.rewrite_note_links(old_dir, new_dir, renames, cx)
+                    });
+                    if count > 0 {
+                        files += 1;
+                        links += count;
+                    }
+                }
+                self.refresh_board_note_previews(cx);
+            } else {
+                let (ef, el) = self.rewrite_open_editor_links(&old.path, renames, cx);
+                files += ef;
+                links += el;
+            }
         } else if let Some(target) = target
             && let Some(change) = &mut self.file_change
         {
@@ -105,11 +122,7 @@ impl Workspace {
             change.next = change.next.take().filter(|n| !n.path.starts_with(path));
         }
         if self.changing_current_path() {
-            if self
-                .session
-                .editor()
-                .is_some_and(|e| e.read(cx).doc().is_modified())
-            {
+            if self.session.is_modified(cx) {
                 self.session.save = SaveState::Conflict;
                 self.overlays.dialog = Some(ConflictDialog::Removed);
             } else {
@@ -845,5 +858,49 @@ fn rewrite_vault_links(
             links_updated += rewrites.len();
         }
     }
+
+    // Also rewrite NoteCard references inside standalone .svg canvas boards across the vault.
+    if let Ok(boards) = vault.list_boards() {
+        for board in boards {
+            let old_path = renames
+                .iter()
+                .find(|(_, new_p)| *new_p == board.path)
+                .map_or(board.path.as_path(), |(old_p, _)| old_p.as_path());
+            if skip_path == Some(old_path) {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&board.path) else {
+                continue;
+            };
+            let Ok(raw) = std::str::from_utf8(&bytes) else {
+                continue;
+            };
+            let Ok(mut doc) = diana_core::canvas::from_svg(raw) else {
+                continue;
+            };
+            let old_dir = old_path.parent().unwrap_or_else(|| vault.root());
+            let new_dir = board.path.parent().unwrap_or_else(|| vault.root());
+            let count = diana_core::canvas::rewrite_board_note_links(
+                &mut doc,
+                vault.root(),
+                old_dir,
+                new_dir,
+                renames,
+            );
+            if count == 0 {
+                continue;
+            }
+            let dark = doc.background == diana_core::canvas::CanvasBackground::Dark;
+            if let Ok(svg) = diana_core::canvas::to_svg(&doc, dark)
+                && vault
+                    .write_checked(&board, svg.as_bytes(), diana_core::content_hash(&bytes))
+                    .is_ok()
+            {
+                files_updated += 1;
+                links_updated += count;
+            }
+        }
+    }
+
     (files_updated, links_updated)
 }

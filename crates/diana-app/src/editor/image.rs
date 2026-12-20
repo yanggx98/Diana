@@ -5,7 +5,7 @@
 
 use std::{
     collections::HashMap,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::Arc,
 };
 
@@ -21,6 +21,11 @@ pub enum ImageState {
     Ready {
         data: Arc<RenderImage>,
         size: (f32, f32),
+        /// Whether this local image is an `.svg` file (may have a transparent background).
+        is_svg: bool,
+        /// Whether this local `.svg` contains valid Diana canvas metadata and can be edited in
+        /// place.
+        editable_canvas: bool,
     },
     /// Not a local file, missing, unreadable or not an image.
     Failed,
@@ -44,6 +49,15 @@ pub struct ImageStore {
     /// The folder relative addresses are resolved against (the note's folder).
     pub base_dir: Option<PathBuf>,
     states: HashMap<String, ImageState>,
+    /// Per-source load generation used to ignore stale async SVG loads after invalidation.
+    generations: HashMap<String, u64>,
+    next_gen: u64,
+    /// Last theme brightness used to render editable Diana canvas SVGs.
+    theme_dark: Option<bool>,
+    /// Last global stroke feel used to render editable Diana canvas SVGs.
+    stroke_feel: Option<diana_core::canvas::StrokeFeel>,
+    /// Last global brush tip used to render editable Diana canvas SVGs.
+    stroke_brush: Option<diana_core::canvas::StrokeBrush>,
     /// Bumped whenever a state changes, so layouts built from older states are redone.
     pub revision: u64,
 }
@@ -53,14 +67,36 @@ impl ImageStore {
         self.states.get(source)
     }
 
+    /// Whether `source` is decoded and known to be an editable Diana canvas SVG.
+    pub fn editable_canvas(&self, source: &str) -> bool {
+        matches!(
+            self.states.get(source),
+            Some(ImageState::Ready {
+                editable_canvas: true,
+                ..
+            })
+        )
+    }
+
     /// Records the state of an image; returns whether it changed anything.
     pub fn set(&mut self, source: &str, state: ImageState) -> bool {
         let same = match (self.states.get(source), &state) {
             (Some(ImageState::Loading), ImageState::Loading)
             | (Some(ImageState::Failed), ImageState::Failed) => true,
-            (Some(ImageState::Ready { data: a, .. }), ImageState::Ready { data: b, .. }) => {
-                Arc::ptr_eq(a, b)
-            }
+            (
+                Some(ImageState::Ready {
+                    data: a,
+                    is_svg: sa,
+                    editable_canvas: ea,
+                    ..
+                }),
+                ImageState::Ready {
+                    data: b,
+                    is_svg: sb,
+                    editable_canvas: eb,
+                    ..
+                },
+            ) => Arc::ptr_eq(a, b) && sa == sb && ea == eb,
             _ => false,
         };
         if !same {
@@ -70,13 +106,153 @@ impl ImageStore {
         !same
     }
 
+    /// Marks an SVG `source` as loading and returns a unique generation token for the async load.
+    pub fn begin_svg_load(&mut self, source: &str) -> u64 {
+        self.next_gen = self.next_gen.wrapping_add(1);
+        let generation = self.next_gen;
+        self.generations.insert(source.to_owned(), generation);
+        self.set(source, ImageState::Loading);
+        generation
+    }
+
+    /// Applies the result of an async SVG load if its generation token is still current.
+    pub fn finish_svg_load(&mut self, source: &str, generation: u64, state: ImageState) -> bool {
+        if self.generations.get(source) != Some(&generation) {
+            return false;
+        }
+        self.set(source, state)
+    }
+
+    /// Drops any cached entry matching `target` (either a Markdown source string such as
+    /// `"assets/Drawing%201.svg"` or a resolved filesystem path), returning resolved paths that
+    /// should also be evicted from GPUI's asset cache.
+    pub fn invalidate(&mut self, target: &Path) -> Vec<PathBuf> {
+        let target_str = target.to_str();
+        let resolved_target = if target.is_absolute() {
+            Some(target.to_path_buf())
+        } else {
+            self.base_dir
+                .as_deref()
+                .and_then(|base| target_str.and_then(|s| resolve(base, s)))
+                .or_else(|| self.base_dir.as_deref().map(|base| base.join(target)))
+        };
+        let mut paths = Vec::new();
+        if let Some(path) = resolved_target.clone() {
+            paths.push(path);
+        }
+        let mut keys: Vec<String> = Vec::new();
+        for key in self.states.keys().chain(self.generations.keys()) {
+            let matches = target_str.is_some_and(|s| key == s)
+                || resolved_target.as_deref().is_some_and(|t| {
+                    self.base_dir
+                        .as_deref()
+                        .and_then(|base| resolve(base, key))
+                        .is_some_and(|resolved| same_path(&resolved, t))
+                });
+            if matches && !keys.iter().any(|k| k == key) {
+                keys.push(key.clone());
+            }
+        }
+        let mut changed = false;
+        for key in keys {
+            changed |= self.states.remove(&key).is_some();
+            changed |= self.generations.remove(&key).is_some();
+        }
+        self.next_gen = self.next_gen.wrapping_add(1);
+        if changed {
+            self.revision += 1;
+        }
+        paths
+    }
+
+    /// Invalidates cached editable Diana canvas SVGs when the app switches between light/dark
+    /// themes, global canvas stroke feel, or brush tip so embedded diagrams re-render immediately.
+    pub fn sync_theme(
+        &mut self,
+        dark: bool,
+        stroke_feel: diana_core::canvas::StrokeFeel,
+        stroke_brush: diana_core::canvas::StrokeBrush,
+    ) -> bool {
+        if self.theme_dark == Some(dark)
+            && self.stroke_feel == Some(stroke_feel)
+            && self.stroke_brush == Some(stroke_brush)
+        {
+            return false;
+        }
+        let had_prev =
+            self.theme_dark.is_some() || self.stroke_feel.is_some() || self.stroke_brush.is_some();
+        self.theme_dark = Some(dark);
+        self.stroke_feel = Some(stroke_feel);
+        self.stroke_brush = Some(stroke_brush);
+        if !had_prev {
+            return false;
+        }
+        let keys: Vec<String> = self
+            .states
+            .iter()
+            .filter(|(_, v)| {
+                matches!(
+                    v,
+                    ImageState::Ready {
+                        editable_canvas: true,
+                        ..
+                    }
+                )
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        if keys.is_empty() {
+            return false;
+        }
+        for key in keys {
+            self.states.remove(&key);
+            self.generations.remove(&key);
+        }
+        self.next_gen = self.next_gen.wrapping_add(1);
+        self.revision += 1;
+        true
+    }
+
     /// Forgets everything (the folder changed or the note was reloaded).
     pub fn clear(&mut self) {
+        self.next_gen = self.next_gen.wrapping_add(1);
+        self.generations.clear();
         if !self.states.is_empty() {
             self.states.clear();
             self.revision += 1;
         }
     }
+}
+
+/// Whether `path` has an `.svg` extension (ASCII case-insensitive).
+pub fn is_svg_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(component.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn canonical_path_key(path: &Path) -> String {
+    let s = normalize_path(path).to_string_lossy().replace('\\', "/");
+    if cfg!(windows) { s.to_lowercase() } else { s }
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    canonical_path_key(a) == canonical_path_key(b)
 }
 
 /// The file a note's image address points to, or `None` when it is not a local file: web and

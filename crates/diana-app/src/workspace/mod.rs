@@ -1,5 +1,6 @@
 mod animation;
 mod attachments;
+mod canvas;
 mod dialogs;
 mod emoji;
 mod file_ops;
@@ -20,6 +21,7 @@ mod theme;
 mod watching;
 
 use animation::WorkspaceAnimation;
+use canvas::OpenCanvas;
 use indexes::IndexState;
 use lightbox::Lightbox;
 #[cfg(test)]
@@ -786,6 +788,13 @@ impl Workspace {
             EditorEvent::TagClick => this.on_tag_click(cx),
             EditorEvent::Images => this.on_images(cx),
             EditorEvent::ImageClick => this.on_image_click(cx),
+            EditorEvent::EditDrawing => {
+                this.overlays.pending_edit_drawing = this
+                    .session
+                    .editor()
+                    .and_then(|editor| editor.update(cx, |e, _| e.take_edit_drawing()));
+                cx.notify();
+            }
             EditorEvent::TableMenu => this.on_table_menu(cx),
             EditorEvent::TableHandleMenu => {
                 this.overlays.table_handle_menu = this
@@ -944,15 +953,25 @@ impl Render for Workspace {
         if let Some(note) = self.pending_rename.take() {
             self.start_rename_new_note(note, window, cx);
         }
-        if self.pending_focus
-            && let Some(editor) = self.session.editor()
-        {
-            editor.read(cx).focus_handle(cx).focus(window, cx);
-            self.pending_focus = false;
+        if self.pending_focus {
+            if let Some(editor) = self.session.editor() {
+                editor.read(cx).focus_handle(cx).focus(window, cx);
+                self.pending_focus = false;
+            } else if let Some(board) = self.session.board() {
+                board.read(cx).focus_handle(cx).focus(window, cx);
+                self.pending_focus = false;
+            }
         }
         if self.overlays.pending_emoji {
             self.overlays.pending_emoji = false;
             self.open_emoji_picker(PickerTarget::Insert, window, cx);
+        }
+        if self.overlays.pending_drawing {
+            self.overlays.pending_drawing = false;
+            self.open_new_canvas(window, cx);
+        }
+        if let Some(path) = self.overlays.pending_edit_drawing.take() {
+            self.open_existing_canvas(path, window, cx);
         }
         if self.pending_properties {
             self.pending_properties = false;
@@ -1034,26 +1053,70 @@ impl Render for Workspace {
                     cx.stop_propagation();
                 }
             }))
-            .on_action(cx.listener(|this, _: &Save, _, cx| this.flush_save(cx)))
-            .on_action(cx.listener(|this, _: &OpenEmoji, window, cx| {
-                this.open_emoji_picker(PickerTarget::Insert, window, cx)
+            .on_action(cx.listener(|this, _: &Save, _, cx| {
+                if let Some(canvas) = &this.overlays.canvas {
+                    canvas.view.update(cx, |v, cx| v.trigger_save(cx));
+                } else {
+                    this.flush_save(cx);
+                }
             }))
-            .on_action(
-                cx.listener(|this, _: &FindInVault, window, cx| this.toggle_search(window, cx)),
-            )
-            .on_action(cx.listener(|this, _: &FindInNote, window, cx| this.open_find(window, cx)))
-            .on_action(
-                cx.listener(|this, _: &ToggleMinimal, window, cx| this.toggle_minimal(window, cx)),
-            )
-            .on_action(cx.listener(|this, _: &ToggleView, _, cx| this.toggle_view(cx)))
-            .on_action(
-                cx.listener(|this, _: &ToggleGraph, window, cx| this.toggle_graph(window, cx)),
-            )
-            .on_action(cx.listener(|_, _: &ZoomIn, _, cx| crate::settings::step_font_size(1.0, cx)))
-            .on_action(
-                cx.listener(|_, _: &ZoomOut, _, cx| crate::settings::step_font_size(-1.0, cx)),
-            )
-            .on_action(cx.listener(|_, _: &ZoomReset, _, cx| crate::settings::reset_font_size(cx)))
+            .on_action(cx.listener(|this, _: &OpenEmoji, window, cx| {
+                if this.overlays.canvas.is_none() {
+                    this.open_emoji_picker(PickerTarget::Insert, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FindInVault, window, cx| {
+                if this.overlays.canvas.is_none() {
+                    this.toggle_search(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FindInNote, window, cx| {
+                if this.overlays.canvas.is_none() && !this.session.is_board() {
+                    this.open_find(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleMinimal, window, cx| {
+                if this.overlays.canvas.is_none() {
+                    this.toggle_minimal(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleView, _, cx| {
+                if this.overlays.canvas.is_none() && !this.session.is_board() {
+                    this.toggle_view(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleGraph, window, cx| {
+                if this.overlays.canvas.is_none() {
+                    this.toggle_graph(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
+                if let Some(canvas) = &this.overlays.canvas {
+                    canvas.view.update(cx, |v, cx| v.step_zoom(1.15, cx));
+                } else if let Some(board) = this.session.board().cloned() {
+                    board.update(cx, |v, cx| v.step_zoom(1.15, cx));
+                } else {
+                    crate::settings::step_font_size(1.0, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
+                if let Some(canvas) = &this.overlays.canvas {
+                    canvas.view.update(cx, |v, cx| v.step_zoom(1.0 / 1.15, cx));
+                } else if let Some(board) = this.session.board().cloned() {
+                    board.update(cx, |v, cx| v.step_zoom(1.0 / 1.15, cx));
+                } else {
+                    crate::settings::step_font_size(-1.0, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ZoomReset, _, cx| {
+                if let Some(canvas) = &this.overlays.canvas {
+                    canvas.view.update(cx, |v, cx| v.reset_or_fit_zoom(cx));
+                } else if let Some(board) = this.session.board().cloned() {
+                    board.update(cx, |v, cx| v.reset_or_fit_zoom(cx));
+                } else {
+                    crate::settings::reset_font_size(cx);
+                }
+            }))
             .bg(t.background)
             .text_color(t.foreground)
             .child(sidebar)
@@ -1090,6 +1153,7 @@ impl Render for Workspace {
             .children(self.render_slash_menu(window, cx))
             .children(self.render_link_menu(window, cx))
             .children(self.render_selection_menu(window, cx))
+            .children(self.render_canvas(cx))
             .into_any_element()
     }
 }

@@ -136,7 +136,8 @@ impl Workspace {
                     None => row_el.child(div().min_w(px(0.0)).truncate().child(row.label)),
                 }
             }
-            TreeRowKind::Note => {
+            TreeRowKind::Note | TreeRowKind::Board => {
+                let is_board = matches!(row.kind, TreeRowKind::Board);
                 let selected = self.session.selected().is_some_and(|n| n.path == row.path);
                 let editing = self
                     .rename
@@ -197,7 +198,12 @@ impl Workspace {
                     .child(div().w(px(14.0)))
                     .child(match note_icon {
                         Some(emoji) => emoji_icon(emoji, self.display_scale, cx),
-                        None => icon(IconName::FileText).into_any_element(),
+                        None => icon(if is_board {
+                            IconName::LayoutDashboard
+                        } else {
+                            IconName::FileText
+                        })
+                        .into_any_element(),
                     });
                 match editing {
                     Some(input) => row_el.child(

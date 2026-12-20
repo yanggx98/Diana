@@ -4,6 +4,7 @@
 )]
 
 mod anim;
+mod canvas;
 mod config;
 mod diagram;
 mod editor;

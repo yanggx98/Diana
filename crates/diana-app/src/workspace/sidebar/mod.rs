@@ -148,7 +148,7 @@ impl Workspace {
     /// The line under the note's title: its folder and whether it is saved.
     pub(super) fn subtitle(&self) -> String {
         let folder = self.folder_label();
-        if self.session.editor().is_some() {
+        if self.session.is_loaded() {
             format!("{folder} · {}", tr(self.session.save.label_key()))
         } else {
             folder
@@ -281,7 +281,8 @@ impl Workspace {
                     matches!(
                         r,
                         SidebarRow::Tree(tr)
-                            if matches!(tr.kind, TreeRowKind::Note) && tr.path == sel.path
+                            if matches!(tr.kind, TreeRowKind::Note | TreeRowKind::Board)
+                                && tr.path == sel.path
                     )
                 })
             })
@@ -435,6 +436,13 @@ impl Workspace {
                                                 );
                                                 this.start_new_folder(parent, window, cx)
                                             })),
+                                    )
+                                    .child(
+                                        icon_button("new-board", IconName::LayoutDashboard)
+                                            .tooltip(tr("new_board"))
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| this.new_board(cx)),
+                                            ),
                                     )
                                     .child(
                                         icon_button("new-note", IconName::Plus)
@@ -652,21 +660,7 @@ impl Workspace {
                     .flex_none()
                     .px_3()
                     .items_center()
-                    .justify_between()
-                    .child(
-                        Button::new("sync-status")
-                            .ghost()
-                            .small()
-                            .child(icon(IconName::RefreshCw))
-                            .label(self.git_panel.as_ref().map_or(tr("git_panel"), |panel| {
-                                panel.view.read(cx).status_label()
-                            }))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.toggle_git_panel(window, cx)
-                                }),
-                            ),
-                    )
+                    .justify_start()
                     .child(
                         Button::new("open-settings")
                             .ghost()

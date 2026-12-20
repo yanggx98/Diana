@@ -68,6 +68,7 @@ fn icon_for(action: SlashAction) -> IconName {
         SlashAction::Table => IconName::Table,
         SlashAction::Divider => IconName::Minus,
         SlashAction::Image => IconName::Image,
+        SlashAction::Drawing => IconName::PenTool,
         SlashAction::Attachment => IconName::Paperclip,
         SlashAction::Link => IconName::Link,
         SlashAction::Properties => IconName::Tag,

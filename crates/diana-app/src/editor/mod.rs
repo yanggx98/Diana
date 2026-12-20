@@ -48,8 +48,8 @@ pub use scroll::{
     clamp_focus_dim_opacity, clamp_focus_shade_opacity,
 };
 pub use style::{
-    HighlightColor, HighlightStyle, ListStyle, Palette, Typography, callout_colors,
-    default_mono_font_family,
+    CanvasFrameStyle, HighlightColor, HighlightStyle, ListStyle, Palette, Typography,
+    callout_colors, default_mono_font_family,
 };
 
 use crate::diagram;
@@ -79,7 +79,7 @@ use gpui::{
 
 use self::block_controls::{Action as BlockAction, Button as BlockButton, HoveredBlocks};
 use self::layout::{DiagramView, EditorLayout, LayoutCache};
-use self::style::BlockMetrics;
+pub use self::style::BlockMetrics;
 use diana_core::block_edit::{self, Block, BlockKind};
 
 /// Whether Enter formats CJK spacing on the completed line in Live mode.
@@ -237,6 +237,8 @@ pub struct Editor {
     incoming_images: Vec<diana_core::attachment::ImageSource>,
     /// The picture or diagram that was double-clicked, until the owner has taken it.
     enlarged: Option<Enlarged>,
+    /// Path of an editable canvas SVG whose "Edit" button was clicked, until the owner takes it.
+    pending_edit_drawing: Option<std::path::PathBuf>,
     /// The diagram hit on the first click of a potential double-click (the first click reveals
     /// the source, so the second click uses this to open the lightbox and restore the selection).
     last_diagram_click: Option<(Instant, Enlarged, Selection)>,
@@ -332,6 +334,7 @@ impl Editor {
             tag_click: None,
             incoming_images: Vec::new(),
             enlarged: None,
+            pending_edit_drawing: None,
             last_diagram_click: None,
             table_menu_at: None,
         }

@@ -55,6 +55,7 @@ impl Workspace {
         if done {
             match action {
                 SlashAction::Emoji => self.overlays.pending_emoji = true,
+                SlashAction::Drawing => self.overlays.pending_drawing = true,
                 SlashAction::Properties => self.pending_properties = true,
                 SlashAction::Attachment => self.pending_attachment = true,
                 _ => {}

@@ -197,6 +197,11 @@ pub struct ImageSlot {
     pub data: Arc<RenderImage>,
     pub width: Pixels,
     pub height: Pixels,
+    /// True for transparent vector SVGs where painting a solid drop shadow behind bare bounds
+    /// would bleed grey through transparent regions.
+    pub transparent_svg: bool,
+    /// True when this SVG is an editable Diana canvas drawing (styled using `CanvasFrameStyle`).
+    pub editable_canvas: bool,
 }
 
 /// A rendered link card on the first line of a ` ```card ` fenced block.

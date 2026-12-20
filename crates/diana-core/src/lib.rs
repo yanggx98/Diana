@@ -4,6 +4,7 @@ pub mod attachment;
 pub mod block_edit;
 mod buffer;
 pub mod callout;
+pub mod canvas;
 pub mod card;
 pub mod conflict;
 pub mod db;

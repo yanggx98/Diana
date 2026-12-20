@@ -484,6 +484,42 @@ pub fn card_cache_rev(cx: &App) -> u64 {
     cx.try_global::<CardAppearance>().map_or(0, |c| c.cache_rev)
 }
 
+/// Global stroke feel (`Crisp` or `Sketch`) for drawing canvases.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CanvasStrokeFeel(pub diana_core::canvas::StrokeFeel);
+
+impl Global for CanvasStrokeFeel {}
+
+/// The active global stroke feel for drawing canvases and embedded previews.
+pub fn canvas_stroke_feel(cx: &App) -> diana_core::canvas::StrokeFeel {
+    cx.try_global::<CanvasStrokeFeel>()
+        .map_or_else(diana_core::canvas::StrokeFeel::default, |f| f.0)
+}
+
+/// Global brush tip texture (`Default`, `Crayon`, `OilPastel`, or `Marker`) for drawing canvases.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CanvasStrokeBrush(pub diana_core::canvas::StrokeBrush);
+
+impl Global for CanvasStrokeBrush {}
+
+/// The active global brush tip texture for drawing canvases and embedded previews.
+pub fn canvas_stroke_brush(cx: &App) -> diana_core::canvas::StrokeBrush {
+    cx.try_global::<CanvasStrokeBrush>()
+        .map_or_else(diana_core::canvas::StrokeBrush::default, |b| b.0)
+}
+
+/// Visual container frame drawn behind embedded Diana canvas SVGs in Live mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CanvasFrameStyleSetting(pub crate::editor::CanvasFrameStyle);
+
+impl Global for CanvasFrameStyleSetting {}
+
+/// The active embedded canvas frame style in Live mode.
+pub fn canvas_frame_style(cx: &App) -> crate::editor::CanvasFrameStyle {
+    cx.try_global::<CanvasFrameStyleSetting>()
+        .map_or_else(crate::editor::CanvasFrameStyle::default, |s| s.0)
+}
+
 /// Loads the saved settings into their globals.
 pub fn init(cx: &mut App) {
     let config = Config::load();
@@ -661,6 +697,24 @@ pub fn init(cx: &mut App) {
         avoid_text: config.weather_avoid_text.unwrap_or(true),
         lightning: config.weather_lightning.unwrap_or(true),
     });
+    let stroke_feel = config
+        .canvas_stroke_feel
+        .as_deref()
+        .map(diana_core::canvas::StrokeFeel::from_str_lossy)
+        .unwrap_or_default();
+    cx.set_global(CanvasStrokeFeel(stroke_feel));
+    let stroke_brush = config
+        .canvas_stroke_brush
+        .as_deref()
+        .map(diana_core::canvas::StrokeBrush::from_str_lossy)
+        .unwrap_or_default();
+    cx.set_global(CanvasStrokeBrush(stroke_brush));
+    let frame_style = config
+        .canvas_frame_style
+        .as_deref()
+        .and_then(crate::editor::CanvasFrameStyle::from_id)
+        .unwrap_or_default();
+    cx.set_global(CanvasFrameStyleSetting(frame_style));
     install_themes(cx);
 }
 
@@ -1001,6 +1055,42 @@ fn set_block_anim(style: BlockAnimStyle, cx: &mut App) {
         saved.block_anim = Some(style.id().to_owned());
         if let Err(e) = saved.save_to(&path) {
             eprintln!("cannot save block_anim: {e}");
+        }
+    }
+    cx.refresh_windows();
+}
+
+fn set_canvas_stroke_feel(feel: diana_core::canvas::StrokeFeel, cx: &mut App) {
+    cx.set_global(CanvasStrokeFeel(feel));
+    if let Some(path) = config::default_path() {
+        let mut saved = Config::load_from(&path);
+        saved.canvas_stroke_feel = Some(feel.as_str().to_owned());
+        if let Err(e) = saved.save_to(&path) {
+            eprintln!("cannot save canvas_stroke_feel: {e}");
+        }
+    }
+    cx.refresh_windows();
+}
+
+fn set_canvas_stroke_brush(brush: diana_core::canvas::StrokeBrush, cx: &mut App) {
+    cx.set_global(CanvasStrokeBrush(brush));
+    if let Some(path) = config::default_path() {
+        let mut saved = Config::load_from(&path);
+        saved.canvas_stroke_brush = Some(brush.as_str().to_owned());
+        if let Err(e) = saved.save_to(&path) {
+            eprintln!("cannot save canvas_stroke_brush: {e}");
+        }
+    }
+    cx.refresh_windows();
+}
+
+fn set_canvas_frame_style(style: crate::editor::CanvasFrameStyle, cx: &mut App) {
+    cx.set_global(CanvasFrameStyleSetting(style));
+    if let Some(path) = config::default_path() {
+        let mut saved = Config::load_from(&path);
+        saved.canvas_frame_style = Some(style.id().to_owned());
+        if let Err(e) = saved.save_to(&path) {
+            eprintln!("cannot save canvas_frame_style: {e}");
         }
     }
     cx.refresh_windows();

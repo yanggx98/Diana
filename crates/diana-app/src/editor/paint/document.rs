@@ -412,9 +412,80 @@ impl Prepaint {
                     ),
                     size(slot.width, slot.height),
                 );
-                let picture = line.diagram_start.is_none();
-                let radii = Corners::all(px(if picture { 4.0 } else { 0.0 }));
-                if picture {
+                let canvas_card = line.diagram_start.is_none() && slot.editable_canvas;
+                let framed_picture = line.diagram_start.is_none() && !slot.transparent_svg;
+                let radii = Corners::all(px(if canvas_card {
+                    8.0
+                } else if framed_picture {
+                    4.0
+                } else {
+                    0.0
+                }));
+                if canvas_card {
+                    use crate::editor::CanvasFrameStyle;
+                    let frame_style = palette.canvas_frame_style;
+                    if matches!(
+                        frame_style,
+                        CanvasFrameStyle::Card | CanvasFrameStyle::DottedCard
+                    ) {
+                        window.paint_drop_shadows(
+                            image_bounds,
+                            radii,
+                            &[BoxShadow {
+                                color: hsla(0.0, 0.0, 0.0, if palette.dark { 0.34 } else { 0.09 }),
+                                offset: point(px(0.0), px(2.0)),
+                                blur_radius: px(6.0),
+                                spread_radius: px(0.0),
+                                inset: false,
+                            }],
+                        );
+                    }
+                    // Paint an opaque surface before the transparent SVG so outer drop shadows
+                    // never bleed through the drawing interior.
+                    let surface_bg = match frame_style {
+                        CanvasFrameStyle::Tint => {
+                            palette.background.blend(palette.code_block_background)
+                        }
+                        CanvasFrameStyle::Card
+                        | CanvasFrameStyle::DottedCard
+                        | CanvasFrameStyle::DottedFlat => palette.canvas_card_background,
+                    };
+                    let mut surface_quad = fill(image_bounds, surface_bg);
+                    surface_quad.corner_radii = radii;
+                    window.paint_quad(surface_quad);
+
+                    if matches!(
+                        frame_style,
+                        CanvasFrameStyle::DottedCard | CanvasFrameStyle::DottedFlat
+                    ) {
+                        let step = 16.0_f32;
+                        let inset = 10.0_f32;
+                        let inner_w = (f32::from(image_bounds.size.width) - inset * 2.0).max(0.0);
+                        let inner_h = (f32::from(image_bounds.size.height) - inset * 2.0).max(0.0);
+                        let cols = (inner_w / step).floor() as usize + 1;
+                        let rows = (inner_h / step).floor() as usize + 1;
+                        if inner_w > 0.0 && inner_h > 0.0 && cols.saturating_mul(rows) <= 4_000 {
+                            let dot_r = 1.0_f32;
+                            let dot_d = px(dot_r * 2.0);
+                            let dot_color = palette.canvas_dot_color;
+                            for r in 0..rows {
+                                let y = image_bounds.origin.y + px(inset + r as f32 * step);
+                                for c in 0..cols {
+                                    let x = image_bounds.origin.x + px(inset + c as f32 * step);
+                                    let mut dot = fill(
+                                        Bounds::new(
+                                            point(x - px(dot_r), y - px(dot_r)),
+                                            size(dot_d, dot_d),
+                                        ),
+                                        dot_color,
+                                    );
+                                    dot.corner_radii = Corners::all(px(dot_r));
+                                    window.paint_quad(dot);
+                                }
+                            }
+                        }
+                    }
+                } else if framed_picture {
                     // a soft shadow under the picture, the picture, then a thin line over its
                     // edge (a picture with a white background would otherwise melt into the page)
                     window.paint_drop_shadows(
@@ -439,13 +510,13 @@ impl Prepaint {
                         false,
                     )
                     .ok();
-                if picture {
+                if canvas_card || framed_picture {
                     window.paint_quad(quad(
                         image_bounds,
                         radii,
                         hsla(0.0, 0.0, 0.0, 0.0),
                         Edges::all(px(1.0)),
-                        self.palette.image_border,
+                        palette.image_border,
                         BorderStyle::Solid,
                     ));
                 }

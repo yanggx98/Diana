@@ -4,6 +4,7 @@ use gpui::{TestAppContext, VisualTestContext};
 
 use super::*;
 
+mod canvas;
 mod save_actions;
 
 const BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
