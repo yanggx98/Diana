@@ -725,8 +725,10 @@ impl Element for EditorElement {
             && editor.align_top.get() == 0
             && (scroll_y - editor.last_scroll_y).abs() > px(1.0)
         {
-            // Scrollbar drag or other external scroll: gently fade out the typewriter focus veil.
+            // Scrollbar drag or other external scroll: gently fade out the typewriter focus veil
+            // and refresh the host so the outline scroll-spy stays in sync.
             editor.anim.borrow_mut().focus_dim.yield_to_browse();
+            window.refresh();
         }
 
         let origin = bounds.origin;

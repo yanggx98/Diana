@@ -163,7 +163,7 @@ pub fn word_count(text: &str) -> usize {
     total
 }
 
-fn is_cjk(c: char) -> bool {
+pub(crate) fn is_cjk(c: char) -> bool {
     matches!(
         c as u32,
         0x1100..=0x11FF   // Hangul Jamo

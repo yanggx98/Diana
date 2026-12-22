@@ -7,6 +7,14 @@ may change behaviour).
 
 ## [Unreleased]
 
+### Changed
+
+- Upgrade the outline panel to viewport scroll-spy tracking based on heading visual coordinates with an upper reading line, bottom-of-document fallback, subtle highlights for headings currently in view, click-jump locking until manual scroll, and automatic scrolling for long outlines.
+
+### Fixed
+
+- Parse CJK-friendly `**strong**`, `*emphasis*`, and `***both***` delimiters adjacent to CJK characters and smart/fullwidth punctuation (e.g. `说**“重点”**，`) in Live mode.
+
 ## [0.13.0] - 2026-12-22
 
 ### Added

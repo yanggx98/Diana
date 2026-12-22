@@ -299,6 +299,7 @@ fn icon_with_label(name: IconName, label: &'static str) -> impl IntoElement {
 
 /// The outline entry to highlight: the last heading at or above `top_line` (the line at the top
 /// of the view), or the first one while the view is above all of them.
+#[cfg(test)]
 fn active_heading(headings: &[Heading], top_line: Option<usize>) -> usize {
     top_line.map_or(0, |line| {
         headings.iter().rposition(|h| h.line <= line).unwrap_or(0)

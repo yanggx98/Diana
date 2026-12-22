@@ -249,15 +249,309 @@ pub fn parse(text: &str) -> Vec<Span> {
     // front matter)
     let tags = crate::tags::inline_tag_ranges(text, &spans);
     let highlights = inline_highlight_spans(text, &spans);
-    if !tags.is_empty() || !highlights.is_empty() {
+    let cjk_emphasis = cjk_emphasis_spans(text, &spans);
+    if !tags.is_empty() || !highlights.is_empty() || !cjk_emphasis.is_empty() {
         spans.extend(
             tags.into_iter()
                 .map(|range| Span::new(SpanKind::Tag, range, Vec::new())),
         );
         spans.extend(highlights);
+        spans.extend(cjk_emphasis);
         spans.sort_by_key(|s| (s.range.start, Reverse(s.range.end)));
     }
     spans
+}
+
+fn is_cjk_or_smart_punct(c: char) -> bool {
+    matches!(
+        c,
+        '\u{2018}'
+            | '\u{2019}'
+            | '\u{201C}'
+            | '\u{201D}'
+            | '\u{2013}'
+            | '\u{2014}'
+            | '\u{2026}'
+            | '\u{00B7}'
+            | '\u{3000}'..='\u{303F}'
+            | '\u{FF00}'..='\u{FF60}'
+            | '\u{FFE0}'..='\u{FFE6}'
+    )
+}
+
+fn is_cjk_context_char(c: char) -> bool {
+    crate::outline::is_cjk(c) || is_cjk_or_smart_punct(c)
+}
+
+fn is_opening_punct(c: char) -> bool {
+    matches!(
+        c,
+        '“' | '‘'
+            | '「'
+            | '『'
+            | '【'
+            | '（'
+            | '《'
+            | '〈'
+            | '〔'
+            | '〖'
+            | '('
+            | '['
+            | '{'
+            | '"'
+            | '\''
+    )
+}
+
+fn is_closing_punct(c: char) -> bool {
+    matches!(
+        c,
+        '”' | '’'
+            | '」'
+            | '』'
+            | '】'
+            | '）'
+            | '》'
+            | '〉'
+            | '〕'
+            | '〗'
+            | ')'
+            | ']'
+            | '}'
+            | '"'
+            | '\''
+    )
+}
+
+/// Finds `**strong**`, `*emphasis*`, and `***both***` spans that strict CommonMark leaves
+/// unpaired around CJK characters and smart/fullwidth punctuation (for example,
+/// `说**“重点”**，`). Existing parsed markers, code, front matter, images, link URLs,
+/// HTML comments, and escaped `\*` are skipped.
+fn cjk_emphasis_spans(text: &str, spans: &[Span]) -> Vec<Span> {
+    if !text.contains('*') {
+        return Vec::new();
+    }
+    let mut skipped: Vec<Range<usize>> = Vec::new();
+    let mut blocks: Vec<Range<usize>> = Vec::new();
+    for s in spans {
+        match s.kind {
+            SpanKind::CodeBlock
+            | SpanKind::FrontMatter
+            | SpanKind::TableDelimiter
+            | SpanKind::Rule => {
+                skipped.push(s.range.clone());
+                blocks.push(s.range.clone());
+            }
+            SpanKind::Code | SpanKind::Image => {
+                skipped.push(s.range.clone());
+            }
+            SpanKind::Link
+            | SpanKind::Heading(_)
+            | SpanKind::ListItem { .. }
+            | SpanKind::BlockQuote { .. }
+            | SpanKind::Task { .. }
+            | SpanKind::Strong
+            | SpanKind::Emphasis
+            | SpanKind::Strikethrough
+            | SpanKind::Highlight => {
+                for m in &s.markers {
+                    skipped.push(m.range.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut scan = 0;
+    while let Some(rel) = text[scan..].find("<!--") {
+        let start = scan + rel;
+        if let Some(end_rel) = text[start + 4..].find("-->") {
+            let end = start + 4 + end_rel + 3;
+            skipped.push(start..end);
+            scan = end;
+        } else {
+            break;
+        }
+    }
+    let in_ranges = |ranges: &[Range<usize>], pos: usize| -> Option<usize> {
+        ranges
+            .iter()
+            .filter(|r| r.start <= pos && pos < r.end)
+            .map(|r| r.end)
+            .max()
+    };
+
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut out = Vec::new();
+    let mut open_strong: Option<(usize, bool)> = None;
+    let mut open_em: Option<(usize, bool)> = None;
+    let mut i = 0;
+    while i < len {
+        if let Some(end) = in_ranges(&blocks, i) {
+            open_strong = None;
+            open_em = None;
+            i = end;
+            continue;
+        }
+        if let Some(end) = in_ranges(&skipped, i) {
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'\n' {
+            let mut j = i + 1;
+            while j < len && matches!(bytes[j], b' ' | b'\t' | b'\r') {
+                j += 1;
+            }
+            if j < len && bytes[j] == b'\n' {
+                open_strong = None;
+                open_em = None;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'|' {
+            if spans.iter().any(|s| {
+                matches!(s.kind, SpanKind::TableRow { .. }) && s.range.start <= i && i < s.range.end
+            }) {
+                open_strong = None;
+                open_em = None;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'*' {
+            let run_start = i;
+            while i < len && bytes[i] == b'*' && in_ranges(&skipped, i).is_none() {
+                i += 1;
+            }
+            let run_end = i;
+            let run_len = run_end - run_start;
+            if !(1..=3).contains(&run_len) {
+                continue;
+            }
+            let mut bs = 0;
+            let mut k = run_start;
+            while k > 0 && bytes[k - 1] == b'\\' {
+                bs += 1;
+                k -= 1;
+            }
+            if bs % 2 == 1 {
+                continue;
+            }
+            let prev = text[..run_start].chars().next_back();
+            let next = text[run_end..].chars().next();
+            let prev_is_ws = prev.is_none_or(char::is_whitespace);
+            let next_is_ws = next.is_none_or(char::is_whitespace);
+            let prev_cjk = prev.is_some_and(is_cjk_context_char);
+            let next_cjk = next.is_some_and(is_cjk_context_char);
+            let touches_cjk = prev_cjk || next_cjk;
+            let can_open = !next_is_ws
+                && next.is_some_and(|c| !is_closing_punct(c) || crate::outline::is_cjk(c))
+                && (prev_is_ws || prev_cjk || next_cjk || next.is_some_and(is_opening_punct));
+            let can_close = !prev_is_ws
+                && prev.is_some_and(|c| !is_opening_punct(c) || crate::outline::is_cjk(c))
+                && (next_is_ws || prev_cjk || next_cjk || prev.is_some_and(is_closing_punct));
+
+            let emit_pair =
+                |out: &mut Vec<Span>, kind: SpanKind, open: usize, close: usize, w: usize| {
+                    out.push(Span::new(
+                        kind,
+                        open..close + w,
+                        vec![
+                            Marker {
+                                range: open..open + w,
+                                replacement: None,
+                            },
+                            Marker {
+                                range: close..close + w,
+                                replacement: None,
+                            },
+                        ],
+                    ));
+                };
+
+            match run_len {
+                2 => {
+                    if let Some((open_start, open_cjk)) = open_strong
+                        && can_close
+                        && (open_cjk || touches_cjk)
+                        && open_start + 2 < run_start
+                    {
+                        emit_pair(&mut out, SpanKind::Strong, open_start, run_start, 2);
+                        open_strong = None;
+                        continue;
+                    }
+                    if can_open && open_strong.is_none() {
+                        open_strong = Some((run_start, touches_cjk));
+                    }
+                }
+                1 => {
+                    if let Some((open_start, open_cjk)) = open_em
+                        && can_close
+                        && (open_cjk || touches_cjk)
+                        && open_start + 1 < run_start
+                    {
+                        emit_pair(&mut out, SpanKind::Emphasis, open_start, run_start, 1);
+                        open_em = None;
+                        continue;
+                    }
+                    if can_open && open_em.is_none() {
+                        open_em = Some((run_start, touches_cjk));
+                    }
+                }
+                3 => {
+                    let mut pos = run_start;
+                    let mut rem = 3usize;
+                    if can_close {
+                        // Close in LIFO order so nested `***...***` stays balanced.
+                        while rem > 0 {
+                            let s_open = open_strong.filter(|(o, cjk)| {
+                                rem >= 2 && (*cjk || touches_cjk) && o + 2 < pos
+                            });
+                            let e_open = open_em.filter(|(o, cjk)| {
+                                rem >= 1 && (*cjk || touches_cjk) && o + 1 < pos
+                            });
+                            match (s_open, e_open) {
+                                (Some((so, _)), Some((eo, _))) if eo > so => {
+                                    emit_pair(&mut out, SpanKind::Emphasis, eo, pos, 1);
+                                    open_em = None;
+                                    pos += 1;
+                                    rem -= 1;
+                                }
+                                (Some((so, _)), _) => {
+                                    emit_pair(&mut out, SpanKind::Strong, so, pos, 2);
+                                    open_strong = None;
+                                    pos += 2;
+                                    rem -= 2;
+                                }
+                                (None, Some((eo, _))) => {
+                                    emit_pair(&mut out, SpanKind::Emphasis, eo, pos, 1);
+                                    open_em = None;
+                                    pos += 1;
+                                    rem -= 1;
+                                }
+                                (None, None) => break,
+                            }
+                        }
+                    }
+                    if can_open && rem > 0 {
+                        if rem >= 2 && open_strong.is_none() {
+                            open_strong = Some((pos, touches_cjk));
+                            pos += 2;
+                            rem -= 2;
+                        }
+                        if rem >= 1 && open_em.is_none() {
+                            open_em = Some((pos, touches_cjk));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out
 }
 
 /// Finds `==highlight==` spans in `text`, skipping code, front matter, image/link syntax,
@@ -1449,6 +1743,59 @@ mod block_tests {
             assert!(
                 !s.iter().any(|sp| sp.kind == SpanKind::Highlight),
                 "{nope:?} unexpectedly matched highlight: {s:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cjk_emphasis_handles_quotes_and_brackets() {
+        let sample = "建议说**“Thread 是底层承载网络（链路/网络层，提供 IPv6 能力）”**，避免混淆。";
+        let spans = parse(sample);
+        let strong: Vec<&Span> = spans
+            .iter()
+            .filter(|s| s.kind == SpanKind::Strong)
+            .collect();
+        assert_eq!(strong.len(), 1, "{spans:?}");
+        assert_eq!(
+            &sample[strong[0].range.clone()],
+            "**“Thread 是底层承载网络（链路/网络层，提供 IPv6 能力）”**"
+        );
+        assert_eq!(strong[0].markers.len(), 2);
+
+        for ok in [
+            "**“重点”**是核心。",
+            "这是**「重点」**内容。",
+            "包含**（说明）**文字。",
+            "查看**《规范》**和**【注意】**。",
+            "说*“强调”*，不要混淆。",
+        ] {
+            let s = parse(ok);
+            assert!(
+                s.iter()
+                    .any(|sp| matches!(sp.kind, SpanKind::Strong | SpanKind::Emphasis)),
+                "{ok:?} did not match CJK emphasis: {s:?}"
+            );
+        }
+
+        let both = "说***“重点”***，";
+        let s = parse(both);
+        assert!(s.iter().any(|sp| sp.kind == SpanKind::Strong), "{s:?}");
+        assert!(s.iter().any(|sp| sp.kind == SpanKind::Emphasis), "{s:?}");
+
+        for nope in [
+            "a * b * c",
+            "`**“code”**`",
+            "<!-- **“comment”** -->",
+            "\\**“escaped”**",
+            "说**“未闭合",
+            "说**“a”\n\n”**",
+            "foo*\"bar\"*baz",
+        ] {
+            let s = parse(nope);
+            assert!(
+                !s.iter()
+                    .any(|sp| matches!(sp.kind, SpanKind::Strong | SpanKind::Emphasis)),
+                "{nope:?} unexpectedly matched emphasis: {s:?}"
             );
         }
     }

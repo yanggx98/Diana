@@ -1,3 +1,4 @@
+use super::outline::OutlineView;
 use super::*;
 
 impl Workspace {
@@ -39,11 +40,30 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let (heads, words) = self.outline_and_words(cx);
-        // the heading the top of the view is under (or the first one before any)
-        let active_heading = active_heading(
-            &heads,
-            self.session.editor().and_then(|e| e.read(cx).top_line()),
-        );
+        let heading_lines: Vec<usize> = heads.iter().map(|h| h.line).collect();
+        let spy = self
+            .session
+            .editor()
+            .map(|e| e.read(cx).outline_scroll_state(&heading_lines))
+            .unwrap_or_default();
+        let caret_scrolling = self
+            .session
+            .editor()
+            .is_some_and(|e| e.read(cx).is_caret_scrolling());
+        let active_heading = if heads.is_empty() {
+            0
+        } else {
+            self.animation
+                .resolve_outline_heading(
+                    spy.active,
+                    self.session.scroll.offset().y,
+                    caret_scrolling,
+                )
+                .min(heads.len() - 1)
+        };
+        if !heads.is_empty() {
+            self.animation.auto_scroll_outline(active_heading);
+        }
         let indicator_y = if heads.is_empty() {
             0.0
         } else {
@@ -62,10 +82,13 @@ impl Workspace {
         let outline_col = (!heads.is_empty() || has_links).then(|| {
             self.render_outline(
                 &heads,
-                active_heading,
-                indicator_y,
-                self.animation.outline.eased(),
-                top_pad,
+                OutlineView {
+                    active: active_heading,
+                    visible: spy.visible,
+                    indicator_y,
+                    expand: self.animation.outline.eased(),
+                    top: top_pad,
+                },
                 cx,
             )
         });
@@ -430,11 +453,13 @@ impl Workspace {
                                             }
                                         {
                                             if event.delta.precise() {
-                                                if let Some(editor) =
-                                                    wheel.read(cx).session.editor()
-                                                {
-                                                    editor.read(cx).on_manual_scroll();
-                                                }
+                                                wheel.update(cx, |this, cx| {
+                                                    this.animation.clear_outline_lock();
+                                                    if let Some(editor) = this.session.editor() {
+                                                        editor.read(cx).on_manual_scroll();
+                                                    }
+                                                    cx.notify();
+                                                });
                                             } else {
                                                 let dy =
                                                     event.delta.pixel_delta(window.line_height()).y;
