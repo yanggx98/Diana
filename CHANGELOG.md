@@ -7,6 +7,14 @@ may change behaviour).
 
 ## [Unreleased]
 
+### Added
+
+- Add **Open in File Explorer** to the file tree right-click menus for notes, whiteboards, and folders.
+
+### Fixed
+
+- Prevent sidebar note and whiteboard icons from misaligning when long titles overflow the tree row width.
+
 ## [0.12.0] - 2026-12-20
 
 ### Added

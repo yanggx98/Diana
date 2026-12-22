@@ -195,7 +195,7 @@ impl Workspace {
                             this.open_menu(menu_note.clone(), e.position, cx)
                         }),
                     )
-                    .child(div().w(px(14.0)))
+                    .child(div().w(px(14.0)).flex_shrink_0())
                     .child(match note_icon {
                         Some(emoji) => emoji_icon(emoji, self.display_scale, cx),
                         None => icon(if is_board {

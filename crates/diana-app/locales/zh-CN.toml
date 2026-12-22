@@ -209,6 +209,7 @@
 "set_icon_ellipsis" = "设置图标…"
 "set_remote" = "设置远程仓库地址"
 "settings" = "设置"
+"open_in_file_explorer" = "在文件资源管理器中打开"
 "skin_tone" = "肤色"
 "skip_version" = "跳过此版本"
 "callout_color" = "颜色"

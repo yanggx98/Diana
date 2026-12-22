@@ -91,9 +91,10 @@ impl Workspace {
                 .text_sm()
                 .hover(move |d| d.bg(hover))
                 .child(icon(name))
-                .child(label)
+                .child(div().flex_1().min_w(px(0.0)).truncate().child(label))
         };
-        let (rename_note, icon_note, delete_note) = (note.clone(), note.clone(), note);
+        let (rename_note, icon_note, reveal_note, delete_note) =
+            (note.clone(), note.clone(), note.clone(), note);
         let close =
             |this: &mut Self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
                 this.overlays.menu = None;
@@ -108,7 +109,7 @@ impl Workspace {
                 .on_mouse_down(MouseButton::Right, cx.listener(close))
                 .child(crate::popover::pop_in_at(
                     crate::popover::surface(
-                        v_flex().absolute().left(at.x).top(at.y).w(px(160.0)).p_1(),
+                        v_flex().absolute().left(at.x).top(at.y).w(px(216.0)).p_1(),
                         cx,
                     )
                     // a click inside the menu must not reach the backdrop
@@ -130,6 +131,18 @@ impl Workspace {
                                 )
                             }),
                         ),
+                    )
+                    .child(
+                        item(
+                            "menu-reveal",
+                            IconName::FolderOpen,
+                            tr("open_in_file_explorer"),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.overlays.menu = None;
+                            cx.reveal_path(&reveal_note.path);
+                            cx.notify();
+                        })),
                     )
                     .child(
                         item("menu-delete", IconName::Trash, tr("move_to_trash")).on_click(
@@ -190,9 +203,18 @@ impl Workspace {
                 .text_sm()
                 .hover(move |d| d.bg(hover))
                 .child(icon(name))
-                .child(label)
+                .child(div().flex_1().min_w(px(0.0)).truncate().child(label))
         };
-        let (note_in, board_in, folder_in, rename_folder, icon_folder, delete_folder) = (
+        let (
+            note_in,
+            board_in,
+            folder_in,
+            rename_folder,
+            icon_folder,
+            reveal_folder,
+            delete_folder,
+        ) = (
+            folder.clone(),
             folder.clone(),
             folder.clone(),
             folder.clone(),
@@ -214,7 +236,7 @@ impl Workspace {
                 .on_mouse_down(MouseButton::Right, cx.listener(close))
                 .child(crate::popover::pop_in_at(
                     crate::popover::surface(
-                        v_flex().absolute().left(at.x).top(at.y).w(px(160.0)).p_1(),
+                        v_flex().absolute().left(at.x).top(at.y).w(px(216.0)).p_1(),
                         cx,
                     )
                     // a click inside the menu must not reach the backdrop
@@ -258,6 +280,18 @@ impl Workspace {
                                 )
                             }),
                         ),
+                    )
+                    .child(
+                        item(
+                            "fmenu-reveal",
+                            IconName::FolderOpen,
+                            tr("open_in_file_explorer"),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.overlays.folder_menu = None;
+                            cx.reveal_path(&reveal_folder);
+                            cx.notify();
+                        })),
                     )
                     .child(
                         item("fmenu-delete", IconName::Trash, tr("move_to_trash")).on_click(
