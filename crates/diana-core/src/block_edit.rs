@@ -1409,4 +1409,21 @@ void main()
         );
         assert_eq!(tight_back, tight);
     }
+
+    #[test]
+    fn unindented_line_after_list_is_its_own_paragraph_block() {
+        let text = "属性:\n- Schedules\n命令:\n";
+        let spans = parse(text);
+        let bs = blocks(text, &spans);
+        assert_eq!(
+            bs.iter()
+                .map(|b| (b.kind, &text[b.range.clone()]))
+                .collect::<Vec<_>>(),
+            vec![
+                (BlockKind::Paragraph, "属性:\n"),
+                (BlockKind::List, "- Schedules\n"),
+                (BlockKind::Paragraph, "命令:\n"),
+            ]
+        );
+    }
 }

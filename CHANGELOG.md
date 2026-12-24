@@ -7,6 +7,10 @@ may change behaviour).
 
 ## [Unreleased]
 
+### Fixed
+
+- Stop unindented lines immediately following a list item (CommonMark lazy continuations) from inheriting list indentation in Live mode.
+
 ## [0.13.1] - 2026-12-23
 
 ### Changed

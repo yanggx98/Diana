@@ -1078,25 +1078,56 @@ fn finish(body: &str, kind: SpanKind, open: &Open, out: &mut Vec<Span>) {
         SpanKind::ListItem { .. } => {
             let start = line_start(body, range.start);
             let first_end = line_end(body, start);
-            let (q_len, _) = quote_prefix(&body[start..first_end]);
+            let (q_len, q_depth) = quote_prefix(&body[start..first_end]);
             let marker_start = start + q_len;
             let Some(marker_end) = list_marker_end(body, marker_start) else {
                 return;
             };
-            let end = trim_newlines(body, &range).end.max(marker_end);
+            let item_indent_len = body[marker_start..first_end]
+                .bytes()
+                .take_while(|b| matches!(b, b' ' | b'\t'))
+                .count();
+            let item_indent_cols = indent_cols(&body[marker_start..marker_start + item_indent_len]);
+            let raw_end = trim_newlines(body, &range).end.max(marker_end);
+            let mut end = first_end.min(raw_end).max(marker_end);
             let mut markers = vec![marker(marker_start..marker_end)];
-            // Hide leading indentation on continuation lines of the item (outside code blocks),
-            // since Live mode already indents the line via `LineBlock::indent`.
-            let mut pos = line_end(body, start);
-            while pos < end {
+            // Only keep lines that are actually indented under this list item (or belong to a
+            // nested block inside it): unindented CommonMark lazy continuation lines right below
+            // a list stay plain paragraphs instead of inheriting list indentation. Also hide
+            // leading indentation on kept continuation lines outside child blocks, since Live
+            // mode already indents the line via `LineBlock::indent`.
+            let mut pos = first_end;
+            while pos < raw_end {
                 pos += 1;
-                let le = line_end(body, pos).min(end);
+                if pos > raw_end {
+                    break;
+                }
+                let le = line_end(body, pos).min(raw_end);
                 let in_child_block = out.iter().any(|s| {
                     matches!(s.kind, SpanKind::CodeBlock | SpanKind::ListItem { .. })
                         && s.range.start <= pos
                         && pos < s.range.end
                 });
-                if !in_child_block {
+                if in_child_block {
+                    end = le;
+                } else {
+                    let (eq_len, eq_depth) = quote_prefix_up_to_depth(&body[pos..le], q_depth);
+                    if eq_depth < q_depth {
+                        break;
+                    }
+                    let after_eq = &body[pos + eq_len..le];
+                    let eq_ws = after_eq
+                        .bytes()
+                        .take_while(|b| matches!(b, b' ' | b'\t'))
+                        .count();
+                    if after_eq[eq_ws..].trim_end_matches('\r').is_empty() {
+                        pos = le;
+                        continue;
+                    }
+                    if indent_cols(&after_eq[..eq_ws]) <= item_indent_cols {
+                        break;
+                    }
+                    end = le;
                     let (cq_len, _) = quote_prefix(&body[pos..le]);
                     let content_start = pos + cq_len;
                     let line = &body[content_start..le];
@@ -1109,6 +1140,9 @@ fn finish(body: &str, kind: SpanKind, open: &Open, out: &mut Vec<Span>) {
                     }
                 }
                 pos = le;
+            }
+            while end > marker_end && body.as_bytes()[end - 1] == b'\r' {
+                end -= 1;
             }
             out.push(Span::new(kind, start..end, markers));
         }
@@ -1225,30 +1259,22 @@ fn list_marker_end(body: &str, line_start: usize) -> Option<usize> {
     Some(i)
 }
 
+/// Column width of leading whitespace (a tab counts as 4 columns).
+fn indent_cols(ws: &str) -> usize {
+    ws.chars().map(|c| if c == '\t' { 4 } else { 1 }).sum()
+}
+
 /// Length of the `>` markers at the start of a quoted line and how many `>` there are.
 pub(crate) fn quote_prefix(line: &str) -> (usize, usize) {
-    let bytes = line.as_bytes();
-    let (mut i, mut depth) = (0, 0);
-    loop {
-        let mut j = i;
-        while j < i + 3 && bytes.get(j) == Some(&b' ') {
-            j += 1;
-        }
-        if bytes.get(j) != Some(&b'>') {
-            break;
-        }
-        j += 1;
-        depth += 1;
-        if bytes.get(j) == Some(&b' ') {
-            j += 1;
-        }
-        i = j;
-    }
-    (i, depth)
+    quote_prefix_up_to_depth(line, usize::MAX)
 }
 
 /// Length in bytes of up to `max_depth` leading `>` quote markers at the start of `line`.
 pub(crate) fn quote_prefix_up_to(line: &str, max_depth: usize) -> usize {
+    quote_prefix_up_to_depth(line, max_depth).0
+}
+
+fn quote_prefix_up_to_depth(line: &str, max_depth: usize) -> (usize, usize) {
     let bytes = line.as_bytes();
     let (mut i, mut depth) = (0, 0);
     while depth < max_depth {
@@ -1266,7 +1292,7 @@ pub(crate) fn quote_prefix_up_to(line: &str, max_depth: usize) -> usize {
         }
         i = j;
     }
-    i
+    (i, depth)
 }
 
 /// A code span: the backtick runs at both ends are the markers.
@@ -1523,6 +1549,63 @@ mod block_tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].range, 0..10);
         assert_eq!(markers(items[0]), vec![0..2, 4..6]);
+    }
+
+    #[test]
+    fn list_item_stops_before_unindented_lazy_continuation_lines() {
+        let text = "属性:\n- Schedule Types\n- Schedules\n命令:";
+        let spans = parse(text);
+        let list_items = items(&spans);
+        assert_eq!(list_items.len(), 2);
+        assert_eq!(&text[list_items[0].range.clone()], "- Schedule Types");
+        assert_eq!(&text[list_items[1].range.clone()], "- Schedules");
+
+        // Nested list followed by an unindented line stops both inner and outer items.
+        let nested_plain = "- outer\n  - inner\n命令:";
+        let nested_spans = parse(nested_plain);
+        let nested_items = items(&nested_spans);
+        assert_eq!(nested_items.len(), 2);
+        assert_eq!(
+            &nested_plain[nested_items[0].range.clone()],
+            "- outer\n  - inner"
+        );
+        assert_eq!(&nested_plain[nested_items[1].range.clone()], "  - inner");
+
+        // A line aligned with the parent item's content breaks out of the inner item only.
+        let nested_parent = "- outer\n  - inner\n  outer cont";
+        let parent_spans = parse(nested_parent);
+        let parent_items = items(&parent_spans);
+        assert_eq!(parent_items.len(), 2);
+        assert_eq!(&nested_parent[parent_items[0].range.clone()], nested_parent);
+        assert_eq!(&nested_parent[parent_items[1].range.clone()], "  - inner");
+
+        // Quoted/callout list followed by an unindented quoted line stops the list item.
+        let quoted = "> - Schedules\n> 命令:";
+        let quoted_spans = parse(quoted);
+        let quoted_items = items(&quoted_spans);
+        assert_eq!(quoted_items.len(), 1);
+        assert_eq!(&quoted[quoted_items[0].range.clone()], "> - Schedules");
+
+        // Quoted list keeps genuinely indented continuation lines inside the quote.
+        let quoted_cont = "> - Schedules\n>   more";
+        let quoted_cont_spans = parse(quoted_cont);
+        let quoted_cont_items = items(&quoted_cont_spans);
+        assert_eq!(quoted_cont_items.len(), 1);
+        assert_eq!(
+            &quoted_cont[quoted_cont_items[0].range.clone()],
+            quoted_cont
+        );
+
+        // Nested blockquote inside a list item stays in the list item while a following
+        // unindented line breaks out.
+        let nested_quote = "- a\n  > quote\n命令:";
+        let nested_quote_spans = parse(nested_quote);
+        let nested_quote_items = items(&nested_quote_spans);
+        assert_eq!(nested_quote_items.len(), 1);
+        assert_eq!(
+            &nested_quote[nested_quote_items[0].range.clone()],
+            "- a\n  > quote"
+        );
     }
 
     #[test]

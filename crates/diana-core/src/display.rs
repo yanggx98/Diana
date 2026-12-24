@@ -1051,6 +1051,41 @@ mod block_tests {
     }
 
     #[test]
+    fn unindented_line_after_list_is_not_indented() {
+        let l = lines_of("属性:\n- Schedule Types\n- Schedules\n命令:", 100..100);
+        assert_eq!(l[0].text, "属性:");
+        assert_eq!(l[0].block, LineBlock::default());
+        assert_eq!(
+            (l[1].block.indent, l[1].block.gutter.as_deref()),
+            (1, Some("•"))
+        );
+        assert_eq!(
+            (l[2].block.indent, l[2].block.gutter.as_deref()),
+            (1, Some("•"))
+        );
+        assert_eq!(l[3].text, "命令:");
+        assert_eq!(l[3].block, LineBlock::default());
+
+        let nested = lines_of("- outer\n  - inner\n  outer cont\n命令:", 100..100);
+        assert_eq!(
+            (nested[1].block.indent, nested[1].block.gutter.as_deref()),
+            (2, Some("•"))
+        );
+        assert_eq!(
+            (nested[2].block.indent, nested[2].block.gutter.as_deref()),
+            (1, None)
+        );
+        assert_eq!(nested[2].text, "outer cont");
+        assert_eq!(nested[3].text, "命令:");
+        assert_eq!(nested[3].block, LineBlock::default());
+
+        let quoted = lines_of("> - Schedules\n> 命令:", 100..100);
+        assert_eq!((quoted[0].block.indent, quoted[0].block.quote), (1, 1));
+        assert_eq!((quoted[1].block.indent, quoted[1].block.quote), (0, 1));
+        assert_eq!(quoted[1].text, "命令:");
+    }
+
+    #[test]
     fn fenced_code_block_inside_list_item_hides_fences_and_list_indent() {
         let doc = "1. Macos\n    ```bash\n    xcode-select --install\n    ```";
         let l = lines_of(doc, 0..0);
