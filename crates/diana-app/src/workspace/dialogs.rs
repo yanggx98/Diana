@@ -250,6 +250,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let (folder, at) = self.overlays.folder_menu.clone()?;
+        let is_root = self
+            .vault
+            .as_ref()
+            .is_some_and(|v| v.root() == folder.as_path());
         let t = cx.theme();
         let hover = t.list_hover;
         let item = |id: &'static str, name: IconName, label: &'static str| {
@@ -304,14 +308,18 @@ impl Workspace {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(item("fmenu-note", IconName::Plus, tr("new_note")).on_click(
                         cx.listener(move |this, _, _, cx| {
-                            this.sidebar.expanded.insert(note_in.clone());
+                            if !is_root {
+                                this.sidebar.expanded.insert(note_in.clone());
+                            }
                             this.create_note_in(note_in.clone(), cx)
                         }),
                     ))
                     .child(
                         item("fmenu-board", IconName::LayoutDashboard, tr("new_board")).on_click(
                             cx.listener(move |this, _, _, cx| {
-                                this.sidebar.expanded.insert(board_in.clone());
+                                if !is_root {
+                                    this.sidebar.expanded.insert(board_in.clone());
+                                }
                                 this.create_board_in(board_in.clone(), cx)
                             }),
                         ),
@@ -319,29 +327,32 @@ impl Workspace {
                     .child(
                         item("fmenu-folder", IconName::Folder, tr("new_folder")).on_click(
                             cx.listener(move |this, _, window, cx| {
-                                this.sidebar.expanded.insert(folder_in.clone());
+                                if !is_root {
+                                    this.sidebar.expanded.insert(folder_in.clone());
+                                }
                                 this.start_new_folder(folder_in.clone(), window, cx)
                             }),
                         ),
                     )
-                    .child(
-                        item("fmenu-rename", IconName::Pencil, tr("rename")).on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.start_rename_folder(rename_folder.clone(), window, cx)
-                            },
-                        )),
-                    )
-                    .child(
-                        item("fmenu-icon", IconName::Sticker, tr("set_icon_ellipsis")).on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                this.open_emoji_picker(
-                                    PickerTarget::FolderIcon(icon_folder.clone()),
-                                    window,
-                                    cx,
-                                )
-                            }),
-                        ),
-                    )
+                    .when(!is_root, |d| {
+                        d.child(
+                            item("fmenu-rename", IconName::Pencil, tr("rename")).on_click(
+                                cx.listener(move |this, _, window, cx| {
+                                    this.start_rename_folder(rename_folder.clone(), window, cx)
+                                }),
+                            ),
+                        )
+                        .child(
+                            item("fmenu-icon", IconName::Sticker, tr("set_icon_ellipsis"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_emoji_picker(
+                                        PickerTarget::FolderIcon(icon_folder.clone()),
+                                        window,
+                                        cx,
+                                    )
+                                })),
+                        )
+                    })
                     .child(
                         item(
                             "fmenu-reveal",
@@ -354,15 +365,17 @@ impl Workspace {
                             cx.notify();
                         })),
                     )
-                    .child(
-                        item("fmenu-delete", IconName::Trash, tr("move_to_trash")).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.overlays.folder_menu = None;
-                                this.overlays.delete_folder = Some(delete_folder.clone());
-                                cx.notify();
-                            }),
-                        ),
-                    ),
+                    .when(!is_root, |d| {
+                        d.child(
+                            item("fmenu-delete", IconName::Trash, tr("move_to_trash")).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.overlays.folder_menu = None;
+                                    this.overlays.delete_folder = Some(delete_folder.clone());
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                    }),
                     "folder-menu-pop",
                     at.x,
                     at.y,

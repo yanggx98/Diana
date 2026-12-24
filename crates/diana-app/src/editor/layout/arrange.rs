@@ -308,12 +308,48 @@ impl EditorLayout {
             .filter_map(|(index, block)| {
                 let first = self.line_for_index(block.range.start)?;
                 let last = self.line_for_index(block.range.end - 1)?;
+                let is_list_item = block.kind == diana_core::block_edit::BlockKind::List;
+                let line_start = self.lines[first].start;
+                let line_end = line_start + self.lines[first].len;
+                let list_indent = input
+                    .spans
+                    .map(|spans| {
+                        spans
+                            .iter()
+                            .filter_map(|s| match s.kind {
+                                SpanKind::ListItem { depth, .. }
+                                    if s.range.start <= line_start && line_end <= s.range.end =>
+                                {
+                                    Some(depth + 1)
+                                }
+                                _ => None,
+                            })
+                            .max()
+                            .unwrap_or(0)
+                    })
+                    .unwrap_or(0);
+                let list_text_x = if list_indent > 0 {
+                    let callout_x = if callout_starts[first].is_some() {
+                        metrics.callout_padding_x
+                    } else {
+                        Pixels::ZERO
+                    };
+                    callout_x
+                        + metrics.quote_indent * f32::from(self.lines[first].quote)
+                        + metrics.indent_per_level * f32::from(list_indent - 1)
+                        + metrics.gutter_width
+                } else {
+                    Pixels::ZERO
+                };
                 Some(BlockBox {
                     index,
                     top: self.lines[first].y,
                     bottom: self.lines[last].y + self.lines[last].height,
                     first,
                     last,
+                    is_list_item,
+                    list_indent,
+                    list_text_x,
                 })
             })
             .collect();

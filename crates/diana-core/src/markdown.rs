@@ -245,6 +245,8 @@ pub fn parse(text: &str) -> Vec<Span> {
         spans = parse_once(&next);
         masked = Some(next);
     }
+    let source = masked.as_deref().unwrap_or(text);
+    recover_interrupting_tables(source, &mut spans);
     // `#tag`s and `==highlight==`s are found from the other spans (not in code, links or the
     // front matter)
     let tags = crate::tags::inline_tag_ranges(text, &spans);
@@ -1149,11 +1151,16 @@ fn finish(body: &str, kind: SpanKind, open: &Open, out: &mut Vec<Span>) {
         SpanKind::BlockQuote { .. } => {
             let start = line_start(body, range.start);
             let end = trim_newlines(body, &range).end;
-            let mut markers = Vec::new();
-            let mut deepest = 0;
+            let mut seg_start = start;
+            let mut seg_end = start;
+            let mut seg_markers = Vec::new();
+            let mut seg_deepest = 0usize;
+            let first_end = line_end(body, start).min(end);
+            let mut seg_callout = crate::callout::parse_header_line(&body[start..first_end]);
+            let mut split = false;
             let mut pos = start;
             while pos <= end {
-                let line_end = line_end(body, pos).min(end);
+                let le = line_end(body, pos).min(end);
                 // Inside a nested fenced code block, only strip the quote depth of the block's
                 // opening fence so `>` characters belonging to the code itself are preserved.
                 let code_depth = out.iter().find_map(|s| {
@@ -1163,24 +1170,55 @@ fn finish(body: &str, kind: SpanKind, open: &Open, out: &mut Vec<Span>) {
                             quote_prefix(&body[s.range.start..open_end]).1
                         })
                 });
+                // Split adjacent callouts (or a blockquote immediately followed by a callout
+                // header) into separate spans so two callouts placed back-to-back never merge
+                // into one card.
+                if pos > seg_start
+                    && code_depth.is_none()
+                    && let Some(next_callout) = crate::callout::parse_header_line(&body[pos..le])
+                {
+                    let mut flush_end = seg_end;
+                    while flush_end > seg_start && body.as_bytes()[flush_end - 1] == b'\r' {
+                        flush_end -= 1;
+                    }
+                    let depth = seg_deepest.max(1) as u8;
+                    let mut span = Span::new(
+                        SpanKind::BlockQuote { depth },
+                        seg_start..flush_end,
+                        std::mem::take(&mut seg_markers),
+                    );
+                    span.callout = seg_callout.take();
+                    out.push(span);
+                    seg_start = pos;
+                    seg_deepest = 0;
+                    seg_callout = Some(next_callout);
+                    split = true;
+                }
                 let (len, depth) = match code_depth {
-                    Some(max_d) => (quote_prefix_up_to(&body[pos..line_end], max_d), max_d),
-                    None => quote_prefix(&body[pos..line_end]),
+                    Some(max_d) => (quote_prefix_up_to(&body[pos..le], max_d), max_d),
+                    None => quote_prefix(&body[pos..le]),
                 };
                 if len > 0 {
-                    markers.push(marker(pos..pos + len));
-                    deepest = deepest.max(depth);
+                    seg_markers.push(marker(pos..pos + len));
+                    seg_deepest = seg_deepest.max(depth);
                 }
-                if line_end >= end {
+                seg_end = le;
+                if le >= end {
                     break;
                 }
-                pos = line_end + 1;
+                pos = le + 1;
             }
-            let depth = deepest.max(open.max_quote) as u8;
-            let first_end = line_end(body, start).min(end);
-            let callout = crate::callout::parse_header_line(&body[start..first_end]);
-            let mut span = Span::new(SpanKind::BlockQuote { depth }, start..end, markers);
-            span.callout = callout;
+            let depth = if split {
+                seg_deepest.max(1) as u8
+            } else {
+                seg_deepest.max(open.max_quote) as u8
+            };
+            let mut span = Span::new(
+                SpanKind::BlockQuote { depth },
+                seg_start..seg_end,
+                seg_markers,
+            );
+            span.callout = seg_callout;
             out.push(span);
         }
         SpanKind::TableRow { header } => {
@@ -1202,6 +1240,205 @@ fn finish(body: &str, kind: SpanKind, open: &Open, out: &mut Vec<Span>) {
         }
         _ => {}
     }
+}
+
+/// Whether `s` (after stripping any quote prefix) is a GFM table delimiter row (e.g.
+/// `| --- | :---: | ---: |` or `--- | ---`).
+fn is_table_delimiter_body(s: &str) -> bool {
+    let trimmed = s.trim();
+    if !trimmed.contains('-') || !trimmed.contains('|') {
+        return false;
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| matches!(b, b'|' | b'-' | b':' | b' ' | b'\t'))
+    {
+        return false;
+    }
+    let inner = trimmed
+        .strip_prefix('|')
+        .unwrap_or(trimmed)
+        .strip_suffix('|')
+        .unwrap_or(trimmed);
+    let mut cols = 0usize;
+    for cell in inner.split('|') {
+        let c = cell.trim();
+        let c = c.strip_prefix(':').unwrap_or(c);
+        let c = c.strip_suffix(':').unwrap_or(c);
+        if c.is_empty() || !c.bytes().all(|b| b == b'-') {
+            return false;
+        }
+        cols += 1;
+    }
+    cols > 0
+}
+
+/// Parses GFM tables that immediately follow a paragraph without a blank line.
+///
+/// `pulldown-cmark` does not allow a table to interrupt a paragraph, so deleting the blank line
+/// between a paragraph and a table would otherwise collapse the table into plain text. We detect
+/// such candidate tables and parse each table slice with `parse_once` so GFM column matching,
+/// escaped pipes, cell ranges, and inline spans remain exact.
+fn recover_interrupting_tables(text: &str, spans: &mut Vec<Span>) {
+    let mut lines: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0usize;
+    for part in text.split('\n') {
+        lines.push((pos, pos + part.len()));
+        pos += part.len() + 1;
+    }
+    if lines.len() < 2 {
+        return;
+    }
+
+    let is_blocked_line = |start: usize, end: usize, spans: &[Span]| -> bool {
+        spans.iter().any(|s| {
+            matches!(
+                s.kind,
+                SpanKind::CodeBlock
+                    | SpanKind::FrontMatter
+                    | SpanKind::TableRow { .. }
+                    | SpanKind::TableDelimiter
+                    | SpanKind::Heading(_)
+                    | SpanKind::Rule
+            ) && s.range.start < end
+                && start < s.range.end
+        })
+    };
+
+    let mut changed = false;
+    let mut i = 0usize;
+    while i + 1 < lines.len() {
+        let (h_start, h_end) = lines[i];
+        let (d_start, d_end) = lines[i + 1];
+        if is_blocked_line(h_start, h_end, spans) || is_blocked_line(d_start, d_end, spans) {
+            i += 1;
+            continue;
+        }
+        let h_line = &text[h_start..h_end];
+        let d_line = &text[d_start..d_end];
+        let (_, hq_depth) = quote_prefix(h_line);
+        let (dq_len, dq_depth) = quote_prefix(d_line);
+        if hq_depth != dq_depth
+            || !has_unescaped_pipe(h_line)
+            || !is_table_delimiter_body(&d_line[dq_len..])
+        {
+            i += 1;
+            continue;
+        }
+
+        let mut j = i + 2;
+        while j < lines.len() {
+            let (r_start, r_end) = lines[j];
+            if is_blocked_line(r_start, r_end, spans) {
+                break;
+            }
+            let r_line = &text[r_start..r_end];
+            let (rq_len, rq_depth) = quote_prefix(r_line);
+            if rq_depth != hq_depth
+                || r_line[rq_len..].trim().is_empty()
+                || !has_unescaped_pipe(r_line)
+            {
+                break;
+            }
+            j += 1;
+        }
+
+        let table_start = h_start;
+        let table_end = lines[j - 1].1;
+        let sub_spans = parse_table_slice(text, &lines[i..j], hq_depth);
+        let has_header = sub_spans
+            .iter()
+            .any(|s| matches!(s.kind, SpanKind::TableRow { header: true }));
+        let has_delim = sub_spans.iter().any(|s| s.kind == SpanKind::TableDelimiter);
+        if !has_header || !has_delim {
+            i += 1;
+            continue;
+        }
+
+        // Drop any non-container spans that intersected the table (e.g. inline spans from the
+        // paragraph pass) while keeping enclosing containers such as BlockQuote or ListItem.
+        spans.retain(|s| {
+            matches!(
+                s.kind,
+                SpanKind::BlockQuote { .. } | SpanKind::ListItem { .. } | SpanKind::FrontMatter
+            ) || s.range.end <= table_start
+                || s.range.start >= table_end
+        });
+        for s in sub_spans {
+            if !matches!(s.kind, SpanKind::BlockQuote { .. } | SpanKind::FrontMatter) {
+                spans.push(s);
+            }
+        }
+        changed = true;
+        i = j;
+    }
+
+    if changed {
+        spans.sort_by_key(|s| (s.range.start, Reverse(s.range.end)));
+    }
+}
+
+/// Runs `parse_once` on the lines of a candidate table and returns spans in document byte offsets.
+/// When nested inside an indented list item (>= 4 leading spaces), strips the common indent so
+/// `pulldown-cmark` does not treat the slice as an indented code block, then maps offsets back.
+fn parse_table_slice(text: &str, table_lines: &[(usize, usize)], quote_depth: usize) -> Vec<Span> {
+    let table_start = table_lines[0].0;
+    let table_end = table_lines.last().unwrap().1;
+    let min_spaces = table_lines
+        .iter()
+        .map(|&(s, e)| {
+            let line = &text[s..e];
+            let q = quote_prefix_up_to(line, quote_depth);
+            line[q..].bytes().take_while(|&b| b == b' ').count()
+        })
+        .min()
+        .unwrap_or(0);
+
+    if min_spaces < 4 {
+        return parse_once(&text[table_start..table_end])
+            .into_iter()
+            .map(|s| s.shifted(table_start))
+            .collect();
+    }
+
+    // Build a dedented copy and record (dedented_start, doc_start, q_len) per line to remap.
+    let mut dedented = String::with_capacity(table_end - table_start);
+    let mut map: Vec<(usize, usize, usize)> = Vec::with_capacity(table_lines.len());
+    for (idx, &(s, e)) in table_lines.iter().enumerate() {
+        if idx > 0 {
+            dedented.push('\n');
+        }
+        let line = &text[s..e];
+        let q = quote_prefix_up_to(line, quote_depth);
+        map.push((dedented.len(), s, q));
+        dedented.push_str(&line[..q]);
+        dedented.push_str(&line[q + min_spaces..]);
+    }
+    let remap = |offset: usize| -> usize {
+        let idx = map
+            .partition_point(|&(ds, _, _)| ds <= offset)
+            .saturating_sub(1);
+        let (ds, orig_s, q) = map[idx];
+        let local = offset - ds;
+        if local < q {
+            orig_s + local
+        } else {
+            orig_s + local + min_spaces
+        }
+    };
+    parse_once(&dedented)
+        .into_iter()
+        .map(|mut s| {
+            s.range = remap(s.range.start)..remap(s.range.end);
+            for m in &mut s.markers {
+                m.range = remap(m.range.start)..remap(m.range.end);
+            }
+            for c in &mut s.cells {
+                *c = remap(c.start)..remap(c.end);
+            }
+            s
+        })
+        .collect()
 }
 
 /// Whether a table body line contains an unescaped `|` pipe outside its quote prefix.
@@ -1625,6 +1862,35 @@ mod block_tests {
     }
 
     #[test]
+    fn adjacent_callouts_without_blank_line_stay_separate_spans() {
+        let text = "> [!tip] First\n> body 1\n> [!note] Second\n> body 2";
+        let spans = parse(text);
+        let quotes: Vec<&Span> = spans
+            .iter()
+            .filter(|s| matches!(s.kind, SpanKind::BlockQuote { .. }))
+            .collect();
+        assert_eq!(quotes.len(), 2, "{quotes:?}");
+        assert_eq!(&text[quotes[0].range.clone()], "> [!tip] First\n> body 1");
+        assert_eq!(
+            quotes[0].callout.as_ref().map(|c| c.title.as_str()),
+            Some("First")
+        );
+        assert_eq!(&text[quotes[1].range.clone()], "> [!note] Second\n> body 2");
+        assert_eq!(
+            quotes[1].callout.as_ref().map(|c| c.title.as_str()),
+            Some("Second")
+        );
+
+        // Nested `> > [!note]` inside a callout must NOT split the outer callout.
+        let nested = "> [!tip] Outer\n> > [!note] Inner";
+        let nested_quotes: Vec<Span> = parse(nested)
+            .into_iter()
+            .filter(|s| matches!(s.kind, SpanKind::BlockQuote { .. }))
+            .collect();
+        assert_eq!(nested_quotes.len(), 1);
+    }
+
+    #[test]
     fn quote_markers_per_line_and_depth() {
         let spans = parse("> a\n> b");
         assert_eq!(kinds(&spans), [SpanKind::BlockQuote { depth: 1 }]);
@@ -1881,5 +2147,102 @@ mod block_tests {
                 "{nope:?} unexpectedly matched emphasis: {s:?}"
             );
         }
+    }
+
+    #[test]
+    fn table_immediately_after_paragraph_is_parsed() {
+        let doc = concat!(
+            "ScheduleTypeFeatures 定义了 Schedule 支持哪些配置方式。\n",
+            "| Bit | Mask | 名称 | 含义 |\n",
+            "| --- | --- | --- | --- |\n",
+            "| 0 | `0x01` | **SupportsPresets** | 支持切换到指定预设 |\n",
+            "| 1 | 0x02 | SupportsSetpoints | 支持直接设置目标温度 |\n",
+            "后续段落\n",
+        );
+        let spans = parse(doc);
+        let rows: Vec<(&SpanKind, Vec<&str>)> = spans
+            .iter()
+            .filter(|s| matches!(s.kind, SpanKind::TableRow { .. } | SpanKind::TableDelimiter))
+            .map(|s| {
+                (
+                    &s.kind,
+                    s.cells.iter().map(|r| &doc[r.clone()]).collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        assert_eq!(rows.len(), 4, "{spans:?}");
+        assert_eq!(
+            rows[0],
+            (
+                &SpanKind::TableRow { header: true },
+                vec!["Bit", "Mask", "名称", "含义"]
+            )
+        );
+        assert_eq!(rows[1].0, &SpanKind::TableDelimiter);
+        assert_eq!(
+            rows[2],
+            (
+                &SpanKind::TableRow { header: false },
+                vec!["0", "`0x01`", "**SupportsPresets**", "支持切换到指定预设"]
+            )
+        );
+        assert_eq!(
+            rows[3],
+            (
+                &SpanKind::TableRow { header: false },
+                vec!["1", "0x02", "SupportsSetpoints", "支持直接设置目标温度"]
+            )
+        );
+        // Inline code and strong spans inside the recovered table remain intact.
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.kind == SpanKind::Code && &doc[s.range.clone()] == "`0x01`")
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.kind == SpanKind::Strong
+                    && &doc[s.range.clone()] == "**SupportsPresets**")
+        );
+
+        // Table immediately after a paragraph inside a callout also renders as a table.
+        let in_callout = "> [!note] Title\n> Intro\n> | A | B |\n> | --- | --- |\n> | 1 | 2 |\n";
+        let c_spans = parse(in_callout);
+        assert_eq!(
+            c_spans
+                .iter()
+                .filter(|s| matches!(s.kind, SpanKind::BlockQuote { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            c_spans
+                .iter()
+                .filter(|s| matches!(s.kind, SpanKind::TableRow { .. }))
+                .count(),
+            2
+        );
+        assert_eq!(
+            c_spans
+                .iter()
+                .filter(|s| s.kind == SpanKind::TableDelimiter)
+                .count(),
+            1
+        );
+
+        // Code blocks and mismatched column counts are never misparsed as tables.
+        let in_code = "```\nPara\n| A | B |\n| --- | --- |\n| 1 | 2 |\n```\n";
+        assert!(
+            !parse(in_code)
+                .iter()
+                .any(|s| matches!(s.kind, SpanKind::TableRow { .. }))
+        );
+        let mismatched = "Para\n| A | B |\n| --- | --- | --- |\n| 1 | 2 |\n";
+        assert!(
+            !parse(mismatched)
+                .iter()
+                .any(|s| matches!(s.kind, SpanKind::TableRow { .. }))
+        );
     }
 }

@@ -51,7 +51,7 @@ use diana_core::{
     headings,
     table_edit::{ColumnAlign, TableOp},
     tags::TagCount,
-    top_level_folders, visible_rows,
+    visible_rows,
     watch::{Changes, VaultWatcher},
 };
 use gpui::{
@@ -307,6 +307,7 @@ fn active_heading(headings: &[Heading], top_line: Option<usize>) -> usize {
 }
 
 /// The folder a new note goes in: the selected note's folder, else the vault root.
+#[cfg(test)]
 fn target_folder(selected: Option<&Note>, root: &Path) -> PathBuf {
     selected
         .and_then(|n| n.path.parent())

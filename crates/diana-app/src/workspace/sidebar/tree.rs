@@ -145,6 +145,7 @@ impl Workspace {
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
                             this.overlays.multi_menu = None;
                             this.overlays.folder_menu = Some((menu_path.clone(), e.position));
                             cx.notify();
@@ -248,6 +249,7 @@ impl Workspace {
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
                             if this.sidebar.selected_notes.len() > 1
                                 && this.sidebar.selected_notes.contains(&menu_note.path)
                             {

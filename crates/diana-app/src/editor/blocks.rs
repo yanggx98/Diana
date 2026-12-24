@@ -537,7 +537,7 @@ impl Editor {
                             .first()
                             .is_some_and(|block| block.kind == BlockKind::FrontMatter)
                     });
-                    drag.target = layout.hit_drop_target(local.y, from, protect_front);
+                    drag.target = layout.hit_drop_target_at(local, from, protect_front);
                 }
                 Handle::Table(start, handle) => {
                     let Some(table) = layout.table_starting_at(start) else {

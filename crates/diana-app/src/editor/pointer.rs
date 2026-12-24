@@ -53,7 +53,8 @@ impl Editor {
         let (Some(bounds), Some(layout)) = (self.last_bounds.as_ref(), self.layout.as_ref()) else {
             return 0;
         };
-        layout.index_for_position(position - bounds.origin)
+        let raw = layout.index_for_position(position - bounds.origin);
+        self.doc.text().floor_char_boundary(raw)
     }
 
     /// A right click in a table cell opens the table menu; on a callout header opens the callout
@@ -419,7 +420,10 @@ impl Editor {
         self.extend_drag(drag, cx);
     }
 
-    fn extend_drag(&mut self, drag: Drag, cx: &mut Context<Self>) {
+    pub(super) fn extend_drag(&mut self, drag: Drag, cx: &mut Context<Self>) {
+        if self.layout_version != self.version {
+            return;
+        }
         let index = self.index_for_mouse(self.last_mouse);
         let selection = drag_selection(self.doc.text(), drag.origin, drag.click_count, index);
         if selection != self.doc.selection() {

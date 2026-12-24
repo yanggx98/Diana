@@ -128,6 +128,13 @@ struct TreePillGeometry {
     opacity: f32,
 }
 
+fn collect_all_folders(folder: &Folder, out: &mut Vec<PathBuf>) {
+    for sub in &folder.folders {
+        out.push(sub.path.clone());
+        collect_all_folders(sub, out);
+    }
+}
+
 /// What the sidebar lists.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SidebarTab {
@@ -304,6 +311,81 @@ impl Workspace {
                 a
             });
         anim.set_target(now_open);
+        cx.notify();
+    }
+
+    /// Expands every folder in the current vault (or search results) with a smooth animation.
+    pub(super) fn expand_all_folders(&mut self, cx: &mut Context<Self>) {
+        let Some(tree) = &self.tree else {
+            return;
+        };
+        let mut all_folders = Vec::new();
+        collect_all_folders(tree, &mut all_folders);
+        let searching = !self.sidebar.query.trim().is_empty();
+        if searching {
+            for path in self.sidebar.search_collapsed.drain() {
+                let anim = self
+                    .sidebar
+                    .folder_anims
+                    .entry(path)
+                    .or_insert_with(|| Anim::new(TREE_FOLDER_SECONDS));
+                anim.set_target(true);
+            }
+            for anim in self.sidebar.folder_anims.values_mut() {
+                anim.set_target(true);
+            }
+        } else {
+            for path in all_folders {
+                if self.sidebar.expanded.insert(path.clone()) {
+                    let anim = self
+                        .sidebar
+                        .folder_anims
+                        .entry(path)
+                        .or_insert_with(|| Anim::new(TREE_FOLDER_SECONDS));
+                    anim.set_target(true);
+                } else if let Some(anim) = self.sidebar.folder_anims.get_mut(&path) {
+                    anim.set_target(true);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Collapses every folder in the current vault (or search results) with a smooth animation.
+    pub(super) fn collapse_all_folders(&mut self, cx: &mut Context<Self>) {
+        let Some(tree) = &self.tree else {
+            return;
+        };
+        let mut all_folders = Vec::new();
+        collect_all_folders(tree, &mut all_folders);
+        let searching = !self.sidebar.query.trim().is_empty();
+        if searching {
+            for path in all_folders {
+                if self.sidebar.search_collapsed.insert(path.clone()) {
+                    let anim = self.sidebar.folder_anims.entry(path).or_insert_with(|| {
+                        let mut a = Anim::new(TREE_FOLDER_SECONDS);
+                        a.snap(true);
+                        a
+                    });
+                    anim.set_target(false);
+                } else if let Some(anim) = self.sidebar.folder_anims.get_mut(&path) {
+                    anim.set_target(false);
+                }
+            }
+        } else {
+            let prev: Vec<PathBuf> = self.sidebar.expanded.drain().collect();
+            for path in prev {
+                let anim = self.sidebar.folder_anims.entry(path).or_insert_with(|| {
+                    let mut a = Anim::new(TREE_FOLDER_SECONDS);
+                    a.snap(true);
+                    a
+                });
+                anim.set_target(false);
+            }
+            for anim in self.sidebar.folder_anims.values_mut() {
+                anim.set_target(false);
+            }
+        }
         cx.notify();
     }
 
@@ -767,45 +849,38 @@ impl Workspace {
                             .pl_1()
                             .pt_1()
                             .child(self.render_sidebar_tabs(cx))
-                            .child(
-                                h_flex()
-                                    .gap_0p5()
-                                    .child(
-                                        icon_button("search-vault", IconName::TextSearch)
-                                            .tooltip(tr("vault_search"))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.open_search(window, cx)
-                                            })),
-                                    )
-                                    .child(
-                                        icon_button("new-folder", IconName::FolderPlus)
-                                            .tooltip(tr("new_folder"))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                let Some(vault) = this.vault.as_ref() else {
-                                                    return;
-                                                };
-                                                let parent = target_folder(
-                                                    this.session.selected(),
-                                                    vault.root(),
-                                                );
-                                                this.start_new_folder(parent, window, cx)
-                                            })),
-                                    )
-                                    .child(
-                                        icon_button("new-board", IconName::LayoutDashboard)
-                                            .tooltip(tr("new_board"))
+                            .when(self.sidebar.tab == SidebarTab::Notes, |d| {
+                                d.child(
+                                    h_flex()
+                                        .gap_0p5()
+                                        .child(
+                                            icon_button(
+                                                "expand-all-folders",
+                                                IconName::ChevronsUpDown,
+                                            )
+                                            .tooltip(tr("expand_all_folders"))
                                             .on_click(
-                                                cx.listener(|this, _, _, cx| this.new_board(cx)),
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.expand_all_folders(cx);
+                                                    this.kick_animation(window, cx);
+                                                }),
                                             ),
-                                    )
-                                    .child(
-                                        icon_button("new-note", IconName::Plus)
-                                            .tooltip(tr("new_note"))
+                                        )
+                                        .child(
+                                            icon_button(
+                                                "collapse-all-folders",
+                                                IconName::ChevronsDownUp,
+                                            )
+                                            .tooltip(tr("collapse_all_folders"))
                                             .on_click(
-                                                cx.listener(|this, _, _, cx| this.new_note(cx)),
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.collapse_all_folders(cx);
+                                                    this.kick_animation(window, cx);
+                                                }),
                                             ),
-                                    ),
-                            ),
+                                        ),
+                                )
+                            }),
                     )
                     .child({
                         let notes_pane = show_notes.then(|| {
@@ -971,7 +1046,20 @@ impl Workspace {
                                         .when_some(root_drop, |d, root| {
                                             let can_drop_root = root.clone();
                                             let highlight_root = root.clone();
-                                            d.can_drop(move |dragged, _, _| {
+                                            let menu_root = root.clone();
+                                            d.on_mouse_down(
+                                                MouseButton::Right,
+                                                cx.listener(
+                                                    move |this, e: &MouseDownEvent, _, cx| {
+                                                        this.overlays.menu = None;
+                                                        this.overlays.multi_menu = None;
+                                                        this.overlays.folder_menu =
+                                                            Some((menu_root.clone(), e.position));
+                                                        cx.notify();
+                                                    },
+                                                ),
+                                            )
+                                            .can_drop(move |dragged, _, _| {
                                                 dragged
                                                     .downcast_ref::<DraggedTreeItem>()
                                                     .is_some_and(|item| {

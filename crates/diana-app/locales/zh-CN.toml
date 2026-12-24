@@ -80,6 +80,8 @@
 "emoji_symbols" = "符号"
 "emoji_travel" = "旅行与地点"
 "empty_folder_trash" = "此文件夹为空。移到系统回收站后可以恢复。"
+"expand_all_folders" = "一键展开"
+"collapse_all_folders" = "一键折叠"
 "file_changed" = "磁盘上的文件已更改"
 "file_changed_hint" = "这篇笔记在 Diana 外部被更改，而你还有未保存的编辑。Diana 不会覆盖磁盘文件。"
 "file_removed" = "文件已移除"

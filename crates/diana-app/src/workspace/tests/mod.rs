@@ -1602,23 +1602,29 @@ fn switching_vault_replaces_the_tree_and_closes_the_note(cx: &mut TestAppContext
 }
 
 #[gpui::test]
-fn the_remembered_note_is_reopened_and_its_folders_unfolded(cx: &mut TestAppContext) {
-    let (f, cx) = open_vault(&[("Work/Deep/x.md", b"x"), ("y.md", b"y")], cx);
+fn the_remembered_note_is_reopened_and_only_its_folders_unfolded(cx: &mut TestAppContext) {
+    let (f, cx) = open_vault(
+        &[
+            ("Work/Deep/x.md", b"x"),
+            ("Other/z.md", b"z"),
+            ("y.md", b"y"),
+        ],
+        cx,
+    );
     let path = f.dir.path().join("Work").join("Deep").join("x.md");
+    let work = f.dir.path().join("Work");
+    let deep = work.join("Deep");
+    let other = f.dir.path().join("Other");
     f.ws.update(cx, |w, cx| {
-        w.sidebar.expanded.clear();
+        assert!(w.sidebar.expanded.is_empty());
         w.restore = Some(path.clone());
         w.reload(cx);
     });
     cx.run_until_parked();
     f.ws.read_with(cx, |w, _| {
         assert_eq!(w.session.selected().map(|n| n.title.as_str()), Some("x"));
-        assert!(w.sidebar.expanded.contains(&f.dir.path().join("Work")));
-        assert!(
-            w.sidebar
-                .expanded
-                .contains(&f.dir.path().join("Work").join("Deep"))
-        );
+        assert_eq!(w.sidebar.expanded, HashSet::from([work, deep]));
+        assert!(!w.sidebar.expanded.contains(&other));
         assert!(w.restore.is_none());
     });
 }
@@ -2425,25 +2431,25 @@ fn folder_toggle_animates_smoothly_and_reverses_mid_flight(cx: &mut TestAppConte
     let (f, cx) = open_vault(&[("Work/a.md", b"a"), ("Work/b.md", b"b")], cx);
     let work = f.dir.path().join("Work");
     f.ws.update(cx, |w, cx| {
-        assert!(w.sidebar.expanded.contains(&work));
+        assert!(!w.sidebar.expanded.contains(&work));
         assert!(w.sidebar.folder_anims.is_empty());
 
-        // Collapse starts an animation from 1 -> 0.
+        // Expand starts an animation from 0 -> 1.
         w.toggle_folder(&work, cx);
-        assert!(!w.sidebar.expanded.contains(&work));
+        assert!(w.sidebar.expanded.contains(&work));
         assert!(w.sidebar.folder_anims.contains_key(&work));
         assert!(w.sidebar.advance_animations(0.09));
         let mid = w.sidebar.folder_anims[&work].eased();
         assert!(mid > 0.0 && mid < 1.0, "mid={mid}");
 
-        // Expanding mid-flight reverses smoothly from current progress.
+        // Collapsing mid-flight reverses smoothly from current progress.
         w.toggle_folder(&work, cx);
-        assert!(w.sidebar.expanded.contains(&work));
+        assert!(!w.sidebar.expanded.contains(&work));
         assert!(w.sidebar.advance_animations(0.05));
         let reversed = w.sidebar.folder_anims[&work].eased();
         assert!(
-            reversed > mid,
-            "reversed={reversed} should exceed mid={mid}"
+            reversed < mid,
+            "reversed={reversed} should be less than mid={mid}"
         );
 
         // Settling removes the completed animation entry.
@@ -2553,5 +2559,45 @@ fn sidebar_notes_support_ctrl_and_shift_multiselect_and_multi_drag_move(cx: &mut
     assert!(!dest.join("c.md").exists());
     f.ws.read_with(cx, |w, _| {
         assert!(w.sidebar.selected_notes.is_empty());
+    });
+}
+
+#[gpui::test]
+fn expand_all_and_collapse_all_folders_animate_and_respect_search_mode(cx: &mut TestAppContext) {
+    let (f, cx) = open_vault(&[("Work/Deep/a.md", b"a"), ("Personal/b.md", b"b")], cx);
+    let work = f.dir.path().join("Work");
+    let deep = work.join("Deep");
+    let personal = f.dir.path().join("Personal");
+
+    f.ws.update(cx, |w, cx| {
+        // Initial state keeps all folders collapsed until a note is restored or expanded.
+        assert!(w.sidebar.expanded.is_empty());
+
+        // Expand all opens every folder (including nested ones) and schedules animations.
+        w.expand_all_folders(cx);
+        assert_eq!(
+            w.sidebar.expanded,
+            HashSet::from([work.clone(), deep.clone(), personal.clone()])
+        );
+        assert_eq!(w.sidebar.folder_anims.len(), 3);
+        assert!(!w.sidebar.advance_animations(0.5));
+        assert!(w.sidebar.folder_anims.is_empty());
+
+        // Collapse all closes every folder and animates them smoothly.
+        w.collapse_all_folders(cx);
+        assert!(w.sidebar.expanded.is_empty());
+        assert_eq!(w.sidebar.folder_anims.len(), 3);
+        assert!(w.sidebar.advance_animations(0.09));
+        assert!(!w.sidebar.advance_animations(0.5));
+        assert!(w.sidebar.folder_anims.is_empty());
+
+        // In search mode, collapse-all and expand-all only touch `search_collapsed`.
+        w.sidebar.query = "a".into();
+        w.collapse_all_folders(cx);
+        assert!(w.sidebar.expanded.is_empty());
+        assert!(w.sidebar.search_collapsed.contains(&work));
+        assert!(w.sidebar.search_collapsed.contains(&deep));
+        w.expand_all_folders(cx);
+        assert!(w.sidebar.search_collapsed.is_empty());
     });
 }

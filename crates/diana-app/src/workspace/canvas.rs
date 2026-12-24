@@ -351,6 +351,7 @@ impl Workspace {
     // ---- standalone boards (Phase 3) ---------------------------------------------------
 
     /// Creates a new standalone `.svg` board in the active folder (or vault root) and opens it.
+    #[cfg(test)]
     pub(super) fn new_board(&mut self, cx: &mut Context<Self>) {
         let Some(vault) = self.vault.as_ref() else {
             return;

@@ -111,9 +111,7 @@ impl Workspace {
         else {
             return;
         };
-        for dir in path.ancestors().skip(1) {
-            self.sidebar.expanded.insert(dir.to_path_buf());
-        }
+        self.expand_ancestors(path);
         self.select_note(note, cx);
     }
 
@@ -148,9 +146,6 @@ impl Workspace {
                 }
                 match result {
                     Ok((tree, db, icons)) => {
-                        if this.tree.is_none() {
-                            this.sidebar.expanded = top_level_folders(&tree);
-                        }
                         this.sidebar.prune_selected_notes(&tree);
                         this.tree = Some(tree);
                         this.db = Some(db);
@@ -232,9 +227,7 @@ impl Workspace {
     /// Opens `note` and selects `range` in it.
     pub(super) fn jump_to(&mut self, note: Note, range: Range<usize>, cx: &mut Context<Self>) {
         // folders above the note are opened so it shows in the sidebar
-        for dir in note.path.ancestors().skip(1) {
-            self.sidebar.expanded.insert(dir.to_path_buf());
-        }
+        self.expand_ancestors(&note.path);
         if self.session.note().is_some_and(|n| n.path == note.path)
             && let Some(editor) = self.session.editor().cloned()
         {

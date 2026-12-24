@@ -59,7 +59,7 @@ pub fn word_range_at(text: &str, idx: usize) -> Range<usize> {
 
 /// The hard line containing `idx`, without its `\n`.
 pub fn line_range(text: &str, idx: usize) -> Range<usize> {
-    let idx = idx.min(text.len());
+    let idx = text.floor_char_boundary(idx);
     let start = text[..idx].rfind('\n').map_or(0, |i| i + 1);
     let end = text[idx..].find('\n').map_or(text.len(), |i| idx + i);
     start..end
@@ -142,6 +142,11 @@ mod tests {
         assert_eq!(line_range("ab\ncd\n", 4), 3..5);
         assert_eq!(line_range("ab\n", 3), 3..3);
         assert_eq!(line_range("", 0), 0..0);
+        // An index inside a multi-byte UTF-8 character snaps to its boundary instead of panicking.
+        let cjk = "第一行\n测试。";
+        let inside_period = cjk.len() - 1;
+        assert!(!cjk.is_char_boundary(inside_period));
+        assert_eq!(line_range(cjk, inside_period), "第一行\n".len()..cjk.len());
     }
 
     #[test]

@@ -148,8 +148,10 @@ pub struct Editor {
     /// The note's spans for the text `version` they were parsed from.
     blocks_cache: RefCell<Option<(u64, Rc<Vec<Block>>)>>,
     spans_cache: RefCell<Option<(u64, Rc<Vec<Span>>)>>,
-    /// The layout and bounds from the last paint, for hit testing.
+    /// The layout and bounds from the last paint, for hit testing, plus the document `version`
+    /// that `layout` was built from.
     layout: Option<Rc<EditorLayout>>,
+    layout_version: u64,
     last_bounds: Option<gpui::Bounds<Pixels>>,
     block_controls: Vec<BlockButton>,
     hovered_control: Option<BlockAction>,
@@ -280,6 +282,7 @@ impl Editor {
             blocks_cache: RefCell::new(None),
             spans_cache: RefCell::new(None),
             layout: None,
+            layout_version: 0,
             last_bounds: None,
             block_controls: Vec::new(),
             hovered_control: None,

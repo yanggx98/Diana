@@ -11,11 +11,21 @@ may change behaviour).
 
 - Add smooth expand/collapse transition animations (accordion reveal and rotating chevron) to sidebar file tree folders.
 - Support Shift range and Ctrl/Cmd toggle multi-selection for notes in the sidebar file tree, including multi-note drag-and-drop (to folders or whiteboards) and batch move to trash.
+- Automatically convert pasted tab-separated tabular text (TSV) into standard GFM Markdown tables on `Ctrl+V` in both Live and Source modes (with `Ctrl+Shift+V` remaining plain-text paste, and code blocks / front matter / existing tables left untouched).
+- Support dragging blocks directly into list items by moving horizontally into the list item's content column (`DropTarget::InsideList`), with an indented drop indicator.
+
+### Changed
+
+- Replace the sidebar file tree header shortcut icons with one-click Expand All and Collapse All folder buttons (root-level New Note / New Board / New Folder remain available via right-clicking empty space in the file tree).
+- Start the sidebar file tree with only the active note's ancestor folder chain expanded instead of expanding all top-level folders by default.
 
 ### Fixed
 
 - Stop unindented lines immediately following a list item (CommonMark lazy continuations) from inheriting list indentation in Live mode.
-- Stop dragging link card (` ```card `) blocks from inserting extra blank lines above and below the dropped card.
+- Stop block drag-and-drop and block reordering from inserting extra blank lines above and below dropped blocks unless CommonMark/GFM syntax strictly requires a separator.
+- Prevent two adjacent callouts placed back-to-back without a blank line from merging into a single callout card.
+- Fix a panic on multi-byte UTF-8 characters when dragging a mouse selection immediately after an edit (such as CJK auto-spacing on leaving a line) before the next layout paint.
+- Render GFM tables that immediately follow a paragraph without an intervening blank line (including after deleting the blank line above a table).
 
 ### Removed
 

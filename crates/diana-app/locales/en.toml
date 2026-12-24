@@ -80,6 +80,8 @@
 "emoji_symbols" = "Symbols"
 "emoji_travel" = "Travel & Places"
 "empty_folder_trash" = "The folder is empty. It goes to the system trash, where you can restore it."
+"expand_all_folders" = "Expand all folders"
+"collapse_all_folders" = "Collapse all folders"
 "file_changed" = "File changed on disk"
 "file_changed_hint" = "This note was changed outside Diana while you have unsaved edits. Diana never overwrites the file."
 "file_removed" = "File removed"

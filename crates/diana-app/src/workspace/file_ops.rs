@@ -134,6 +134,7 @@ impl Workspace {
     }
 
     /// Creates an empty note next to the selected one and opens it.
+    #[cfg(test)]
     pub(super) fn new_note(&mut self, cx: &mut Context<Self>) {
         let Some(vault) = self.vault.clone() else {
             return;
