@@ -253,6 +253,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.overlays.menu = None;
+        self.overlays.multi_menu = None;
         self.overlays.folder_menu = None;
         let is_new_folder = matches!(target, RenameTarget::NewFolder(_));
         let input = cx.new(|cx| {
@@ -587,61 +588,109 @@ impl Workspace {
             return;
         }
         match item {
-            DraggedTreeItem::Note(note) => self.perform_move_note(note, dest_folder, cx),
+            DraggedTreeItem::Note(note) => self.perform_move_notes(vec![note], dest_folder, cx),
+            DraggedTreeItem::Notes(notes) => self.perform_move_notes(notes, dest_folder, cx),
             DraggedTreeItem::Folder { path, .. } => self.perform_move_folder(path, dest_folder, cx),
         }
     }
 
-    fn perform_move_note(&mut self, note: Note, dest_folder: PathBuf, cx: &mut Context<Self>) {
+    fn perform_move_notes(
+        &mut self,
+        notes: Vec<Note>,
+        dest_folder: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
         let Some(vault) = self.vault.clone() else {
             return;
         };
-        let open = self.is_open(&note);
-        if !self.begin_file_change(open, cx) {
+        let mut seen = HashSet::new();
+        let targets: Vec<Note> = notes
+            .into_iter()
+            .filter(|n| n.path.parent() != Some(dest_folder.as_path()))
+            .filter(|n| seen.insert(n.path.clone()))
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let open_idx = targets.iter().position(|n| self.is_open(n));
+        if !self.begin_file_change(open_idx.is_some(), cx) {
             return;
         }
         let db = self.db.clone();
         let open_path = self.session.note().map(|n| n.path.clone());
+        let open_path_bg = open_path.clone();
         let dest = dest_folder.clone();
         cx.spawn(async move |this, cx| {
-            let target = note.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let moved = vault.move_note(&target, &dest)?;
-                    if let (Some(db), Some(old_rel), Some(new_rel)) = (
-                        db,
-                        VaultDb::rel_key(vault.root(), &target.path),
-                        VaultDb::rel_key(vault.root(), &moved.path),
-                    ) {
-                        let _ = db.rename_note(&old_rel, &new_rel);
+                    let mut moved_pairs: Vec<(Note, Note)> = Vec::with_capacity(targets.len());
+                    let mut first_error: Option<VaultError> = None;
+                    for target in targets {
+                        match vault.move_note(&target, &dest) {
+                            Ok(moved) => {
+                                if let (Some(db), Some(old_rel), Some(new_rel)) = (
+                                    db.as_ref(),
+                                    VaultDb::rel_key(vault.root(), &target.path),
+                                    VaultDb::rel_key(vault.root(), &moved.path),
+                                ) {
+                                    let _ = db.rename_note(&old_rel, &new_rel);
+                                }
+                                moved_pairs.push((target, moved));
+                            }
+                            Err(e) => {
+                                first_error.get_or_insert(e);
+                            }
+                        }
                     }
-                    let renames = vec![(target.path.clone(), moved.path.clone())];
+                    let renames: Vec<(PathBuf, PathBuf)> = moved_pairs
+                        .iter()
+                        .map(|(old, new)| (old.path.clone(), new.path.clone()))
+                        .collect();
                     let (files_updated, links_updated) =
-                        rewrite_vault_links(&vault, &renames, open_path.as_deref());
-                    Ok::<_, VaultError>((moved, renames, files_updated, links_updated))
+                        rewrite_vault_links(&vault, &renames, open_path_bg.as_deref());
+                    (
+                        moved_pairs,
+                        renames,
+                        files_updated,
+                        links_updated,
+                        first_error,
+                    )
                 })
                 .await;
             this.update(cx, |this, cx| {
-                match result {
-                    Ok((moved, renames, files_updated, links_updated)) => {
-                        if let Some(icon) = this.note_icons.remove(&note.path) {
-                            this.note_icons.insert(moved.path.clone(), icon);
+                let (moved_pairs, renames, files_updated, links_updated, first_error) = result;
+                if !moved_pairs.is_empty() {
+                    let open_moved = open_path.as_ref().and_then(|op| {
+                        moved_pairs
+                            .iter()
+                            .find(|(old, _)| &old.path == op)
+                            .map(|(_, new)| new.clone())
+                    });
+                    for (old, new) in &moved_pairs {
+                        if let Some(icon) = this.note_icons.remove(&old.path) {
+                            this.note_icons.insert(new.path.clone(), icon);
                         }
-                        if this.vault.as_ref().is_some_and(|v| dest_folder != v.root()) {
-                            this.sidebar.expanded.insert(dest_folder);
+                        if this.sidebar.selected_notes.remove(&old.path) {
+                            this.sidebar.selected_notes.insert(new.path.clone());
                         }
-                        this.finish_relocation(
-                            open.then_some(moved),
-                            &renames,
-                            (files_updated, links_updated),
-                            cx,
-                        );
+                        if this.sidebar.selection_anchor.as_ref() == Some(&old.path) {
+                            this.sidebar.selection_anchor = Some(new.path.clone());
+                        }
                     }
-                    Err(e) => {
-                        this.status = Some(rename_error(&e));
-                        cx.notify();
+                    if this.vault.as_ref().is_some_and(|v| dest_folder != v.root()) {
+                        this.sidebar.expanded.insert(dest_folder);
                     }
+                    this.finish_relocation(
+                        open_moved,
+                        &renames,
+                        (files_updated, links_updated),
+                        cx,
+                    );
+                }
+                if let Some(e) = first_error {
+                    this.status = Some(rename_error(&e));
+                    cx.notify();
                 }
                 this.end_file_change(cx);
             })
@@ -718,6 +767,16 @@ impl Workspace {
                             .drain()
                             .map(|p| remap(&p).unwrap_or(p))
                             .collect();
+                        this.sidebar.selected_notes = this
+                            .sidebar
+                            .selected_notes
+                            .drain()
+                            .map(|p| remap(&p).unwrap_or(p))
+                            .collect();
+                        if let Some(anchor) = this.sidebar.selection_anchor.take() {
+                            this.sidebar.selection_anchor = Some(remap(&anchor).unwrap_or(anchor));
+                        }
+                        this.sidebar.folder_anims.clear();
                         if this.vault.as_ref().is_some_and(|v| dest_parent != v.root()) {
                             this.sidebar.expanded.insert(dest_parent);
                         }
@@ -783,6 +842,7 @@ impl Workspace {
                 match result {
                     Ok(()) => {
                         this.note_icons.remove(&note.path);
+                        this.sidebar.selected_notes.remove(&note.path);
                         this.finish_trash(&note.path, cx);
                     }
                     Err(e) => {
@@ -791,6 +851,83 @@ impl Workspace {
                                 .into(),
                         );
                     }
+                }
+                this.end_file_change(cx);
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn commit_delete_notes(&mut self, cx: &mut Context<Self>) {
+        let (Some(vault), Some(notes)) = (self.vault.clone(), self.overlays.delete_notes.take())
+        else {
+            return;
+        };
+        if notes.is_empty() {
+            return;
+        }
+        let affects_current = notes.iter().any(|n| self.is_open(n));
+        if !self.begin_file_change(affects_current, cx) {
+            return;
+        }
+        let db = self.db.clone();
+        let open_path = self.session.selected().map(|n| n.path.clone());
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut trashed: Vec<PathBuf> = Vec::with_capacity(notes.len());
+                    let mut first_error: Option<(String, VaultError)> = None;
+                    for target in notes {
+                        match vault.trash_note(&target) {
+                            Ok(()) => {
+                                if let (Some(db), Some(rel)) =
+                                    (db.as_ref(), VaultDb::rel_key(vault.root(), &target.path))
+                                {
+                                    let _ = db.remove_note(&rel);
+                                }
+                                trashed.push(target.path);
+                            }
+                            Err(e) => {
+                                first_error.get_or_insert((target.title, e));
+                            }
+                        }
+                    }
+                    (trashed, first_error)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                let (trashed, first_error) = result;
+                let trashed_open = open_path
+                    .as_ref()
+                    .is_some_and(|op| trashed.iter().any(|p| p == op));
+                for path in &trashed {
+                    this.note_icons.remove(path);
+                    this.sidebar.selected_notes.remove(path);
+                    if this.sidebar.selection_anchor.as_ref() == Some(path) {
+                        this.sidebar.selection_anchor = None;
+                    }
+                    if let Some(change) = &mut this.file_change {
+                        change.next = change.next.take().filter(|n| !n.path.starts_with(path));
+                    }
+                }
+                if trashed_open {
+                    if this.session.is_modified(cx) {
+                        this.session.save = SaveState::Conflict;
+                        this.overlays.dialog = Some(ConflictDialog::Removed);
+                        this.reload(cx);
+                    } else {
+                        this.close_note(cx);
+                    }
+                } else if !trashed.is_empty() {
+                    this.reload(cx);
+                }
+                if let Some((name, e)) = first_error {
+                    this.status = Some(
+                        message("trash_note_failed", &[("name", &name), ("error", &e)]).into(),
+                    );
                 }
                 this.end_file_change(cx);
             })

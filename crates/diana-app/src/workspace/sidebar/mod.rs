@@ -8,6 +8,125 @@ pub(super) use drag::DraggedTreeItem;
 use drag::TreeDragPreview;
 
 const SIDEBAR_TAB_SECONDS: f32 = 0.20;
+const TREE_FOLDER_SECONDS: f32 = 0.18;
+
+/// Visual layout tree used while one or more folders are smoothly expanding or collapsing.
+enum AnimatedNode {
+    Row(SidebarRow),
+    Subtree {
+        progress: f32,
+        full_height: f32,
+        height: f32,
+        children: Vec<AnimatedNode>,
+    },
+}
+
+impl AnimatedNode {
+    fn height(&self) -> f32 {
+        match self {
+            Self::Row(_) => TREE_ROW_STRIDE,
+            Self::Subtree { height, .. } => *height,
+        }
+    }
+}
+
+fn build_animated_nodes(
+    rows: &[SidebarRow],
+    anim_progress: &HashMap<PathBuf, f32>,
+) -> Vec<AnimatedNode> {
+    let mut nodes = Vec::new();
+    let mut i = 0;
+    while i < rows.len() {
+        let row = &rows[i];
+        nodes.push(AnimatedNode::Row(row.clone()));
+        if let SidebarRow::Tree(tr) = row
+            && matches!(tr.kind, TreeRowKind::Folder { .. })
+            && let Some(&progress) = anim_progress.get(&tr.path)
+        {
+            let depth = tr.depth;
+            let mut end = i + 1;
+            while end < rows.len() && rows[end].depth() > depth {
+                end += 1;
+            }
+            if end > i + 1 {
+                let children = build_animated_nodes(&rows[i + 1..end], anim_progress);
+                let full_height: f32 = children.iter().map(AnimatedNode::height).sum();
+                let height = (full_height * progress).max(0.0);
+                nodes.push(AnimatedNode::Subtree {
+                    progress,
+                    full_height,
+                    height,
+                    children,
+                });
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    nodes
+}
+
+/// Visual position of a row in the animated tree: `(top_y, clip_bounds, opacity)`.
+#[derive(Clone, Copy)]
+struct AnimatedRowPos {
+    y: f32,
+    clip: Option<(f32, f32)>,
+    opacity: f32,
+}
+
+fn collect_animated_row_positions(
+    nodes: &[AnimatedNode],
+    y: &mut f32,
+    clip: Option<(f32, f32)>,
+    opacity: f32,
+    out: &mut Vec<AnimatedRowPos>,
+) {
+    for node in nodes {
+        match node {
+            AnimatedNode::Row(_) => {
+                out.push(AnimatedRowPos {
+                    y: *y,
+                    clip,
+                    opacity,
+                });
+                *y += TREE_ROW_STRIDE;
+            }
+            AnimatedNode::Subtree {
+                progress,
+                full_height,
+                height,
+                children,
+            } => {
+                let box_top = *y;
+                let box_bottom = box_top + *height;
+                let inner_clip = match clip {
+                    Some((ct, cb)) => Some((ct.max(box_top), cb.min(box_bottom))),
+                    None => Some((box_top, box_bottom)),
+                };
+                let shift_y = -(1.0 - *progress) * full_height.min(TREE_ROW_STRIDE * 0.5);
+                let mut child_y = box_top + shift_y;
+                collect_animated_row_positions(
+                    children,
+                    &mut child_y,
+                    inner_clip,
+                    opacity * *progress,
+                    out,
+                );
+                *y = box_bottom;
+            }
+        }
+    }
+}
+
+/// Painted backdrop geometry for the active note pill and active folder tint.
+#[derive(Clone, Copy)]
+struct TreePillGeometry {
+    top: f32,
+    height: f32,
+    clip: Option<(f32, f32)>,
+    opacity: f32,
+}
 
 /// What the sidebar lists.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -19,6 +138,12 @@ pub(super) enum SidebarTab {
 pub(super) struct SidebarState {
     /// Folders the user has opened.
     pub(super) expanded: HashSet<PathBuf>,
+    /// Active expand/collapse animations keyed by folder path (0 = collapsed, 1 = expanded).
+    pub(super) folder_anims: HashMap<PathBuf, Anim>,
+    /// Multi-selected note/board paths in the sidebar file tree.
+    pub(super) selected_notes: HashSet<PathBuf>,
+    /// Anchor path for Shift+click range selection in the file tree.
+    pub(super) selection_anchor: Option<PathBuf>,
     /// The search box and what is typed in it.
     pub(super) search: Entity<InputState>,
     pub(super) query: String,
@@ -57,11 +182,15 @@ impl SidebarState {
             if matches!(event, InputEvent::Change) {
                 this.sidebar.query = state.read(cx).value().to_string();
                 this.sidebar.search_collapsed.clear();
+                this.sidebar.folder_anims.clear();
                 cx.notify();
             }
         });
         Self {
             expanded: HashSet::new(),
+            folder_anims: HashMap::new(),
+            selected_notes: HashSet::new(),
+            selection_anchor: None,
             search,
             query: String::new(),
             search_collapsed: HashSet::new(),
@@ -88,7 +217,21 @@ impl SidebarState {
         self.last_selected_tag = None;
         self.tag_drill_anim.reset();
         self.expanded.clear();
+        self.folder_anims.clear();
+        self.selected_notes.clear();
+        self.selection_anchor = None;
         self.search_collapsed.clear();
+    }
+
+    pub(super) fn prune_selected_notes(&mut self, tree: &Folder) {
+        self.selected_notes.retain(|p| tree.find_entry(p).is_some());
+        if self
+            .selection_anchor
+            .as_ref()
+            .is_some_and(|p| tree.find_entry(p).is_none())
+        {
+            self.selection_anchor = None;
+        }
     }
 
     pub(super) fn apply_pending_tag(&mut self) -> bool {
@@ -122,22 +265,148 @@ impl SidebarState {
         } else {
             false
         };
-        moving_tab || moving_tag_drill || moving_tree_sel
+        let mut moving_folders = false;
+        self.folder_anims.retain(|_, anim| {
+            let still = anim.step(dt);
+            if still {
+                moving_folders = true;
+            }
+            still
+        });
+        moving_tab || moving_tag_drill || moving_tree_sel || moving_folders
     }
 }
 
 impl Workspace {
     pub(super) fn toggle_folder(&mut self, path: &Path, cx: &mut Context<Self>) {
         // while searching, folders open and close on their own list so the normal one is kept
-        let set = if self.sidebar.query.trim().is_empty() {
-            &mut self.sidebar.expanded
+        let searching = !self.sidebar.query.trim().is_empty();
+        let now_open = if searching {
+            let was_closed = self.sidebar.search_collapsed.remove(path);
+            if !was_closed {
+                self.sidebar.search_collapsed.insert(path.to_path_buf());
+            }
+            was_closed
         } else {
-            &mut self.sidebar.search_collapsed
+            let was_open = self.sidebar.expanded.remove(path);
+            if !was_open {
+                self.sidebar.expanded.insert(path.to_path_buf());
+            }
+            !was_open
         };
-        if !set.remove(path) {
-            set.insert(path.to_path_buf());
-        }
+        let anim = self
+            .sidebar
+            .folder_anims
+            .entry(path.to_path_buf())
+            .or_insert_with(|| {
+                let mut a = Anim::new(TREE_FOLDER_SECONDS);
+                a.snap(!now_open);
+                a
+            });
+        anim.set_target(now_open);
         cx.notify();
+    }
+
+    /// Visible note and board rows in the sidebar tree, in display order.
+    fn visible_tree_notes(&self) -> Vec<Note> {
+        let Some(tree) = &self.tree else {
+            return Vec::new();
+        };
+        let searching = !self.sidebar.query.trim().is_empty();
+        let rows = if searching {
+            filter_rows(tree, &self.sidebar.query, &self.sidebar.search_collapsed)
+        } else {
+            visible_rows(tree, &self.sidebar.expanded)
+        };
+        rows.into_iter()
+            .filter(|r| matches!(r.kind, TreeRowKind::Note | TreeRowKind::Board))
+            .map(|r| Note {
+                path: r.path,
+                title: r.label,
+            })
+            .collect()
+    }
+
+    /// All currently multi-selected notes/boards in deterministic tree display order.
+    pub(super) fn selected_tree_notes(&self) -> Vec<Note> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for note in self.visible_tree_notes() {
+            if self.sidebar.selected_notes.contains(&note.path) && seen.insert(note.path.clone()) {
+                out.push(note);
+            }
+        }
+        if let Some(tree) = &self.tree {
+            let mut extra: Vec<Note> = self
+                .sidebar
+                .selected_notes
+                .iter()
+                .filter(|p| !seen.contains(*p))
+                .filter_map(|p| tree.find_entry(p).cloned())
+                .collect();
+            extra.sort_by(|a, b| a.path.cmp(&b.path));
+            out.extend(extra);
+        }
+        out
+    }
+
+    /// Handles a left-click on a note/board row in the sidebar tree, supporting plain selection,
+    /// Ctrl/Cmd toggle multi-select, and Shift range multi-select.
+    pub(super) fn click_tree_note(
+        &mut self,
+        note: Note,
+        modifiers: gpui::Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        let ctrl = modifiers.control || modifiers.secondary(cx);
+        let shift = modifiers.shift;
+        if shift {
+            let visible = self.visible_tree_notes();
+            let anchor = self
+                .sidebar
+                .selection_anchor
+                .clone()
+                .or_else(|| self.session.selected().map(|n| n.path.clone()));
+            let range = anchor.as_ref().and_then(|a| {
+                let ia = visible.iter().position(|n| &n.path == a)?;
+                let ip = visible.iter().position(|n| n.path == note.path)?;
+                Some((ia.min(ip), ia.max(ip)))
+            });
+            if !ctrl {
+                self.sidebar.selected_notes.clear();
+            }
+            if let Some((lo, hi)) = range {
+                for item in &visible[lo..=hi] {
+                    self.sidebar.selected_notes.insert(item.path.clone());
+                }
+                if self.sidebar.selection_anchor.is_none() {
+                    self.sidebar.selection_anchor = anchor;
+                }
+            } else {
+                self.sidebar.selected_notes.insert(note.path.clone());
+                self.sidebar.selection_anchor = Some(note.path);
+            }
+            cx.notify();
+        } else if ctrl {
+            if self.sidebar.selected_notes.is_empty() {
+                if let Some(active) = self.session.selected() {
+                    if active.path != note.path {
+                        self.sidebar.selected_notes.insert(active.path.clone());
+                        self.sidebar.selected_notes.insert(note.path.clone());
+                    }
+                } else {
+                    self.sidebar.selected_notes.insert(note.path.clone());
+                }
+            } else if !self.sidebar.selected_notes.remove(&note.path) {
+                self.sidebar.selected_notes.insert(note.path.clone());
+            }
+            self.sidebar.selection_anchor = Some(note.path);
+            cx.notify();
+        } else {
+            self.sidebar.selected_notes.clear();
+            self.sidebar.selection_anchor = Some(note.path.clone());
+            self.select_note(note, cx);
+        }
     }
 
     pub(super) fn open_menu(&mut self, note: Note, at: Point<Pixels>, cx: &mut Context<Self>) {
@@ -244,13 +513,44 @@ impl Workspace {
         let show_tags = tab_t > 0.0;
         let tags_pane = show_tags.then(|| self.render_tag_list(window, cx));
         let searching = !self.sidebar.query.trim().is_empty();
-        let tree_rows = match &self.tree {
+        let folder_animating = show_notes && !self.sidebar.folder_anims.is_empty();
+        if folder_animating {
+            self.schedule_animation(window, cx);
+        }
+        let mut tree_rows = match &self.tree {
             Some(tree) if show_notes && searching => {
-                filter_rows(tree, &self.sidebar.query, &self.sidebar.search_collapsed)
+                if folder_animating {
+                    let mut effective_collapsed = self.sidebar.search_collapsed.clone();
+                    for path in self.sidebar.folder_anims.keys() {
+                        effective_collapsed.remove(path);
+                    }
+                    filter_rows(tree, &self.sidebar.query, &effective_collapsed)
+                } else {
+                    filter_rows(tree, &self.sidebar.query, &self.sidebar.search_collapsed)
+                }
             }
-            Some(tree) if show_notes => visible_rows(tree, &self.sidebar.expanded),
+            Some(tree) if show_notes => {
+                if folder_animating {
+                    let mut effective_expanded = self.sidebar.expanded.clone();
+                    effective_expanded.extend(self.sidebar.folder_anims.keys().cloned());
+                    visible_rows(tree, &effective_expanded)
+                } else {
+                    visible_rows(tree, &self.sidebar.expanded)
+                }
+            }
             _ => Vec::new(),
         };
+        if folder_animating {
+            for row in &mut tree_rows {
+                if let TreeRowKind::Folder { expanded } = &mut row.kind {
+                    *expanded = if searching {
+                        !self.sidebar.search_collapsed.contains(&row.path)
+                    } else {
+                        self.sidebar.expanded.contains(&row.path)
+                    };
+                }
+            }
+        }
         let mut rows: Vec<SidebarRow> = tree_rows.iter().cloned().map(SidebarRow::Tree).collect();
         if show_notes
             && let Some(rename) = self.rename.as_ref()
@@ -267,6 +567,21 @@ impl Workspace {
             );
         }
         let row_count = rows.len();
+        let anim_nodes = folder_animating.then(|| {
+            let progress: HashMap<PathBuf, f32> = self
+                .sidebar
+                .folder_anims
+                .iter()
+                .map(|(p, a)| (p.clone(), a.eased()))
+                .collect();
+            build_animated_nodes(&rows, &progress)
+        });
+        let anim_positions = anim_nodes.as_ref().map(|nodes| {
+            let mut pos = Vec::with_capacity(row_count);
+            let mut y = 0.0;
+            collect_animated_row_positions(nodes, &mut y, None, 1.0, &mut pos);
+            (pos, y)
+        });
         let folder_tint_range = show_notes
             .then(|| {
                 let sel = self.session.selected()?;
@@ -293,7 +608,11 @@ impl Workspace {
                 let row_count_changed = row_count != self.sidebar.tree_sel_row_count;
                 self.sidebar.tree_sel_row_count = row_count;
                 match self.sidebar.tree_sel_idx {
-                    Some(cur) if !row_count_changed && (cur - target).abs() <= 12.0 => {
+                    Some(cur)
+                        if !folder_animating
+                            && !row_count_changed
+                            && (cur - target).abs() <= 12.0 =>
+                    {
                         self.sidebar.tree_sel_target = target;
                         if (cur - target).abs() > 0.01 {
                             self.schedule_animation(window, cx);
@@ -313,6 +632,33 @@ impl Workspace {
                 None
             }
         };
+        let anim_sel_pill = anim_positions.as_ref().and_then(|(positions, _)| {
+            let idx = selected_idx?;
+            let p = positions.get(idx)?;
+            (p.opacity > 0.01).then_some(TreePillGeometry {
+                top: p.y + TREE_ROW_PAD_Y,
+                height: TREE_ROW_HEIGHT,
+                clip: p.clip,
+                opacity: p.opacity,
+            })
+        });
+        let anim_folder_tint = anim_positions.as_ref().and_then(|(positions, _)| {
+            let (start, end) = folder_tint_range?;
+            let first = positions.get(start)?;
+            let last = positions.get(end)?;
+            let top = first.y + TREE_ROW_PAD_Y;
+            let mut bottom = last.y + TREE_ROW_STRIDE - TREE_ROW_PAD_Y;
+            if let Some((_, cb)) = last.clip {
+                bottom = bottom.min(cb);
+            }
+            let h = (bottom - top).max(TREE_ROW_HEIGHT);
+            Some(TreePillGeometry {
+                top,
+                height: h,
+                clip: first.clip,
+                opacity: first.opacity,
+            })
+        });
         let empty = self.tree.is_some() && rows.is_empty();
         let loading = self.tree.is_none() && self.status.is_none();
         let rows = Rc::new(rows);
@@ -328,12 +674,20 @@ impl Workspace {
             tr("no_notes")
         };
         let t = cx.theme();
+        let sidebar_bg = t.sidebar;
+        let sidebar_border = t.sidebar_border;
+        let muted_fg = t.muted_foreground;
+        let danger = t.danger;
+        let selected_bg = t.sidebar_accent;
+        let folder_tint_bg = t.sidebar_accent.opacity(0.45);
+        let radius = t.radius;
+        let root_border = t.primary;
         let hint = |text: &'static str| {
             div()
                 .px_2()
                 .py_2()
                 .text_sm()
-                .text_color(t.muted_foreground)
+                .text_color(muted_fg)
                 .child(text)
         };
 
@@ -343,9 +697,9 @@ impl Workspace {
             .flex_none()
             .w(px(SIDEBAR_WIDTH))
             .h_full()
-            .bg(t.sidebar)
+            .bg(sidebar_bg)
             .border_r_1()
-            .border_color(t.sidebar_border)
+            .border_color(sidebar_border)
             // the same height as the title bar beside it
             .child(
                 h_flex()
@@ -457,10 +811,6 @@ impl Workspace {
                         let notes_pane = show_notes.then(|| {
                             let inline_rename_error =
                                 self.rename.as_ref().and_then(|r| r.error.clone());
-                            let danger = t.danger;
-                            let selected_bg = t.sidebar_accent;
-                            let folder_tint_bg = t.sidebar_accent.opacity(0.45);
-                            let radius = t.radius;
                             let tree_scroll_paint = self.sidebar.tree_scroll.clone();
                             let sel_pill = (folder_tint_range.is_some() || tree_sel_idx.is_some())
                                 .then(|| {
@@ -478,6 +828,73 @@ impl Workspace {
                                                 .filter(|h| *h > Pixels::ZERO)
                                                 .unwrap_or(px(TREE_ROW_STRIDE));
                                             drop(state);
+                                            let paint_pill =
+                                                |window: &mut Window,
+                                                 geom: TreePillGeometry,
+                                                 color: gpui::Hsla| {
+                                                    let mask = match geom.clip {
+                                                        Some((ct, cb)) => {
+                                                            let top = (bounds.origin.y
+                                                                + px(ct)
+                                                                + offset_y)
+                                                                .max(bounds.top());
+                                                            let bottom = (bounds.origin.y
+                                                                + px(cb)
+                                                                + offset_y)
+                                                                .min(bounds.bottom());
+                                                            if bottom <= top {
+                                                                return;
+                                                            }
+                                                            gpui::Bounds::new(
+                                                                gpui::point(bounds.origin.x, top),
+                                                                gpui::size(
+                                                                    bounds.size.width,
+                                                                    bottom - top,
+                                                                ),
+                                                            )
+                                                        }
+                                                        None => bounds,
+                                                    };
+                                                    let rect = gpui::Bounds::new(
+                                                        gpui::point(
+                                                            bounds.origin.x,
+                                                            bounds.origin.y
+                                                                + px(geom.top)
+                                                                + offset_y,
+                                                        ),
+                                                        gpui::size(
+                                                            bounds.size.width,
+                                                            px(geom.height),
+                                                        ),
+                                                    );
+                                                    if rect.bottom() >= mask.top()
+                                                        && rect.top() <= mask.bottom()
+                                                    {
+                                                        window.with_content_mask(
+                                                            Some(gpui::ContentMask {
+                                                                bounds: mask,
+                                                            }),
+                                                            |window| {
+                                                                let mut q = gpui::fill(
+                                                                    rect,
+                                                                    color.opacity(geom.opacity),
+                                                                );
+                                                                q.corner_radii =
+                                                                    gpui::Corners::all(radius);
+                                                                window.paint_quad(q);
+                                                            },
+                                                        );
+                                                    }
+                                                };
+                                            if folder_animating {
+                                                if let Some(geom) = anim_folder_tint {
+                                                    paint_pill(window, geom, folder_tint_bg);
+                                                }
+                                                if let Some(geom) = anim_sel_pill {
+                                                    paint_pill(window, geom, selected_bg);
+                                                }
+                                                return;
+                                            }
                                             window.with_content_mask(
                                                 Some(gpui::ContentMask { bounds }),
                                                 |window| {
@@ -544,7 +961,6 @@ impl Workspace {
                                 .child({
                                     let root_drop =
                                         self.vault.as_ref().map(|v| v.root().to_path_buf());
-                                    let root_border = t.primary;
                                     div()
                                         .relative()
                                         .flex_1()
@@ -585,21 +1001,94 @@ impl Workspace {
                                         })
                                         .children(sel_pill)
                                         .child(
-                                            uniform_list(
-                                                "tree-list",
-                                                row_count,
-                                                cx.processor(
-                                                    move |this, range: Range<usize>, _, cx| {
-                                                        range
-                                                            .filter_map(|i| rows.get(i).cloned())
-                                                            .map(|row| this.sidebar_row(row, cx))
-                                                            .collect::<Vec<_>>()
-                                                    },
-                                                ),
-                                            )
-                                            .track_scroll(&self.sidebar.tree_scroll)
-                                            .flex_1()
-                                            .min_h(px(0.0)),
+                                            if let (Some(nodes), Some((_, total_h))) =
+                                                (anim_nodes, anim_positions)
+                                            {
+                                                let state = self.sidebar.tree_scroll.0.borrow();
+                                                let raw_scroll_y = state.base_handle.offset().y;
+                                                let view_h = f32::from(
+                                                    state.base_handle.bounds().size.height,
+                                                );
+                                                drop(state);
+                                                let view_h =
+                                                    if view_h > 0.0 { view_h } else { 1000.0 };
+                                                let max_scroll = (total_h - view_h).max(0.0);
+                                                let scroll_y =
+                                                    f32::from(raw_scroll_y).clamp(-max_scroll, 0.0);
+                                                let vis_top = (-scroll_y - 60.0).max(0.0);
+                                                let vis_bottom = -scroll_y + view_h + 60.0;
+                                                let mut top_skip = 0.0f32;
+                                                let mut cursor_y = 0.0f32;
+                                                let mut visible_els = Vec::new();
+                                                for node in &nodes {
+                                                    let h = node.height();
+                                                    if cursor_y + h < vis_top {
+                                                        top_skip += h;
+                                                    } else if cursor_y <= vis_bottom {
+                                                        visible_els.push(
+                                                            self.render_animated_node(node, cx),
+                                                        );
+                                                    }
+                                                    cursor_y += h;
+                                                }
+                                                div()
+                                                    .id("tree-list-anim")
+                                                    .flex_1()
+                                                    .min_h(px(0.0))
+                                                    .overflow_hidden()
+                                                    .on_scroll(cx.listener(
+                                                        move |this, e: &ScrollEvent, _, cx| {
+                                                            let delta = f32::from(
+                                                                e.delta
+                                                                    .pixel_delta(px(
+                                                                        TREE_ROW_STRIDE,
+                                                                    ))
+                                                                    .y,
+                                                            );
+                                                            let state =
+                                                                this.sidebar.tree_scroll.0.borrow();
+                                                            let cur = state.base_handle.offset();
+                                                            let next_y = (f32::from(cur.y) + delta)
+                                                                .clamp(-max_scroll, 0.0);
+                                                            state.base_handle.set_offset(
+                                                                gpui::point(cur.x, px(next_y)),
+                                                            );
+                                                            drop(state);
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        v_flex()
+                                                            .w_full()
+                                                            .mt(px(scroll_y))
+                                                            .when(top_skip > 0.0, |d| {
+                                                                d.child(div().h(px(top_skip)))
+                                                            })
+                                                            .children(visible_els),
+                                                    )
+                                                    .into_any_element()
+                                            } else {
+                                                uniform_list(
+                                                    "tree-list",
+                                                    row_count,
+                                                    cx.processor(
+                                                        move |this, range: Range<usize>, _, cx| {
+                                                            range
+                                                                .filter_map(|i| {
+                                                                    rows.get(i).cloned()
+                                                                })
+                                                                .map(|row| {
+                                                                    this.sidebar_row(row, cx)
+                                                                })
+                                                                .collect::<Vec<_>>()
+                                                        },
+                                                    ),
+                                                )
+                                                .track_scroll(&self.sidebar.tree_scroll)
+                                                .flex_1()
+                                                .min_h(px(0.0))
+                                                .into_any_element()
+                                            },
                                         )
                                 })
                                 .when(empty, |d| d.child(hint(empty_text)))

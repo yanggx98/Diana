@@ -151,6 +151,7 @@ impl Workspace {
                         if this.tree.is_none() {
                             this.sidebar.expanded = top_level_folders(&tree);
                         }
+                        this.sidebar.prune_selected_notes(&tree);
                         this.tree = Some(tree);
                         this.db = Some(db);
                         match icons {
@@ -178,6 +179,8 @@ impl Workspace {
     }
 
     pub(super) fn select_note(&mut self, note: Note, cx: &mut Context<Self>) {
+        self.sidebar.selected_notes.clear();
+        self.sidebar.selection_anchor = Some(note.path.clone());
         if let Some(change) = &mut self.file_change {
             change.next = Some(note);
             return;
@@ -339,6 +342,7 @@ impl Workspace {
         match Vault::open(&root) {
             Ok(vault) => {
                 self.overlays.menu = None;
+                self.overlays.multi_menu = None;
                 self.overlays.emoji_picker = None;
                 self.overlays.search_panel = None;
                 self.overlays.canvas = None;
@@ -351,6 +355,7 @@ impl Workspace {
                 self.pending_anchor = None;
                 self.rename = None;
                 self.overlays.delete = None;
+                self.overlays.delete_notes = None;
                 self.overlays.folder_menu = None;
                 self.overlays.delete_folder = None;
                 self.vault = Some(vault);

@@ -176,16 +176,6 @@ impl Workspace {
                 .when(!is_board, |d| {
                     d.child(
                         div().occlude().child(
-                            icon_button("insert-drawing", IconName::PenTool)
-                                .tooltip(tr("canvas_insert_drawing"))
-                                .selected(self.overlays.canvas.is_some())
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_new_canvas(window, cx);
-                                })),
-                        ),
-                    )
-                    .child(
-                        div().occlude().child(
                             icon_button("find-in-note", IconName::Search)
                                 .tooltip(tr("find_in_note"))
                                 .selected(self.find_bar.is_some())

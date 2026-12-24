@@ -1036,7 +1036,14 @@ impl Render for Workspace {
                         cx.notify();
                     } else if this.overlays.block_menu.take().is_some()
                         || this.overlays.table_handle_menu.take().is_some()
+                        || this.overlays.multi_menu.take().is_some()
                     {
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else if !this.sidebar.selected_notes.is_empty()
+                        && !this.overlays.is_covering()
+                    {
+                        this.sidebar.selected_notes.clear();
                         cx.stop_propagation();
                         cx.notify();
                     }
@@ -1142,6 +1149,7 @@ impl Render for Workspace {
             .children(self.render_dialog(cx))
             .children(self.render_lightbox(window, cx))
             .children(self.render_menu(cx))
+            .children(self.render_multi_menu(cx))
             .children(self.render_folder_menu(cx))
             .children(self.render_table_menu(cx))
             .children(self.render_block_menu(window, cx))
@@ -1151,6 +1159,7 @@ impl Render for Workspace {
             .children(self.render_search_panel(cx))
             .children(self.render_graph())
             .children(self.render_delete(cx))
+            .children(self.render_delete_notes(cx))
             .children(self.render_slash_menu(window, cx))
             .children(self.render_link_menu(window, cx))
             .children(self.render_selection_menu(window, cx))

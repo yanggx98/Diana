@@ -2419,3 +2419,139 @@ fn top_bar_left_pad_clears_macos_traffic_lights() {
     // Windows and Linux put window buttons on the right.
     assert_eq!(top_bar_left_pad(false, false, 0.0), HEADER_PAD_X);
 }
+
+#[gpui::test]
+fn folder_toggle_animates_smoothly_and_reverses_mid_flight(cx: &mut TestAppContext) {
+    let (f, cx) = open_vault(&[("Work/a.md", b"a"), ("Work/b.md", b"b")], cx);
+    let work = f.dir.path().join("Work");
+    f.ws.update(cx, |w, cx| {
+        assert!(w.sidebar.expanded.contains(&work));
+        assert!(w.sidebar.folder_anims.is_empty());
+
+        // Collapse starts an animation from 1 -> 0.
+        w.toggle_folder(&work, cx);
+        assert!(!w.sidebar.expanded.contains(&work));
+        assert!(w.sidebar.folder_anims.contains_key(&work));
+        assert!(w.sidebar.advance_animations(0.09));
+        let mid = w.sidebar.folder_anims[&work].eased();
+        assert!(mid > 0.0 && mid < 1.0, "mid={mid}");
+
+        // Expanding mid-flight reverses smoothly from current progress.
+        w.toggle_folder(&work, cx);
+        assert!(w.sidebar.expanded.contains(&work));
+        assert!(w.sidebar.advance_animations(0.05));
+        let reversed = w.sidebar.folder_anims[&work].eased();
+        assert!(
+            reversed > mid,
+            "reversed={reversed} should exceed mid={mid}"
+        );
+
+        // Settling removes the completed animation entry.
+        assert!(!w.sidebar.advance_animations(0.5));
+        assert!(w.sidebar.folder_anims.is_empty());
+    });
+}
+
+#[gpui::test]
+fn sidebar_notes_support_ctrl_and_shift_multiselect_and_multi_drag_move(cx: &mut TestAppContext) {
+    let (f, cx) = open_vault(
+        &[
+            ("a.md", b"[C](c.md)"),
+            ("b.md", b"B"),
+            ("c.md", b"C"),
+            ("d.md", b"D"),
+            ("dest/existing.md", b"E"),
+        ],
+        cx,
+    );
+    open_note(&f, "a.md", cx);
+
+    let ctrl_mod = gpui::Modifiers {
+        control: true,
+        ..Default::default()
+    };
+    let shift_mod = gpui::Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+    let ctrl_shift = gpui::Modifiers {
+        control: true,
+        shift: true,
+        ..Default::default()
+    };
+
+    // Ctrl+click on c.md selects both currently open a.md and c.md without navigating away.
+    f.ws.update(cx, |w, cx| {
+        w.click_tree_note(note(&f, "c.md"), ctrl_mod, cx);
+        assert_eq!(w.session.selected(), Some(&note(&f, "a.md")));
+        assert_eq!(
+            w.sidebar.selected_notes,
+            HashSet::from([note(&f, "a.md").path, note(&f, "c.md").path])
+        );
+
+        // Ctrl+click again on c.md toggles it back off.
+        w.click_tree_note(note(&f, "c.md"), ctrl_mod, cx);
+        assert_eq!(
+            w.sidebar.selected_notes,
+            HashSet::from([note(&f, "a.md").path])
+        );
+
+        // Plain click selects b.md as anchor and clears multi-select.
+        w.click_tree_note(note(&f, "b.md"), gpui::Modifiers::default(), cx);
+        assert!(w.sidebar.selected_notes.is_empty());
+    });
+    cx.run_until_parked();
+
+    // Shift+click on d.md selects b.md, c.md, d.md (in visible display order).
+    f.ws.update(cx, |w, cx| {
+        w.click_tree_note(note(&f, "d.md"), shift_mod, cx);
+        let selected: Vec<String> = w
+            .selected_tree_notes()
+            .into_iter()
+            .map(|n| n.title)
+            .collect();
+        assert_eq!(selected, vec!["b", "c", "d"]);
+
+        // Ctrl+Shift+click on a.md keeps the range and adds a.md..=b.md.
+        w.click_tree_note(note(&f, "a.md"), ctrl_shift, cx);
+        assert_eq!(w.sidebar.selected_notes.len(), 4);
+    });
+
+    // Drag-move selected notes [a.md, c.md] into dest/ in one batch.
+    let dest = f.dir.path().join("dest");
+    let dragged = DraggedTreeItem::Notes(vec![note(&f, "a.md"), note(&f, "c.md")]);
+    assert!(dragged.can_move_to(&dest));
+    f.ws.update(cx, |w, cx| {
+        w.sidebar.selected_notes = HashSet::from([note(&f, "a.md").path, note(&f, "c.md").path]);
+        w.perform_move_tree_item(dragged, dest.clone(), cx);
+    });
+    cx.run_until_parked();
+
+    assert!(dest.join("a.md").exists());
+    assert!(dest.join("c.md").exists());
+    assert!(!f.dir.path().join("a.md").exists());
+    assert!(!f.dir.path().join("c.md").exists());
+    // Link `[C](c.md)` stays valid because both moved into dest/.
+    assert_eq!(fs::read_to_string(dest.join("a.md")).unwrap(), "[C](c.md)");
+    // Multi-selection follows the moved paths.
+    f.ws.read_with(cx, |w, _| {
+        assert_eq!(
+            w.sidebar.selected_notes,
+            HashSet::from([dest.join("a.md"), dest.join("c.md")])
+        );
+    });
+
+    // Batch-trashing multiple selected notes removes them all cleanly.
+    f.ws.update(cx, |w, cx| {
+        let notes = w.selected_tree_notes();
+        assert_eq!(notes.len(), 2);
+        w.overlays.delete_notes = Some(notes);
+        w.commit_delete_notes(cx);
+    });
+    cx.run_until_parked();
+    assert!(!dest.join("a.md").exists());
+    assert!(!dest.join("c.md").exists());
+    f.ws.read_with(cx, |w, _| {
+        assert!(w.sidebar.selected_notes.is_empty());
+    });
+}

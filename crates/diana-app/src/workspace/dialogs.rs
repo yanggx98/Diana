@@ -162,6 +162,67 @@ impl Workspace {
         )
     }
 
+    /// The right-click menu when multiple notes are selected in the sidebar.
+    pub(super) fn render_multi_menu(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let (notes, at) = self.overlays.multi_menu.clone()?;
+        let count = notes.len();
+        let t = cx.theme();
+        let hover = t.list_hover;
+        let close =
+            |this: &mut Self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
+                this.overlays.multi_menu = None;
+                cx.notify();
+            };
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, cx.listener(close))
+                .on_mouse_down(MouseButton::Right, cx.listener(close))
+                .child(crate::popover::pop_in_at(
+                    crate::popover::surface(
+                        v_flex().absolute().left(at.x).top(at.y).w(px(216.0)).p_1(),
+                        cx,
+                    )
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .id("multi-menu-delete")
+                            .h(px(28.0))
+                            .px_2()
+                            .gap_2()
+                            .items_center()
+                            .rounded(t.radius)
+                            .cursor_pointer()
+                            .text_sm()
+                            .hover(move |d| d.bg(hover))
+                            .child(icon(IconName::Trash))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .child(message("trash_notes_action", &[("count", &count)])),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.overlays.multi_menu = None;
+                                this.overlays.delete_notes = Some(notes.clone());
+                                cx.notify();
+                            })),
+                    ),
+                    "multi-note-menu-pop",
+                    at.x,
+                    at.y,
+                    px(0.0),
+                    px(-5.0),
+                )),
+        )
+    }
+
     /// A dialog box centred over a dimmed backdrop.
     fn modal(&self, cx: &App, content: impl IntoElement) -> gpui::AnimationElement<gpui::Div> {
         crate::popover::backdrop_fade_in(
@@ -396,6 +457,49 @@ impl Workspace {
                             .danger()
                             .label(tr("move_to_trash"))
                             .on_click(cx.listener(|this, _, _, cx| this.commit_delete(cx))),
+                    ),
+            );
+        Some(self.modal(cx, content))
+    }
+
+    pub(super) fn render_delete_notes(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let notes = self.overlays.delete_notes.as_ref()?;
+        let count = notes.len();
+        let muted = cx.theme().muted_foreground;
+        let content = v_flex()
+            .gap_3()
+            .child(
+                div()
+                    .font_medium()
+                    .child(message("trash_notes_question", &[("count", &count)])),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(tr("trash_notes_hint")),
+            )
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("delete-notes-cancel")
+                            .ghost()
+                            .label(tr("cancel"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.overlays.delete_notes = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("delete-notes-ok")
+                            .danger()
+                            .label(tr("move_to_trash"))
+                            .on_click(cx.listener(|this, _, _, cx| this.commit_delete_notes(cx))),
                     ),
             );
         Some(self.modal(cx, content))

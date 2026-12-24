@@ -256,6 +256,25 @@ fn is_callout_header(text: &str, block: &Block) -> bool {
     crate::callout::parse_header_line(first).is_some()
 }
 
+/// True when `block` is a fenced ` ```card ` or ` ```bookmark ` link card block.
+fn is_card_block(text: &str, block: &Block) -> bool {
+    if block.kind != BlockKind::CodeBlock {
+        return false;
+    }
+    let first = text[block.range.clone()].lines().next().unwrap_or("");
+    let (q_len, _) = crate::markdown::quote_prefix(first);
+    let trimmed = first[q_len..].trim_start();
+    let Some(fence) = trimmed.chars().next().filter(|&c| c == '`' || c == '~') else {
+        return false;
+    };
+    let lang = trimmed
+        .trim_start_matches(fence)
+        .split_whitespace()
+        .next()
+        .unwrap_or("");
+    lang.eq_ignore_ascii_case("card") || lang.eq_ignore_ascii_case("bookmark")
+}
+
 fn quote_prefix_of<'a>(text: &'a str, block: &Block) -> &'a str {
     let slice = &text[block.range.clone()];
     let first_end = slice.find('\n').unwrap_or(slice.len());
@@ -572,7 +591,8 @@ fn move_in_explicit(
         }
     }
 
-    let prefer_blank_outside = document_uses_blank_gaps(text, blocks);
+    let moving_card = !moving_callout && is_card_block(text, &blocks[from]);
+    let prefer_blank_outside = !moving_card && document_uses_blank_gaps(text, blocks);
     let old_indent =
         leading_ws(&text[blocks[from].range.start + old_quote.len()..blocks[from].range.end]);
     let new_indent = if moving_callout {
@@ -1424,6 +1444,86 @@ void main()
                 (BlockKind::List, "- Schedules\n"),
                 (BlockKind::Paragraph, "命令:\n"),
             ]
+        );
+    }
+
+    #[test]
+    fn dragging_card_block_does_not_insert_blank_lines_above_or_below() {
+        let text = concat!(
+            "Para 1\n",
+            "\n",
+            "Para 2\n",
+            "```card\n",
+            "url: https://example.com\n",
+            "```\n",
+            "- item 1\n",
+            "- item 2\n",
+        );
+        let spans = parse(text);
+        // [Para 1(0), Para 2(1), card(2), item 1(3), item 2(4)]
+        // Move card between Para 1 and Para 2 (slot 1): no extra blank lines above or below.
+        let (between_paras, _) = apply(text, move_block(text, &spans, 2, 1));
+        assert_eq!(
+            between_paras,
+            concat!(
+                "Para 1\n",
+                "```card\n",
+                "url: https://example.com\n",
+                "```\n",
+                "Para 2\n",
+                "- item 1\n",
+                "- item 2\n",
+            )
+        );
+        // Move card between tight list items (slot 4): no extra blank lines above or below.
+        let (between_items, _) = apply(text, move_block(text, &spans, 2, 4));
+        assert_eq!(
+            between_items,
+            concat!(
+                "Para 1\n",
+                "\n",
+                "Para 2\n",
+                "- item 1\n",
+                "```card\n",
+                "url: https://example.com\n",
+                "```\n",
+                "- item 2\n",
+            )
+        );
+        // Move card to top (slot 0): no blank line below card, untouched gap stays intact.
+        let (at_top, _) = apply(text, move_block(text, &spans, 2, 0));
+        assert_eq!(
+            at_top,
+            concat!(
+                "```card\n",
+                "url: https://example.com\n",
+                "```\n",
+                "Para 1\n",
+                "\n",
+                "Para 2\n",
+                "- item 1\n",
+                "- item 2\n",
+            )
+        );
+        // Move card out from between two paragraphs: paragraphs stay separated, no blank line
+        // added above/below the card at its new location.
+        let between_spans = parse(&between_paras);
+        let (moved_below, _) = apply(
+            &between_paras,
+            move_block(&between_paras, &between_spans, 1, 5),
+        );
+        assert_eq!(
+            moved_below,
+            concat!(
+                "Para 1\n",
+                "\n",
+                "Para 2\n",
+                "- item 1\n",
+                "- item 2\n",
+                "```card\n",
+                "url: https://example.com\n",
+                "```\n",
+            )
         );
     }
 }

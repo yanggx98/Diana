@@ -1,6 +1,35 @@
 use super::*;
 
 impl Workspace {
+    pub(super) fn render_animated_node(
+        &self,
+        node: &AnimatedNode,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        match node {
+            AnimatedNode::Row(row) => self.sidebar_row(row.clone(), cx).into_any_element(),
+            AnimatedNode::Subtree {
+                progress,
+                full_height,
+                height,
+                children,
+            } => {
+                let shift_y = -(1.0 - *progress) * full_height.min(TREE_ROW_STRIDE * 0.5);
+                let rendered: Vec<_> = children
+                    .iter()
+                    .map(|child| self.render_animated_node(child, cx))
+                    .collect();
+                div()
+                    .w_full()
+                    .h(px(*height))
+                    .overflow_hidden()
+                    .opacity(*progress)
+                    .child(v_flex().w_full().mt(px(shift_y)).children(rendered))
+                    .into_any_element()
+            }
+        }
+    }
+
     pub(in crate::workspace) fn sidebar_row(
         &self,
         row: SidebarRow,
@@ -70,6 +99,11 @@ impl Workspace {
                     .filter(|r| r.target.is_folder_path(&row.path))
                     .map(|r| r.input.clone());
                 let folder_icon = self.note_icons.get(&row.path).cloned();
+                let chevron_t = self
+                    .sidebar
+                    .folder_anims
+                    .get(&row.path)
+                    .map_or(if expanded { 1.0 } else { 0.0 }, Anim::eased);
                 let (path, menu_path) = (row.path.clone(), row.path.clone());
                 let drag_item = DraggedTreeItem::Folder {
                     path: row.path.clone(),
@@ -81,13 +115,17 @@ impl Workspace {
                 let row_el = base
                     .hover(move |d| d.bg(hover))
                     .when(editing.is_none(), |d| {
-                        d.on_click(cx.listener(move |this, _, _, cx| this.toggle_folder(&path, cx)))
-                            .on_drag(drag_item, |item, _, _, cx| {
-                                cx.new(|_| TreeDragPreview {
-                                    label: item.label().to_owned(),
-                                    is_folder: item.is_folder(),
-                                })
+                        d.on_click(cx.listener(move |this, _, window, cx| {
+                            this.toggle_folder(&path, cx);
+                            this.kick_animation(window, cx);
+                        }))
+                        .on_drag(drag_item, |item, _, _, cx| {
+                            cx.new(|_| TreeDragPreview {
+                                label: item.label().to_owned(),
+                                is_folder: item.is_folder(),
+                                count: item.count(),
                             })
+                        })
                     })
                     .can_drop(move |dragged, _, _| {
                         dragged
@@ -107,15 +145,15 @@ impl Workspace {
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                            this.overlays.multi_menu = None;
                             this.overlays.folder_menu = Some((menu_path.clone(), e.position));
                             cx.notify();
                         }),
                     )
-                    .child(icon(if expanded {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    }))
+                    .child(
+                        icon(IconName::ChevronRight)
+                            .rotate(gpui::radians(chevron_t * std::f32::consts::FRAC_PI_2)),
+                    )
                     .child(match folder_icon {
                         Some(emoji) => emoji_icon(emoji, self.display_scale, cx),
                         None => icon(if expanded {
@@ -139,6 +177,10 @@ impl Workspace {
             TreeRowKind::Note | TreeRowKind::Board => {
                 let is_board = matches!(row.kind, TreeRowKind::Board);
                 let selected = self.session.selected().is_some_and(|n| n.path == row.path);
+                let multi_selected = self.sidebar.selected_notes.contains(&row.path);
+                let multi_bg = t.primary.opacity(0.15);
+                let multi_hover = t.primary.opacity(0.22);
+                let multi_border = t.primary.opacity(0.35);
                 let editing = self
                     .rename
                     .as_ref()
@@ -150,21 +192,35 @@ impl Workspace {
                     title: row.label.clone(),
                 };
                 let menu_note = note.clone();
-                let drag_item = DraggedTreeItem::Note(note.clone());
+                let drag_item = if multi_selected && self.sidebar.selected_notes.len() > 1 {
+                    DraggedTreeItem::Notes(self.selected_tree_notes())
+                } else {
+                    DraggedTreeItem::Note(note.clone())
+                };
+                let drag_label = note.title.clone();
                 let note_icon = self.note_icons.get(&note.path).cloned();
                 let label = row.label;
                 let row_el = base
+                    .when(multi_selected, |d| {
+                        d.bg(multi_bg)
+                            .border_1()
+                            .border_color(multi_border)
+                            .hover(move |d| d.bg(multi_hover))
+                    })
                     // Selected rows are highlighted by the sliding pill behind the list; keep
                     // their background steady on hover.
-                    .when(!selected, |d| d.hover(move |d| d.bg(hover)))
+                    .when(!selected && !multi_selected, |d| {
+                        d.hover(move |d| d.bg(hover))
+                    })
                     .when(editing.is_none(), |d| {
-                        d.on_click(
-                            cx.listener(move |this, _, _, cx| this.select_note(note.clone(), cx)),
-                        )
-                        .on_drag(drag_item, |item, _, _, cx| {
+                        d.on_click(cx.listener(move |this, e: &gpui::ClickEvent, _, cx| {
+                            this.click_tree_note(note.clone(), e.modifiers(), cx);
+                        }))
+                        .on_drag(drag_item, move |item, _, _, cx| {
                             cx.new(|_| TreeDragPreview {
-                                label: item.label().to_owned(),
+                                label: drag_label.clone(),
                                 is_folder: item.is_folder(),
+                                count: item.count(),
                             })
                         })
                     })
@@ -192,7 +248,18 @@ impl Workspace {
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                            this.open_menu(menu_note.clone(), e.position, cx)
+                            if this.sidebar.selected_notes.len() > 1
+                                && this.sidebar.selected_notes.contains(&menu_note.path)
+                            {
+                                let notes = this.selected_tree_notes();
+                                this.overlays.menu = None;
+                                this.overlays.multi_menu = Some((notes, e.position));
+                                cx.notify();
+                            } else {
+                                this.sidebar.selected_notes.clear();
+                                this.overlays.multi_menu = None;
+                                this.open_menu(menu_note.clone(), e.position, cx);
+                            }
                         }),
                     )
                     .child(div().w(px(14.0)).flex_shrink_0())

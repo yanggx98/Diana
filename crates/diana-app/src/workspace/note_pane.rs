@@ -280,22 +280,21 @@ impl Workspace {
                         .min_w(px(0.0))
                         .min_h(px(0.0))
                         .can_drop(|dragged, _, _| {
-                            dragged.downcast_ref::<DraggedTreeItem>().is_some_and(
-                                |item| matches!(item, DraggedTreeItem::Note(n) if !n.is_board()),
-                            )
+                            dragged
+                                .downcast_ref::<DraggedTreeItem>()
+                                .is_some_and(DraggedTreeItem::has_droppable_board_notes)
                         })
                         .drag_over::<DraggedTreeItem>(move |style, item, _, _| {
-                            if matches!(item, DraggedTreeItem::Note(n) if !n.is_board()) {
+                            if item.has_droppable_board_notes() {
                                 style.border_2().border_color(drop_accent)
                             } else {
                                 style
                             }
                         })
                         .on_drop(cx.listener(|this, item: &DraggedTreeItem, window, cx| {
-                            if let DraggedTreeItem::Note(note) = item
-                                && !note.is_board()
-                            {
-                                this.drop_note_on_board(note.clone(), window.mouse_position(), cx);
+                            let notes = item.droppable_board_notes();
+                            if !notes.is_empty() {
+                                this.drop_notes_on_board(notes, window.mouse_position(), cx);
                             }
                         }))
                         .child(board)

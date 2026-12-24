@@ -546,33 +546,54 @@ impl Workspace {
     }
 
     /// Handles dropping a sidebar `.md` note onto an open embedded board, inserting a `NoteCard`.
+    #[cfg(test)]
     pub(super) fn drop_note_on_board(
         &mut self,
         note: Note,
         drop_pos: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        if note.is_board() {
+        self.drop_notes_on_board(vec![note], drop_pos, cx);
+    }
+
+    /// Handles dropping one or more sidebar `.md` notes onto an open embedded board, inserting
+    /// `NoteCard` elements staggered slightly when multiple notes are dropped together.
+    pub(super) fn drop_notes_on_board(
+        &mut self,
+        notes: Vec<Note>,
+        drop_pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let notes: Vec<Note> = notes.into_iter().filter(|n| !n.is_board()).collect();
+        if notes.is_empty() {
             return;
         }
         let Some(board) = self.session.board().cloned() else {
             return;
         };
-        let path = note.path.clone();
-        let title = note.title.clone();
         cx.spawn(async move |this, cx| {
-            let excerpt = cx
+            let cards = cx
                 .background_executor()
                 .spawn(async move {
-                    std::fs::read_to_string(&path)
-                        .map(|text| diana_core::canvas::extract_note_preview(&text, 8))
-                        .unwrap_or_default()
+                    notes
+                        .into_iter()
+                        .map(|note| {
+                            let excerpt = std::fs::read_to_string(&note.path)
+                                .map(|text| diana_core::canvas::extract_note_preview(&text, 8))
+                                .unwrap_or_default();
+                            (note.path, note.title, excerpt)
+                        })
+                        .collect::<Vec<_>>()
                 })
                 .await;
             this.update(cx, |this, cx| {
                 if this.session.board() == Some(&board) {
                     board.update(cx, |view, cx| {
-                        view.add_note_card_at_screen(&note.path, title, excerpt, Some(drop_pos), cx)
+                        for (idx, (path, title, excerpt)) in cards.into_iter().enumerate() {
+                            let offset = px(idx as f32 * 28.0);
+                            let pos = gpui::point(drop_pos.x + offset, drop_pos.y + offset);
+                            view.add_note_card_at_screen(&path, title, excerpt, Some(pos), cx);
+                        }
                     });
                 }
             })

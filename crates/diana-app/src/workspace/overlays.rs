@@ -4,6 +4,8 @@ use super::*;
 pub(super) struct OverlayState {
     /// The right-click menu of a note and where it was opened.
     pub(super) menu: Option<(Note, Point<Pixels>)>,
+    /// The right-click menu for multiple selected notes and where it was opened.
+    pub(super) multi_menu: Option<(Vec<Note>, Point<Pixels>)>,
     pub(super) emoji_picker: Option<OpenPicker>,
     pub(super) search_panel: Option<OpenSearch>,
     pub(super) slash_menu: Option<OpenSlash>,
@@ -18,6 +20,8 @@ pub(super) struct OverlayState {
     pub(super) pending_callout_icon: Option<usize>,
     /// The note the user is asked to confirm moving to the trash.
     pub(super) delete: Option<Note>,
+    /// Multiple selected notes the user is asked to confirm moving to the trash.
+    pub(super) delete_notes: Option<Vec<Note>>,
     /// The right-click menu of a folder and where it was opened.
     pub(super) folder_menu: Option<(PathBuf, Point<Pixels>)>,
     /// Where the table menu is open (the caret is in the cell that was right-clicked).
@@ -46,6 +50,7 @@ impl OverlayState {
     /// Whether a menu, picker or dialog is covering the window.
     pub(super) fn is_covering(&self) -> bool {
         self.menu.is_some()
+            || self.multi_menu.is_some()
             || self.folder_menu.is_some()
             || self.table_menu.is_some()
             || self.block_menu.is_some()
@@ -55,6 +60,7 @@ impl OverlayState {
             || self.graph.is_some()
             || self.canvas.is_some()
             || self.delete.is_some()
+            || self.delete_notes.is_some()
             || self.delete_folder.is_some()
             || self.lightbox.is_some()
             || self.dialog.is_some()

@@ -7,9 +7,19 @@ may change behaviour).
 
 ## [Unreleased]
 
+### Added
+
+- Add smooth expand/collapse transition animations (accordion reveal and rotating chevron) to sidebar file tree folders.
+- Support Shift range and Ctrl/Cmd toggle multi-selection for notes in the sidebar file tree, including multi-note drag-and-drop (to folders or whiteboards) and batch move to trash.
+
 ### Fixed
 
 - Stop unindented lines immediately following a list item (CommonMark lazy continuations) from inheriting list indentation in Live mode.
+- Stop dragging link card (` ```card `) blocks from inserting extra blank lines above and below the dropped card.
+
+### Removed
+
+- Remove the insert drawing button from the note header bar (still accessible via `/draw`, `/canvas`, or `/画板`).
 
 ## [0.13.1] - 2026-12-23
 
