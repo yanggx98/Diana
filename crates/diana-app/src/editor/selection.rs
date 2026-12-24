@@ -447,6 +447,56 @@ impl Editor {
         }
         self.doc.text().get(sel.range())
     }
+
+    /// Expands the selection to the next structural Markdown level (word, paired brackets/quotes,
+    /// inline element, sentence, line/cell, block, list hierarchy, heading section, document),
+    /// recording the previous selection so [`Self::shrink_selection`] can step back cleanly.
+    pub fn expand_selection(&mut self, cx: &mut Context<Self>) {
+        if self.marked_range.is_some() || self.drag.is_some() || self.block_drag.is_some() {
+            return;
+        }
+        let text = self.doc.text();
+        let scope = self.visible_start()..text.len();
+        let current = self.doc.selection();
+        let next = if let (Some(spans), Some(blocks)) = (self.spans(), self.blocks()) {
+            diana_core::smart_select::expand_selection(
+                text, &spans, &blocks, current, scope, self.live,
+            )
+        } else {
+            let spans = markdown::parse(text);
+            let blocks = block_edit::blocks(text, &spans);
+            diana_core::smart_select::expand_selection(
+                text, &spans, &blocks, current, scope, self.live,
+            )
+        };
+        let Some(level) = next else {
+            return;
+        };
+        self.expand_stack.push(current);
+        self.doc.set_selection(Selection {
+            anchor: level.range.start,
+            head: level.range.end,
+        });
+        self.clamp_selection_to_visible();
+        self.moved_inner(true, cx);
+    }
+
+    /// Restores the previous selection step recorded by [`Self::expand_selection`].
+    pub fn shrink_selection(&mut self, cx: &mut Context<Self>) {
+        if self.marked_range.is_some() || self.drag.is_some() || self.block_drag.is_some() {
+            return;
+        }
+        let Some(prev) = self.expand_stack.pop() else {
+            return;
+        };
+        let text = self.doc.text();
+        let len = text.len();
+        let anchor = text.floor_char_boundary(prev.anchor.min(len));
+        let head = text.floor_char_boundary(prev.head.min(len));
+        self.doc.set_selection(Selection { anchor, head });
+        self.clamp_selection_to_visible();
+        self.moved_inner(true, cx);
+    }
 }
 
 /// Result of mapping the open editor's viewport onto a list of heading line indices.

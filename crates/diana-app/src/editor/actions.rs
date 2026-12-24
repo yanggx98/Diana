@@ -37,6 +37,8 @@ actions!(
         SelectPageUp,
         SelectPageDown,
         SelectAll,
+        ExpandSelection,
+        ShrinkSelection,
         Enter,
         Tab,
         OutdentLine,
@@ -127,6 +129,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("shift-pageup", SelectPageUp, c),
         KeyBinding::new("shift-pagedown", SelectPageDown, c),
         KeyBinding::new(command!("a"), SelectAll, c),
+        KeyBinding::new("alt-shift-right", ExpandSelection, c),
+        KeyBinding::new("alt-shift-left", ShrinkSelection, c),
         KeyBinding::new("enter", Enter, c),
         KeyBinding::new("tab", Tab, c),
         KeyBinding::new("shift-tab", OutdentLine, c),
@@ -399,6 +403,8 @@ impl Render for Editor {
                 cx.listener(|t, _: &SelectDocEnd, _, cx| t.motion(cx, |d| d.move_doc_end(true))),
             )
             .on_action(cx.listener(|t, _: &SelectAll, _, cx| t.motion(cx, |d| d.select_all())))
+            .on_action(cx.listener(|t, _: &ExpandSelection, _, cx| t.expand_selection(cx)))
+            .on_action(cx.listener(|t, _: &ShrinkSelection, _, cx| t.shrink_selection(cx)))
             .on_action(cx.listener(|t, _: &Up, _, cx| {
                 if !t.block_menu_key(BlockMenuKey::Up, cx)
                     && !t.slash_key(SlashKey::Up, cx)

@@ -28,6 +28,7 @@ pub mod outline;
 pub mod pet;
 pub mod search;
 pub mod slash;
+pub mod smart_select;
 pub mod spacing;
 pub mod table_edit;
 pub mod tags;

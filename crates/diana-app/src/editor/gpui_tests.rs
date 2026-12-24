@@ -3496,3 +3496,99 @@ fn deleting_blank_line_above_table_keeps_table_rendered(cx: &mut TestAppContext)
         assert_eq!(layout.block_boxes.len(), 3);
     });
 }
+
+#[gpui::test]
+fn smart_expand_and_shrink_selection_round_trip_and_reset(cx: &mut TestAppContext) {
+    let body = concat!(
+        "---\n",
+        "title: Spec\n",
+        "---\n",
+        "# Guide\n\n",
+        "今天看了**[Diana 设计文档](https://example.com)**，感觉很不错。明天继续写代码。\n\n",
+        "Outro\n",
+    );
+    let (editor, cx) = setup_live(body, cx);
+    let caret = body.find("Diana").unwrap() + 2;
+    caret_to(&editor, caret, cx);
+
+    let selected = |editor: &gpui::Entity<Editor>, cx: &VisualTestContext| {
+        editor.read_with(cx, |e, _| e.selected_text().map(str::to_owned))
+    };
+
+    // Expand step-by-step via keyboard shortcut all the way to the visible document body.
+    let expected = [
+        "Diana",
+        "Diana 设计文档",
+        "[Diana 设计文档](https://example.com)",
+        "**[Diana 设计文档](https://example.com)**",
+        "今天看了**[Diana 设计文档](https://example.com)**，感觉很不错。",
+        "今天看了**[Diana 设计文档](https://example.com)**，感觉很不错。明天继续写代码。",
+        "# Guide\n\n今天看了**[Diana 设计文档](https://example.com)**，感觉很不错。明天继续写代码。\n\nOutro",
+        "# Guide\n\n今天看了**[Diana 设计文档](https://example.com)**，感觉很不错。明天继续写代码。\n\nOutro\n",
+    ];
+    for want in expected {
+        cx.simulate_keystrokes("alt-shift-right");
+        assert_eq!(selected(&editor, cx).as_deref(), Some(want));
+    }
+
+    // Expanding past the visible document body is a no-op (hidden front matter stays untouched).
+    cx.simulate_keystrokes("alt-shift-right");
+    assert_eq!(
+        selected(&editor, cx).as_deref(),
+        Some(expected[expected.len() - 1])
+    );
+
+    // Shrink step-by-step back down to the exact original caret.
+    for want in expected[..expected.len() - 1].iter().rev() {
+        cx.simulate_keystrokes("alt-shift-left");
+        assert_eq!(selected(&editor, cx).as_deref(), Some(*want));
+    }
+    cx.simulate_keystrokes("alt-shift-left");
+    assert_eq!(
+        editor.read_with(cx, |e, _| e.doc().selection()),
+        Selection::caret(caret)
+    );
+
+    // Manual caret movement clears the shrink history stack.
+    cx.simulate_keystrokes("alt-shift-right");
+    assert_eq!(selected(&editor, cx).as_deref(), Some("Diana"));
+    cx.simulate_keystrokes("right");
+    let after_right = editor.read_with(cx, |e, _| e.doc().selection());
+    cx.simulate_keystrokes("alt-shift-left");
+    assert_eq!(
+        editor.read_with(cx, |e, _| e.doc().selection()),
+        after_right
+    );
+
+    // Source mode also expands structurally and reaches byte 0 (including front matter).
+    editor.update(cx, |e, cx| e.set_live(false, cx));
+    caret_to(&editor, caret, cx);
+    for _ in 0..16 {
+        cx.simulate_keystrokes("alt-shift-right");
+    }
+    assert_eq!(selected(&editor, cx).as_deref(), Some(body));
+}
+
+#[gpui::test]
+fn smart_expand_selection_in_callout_does_not_stall(cx: &mut TestAppContext) {
+    let body = "> [!tip] Custom Title\n> First line\n> Second line\n\nAfter\n";
+    let (editor, cx) = setup_live(body, cx);
+    let caret = body.find("Title").unwrap() + 1;
+    caret_to(&editor, caret, cx);
+
+    let selected = |editor: &gpui::Entity<Editor>, cx: &VisualTestContext| {
+        editor.read_with(cx, |e, _| e.selected_text().map(str::to_owned))
+    };
+
+    cx.simulate_keystrokes("alt-shift-right");
+    assert_eq!(selected(&editor, cx).as_deref(), Some("Title"));
+    cx.simulate_keystrokes("alt-shift-right");
+    assert_eq!(selected(&editor, cx).as_deref(), Some("Custom Title"));
+    cx.simulate_keystrokes("alt-shift-right");
+    assert_eq!(
+        selected(&editor, cx).as_deref(),
+        Some("> [!tip] Custom Title\n> First line\n> Second line")
+    );
+    cx.simulate_keystrokes("alt-shift-right");
+    assert_eq!(selected(&editor, cx).as_deref(), Some(body));
+}

@@ -13,6 +13,7 @@ may change behaviour).
 - Support Shift range and Ctrl/Cmd toggle multi-selection for notes in the sidebar file tree, including multi-note drag-and-drop (to folders or whiteboards) and batch move to trash.
 - Automatically convert pasted tab-separated tabular text (TSV) into standard GFM Markdown tables on `Ctrl+V` in both Live and Source modes (with `Ctrl+Shift+V` remaining plain-text paste, and code blocks / front matter / existing tables left untouched).
 - Support dragging blocks directly into list items by moving horizontally into the list item's content column (`DropTarget::InsideList`), with an indented drop indicator.
+- Add progressive multi-level editor selection (`Alt+Shift+Right` to expand, `Alt+Shift+Left` to shrink) across words, paired ASCII/CJK brackets and quotes, two-step inline Markdown spans (inner content then full syntax), sentences, lines and table cells, code block bodies and blocks, nested list and callout/quote hierarchies, heading sections, and the document body in both Live and Source modes.
 
 ### Changed
 

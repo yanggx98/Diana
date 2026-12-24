@@ -179,6 +179,9 @@ pub struct Editor {
     pub(crate) anim: Rc<RefCell<EditorAnim>>,
     /// Column kept across consecutive Up / Down presses.
     goal_x: Option<Pixels>,
+    /// Selection history pushed by [`Self::expand_selection`] and popped by
+    /// [`Self::shrink_selection`]; cleared on any other caret movement or edit.
+    expand_stack: Vec<Selection>,
     drag: Option<Drag>,
     last_mouse: Point<Pixels>,
     hovered_block: Option<(usize, bool)>,
@@ -299,6 +302,7 @@ impl Editor {
             blink_pending: Rc::default(),
             anim: Rc::default(),
             goal_x: None,
+            expand_stack: Vec::new(),
             drag: None,
             last_mouse: point(Pixels::ZERO, Pixels::ZERO),
             hovered_block: None,
@@ -520,6 +524,7 @@ impl Editor {
     pub fn set_live(&mut self, live: bool, cx: &mut Context<Self>) {
         if self.live != live {
             self.cancel_block_drag(cx);
+            self.expand_stack.clear();
             self.anim.borrow_mut().block_spawn = None;
             self.live = live;
             self.clamp_selection_to_visible();
@@ -597,6 +602,7 @@ impl Editor {
         }
         self.doc.set_selection(Selection::caret(at));
         self.clamp_selection_to_visible();
+        self.expand_stack.clear();
         self.marked_range = None;
         self.auto_space_line = None;
         self.images.borrow_mut().clear();
@@ -638,6 +644,7 @@ impl Editor {
         self.reveal_caret = true;
         self.blink_epoch = Instant::now();
         self.goal_x = None;
+        self.expand_stack.clear();
         self.sync_card_editing();
         cx.emit(EditorEvent::Changed { callout_settings });
         self.refresh_slash(cx);
@@ -646,6 +653,13 @@ impl Editor {
     }
 
     fn moved(&mut self, cx: &mut Context<Self>) {
+        self.moved_inner(false, cx);
+    }
+
+    pub(super) fn moved_inner(&mut self, keep_expand_stack: bool, cx: &mut Context<Self>) {
+        if !keep_expand_stack {
+            self.expand_stack.clear();
+        }
         if self.flush_auto_space_if_left(cx) {
             return;
         }
