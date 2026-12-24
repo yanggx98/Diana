@@ -3473,4 +3473,26 @@ fn deleting_blank_line_above_table_keeps_table_rendered(cx: &mut TestAppContext)
         assert_eq!(layout.lines[3].cells.len(), 4);
         assert_eq!(layout.table_boxes.len(), 1);
     });
+
+    // A table immediately following a blockquote without a blank line must stay outside the
+    // blockquote, keep its own top handle band spacing, and get its own table box and block box.
+    let quote_then_table = concat!(
+        "引子：\n",
+        "> 《刻度》\n",
+        "> 七岁和八岁之间，刚好放得下三本漫画。\n",
+        "| 观察项 | 结果 |\n",
+        "| --- | --- |\n",
+        "| 是否获得新的用户输入 | 否 |\n",
+    );
+    let (editor, cx) = setup_live(quote_then_table, cx);
+    editor.read_with(cx, |e, _| {
+        let layout = e.layout.as_ref().unwrap();
+        assert_eq!(layout.lines[1].quote, 1);
+        assert_eq!(layout.lines[2].quote, 1);
+        assert_eq!(layout.lines[3].quote, 0);
+        assert!(layout.lines[3].table.is_some());
+        assert!(layout.lines[3].table_handle_band > Pixels::ZERO);
+        assert_eq!(layout.table_boxes.len(), 1);
+        assert_eq!(layout.block_boxes.len(), 3);
+    });
 }

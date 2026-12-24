@@ -26,6 +26,7 @@ may change behaviour).
 - Prevent two adjacent callouts placed back-to-back without a blank line from merging into a single callout card.
 - Fix a panic on multi-byte UTF-8 characters when dragging a mouse selection immediately after an edit (such as CJK auto-spacing on leaving a line) before the next layout paint.
 - Render GFM tables that immediately follow a paragraph without an intervening blank line (including after deleting the blank line above a table).
+- Stop blockquotes and callouts from absorbing unquoted lazy continuation lines (such as a table or paragraph immediately following a quote without a blank line), preserving independent block handles and table spacing.
 
 ### Removed
 

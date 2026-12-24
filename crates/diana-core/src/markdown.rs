@@ -1198,6 +1198,12 @@ fn finish(body: &str, kind: SpanKind, open: &Open, out: &mut Vec<Span>) {
                     Some(max_d) => (quote_prefix_up_to(&body[pos..le], max_d), max_d),
                     None => quote_prefix(&body[pos..le]),
                 };
+                if pos > seg_start && code_depth.is_none() && len == 0 {
+                    // Stop before unquoted CommonMark lazy continuation lines (such as a table
+                    // or plain paragraph directly below a blockquote/callout without a blank line)
+                    // so they stay outside the quote as independent blocks.
+                    break;
+                }
                 if len > 0 {
                     seg_markers.push(marker(pos..pos + len));
                     seg_deepest = seg_deepest.max(depth);
@@ -1207,6 +1213,9 @@ fn finish(body: &str, kind: SpanKind, open: &Open, out: &mut Vec<Span>) {
                     break;
                 }
                 pos = le + 1;
+            }
+            while seg_end > seg_start && body.as_bytes()[seg_end - 1] == b'\r' {
+                seg_end -= 1;
             }
             let depth = if split {
                 seg_deepest.max(1) as u8
@@ -2244,5 +2253,41 @@ mod block_tests {
                 .iter()
                 .any(|s| matches!(s.kind, SpanKind::TableRow { .. }))
         );
+    }
+
+    #[test]
+    fn blockquote_stops_before_unquoted_lazy_continuation_table_or_paragraph() {
+        let doc = concat!(
+            "引子：\n",
+            "> 《刻度》\n",
+            "> 七岁和八岁之间，刚好放得下三本漫画。\n",
+            "| 观察项 | 结果 |\n",
+            "| --- | --- |\n",
+            "| 是否获得新的用户输入 | 否 |\n",
+        );
+        let spans = parse(doc);
+        let quote = spans
+            .iter()
+            .find(|s| matches!(s.kind, SpanKind::BlockQuote { .. }))
+            .expect("blockquote span");
+        assert_eq!(
+            &doc[quote.range.clone()],
+            "> 《刻度》\n> 七岁和八岁之间，刚好放得下三本漫画。"
+        );
+        let table_rows: Vec<&Span> = spans
+            .iter()
+            .filter(|s| matches!(s.kind, SpanKind::TableRow { .. }))
+            .collect();
+        assert_eq!(table_rows.len(), 2);
+        assert!(table_rows[0].range.start > quote.range.end);
+
+        // Plain unquoted paragraph directly below a blockquote or callout stays outside it.
+        let with_para = "> [!note] 提示\n> 内容\n正文段落\n";
+        let p_spans = parse(with_para);
+        let callout = p_spans
+            .iter()
+            .find(|s| matches!(s.kind, SpanKind::BlockQuote { .. }))
+            .expect("callout span");
+        assert_eq!(&with_para[callout.range.clone()], "> [!note] 提示\n> 内容");
     }
 }
