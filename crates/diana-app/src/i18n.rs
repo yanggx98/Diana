@@ -107,6 +107,11 @@ pub fn tr(key: &str) -> &str {
     translation(key).unwrap_or(key)
 }
 
+/// Whether the active UI locale is Simplified Chinese.
+pub fn is_chinese() -> bool {
+    CHINESE.load(Ordering::Relaxed)
+}
+
 pub fn translation(key: &str) -> Option<&'static str> {
     if CHINESE.load(Ordering::Relaxed)
         && let Some(text) = ZH.get(key)

@@ -125,7 +125,7 @@ impl Workspace {
                     self.schedule_save(cx);
                 }
                 if let Some(next) = self.session.pending_select.take() {
-                    self.select_note(next, cx);
+                    self.navigate_pending(next, cx);
                 }
             }
             Err(VaultError::Conflict(_)) => {
@@ -165,7 +165,7 @@ impl Workspace {
                     self.schedule_save(cx);
                 }
                 if let Some(next) = self.session.pending_select.take() {
-                    self.select_note(next, cx);
+                    self.navigate_pending(next, cx);
                 }
             }
             Err(VaultError::Conflict(_)) => {

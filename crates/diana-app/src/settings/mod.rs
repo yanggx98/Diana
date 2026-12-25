@@ -36,8 +36,8 @@ use crate::config::{self, Config};
 use crate::editor::{
     AutoSpace, BlockAnim, BlockAnimStyle, CaretBlink, FOCUS_DIM_OPACITY_DEFAULT,
     FOCUS_DIM_OPACITY_STEP, FOCUS_SHADE_OPACITY_DEFAULT, FOCUS_SHADE_OPACITY_STEP, HighlightColor,
-    HighlightPreview, HighlightStyle, ListStyle, OutlineScroll, OutlineScrollStyle, SmartDelete,
-    SmoothCaret, TypewriterDim, TypewriterMode, Typography, clamp_focus_dim_opacity,
+    HighlightPreview, HighlightStyle, ListStyle, OutlineScroll, OutlineScrollStyle, QuickInsert,
+    SmartDelete, SmoothCaret, TypewriterDim, TypewriterMode, Typography, clamp_focus_dim_opacity,
     clamp_focus_shade_opacity, default_mono_font_family,
 };
 use crate::emoji_packs::{self, DownloadState};
@@ -615,6 +615,19 @@ pub fn init(cx: &mut App) {
     cx.set_global(AutoSpace(config.auto_space.unwrap_or(true)));
 
     cx.set_global(SmartDelete(config.smart_delete.unwrap_or(true)));
+    cx.set_global(QuickInsert(diana_core::quick_insert::QuickInsertConfig {
+        enabled: config.quick_insert.unwrap_or(true),
+        date_format: config
+            .quick_insert_date_format
+            .as_deref()
+            .and_then(diana_core::quick_insert::DateFormat::from_id)
+            .unwrap_or_default(),
+        time_format: config
+            .quick_insert_time_format
+            .as_deref()
+            .and_then(diana_core::quick_insert::TimeFormat::from_id)
+            .unwrap_or_default(),
+    }));
     cx.set_global(TypewriterMode(config.typewriter_mode.unwrap_or(false)));
     cx.set_global(TypewriterDim {
         enabled: config.typewriter_dim.unwrap_or(true),
@@ -649,7 +662,6 @@ pub fn init(cx: &mut App) {
         .map_or(VOLUME_DEFAULT, clamp_volume);
     cx.set_global(TypingSoundSettings {
         enabled: ts_enabled,
-        muted: false,
         profile: ts_profile,
         volume: ts_volume,
     });
@@ -828,6 +840,53 @@ fn set_smart_delete(enabled: bool, cx: &mut App) {
         saved.smart_delete = Some(enabled);
         if let Err(e) = saved.save_to(&path) {
             eprintln!("cannot save smart_delete: {e}");
+        }
+    }
+    cx.refresh_windows();
+}
+
+fn quick_insert_config(cx: &App) -> diana_core::quick_insert::QuickInsertConfig {
+    cx.try_global::<QuickInsert>()
+        .map_or_else(Default::default, |q| q.0)
+}
+
+fn set_quick_insert_enabled(enabled: bool, cx: &mut App) {
+    let mut cfg = quick_insert_config(cx);
+    cfg.enabled = enabled;
+    cx.set_global(QuickInsert(cfg));
+    if let Some(path) = config::default_path() {
+        let mut saved = Config::load_from(&path);
+        saved.quick_insert = Some(enabled);
+        if let Err(e) = saved.save_to(&path) {
+            eprintln!("cannot save quick_insert: {e}");
+        }
+    }
+    cx.refresh_windows();
+}
+
+fn set_quick_insert_date_format(format: diana_core::quick_insert::DateFormat, cx: &mut App) {
+    let mut cfg = quick_insert_config(cx);
+    cfg.date_format = format;
+    cx.set_global(QuickInsert(cfg));
+    if let Some(path) = config::default_path() {
+        let mut saved = Config::load_from(&path);
+        saved.quick_insert_date_format = Some(format.id().into());
+        if let Err(e) = saved.save_to(&path) {
+            eprintln!("cannot save quick_insert_date_format: {e}");
+        }
+    }
+    cx.refresh_windows();
+}
+
+fn set_quick_insert_time_format(format: diana_core::quick_insert::TimeFormat, cx: &mut App) {
+    let mut cfg = quick_insert_config(cx);
+    cfg.time_format = format;
+    cx.set_global(QuickInsert(cfg));
+    if let Some(path) = config::default_path() {
+        let mut saved = Config::load_from(&path);
+        saved.quick_insert_time_format = Some(format.id().into());
+        if let Err(e) = saved.save_to(&path) {
+            eprintln!("cannot save quick_insert_time_format: {e}");
         }
     }
     cx.refresh_windows();
@@ -1120,9 +1179,6 @@ fn set_typing_sound_enabled(enabled: bool, cx: &mut App) {
         cx,
         |s| {
             s.enabled = enabled;
-            if enabled {
-                s.muted = false;
-            }
         },
         |c, s| c.typing_sound = Some(s.enabled),
     );
@@ -1143,11 +1199,7 @@ fn set_typing_sound_profile(profile: SoundProfile, cx: &mut App) {
         |c, s| c.typing_sound_profile = Some(s.profile.id().to_owned()),
     );
     sound::preload(current.profile);
-    sound::play_preview(
-        current.profile,
-        current.volume,
-        crate::editor::TypeSoundKind::Key,
-    );
+    sound::play_preview_phrase(current.profile, current.volume);
 }
 
 fn set_typing_sound_volume(volume: f32, cx: &mut App) {

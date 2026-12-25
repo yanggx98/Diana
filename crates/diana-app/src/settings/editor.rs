@@ -11,6 +11,7 @@ impl SettingsView {
         let auto_space = cx.try_global::<AutoSpace>().is_none_or(|a| a.0);
 
         let smart_delete = cx.try_global::<SmartDelete>().is_none_or(|a| a.0);
+        let quick_insert = quick_insert_config(cx);
         let typewriter_mode = cx.try_global::<TypewriterMode>().is_some_and(|t| t.0);
         let typewriter_dim = cx
             .try_global::<TypewriterDim>()
@@ -47,6 +48,51 @@ impl SettingsView {
             .on_click(|checked, _, cx| {
                 set_smart_delete(*checked, cx);
             });
+
+        let quick_insert_control = Switch::new("quick-insert")
+            .checked(quick_insert.enabled)
+            .accessibility_label(tr("quick_insert"))
+            .on_click(|checked, _, cx| {
+                set_quick_insert_enabled(*checked, cx);
+            });
+
+        let quick_insert_date_control = Self::segmented_box(cx).children(
+            diana_core::quick_insert::DateFormat::ALL
+                .iter()
+                .copied()
+                .map(|format| {
+                    let label = match format {
+                        diana_core::quick_insert::DateFormat::Iso => "2026-12-25",
+                        diana_core::quick_insert::DateFormat::Slash => "2026/12/25",
+                        diana_core::quick_insert::DateFormat::Dot => "2026.12.25",
+                        diana_core::quick_insert::DateFormat::Cjk => "2026年12月25日",
+                    };
+                    Button::new(format!("quick-insert-date-{}", format.id()))
+                        .ghost()
+                        .xsmall()
+                        .label(label)
+                        .selected(quick_insert.date_format == format)
+                        .on_click(move |_, _, cx| set_quick_insert_date_format(format, cx))
+                }),
+        );
+
+        let quick_insert_time_control = Self::segmented_box(cx).children(
+            diana_core::quick_insert::TimeFormat::ALL
+                .iter()
+                .copied()
+                .map(|format| {
+                    let label = match format {
+                        diana_core::quick_insert::TimeFormat::Hm => "13:48",
+                        diana_core::quick_insert::TimeFormat::Hms => "13:48:25",
+                    };
+                    Button::new(format!("quick-insert-time-{}", format.id()))
+                        .ghost()
+                        .xsmall()
+                        .label(label)
+                        .selected(quick_insert.time_format == format)
+                        .on_click(move |_, _, cx| set_quick_insert_time_format(format, cx))
+                }),
+        );
 
         let typewriter_mode_control = Switch::new("typewriter-mode")
             .checked(typewriter_mode)
@@ -96,7 +142,8 @@ impl SettingsView {
         let typing_sound_profile_control =
             Self::segmented_box(cx).children(SoundProfile::ALL.iter().copied().map(|profile| {
                 let label = tr(match profile {
-                    SoundProfile::Mechanical => "typing_sound_mechanical",
+                    SoundProfile::SnowThock => "typing_sound_snow_thock",
+                    SoundProfile::SnowCrisp => "typing_sound_snow_crisp",
                 });
                 Button::new(format!("typing-sound-profile-{}", profile.id()))
                     .ghost()
@@ -224,11 +271,7 @@ impl SettingsView {
                     .label(tr("typing_sound_preview"))
                     .on_click(|_, _, cx| {
                         let s = sound::settings(cx);
-                        sound::play_preview(
-                            s.profile,
-                            s.volume,
-                            crate::editor::TypeSoundKind::Enter,
-                        );
+                        sound::play_preview_phrase(s.profile, s.volume);
                     }),
             );
         let font_size_control = Self::stepper(
@@ -370,13 +413,42 @@ impl SettingsView {
                         )
                         .into_any_element(),
                         Self::row(
+                            tr("quick_insert"),
+                            tr("quick_insert_hint"),
+                            quick_insert_control,
+                            cx,
+                        )
+                        .into_any_element(),
+                    ];
+                    if quick_insert.enabled {
+                        rows.push(
+                            Self::row(
+                                tr("quick_insert_date_format"),
+                                tr("quick_insert_date_format_hint"),
+                                quick_insert_date_control,
+                                cx,
+                            )
+                            .into_any_element(),
+                        );
+                        rows.push(
+                            Self::row(
+                                tr("quick_insert_time_format"),
+                                tr("quick_insert_time_format_hint"),
+                                quick_insert_time_control,
+                                cx,
+                            )
+                            .into_any_element(),
+                        );
+                    }
+                    rows.push(
+                        Self::row(
                             tr("typewriter_mode"),
                             tr("typewriter_mode_hint"),
                             typewriter_mode_control,
                             cx,
                         )
                         .into_any_element(),
-                    ];
+                    );
                     if typewriter_mode {
                         rows.push(
                             Self::row(

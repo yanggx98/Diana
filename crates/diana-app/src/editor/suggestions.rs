@@ -75,7 +75,97 @@ impl Editor {
             cx.emit(EditorEvent::Slash);
         }
         self.refresh_link_suggest(cx);
+        self.refresh_quick_insert(cx);
         self.sync_selection_menu(cx);
+    }
+
+    /// Recomputes whether the caret is inside an open `{query` or `｛query` quick-insert trigger.
+    pub fn refresh_quick_insert(&mut self, cx: &mut Context<Self>) {
+        let enabled = cx.try_global::<QuickInsert>().is_none_or(|q| q.0.enabled);
+        let sel = self.doc.selection();
+        let mut next = if !enabled
+            || self.slash.is_some()
+            || self.link_suggest.is_some()
+            || self.marked_range.is_some()
+            || !sel.is_empty()
+        {
+            None
+        } else {
+            let spans = self.markdown_spans();
+            quick_insert::trigger(self.doc.text(), &spans, sel.head)
+        };
+        match (self.quick_insert_dismissed, &next) {
+            (Some(at), Some(t)) if t.range.start == at => next = None,
+            (Some(_), _) => self.quick_insert_dismissed = None,
+            _ => {}
+        }
+        if next != self.quick_insert {
+            if next.is_none() {
+                self.quick_insert_active = false;
+            }
+            self.quick_insert = next;
+            cx.emit(EditorEvent::QuickInsert);
+        }
+    }
+
+    /// The current quick-insert completion trigger, if any.
+    pub fn quick_insert_trigger(&self) -> Option<&QuickInsertTrigger> {
+        self.quick_insert.as_ref()
+    }
+
+    /// Tells the editor whether the host currently displays a quick-insert popup (so navigation
+    /// keys are only intercepted while candidates are actually shown).
+    pub fn set_quick_insert_active(&mut self, active: bool) {
+        self.quick_insert_active = active && self.quick_insert.is_some();
+    }
+
+    /// Window coordinates of the active quick-insert trigger's opening brace, for anchoring the
+    /// completion popup.
+    pub fn quick_insert_anchor(&self) -> Option<gpui::Bounds<Pixels>> {
+        let trigger = self.quick_insert.as_ref()?;
+        let layout = self.layout.as_ref()?;
+        let bounds = self.last_bounds?;
+        let moved = self
+            .scroll
+            .as_ref()
+            .map_or(Pixels::ZERO, |s| s.offset().y - self.last_scroll_y);
+        let at = layout.position_for_index(trigger.range.start);
+        Some(gpui::Bounds::new(
+            point(bounds.origin.x + at.x, bounds.origin.y + moved + at.y),
+            gpui::size(px(1.0), layout.line_height_at(trigger.range.start)),
+        ))
+    }
+
+    /// Closes the quick-insert completion popup for its current trigger (as Escape does).
+    pub fn close_quick_insert(&mut self, cx: &mut Context<Self>) {
+        self.quick_insert_key(SlashKey::Close, cx);
+    }
+
+    pub(super) fn quick_insert_key(&mut self, key: SlashKey, cx: &mut Context<Self>) -> bool {
+        if !self.quick_insert_active || self.quick_insert.is_none() {
+            return false;
+        }
+        if key == SlashKey::Close {
+            self.quick_insert_dismissed = self.quick_insert.as_ref().map(|t| t.range.start);
+            self.quick_insert = None;
+            self.quick_insert_active = false;
+            cx.emit(EditorEvent::QuickInsert);
+        } else {
+            cx.emit(EditorEvent::QuickInsertKey(key));
+        }
+        true
+    }
+
+    /// Replaces the active `{query` trigger with `value` as one undo step.
+    pub fn apply_quick_insert(&mut self, value: &str, cx: &mut Context<Self>) -> bool {
+        let Some(trigger) = self.quick_insert.take() else {
+            return false;
+        };
+        self.quick_insert_active = false;
+        self.quick_insert_dismissed = None;
+        let edit = quick_insert::apply_candidate(self.doc.text(), &trigger, value);
+        self.edit(cx, |d, now| d.apply_edit(edit, now));
+        true
     }
 
     /// Recomputes whether the caret is inside a `[[query` or `[label](query` link completion.
@@ -246,6 +336,26 @@ impl Editor {
             cx.emit(EditorEvent::Slash);
             self.sync_selection_menu(cx);
             self.format_spacing(cx);
+            return true;
+        }
+        if matches!(
+            action,
+            SlashAction::Date | SlashAction::Time | SlashAction::DateTime
+        ) {
+            let qctx = self.quick_insert_context(cx);
+            let replacement = match action {
+                SlashAction::Date => qctx.format_date(),
+                SlashAction::Time => qctx.format_time(),
+                SlashAction::DateTime => qctx.format_datetime(),
+                _ => unreachable!(),
+            };
+            let end = trigger.start + replacement.len();
+            let edit = diana_core::FormatEdit {
+                range: trigger.start..caret,
+                replacement,
+                selection: Selection::caret(end),
+            };
+            self.edit(cx, |d, now| d.apply_edit(edit, now));
             return true;
         }
         if matches!(

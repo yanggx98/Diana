@@ -73,6 +73,9 @@ fn icon_for(action: SlashAction) -> IconName {
         SlashAction::Link => IconName::Link,
         SlashAction::Properties => IconName::Tag,
         SlashAction::Emoji => IconName::Sticker,
+        SlashAction::Date => IconName::Calendar,
+        SlashAction::Time => IconName::Clock,
+        SlashAction::DateTime => IconName::CalendarClock,
         SlashAction::FormatSpacing => IconName::Sparkles,
     }
 }

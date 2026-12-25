@@ -37,6 +37,8 @@ actions!(
         SelectPageUp,
         SelectPageDown,
         SelectAll,
+        ExpandSelection,
+        ShrinkSelection,
         Enter,
         Tab,
         OutdentLine,
@@ -96,6 +98,9 @@ pub fn init(cx: &mut App) {
     if !cx.has_global::<BlockAnim>() {
         cx.set_global(BlockAnim(BlockAnimStyle::default()));
     }
+    if !cx.has_global::<QuickInsert>() {
+        cx.set_global(QuickInsert::default());
+    }
     let c = Some(CONTEXT);
     cx.bind_keys([
         KeyBinding::new("backspace", Backspace, c),
@@ -127,6 +132,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("shift-pageup", SelectPageUp, c),
         KeyBinding::new("shift-pagedown", SelectPageDown, c),
         KeyBinding::new(command!("a"), SelectAll, c),
+        KeyBinding::new("alt-shift-right", ExpandSelection, c),
+        KeyBinding::new("alt-shift-left", ShrinkSelection, c),
         KeyBinding::new("enter", Enter, c),
         KeyBinding::new("tab", Tab, c),
         KeyBinding::new("shift-tab", OutdentLine, c),
@@ -329,6 +336,7 @@ impl Render for Editor {
                 if t.block_menu_key(BlockMenuKey::Accept, cx)
                     || t.slash_key(SlashKey::Accept, cx)
                     || t.link_suggest_key(SlashKey::Accept, cx)
+                    || t.quick_insert_key(SlashKey::Accept, cx)
                 {
                     return;
                 }
@@ -354,6 +362,7 @@ impl Render for Editor {
                     && !t.block_menu_key(BlockMenuKey::Close, cx)
                     && !t.slash_key(SlashKey::Close, cx)
                     && !t.link_suggest_key(SlashKey::Close, cx)
+                    && !t.quick_insert_key(SlashKey::Close, cx)
                 {
                     cx.propagate();
                 }
@@ -399,10 +408,13 @@ impl Render for Editor {
                 cx.listener(|t, _: &SelectDocEnd, _, cx| t.motion(cx, |d| d.move_doc_end(true))),
             )
             .on_action(cx.listener(|t, _: &SelectAll, _, cx| t.motion(cx, |d| d.select_all())))
+            .on_action(cx.listener(|t, _: &ExpandSelection, _, cx| t.expand_selection(cx)))
+            .on_action(cx.listener(|t, _: &ShrinkSelection, _, cx| t.shrink_selection(cx)))
             .on_action(cx.listener(|t, _: &Up, _, cx| {
                 if !t.block_menu_key(BlockMenuKey::Up, cx)
                     && !t.slash_key(SlashKey::Up, cx)
                     && !t.link_suggest_key(SlashKey::Up, cx)
+                    && !t.quick_insert_key(SlashKey::Up, cx)
                 {
                     t.vertical(false, false, false, cx);
                 }
@@ -411,6 +423,7 @@ impl Render for Editor {
                 if !t.block_menu_key(BlockMenuKey::Down, cx)
                     && !t.slash_key(SlashKey::Down, cx)
                     && !t.link_suggest_key(SlashKey::Down, cx)
+                    && !t.quick_insert_key(SlashKey::Down, cx)
                 {
                     t.vertical(true, false, false, cx);
                 }

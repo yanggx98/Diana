@@ -185,6 +185,7 @@ pub(crate) struct EditorElement {
 
 pub(crate) struct Prepaint {
     layout: Rc<EditorLayout>,
+    layout_version: u64,
     search_matches: Vec<PaintQuad>,
     selection: Vec<PaintQuad>,
     caret: Option<PaintQuad>,
@@ -578,6 +579,7 @@ impl Element for EditorElement {
         cx: &mut gpui::App,
     ) -> Self::PrepaintState {
         let editor = self.editor.read(cx);
+        let layout_version = editor.version;
         let scroll_y = editor
             .scroll
             .as_ref()
@@ -725,8 +727,10 @@ impl Element for EditorElement {
             && editor.align_top.get() == 0
             && (scroll_y - editor.last_scroll_y).abs() > px(1.0)
         {
-            // Scrollbar drag or other external scroll: gently fade out the typewriter focus veil.
+            // Scrollbar drag or other external scroll: gently fade out the typewriter focus veil
+            // and refresh the host so the outline scroll-spy stays in sync.
             editor.anim.borrow_mut().focus_dim.yield_to_browse();
+            window.refresh();
         }
 
         let origin = bounds.origin;
@@ -882,6 +886,7 @@ impl Element for EditorElement {
         controls.prepaint(palette, window, cx);
         Prepaint {
             layout,
+            layout_version,
             search_matches: match_quads,
             selection: selection_quads,
             caret,
@@ -2012,9 +2017,11 @@ impl Element for EditorElement {
         });
 
         let layout = prepaint.layout.clone();
+        let layout_version = prepaint.layout_version;
         let scroll_y = prepaint.scroll_y;
         self.editor.update(cx, |editor, _| {
             editor.layout = Some(layout);
+            editor.layout_version = layout_version;
             editor.last_bounds = Some(bounds);
             editor.block_controls.clone_from(&prepaint.controls.buttons);
             editor.hovered_control = prepaint.controls.hovered;

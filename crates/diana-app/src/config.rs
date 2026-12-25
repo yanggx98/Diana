@@ -74,6 +74,12 @@ pub struct Config {
     pub auto_space: Option<bool>,
     /// Paired deletion and coral hints in Live mode. Defaults to on.
     pub smart_delete: Option<bool>,
+    /// Whether quick insert (`{date}`, `{time}`, etc.) is enabled. Defaults to on.
+    pub quick_insert: Option<bool>,
+    /// Date format preset for quick insert (`"iso"`, `"slash"`, `"dot"`, `"cjk"`); `None` means `"iso"`.
+    pub quick_insert_date_format: Option<String>,
+    /// Time format preset for quick insert (`"hm"`, `"hms"`); `None` means `"hm"`.
+    pub quick_insert_time_format: Option<String>,
     /// Whether the active line stays centered in the viewport while editing; `None` means off.
     pub typewriter_mode: Option<bool>,
     /// Whether unfocused blocks are gently dimmed while typewriter mode is active; `None` means on.
@@ -90,7 +96,7 @@ pub struct Config {
     pub block_anim: Option<String>,
     /// Whether typing sound effects are enabled; `None` means off (`false`).
     pub typing_sound: Option<bool>,
-    /// Selected typing sound profile ID (e.g. `"mechanical"`); `None` means `"mechanical"`.
+    /// Selected typing sound profile ID (`"snow_thock"` or `"snow_crisp"`); `None` means `"snow_thock"`.
     pub typing_sound_profile: Option<String>,
     /// Typing sound volume in `0.1..=1.0`; `None` means default (`0.5`).
     pub typing_sound_volume: Option<f32>,
@@ -118,6 +124,10 @@ pub struct Config {
     pub canvas_stroke_brush: Option<String>,
     /// Embedded canvas frame style in Live mode (`"card"`, `"dotted_card"`, `"dotted_flat"`, `"tint"`); `None` means `"dotted_card"`.
     pub canvas_frame_style: Option<String>,
+    /// Default layout for folder overview pages (`"grid"` or `"list"`); `None` means `"grid"`.
+    pub folder_view_layout: Option<String>,
+    /// Default sort order for folder overview pages (`"name_asc"`, `"name_desc"`, `"modified_desc"`, `"modified_asc"`); `None` means `"name_asc"`.
+    pub folder_view_sort: Option<String>,
 }
 
 /// How many recent emojis are kept.
@@ -250,6 +260,9 @@ mod tests {
             smooth_caret: Some(false),
             auto_space: Some(false),
             smart_delete: Some(false),
+            quick_insert: Some(false),
+            quick_insert_date_format: Some("slash".into()),
+            quick_insert_time_format: Some("hms".into()),
             typewriter_mode: Some(true),
             typewriter_dim: Some(false),
             typewriter_dim_opacity: Some(0.4),
@@ -258,7 +271,7 @@ mod tests {
             outline_scroll: Some("full".into()),
             block_anim: Some("spring".into()),
             typing_sound: Some(true),
-            typing_sound_profile: Some("mechanical".into()),
+            typing_sound_profile: Some("snow_thock".into()),
             typing_sound_volume: Some(0.7),
             show_pet: Some(false),
             enabled_pets: Some(vec!["gemini".into(), "claude".into()]),
@@ -272,6 +285,8 @@ mod tests {
             canvas_stroke_feel: Some("sketch".into()),
             canvas_stroke_brush: Some("crayon".into()),
             canvas_frame_style: Some("dotted_card".into()),
+            folder_view_layout: Some("list".into()),
+            folder_view_sort: Some("modified_desc".into()),
         };
         config.save_to(&path).unwrap();
         assert_eq!(Config::load_from(&path), config);

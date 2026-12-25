@@ -238,6 +238,7 @@ impl Editor {
 
     /// The line (zero-based) at the top of the visible part of the note, from the last paint.
     /// `None` before the first paint or without a scroll container.
+    #[cfg(test)]
     pub fn top_line(&self) -> Option<usize> {
         let layout = self.layout.as_ref()?;
         let bounds = self.last_bounds?;
@@ -247,6 +248,38 @@ impl Editor {
         let probe = (scroll.bounds().top() + px(24.0) - top).max(Pixels::ZERO);
         let index = layout.lines.partition_point(|l| l.y + l.height <= probe);
         Some(index.min(layout.lines.len().saturating_sub(1)))
+    }
+
+    /// Scroll-spy state for `heading_lines` (zero-based source lines) against the current
+    /// viewport in content coordinates.
+    pub fn outline_scroll_state(&self, heading_lines: &[usize]) -> OutlineScrollState {
+        if heading_lines.is_empty() {
+            return OutlineScrollState::default();
+        }
+        let (Some(layout), Some(bounds), Some(scroll)) =
+            (self.layout.as_ref(), self.last_bounds, self.scroll.as_ref())
+        else {
+            return OutlineScrollState::default();
+        };
+        let view = scroll.bounds();
+        if view.size.height <= Pixels::ZERO {
+            return OutlineScrollState::default();
+        }
+        let editor_top = bounds.origin.y + (scroll.offset().y - self.last_scroll_y);
+        let vis_top = view.top() - editor_top;
+        let vis_bottom = view.bottom() - editor_top;
+        let max_scroll = scroll.max_offset().y.max(Pixels::ZERO);
+        let at_bottom = max_scroll > Pixels::ZERO && (-scroll.offset().y) >= max_scroll - px(4.0);
+        let spans: Vec<Option<(Pixels, Pixels)>> = heading_lines
+            .iter()
+            .map(|&line_idx| {
+                let line = layout.lines.get(line_idx)?;
+                let top = line.y + line.pad_top;
+                let bottom = (line.y + line.height - line.pad_bottom).max(top);
+                Some((top, bottom))
+            })
+            .collect();
+        compute_outline_scroll(&spans, vis_top, vis_bottom, at_bottom)
     }
 
     /// One step left or right. Inside a table the caret jumps over the pipes and spaces
@@ -414,4 +447,110 @@ impl Editor {
         }
         self.doc.text().get(sel.range())
     }
+
+    /// Expands the selection to the next structural Markdown level (word, paired brackets/quotes,
+    /// inline element, sentence, line/cell, block, list hierarchy, heading section, document),
+    /// recording the previous selection so [`Self::shrink_selection`] can step back cleanly.
+    pub fn expand_selection(&mut self, cx: &mut Context<Self>) {
+        if self.marked_range.is_some() || self.drag.is_some() || self.block_drag.is_some() {
+            return;
+        }
+        let text = self.doc.text();
+        let scope = self.visible_start()..text.len();
+        let current = self.doc.selection();
+        let next = if let (Some(spans), Some(blocks)) = (self.spans(), self.blocks()) {
+            diana_core::smart_select::expand_selection(
+                text, &spans, &blocks, current, scope, self.live,
+            )
+        } else {
+            let spans = markdown::parse(text);
+            let blocks = block_edit::blocks(text, &spans);
+            diana_core::smart_select::expand_selection(
+                text, &spans, &blocks, current, scope, self.live,
+            )
+        };
+        let Some(level) = next else {
+            return;
+        };
+        self.expand_stack.push(current);
+        self.doc.set_selection(Selection {
+            anchor: level.range.start,
+            head: level.range.end,
+        });
+        self.clamp_selection_to_visible();
+        self.moved_inner(true, cx);
+    }
+
+    /// Restores the previous selection step recorded by [`Self::expand_selection`].
+    pub fn shrink_selection(&mut self, cx: &mut Context<Self>) {
+        if self.marked_range.is_some() || self.drag.is_some() || self.block_drag.is_some() {
+            return;
+        }
+        let Some(prev) = self.expand_stack.pop() else {
+            return;
+        };
+        let text = self.doc.text();
+        let len = text.len();
+        let anchor = text.floor_char_boundary(prev.anchor.min(len));
+        let head = text.floor_char_boundary(prev.head.min(len));
+        self.doc.set_selection(Selection { anchor, head });
+        self.clamp_selection_to_visible();
+        self.moved_inner(true, cx);
+    }
+}
+
+/// Result of mapping the open editor's viewport onto a list of heading line indices.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OutlineScrollState {
+    /// Index of the primary active heading (the last heading whose visual top is above the
+    /// upper reading line, or the last visible heading when scrolled to the bottom).
+    pub active: usize,
+    /// Inclusive range `(first, last)` of heading indices currently visible in the viewport.
+    pub visible: Option<(usize, usize)>,
+}
+
+/// Pure scroll-spy calculation for heading visual spans `(top, bottom)` in content space.
+pub(crate) fn compute_outline_scroll(
+    spans: &[Option<(Pixels, Pixels)>],
+    vis_top: Pixels,
+    vis_bottom: Pixels,
+    at_bottom: bool,
+) -> OutlineScrollState {
+    if spans.is_empty() || vis_bottom <= vis_top {
+        return OutlineScrollState::default();
+    }
+    let view_h = vis_bottom - vis_top;
+    // Upper-quarter reading line (clamped to 56..=120 px) stays well below JUMP_TOP_MARGIN (24 px)
+    // so headings near the top are immediately active and blank lines above never pull focus back.
+    let lead = (view_h * 0.25).max(px(56.0)).min(px(120.0));
+    let probe = vis_top + lead;
+
+    let mut active = 0usize;
+    let mut visible: Option<(usize, usize)> = None;
+    let mut last_valid = None;
+
+    for (i, span) in spans.iter().enumerate() {
+        let Some((top, bottom)) = *span else {
+            continue;
+        };
+        last_valid = Some(i);
+        if top <= probe {
+            active = i;
+        }
+        if bottom >= vis_top && top <= vis_bottom {
+            visible = match visible {
+                Some((first, _)) => Some((first, i)),
+                None => Some((i, i)),
+            };
+        }
+    }
+
+    if at_bottom
+        && let (Some(last_idx), Some((_, last_vis))) = (last_valid, visible)
+        && last_vis == last_idx
+    {
+        active = last_idx;
+    }
+
+    OutlineScrollState { active, visible }
 }

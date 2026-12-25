@@ -86,6 +86,19 @@ pub fn blocks(text: &str, spans: &[Span]) -> Vec<Block> {
         if inside_atomic(&r) {
             continue;
         }
+        // A second paragraph under a list marker gets its own handle. Keep soft
+        // continuations in the first paragraph and leave structural children intact.
+        if kind == BlockKind::List {
+            let mut end = r.start;
+            for line in text[r.clone()].split_inclusive('\n') {
+                let (prefix, _) = crate::markdown::quote_prefix(line);
+                if line[prefix..].trim().is_empty() {
+                    break;
+                }
+                end += line.len();
+            }
+            r.end = end;
+        }
         raw_spans.push((r, kind));
     }
 
@@ -193,11 +206,13 @@ pub enum DropTarget {
     /// Insert inside the callout whose header is at `callout`, before block index `before`
     /// (which may be the exclusive end of the callout's children to append at the end).
     InsideCallout { callout: usize, before: usize },
+    /// Insert nested inside the list item at `list_item`, before block index `before`.
+    InsideList { list_item: usize, before: usize },
 }
 
 /// Moves a block before another block, or to the end when `to` is the block count.
 pub fn move_block(text: &str, spans: &[Span], from: usize, to: usize) -> Option<FormatEdit> {
-    move_in(text, &blocks(text, spans), from, to, false)
+    move_in(text, spans, &blocks(text, spans), from, to, false)
 }
 
 /// Moves a block to an explicit [`DropTarget`].
@@ -207,9 +222,22 @@ pub fn move_block_to(
     from: usize,
     target: DropTarget,
 ) -> Option<FormatEdit> {
-    let blocks = blocks(text, spans);
+    let bs = blocks(text, spans);
+    bs.get(from)?;
+    drop_edit(text, &bs, move_range(text, spans, &bs, from), target)
+}
+
+fn drop_edit(
+    text: &str,
+    blocks: &[Block],
+    moving: Range<usize>,
+    target: DropTarget,
+) -> Option<FormatEdit> {
+    let from = moving.start;
     match target {
-        DropTarget::TopLevel { before } => move_in_explicit(text, &blocks, from, before, false),
+        DropTarget::TopLevel { before } => {
+            move_in_explicit(text, blocks, moving, before, false, None)
+        }
         DropTarget::InsideCallout { callout, before } => {
             if !blocks
                 .get(callout)
@@ -217,12 +245,129 @@ pub fn move_block_to(
             {
                 return None;
             }
-            let group_end = callout_group_end(text, &blocks, callout);
+            let group_end = callout_group_end(text, blocks, callout);
             if before <= callout || before > group_end {
                 return None;
             }
-            move_in_explicit(text, &blocks, from, before, true)
+            move_in_explicit(text, blocks, moving, before, true, None)
         }
+        DropTarget::InsideList { list_item, before } => {
+            let parent = blocks.get(list_item)?;
+            if parent.kind != BlockKind::List
+                || from == list_item
+                || before <= list_item
+                || before > blocks.len()
+            {
+                return None;
+            }
+            let moved = blocks.get(from)?;
+            if moved.kind == BlockKind::FrontMatter
+                || is_callout_header(text, moved)
+                || moving.contains(&list_item)
+            {
+                return None;
+            }
+            let parent_in_callout = !quote_prefix_of(text, parent).is_empty();
+            let indent = list_child_indent(text, blocks, list_item, moved.kind == BlockKind::List);
+            move_in_explicit(
+                text,
+                blocks,
+                moving,
+                before,
+                parent_in_callout,
+                Some(&indent),
+            )
+        }
+    }
+}
+
+// Positions in the sequence with the dragged group removed are stable across
+// the move, including the index of a containing list item or callout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Slot {
+    before: usize,
+    parent: Option<usize>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ReturnDrop {
+    moved_start: usize,
+    original_start: usize,
+    slot: Slot,
+}
+
+impl crate::Document {
+    /// A direct return drag restores the original separators from the last edit.
+    /// Record the inverse as a new edit so undo still reverses just one gesture.
+    pub fn drop_block(
+        &mut self,
+        spans: &[Span],
+        from: usize,
+        target: DropTarget,
+        now: std::time::Instant,
+    ) -> bool {
+        let text = self.text();
+        let bs = blocks(text, spans);
+        let Some(source) = bs.get(from) else {
+            return false;
+        };
+        let moving = move_range(text, spans, &bs, from);
+        let (before, parent) = match target {
+            DropTarget::TopLevel { before } => (before, None),
+            DropTarget::InsideList { list_item, before } => (before, Some(list_item)),
+            DropTarget::InsideCallout { callout, before } => (before, Some(callout)),
+        };
+        if before > moving.start && before < moving.end
+            || parent.is_some_and(|i| moving.contains(&i))
+        {
+            return false;
+        }
+        let without_group = |i: usize| if i >= moving.end { i - moving.len() } else { i };
+        let destination = Slot {
+            before: without_group(before),
+            parent: parent.map(without_group),
+        };
+        let start = source.range.start;
+        let parent = spans
+            .iter()
+            .filter(|s| matches!(s.kind, SpanKind::ListItem { .. }) || s.callout.is_some())
+            .filter(|s| s.range.start < start && start < s.range.end)
+            .map(|s| s.range.start)
+            .max()
+            .and_then(|offset| block_at(&bs, offset));
+        let origin = Slot {
+            before: from,
+            parent,
+        };
+        if origin == destination {
+            return false;
+        }
+        let edit = if let Some(last) = &self.history.return_drop
+            && last.moved_start == start
+            && last.slot == destination
+            && let Some(previous) = self.history.last_single_edit()
+        {
+            FormatEdit {
+                range: previous.range.start..previous.range.start + previous.new.len(),
+                replacement: previous.old.clone(),
+                selection: Selection::caret(last.original_start),
+            }
+        } else if let Some(edit) = drop_edit(text, &bs, moving, target) {
+            edit
+        } else {
+            return false;
+        };
+        if text[edit.range.clone()] == edit.replacement {
+            return false;
+        }
+        let reverse = ReturnDrop {
+            moved_start: edit.selection.head,
+            original_start: start,
+            slot: origin,
+        };
+        self.apply_edit(edit, now);
+        self.history.return_drop = Some(reverse);
+        true
     }
 }
 
@@ -236,7 +381,7 @@ pub fn move_block_into_callout(
     to: usize,
     into_callout: bool,
 ) -> Option<FormatEdit> {
-    move_in(text, &blocks(text, spans), from, to, into_callout)
+    move_in(text, spans, &blocks(text, spans), from, to, into_callout)
 }
 
 fn leading_ws(s: &str) -> &str {
@@ -254,6 +399,17 @@ fn is_callout_header(text: &str, block: &Block) -> bool {
     }
     let first = text[block.range.clone()].lines().next().unwrap_or("");
     crate::callout::parse_header_line(first).is_some()
+}
+
+/// True when `block` is a fenced code block (including code, diagrams, math, and ` ```card `).
+fn is_fenced_code_block(text: &str, block: &Block) -> bool {
+    if block.kind != BlockKind::CodeBlock {
+        return false;
+    }
+    let first = text[block.range.clone()].lines().next().unwrap_or("");
+    let (q_len, _) = crate::markdown::quote_prefix(first);
+    let trimmed = first[q_len..].trim_start();
+    trimmed.starts_with("```") || trimmed.starts_with("~~~")
 }
 
 fn quote_prefix_of<'a>(text: &'a str, block: &Block) -> &'a str {
@@ -445,103 +601,171 @@ fn target_indent_for_move<'a>(
     }
 }
 
-/// Whether CommonMark requires a blank `>` line between `a` and `b` inside a callout so they do
-/// not merge into one block.
-fn needs_blank_in_callout(a: BlockKind, b: BlockKind) -> bool {
-    matches!(
-        (a, b),
+/// Whether CommonMark/GFM requires a blank `>` line between `a` and `b` inside a callout so they
+/// do not merge into one block.
+fn needs_blank_in_callout(text: &str, a: &Block, b: &Block) -> bool {
+    match (a.kind, b.kind) {
         (BlockKind::Paragraph, BlockKind::Paragraph | BlockKind::Rule)
-            | (BlockKind::List | BlockKind::Table, BlockKind::Paragraph)
-    )
+        | (BlockKind::Image, BlockKind::Rule)
+        | (BlockKind::List | BlockKind::Table, BlockKind::Paragraph)
+        | (BlockKind::Table, BlockKind::Table) => true,
+        (BlockKind::Paragraph | BlockKind::Image, BlockKind::CodeBlock) => {
+            !is_fenced_code_block(text, b)
+        }
+        _ => false,
+    }
 }
 
-/// Whether CommonMark requires a blank line between two blocks that are not in the same callout
-/// so they do not merge or lazy-continue.
-fn needs_blank_outside(a: &Block, a_quoted: bool, b: &Block, b_quoted: bool) -> bool {
+/// Whether CommonMark/GFM requires a blank line between two blocks that are not in the same
+/// callout so they do not merge or lazy-continue.
+fn needs_blank_outside(text: &str, a: &Block, a_quoted: bool, b: &Block, b_quoted: bool) -> bool {
     if a_quoted && b_quoted {
         // Two adjacent blockquotes/callouts merge without a blank line.
         return true;
     }
-    if a_quoted && !b_quoted && b.kind == BlockKind::Paragraph {
-        // A plain paragraph right after a blockquote lazy-continues into it.
+    if a_quoted && !b_quoted && matches!(b.kind, BlockKind::Paragraph | BlockKind::Image) {
+        // A plain paragraph or standalone image right after a blockquote lazy-continues into it.
         return true;
     }
-    matches!(
-        (a.kind, b.kind),
+    match (a.kind, b.kind) {
         (BlockKind::Paragraph, BlockKind::Paragraph | BlockKind::Rule)
-            | (BlockKind::List | BlockKind::Table, BlockKind::Paragraph)
-    )
-}
-
-/// True when the document already separates top-level blocks with blank lines. Tight Live-mode
-/// notes (single `\n` between blocks) return `false` so dragging never invents blank lines.
-fn document_uses_blank_gaps(text: &str, blocks: &[Block]) -> bool {
-    for pair in blocks.windows(2) {
-        let a_q = !quote_prefix_of(text, &pair[0]).is_empty();
-        let b_q = !quote_prefix_of(text, &pair[1]).is_empty();
-        if a_q && b_q && !is_callout_header(text, &pair[1]) {
-            continue;
+        | (BlockKind::Image, BlockKind::Rule)
+        | (BlockKind::List | BlockKind::Table, BlockKind::Paragraph)
+        | (BlockKind::Table, BlockKind::Table) => true,
+        (BlockKind::Paragraph | BlockKind::Image, BlockKind::CodeBlock) => {
+            !is_fenced_code_block(text, b)
         }
-        if pair[0].kind == BlockKind::List && pair[1].kind == BlockKind::List {
-            continue;
-        }
-        if text[pair[0].range.end..pair[1].range.start].contains('\n') {
-            return true;
-        }
+        _ => false,
     }
-    false
 }
 
-/// Separator string to place between two adjacent blocks when reassembling after a move.
+/// Separator string to place between two adjacent blocks when reassembling after a move or delete.
 fn separator_between(
     text: &str,
     a: &Block,
     a_quoted: bool,
     b: &Block,
     b_quoted: bool,
-    prefer_blank_outside: bool,
+    preserve_blank: bool,
 ) -> &'static str {
-    if a_quoted && b_quoted && !is_callout_header(text, b) {
-        if is_callout_header(text, a) || !needs_blank_in_callout(a.kind, b.kind) {
+    if a_quoted && b_quoted && b.kind != BlockKind::Quote {
+        if is_callout_header(text, a) || !needs_blank_in_callout(text, a, b) {
             ""
         } else {
             ">\n"
         }
     } else if a.kind == BlockKind::List && b.kind == BlockKind::List {
         ""
-    } else if prefer_blank_outside || needs_blank_outside(a, a_quoted, b, b_quoted) {
+    } else if preserve_blank || needs_blank_outside(text, a, a_quoted, b, b_quoted) {
         "\n"
     } else {
         ""
     }
 }
 
+/// Computes the indentation string required for a block nested directly inside `blocks[list_item]`.
+fn list_child_indent(
+    text: &str,
+    blocks: &[Block],
+    list_item: usize,
+    moving_is_list: bool,
+) -> String {
+    let parent = &blocks[list_item];
+    let parent_q = quote_prefix_of(text, parent);
+    let first_line = text[parent.range.clone()].lines().next().unwrap_or("");
+    let after_q = &first_line[parent_q.len()..];
+    let parent_ws = leading_ws(after_q);
+    let parent_indent_cols = ws_cols(parent_ws);
+    let rest = &after_q[parent_ws.len()..];
+    let marker_cols = if rest.starts_with(['-', '*', '+']) {
+        let spaces = rest[1..]
+            .chars()
+            .take_while(|c| matches!(c, ' ' | '\t'))
+            .map(|c| if c == '\t' { 4 } else { 1 })
+            .sum::<usize>();
+        1 + spaces.max(1)
+    } else {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let after_d = &rest[digits..];
+        let delim = usize::from(after_d.starts_with(['.', ')']));
+        let spaces = after_d[delim..]
+            .chars()
+            .take_while(|c| matches!(c, ' ' | '\t'))
+            .map(|c| if c == '\t' { 4 } else { 1 })
+            .sum::<usize>();
+        (digits + delim + spaces.max(1)).max(2)
+    };
+    let content_cols = parent_indent_cols + marker_cols;
+
+    if !moving_is_list {
+        // Reuse the indentation of an existing non-list sibling child under this list item when
+        // present so sibling nested blocks stay visually aligned in source.
+        for child in &blocks[list_item + 1..] {
+            let child_q = quote_prefix_of(text, child);
+            if child_q != parent_q {
+                break;
+            }
+            let child_ws = leading_ws(&text[child.range.start + child_q.len()..child.range.end]);
+            let child_cols = ws_cols(child_ws);
+            if child_cols <= parent_indent_cols {
+                break;
+            }
+            if child.kind != BlockKind::List && child_cols >= content_cols {
+                return child_ws.to_owned();
+            }
+        }
+        return " ".repeat(content_cols);
+    }
+
+    let unit = crate::markdown::indent_unit(text);
+    " ".repeat((parent_indent_cols + unit).max(content_cols))
+}
+
+// Move list items with their descendants, while retaining separate child handles.
+fn move_range(text: &str, spans: &[Span], blocks: &[Block], from: usize) -> Range<usize> {
+    let block = &blocks[from];
+    let end = if is_callout_header(text, block) {
+        callout_group_end(text, blocks, from)
+    } else if block.kind == BlockKind::List {
+        let end = spans
+            .iter()
+            .find(|s| {
+                matches!(s.kind, SpanKind::ListItem { .. }) && s.range.start == block.range.start
+            })
+            .map_or(block.range.end, |s| s.range.end);
+        blocks.partition_point(|b| b.range.start < end)
+    } else {
+        from + 1
+    };
+    from..end
+}
+
 fn move_in(
     text: &str,
+    spans: &[Span],
     blocks: &[Block],
     from: usize,
     to: usize,
     into_callout: bool,
 ) -> Option<FormatEdit> {
-    let moving_callout = is_callout_header(text, blocks.get(from)?);
-    let moving = if moving_callout {
-        from..callout_group_end(text, blocks, from)
-    } else {
-        from..from + 1
-    };
+    blocks.get(from)?;
+    let moving = move_range(text, spans, blocks, from);
     let target_in_callout =
         !target_quote_for_move(text, blocks, &moving, to, into_callout).is_empty();
-    move_in_explicit(text, blocks, from, to, target_in_callout)
+    move_in_explicit(text, blocks, moving, to, target_in_callout, None)
 }
 
 fn move_in_explicit(
     text: &str,
     blocks: &[Block],
-    from: usize,
+    moving: Range<usize>,
     to: usize,
     target_in_callout: bool,
+    explicit_indent: Option<&str>,
 ) -> Option<FormatEdit> {
-    if blocks.get(from)?.kind == BlockKind::FrontMatter
+    let from = moving.start;
+    if (from < to && to < moving.end)
+        || blocks.get(from)?.kind == BlockKind::FrontMatter
         || to > blocks.len()
         || blocks
             .get(to)
@@ -551,35 +775,40 @@ fn move_in_explicit(
     }
 
     let moving_callout = is_callout_header(text, &blocks[from]);
-    let moving = if moving_callout {
-        from..callout_group_end(text, blocks, from)
-    } else {
-        from..from + 1
-    };
 
-    let old_quote = quote_prefix_of(text, &blocks[from]);
+    // A plain blockquote owns its markers. Only a containing callout lends
+    // its prefix to the moved block.
+    let plain_quote = blocks[from].kind == BlockKind::Quote && !moving_callout;
+    let old_quote = if plain_quote {
+        ""
+    } else {
+        quote_prefix_of(text, &blocks[from])
+    };
     let new_quote = if target_in_callout { "> " } else { "" };
     // Disallow dragging a callout into another callout.
     if moving_callout && !new_quote.is_empty() {
         return None;
     }
-    if to >= moving.start && to <= moving.end {
-        let crossing_callout_edge = !moving_callout
-            && ((to == moving.start && old_quote.is_empty() && !new_quote.is_empty())
-                || (to == moving.end && !old_quote.is_empty() && new_quote.is_empty()));
-        if !crossing_callout_edge {
-            return None;
-        }
-    }
 
-    let prefer_blank_outside = document_uses_blank_gaps(text, blocks);
     let old_indent =
         leading_ws(&text[blocks[from].range.start + old_quote.len()..blocks[from].range.end]);
     let new_indent = if moving_callout {
         ""
+    } else if let Some(indent) = explicit_indent {
+        indent
     } else {
         target_indent_for_move(text, blocks, from, to, new_quote)
     };
+
+    if to >= moving.start && to <= moving.end {
+        let crossing_callout_edge = !moving_callout
+            && ((to == moving.start && old_quote.is_empty() && !new_quote.is_empty())
+                || (to == moving.end && !old_quote.is_empty() && new_quote.is_empty()));
+        let changing_indent = !moving_callout && old_indent != new_indent;
+        if !crossing_callout_edge && !changing_indent {
+            return None;
+        }
+    }
 
     let first = moving.start.min(to);
     let end = moving.end.max(to);
@@ -591,7 +820,7 @@ fn move_in_explicit(
 
     let is_quoted_after = |idx: usize| -> bool {
         if moving.contains(&idx) {
-            if moving_callout {
+            if moving_callout || plain_quote {
                 true
             } else {
                 !new_quote.is_empty()
@@ -601,23 +830,39 @@ fn move_in_explicit(
         }
     };
 
+    // Keep the separator on the left of the vacated slot. A trailing
+    // paragraph separator must not migrate to a previously tight heading.
+    // The outer gap of a callout belongs to the container, not its last child.
+    let source_had_blank = moving.start.checked_sub(1).is_some_and(|p| {
+        text[blocks[p].range.end..blocks[moving.start].range.start].contains('\n')
+    }) || (in_callout(text, blocks, from)
+        && !moving_callout
+        && blocks.get(moving.end).is_some_and(|next| {
+            text[blocks[moving.end - 1].range.end..next.range.start].contains('\n')
+        }));
+
     let before = first.checked_sub(1).map(|index| &blocks[index]);
     let after = blocks.get(end);
     let start = before.map_or(blocks[first].range.start, |block| block.range.end);
-    let limit = after.map_or(text.len(), |block| block.range.start);
+    // Whitespace following the final block is outside the move. Keep its
+    // exact bytes, even for multiple blank lines or a whitespace-only tail.
+    let limit = after.map_or(blocks[end - 1].range.end, |block| block.range.start);
     let mut replacement = String::new();
     if let Some(prev_blk) = before {
         let first_idx = order[0];
         if first_idx == first && !moving.contains(&first_idx) {
             replacement.push_str(&text[prev_blk.range.end..blocks[first_idx].range.start]);
         } else {
+            // Never invent blank lines above a dropped block; only preserve an existing blank
+            // line at the vacated gap where the moved block used to sit.
+            let preserve_blank = !moving.contains(&first_idx) && source_had_blank;
             let sep = separator_between(
                 text,
                 prev_blk,
                 !quote_prefix_of(text, prev_blk).is_empty(),
                 &blocks[first_idx],
                 is_quoted_after(first_idx),
-                prefer_blank_outside,
+                preserve_blank,
             );
             replacement.push_str(sep);
         }
@@ -629,13 +874,15 @@ fn move_in_explicit(
             if previous + 1 == index && moving.contains(&previous) == moving.contains(&index) {
                 replacement.push_str(&text[blocks[previous].range.end..blocks[index].range.start]);
             } else {
+                let preserve_blank =
+                    !moving.contains(&previous) && !moving.contains(&index) && source_had_blank;
                 let sep = separator_between(
                     text,
                     &blocks[previous],
                     is_quoted_after(previous),
                     &blocks[index],
                     is_quoted_after(index),
-                    prefer_blank_outside,
+                    preserve_blank,
                 );
                 replacement.push_str(sep);
             }
@@ -644,7 +891,9 @@ fn move_in_explicit(
             selection += replacement.len();
         }
         let body = text[blocks[index].range.clone()].trim_end_matches('\n');
-        if !moving_callout && index == from && (old_quote != new_quote || old_indent != new_indent)
+        if !moving_callout
+            && moving.contains(&index)
+            && (old_quote != new_quote || old_indent != new_indent)
         {
             replacement.push_str(&requote_and_reindent(
                 body, old_quote, old_indent, new_quote, new_indent,
@@ -658,17 +907,30 @@ fn move_in_explicit(
         let last_idx = *order.last().unwrap();
         if last_idx + 1 == end && !moving.contains(&last_idx) {
             replacement.push_str(&text[blocks[last_idx].range.end..next_blk.range.start]);
+        } else if !moving_callout
+            && moving.contains(&last_idx)
+            && !new_quote.is_empty()
+            && end > 0
+            && !quote_prefix_of(text, &blocks[end - 1]).is_empty()
+            && quote_prefix_of(text, next_blk).is_empty()
+        {
+            // Appending inside the end of a callout keeps the callout's existing outer gap.
+            replacement.push_str(&text[blocks[end - 1].range.end..next_blk.range.start]);
         } else {
+            let preserve_blank = !moving.contains(&last_idx) && source_had_blank;
             let sep = separator_between(
                 text,
                 &blocks[last_idx],
                 is_quoted_after(last_idx),
                 next_blk,
                 !quote_prefix_of(text, next_blk).is_empty(),
-                prefer_blank_outside,
+                preserve_blank,
             );
             replacement.push_str(sep);
         }
+    }
+    if limit == text.len() && !text.ends_with('\n') && replacement.ends_with('\n') {
+        replacement.pop();
     }
     Some(edit(text, start..limit, replacement, selection))
 }
@@ -677,14 +939,23 @@ fn move_in_explicit(
 pub fn move_block_up(text: &str, spans: &[Span], caret: usize) -> Option<FormatEdit> {
     let blocks = blocks(text, spans);
     let from = caret_block(text, &blocks, caret)?;
-    move_in(text, &blocks, from, from.checked_sub(1)?, false)
+    move_in(text, spans, &blocks, from, from.checked_sub(1)?, false)
 }
 
 /// Moves the caret's block below its next neighbor.
 pub fn move_block_down(text: &str, spans: &[Span], caret: usize) -> Option<FormatEdit> {
     let blocks = blocks(text, spans);
     let from = caret_block(text, &blocks, caret)?;
-    move_in(text, &blocks, from, from + 2, false)
+    let next = move_range(text, spans, &blocks, from).end;
+    blocks.get(next)?;
+    move_in(
+        text,
+        spans,
+        &blocks,
+        from,
+        move_range(text, spans, &blocks, next).end,
+        false,
+    )
 }
 
 fn caret_block(text: &str, blocks: &[Block], caret: usize) -> Option<usize> {
@@ -940,13 +1211,15 @@ pub fn delete_block(text: &str, spans: &[Span], index: usize) -> Option<FormatEd
     let group_start = block.range.start;
     let previous = index.checked_sub(1).and_then(|i| blocks.get(i));
     if let (Some(previous), Some(next)) = (previous, blocks.get(end_idx)) {
+        let had_blank = text[previous.range.end..block.range.start].contains('\n')
+            || text[blocks[end_idx - 1].range.end..next.range.start].contains('\n');
         let sep = separator_between(
             text,
             previous,
             !quote_prefix_of(text, previous).is_empty(),
             next,
             !quote_prefix_of(text, next).is_empty(),
-            document_uses_blank_gaps(text, &blocks),
+            had_blank,
         );
         return Some(edit(
             text,
@@ -1088,14 +1361,14 @@ mod tests {
 "
         );
 
-        // Moving the nested code block to top level (above `- Linux`) strips its 4-space indent.
+        // Moving the nested code block to top level (above `- Linux`) strips its 4-space indent
+        // without inventing an extra blank line below the fenced block.
         assert_eq!(
             apply(doc, move_block(doc, &spans, 2, 0)).0,
             "\
 ```c++
 void main()
 ```
-
 - Linux
 - Windows
 
@@ -1105,7 +1378,8 @@ void main()
 "
         );
 
-        // Reordering the nested code block below its sibling nested card keeps its 4-space indent.
+        // Reordering the nested code block below its sibling nested card keeps its 4-space indent
+        // without inventing an extra blank line between the fenced blocks.
         assert_eq!(
             apply(doc, move_block(doc, &spans, 2, 4)).0,
             "\
@@ -1115,7 +1389,6 @@ void main()
     ```card
     url: https://example.com
     ```
-
     ```c++
     void main()
     ```
@@ -1152,19 +1425,19 @@ void main()
         let spans = parse(text);
         assert_eq!(
             apply(text, move_block(text, &spans, 0, 4)),
-            ("# Two\n\nthree\n\n\n# Four\n\none\n".into(), 23)
+            ("# Two\n\nthree\n\n\n# Four\none\n".into(), 22)
         );
         assert_eq!(
             apply(text, move_block(text, &spans, 3, 0)),
-            ("# Four\n\none\n\n\n# Two\n\nthree\n".into(), 0)
+            ("# Four\none\n\n\n# Two\n\nthree\n".into(), 0)
         );
         assert_eq!(
             apply(text, move_block_down(text, &spans, 1)).0,
-            "# Two\n\none\n\nthree\n\n\n# Four\n"
+            "# Two\none\n\nthree\n\n\n# Four\n"
         );
         assert_eq!(
             apply(text, move_block_up(text, &spans, 8)).0,
-            "# Two\n\none\n\nthree\n\n\n# Four\n"
+            "# Two\none\n\nthree\n\n\n# Four\n"
         );
         assert_eq!(move_block(text, &spans, 0, 0), None);
         assert_eq!(move_block(text, &spans, 0, 1), None);
@@ -1172,8 +1445,198 @@ void main()
         let plain = "中文\n\nsecond";
         assert_eq!(
             apply(plain, move_block_up(plain, &parse(plain), plain.len())),
-            ("second\n\n中文\n".into(), 0)
+            ("second\n\n中文".into(), 0)
         );
+    }
+
+    fn drop_at(doc: &mut crate::Document, index: usize, target: DropTarget) -> bool {
+        doc.drop_block(&parse(doc.text()), index, target, std::time::Instant::now())
+    }
+
+    #[test]
+    fn four_block_return_drags_restore_exact_separators() {
+        use DropTarget::TopLevel;
+        let mut cases = 0;
+        for mut kinds in 0..81 {
+            let parts = ["A", "B", "C", "D"].map(|name| {
+                let kind = kinds % 3;
+                kinds /= 3;
+                match kind {
+                    0 => format!("{name}\n"),
+                    1 => format!("# {name}\n"),
+                    _ => format!("```\n{name}\n```\n"),
+                }
+            });
+            for gaps in 0..8 {
+                let mut s = String::new();
+                for (i, part) in parts.iter().enumerate() {
+                    s.push_str(part);
+                    if gaps & (1 << i) != 0 {
+                        s.push('\n');
+                    }
+                }
+                if blocks(&s, &parse(&s)).len() != 4 {
+                    continue;
+                }
+                for (from, part) in parts.iter().enumerate() {
+                    for before in 0..=4 {
+                        if before == from || before == from + 1 {
+                            continue;
+                        }
+                        let mut doc = crate::Document::from_bytes(s.as_bytes()).unwrap();
+                        let (placed, back) = if before > from {
+                            (before - 1, from)
+                        } else {
+                            (before, from + 1)
+                        };
+                        for _ in 0..5 {
+                            assert!(drop_at(&mut doc, from, TopLevel { before }));
+                            let moved = doc.text();
+                            let bs = blocks(moved, &parse(moved));
+                            assert_eq!(bs.len(), 4, "{s:?} -> {moved:?}");
+                            assert_eq!(&moved[bs[placed].range.clone()], *part);
+                            assert!(drop_at(&mut doc, placed, TopLevel { before: back }));
+                            assert_eq!(doc.text(), s, "from {from} to {before}");
+                        }
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 6636);
+    }
+
+    #[test]
+    fn repeated_container_drops_do_not_accumulate_blank_lines() {
+        use DropTarget::*;
+        let top = |before| TopLevel { before };
+        let call = InsideCallout {
+            callout: 2,
+            before: 4,
+        };
+        for (s, steps) in [
+            ("A\n\nB\n\nC\n\nD\n", vec![(0, top(4)); 4]),
+            (
+                "A\n\n- B\n- C\n\n# D\n",
+                vec![
+                    (
+                        0,
+                        InsideList {
+                            list_item: 1,
+                            before: 2,
+                        },
+                    ),
+                    (1, top(0)),
+                ],
+            ),
+            (
+                "> [!tip]\n\nB\n\n# C\n",
+                vec![
+                    (
+                        1,
+                        InsideCallout {
+                            callout: 0,
+                            before: 1,
+                        },
+                    ),
+                    (1, top(2)),
+                ],
+            ),
+            (
+                "A\n\n> [!tip]\n> para\n>\n> B\n\n## Next\n",
+                vec![(3, top(1)), (1, call)],
+            ),
+            (
+                "# A\n> [!tip]\n> para\n> ```rust\n> x\n> ```\n## Next\n",
+                vec![(3, top(1)), (1, call)],
+            ),
+        ] {
+            let mut doc = crate::Document::from_bytes(s.as_bytes()).unwrap();
+            let n = blocks(s, &parse(s)).len();
+            for _ in 0..100 {
+                for &(i, target) in &steps {
+                    assert!(drop_at(&mut doc, i, target), "{s:?}");
+                    assert_eq!(blocks(doc.text(), &parse(doc.text())).len(), n);
+                }
+                assert_eq!(doc.text(), s);
+            }
+        }
+    }
+
+    #[test]
+    fn drag_keeps_trailing_whitespace_and_ignores_same_slot() {
+        use DropTarget::TopLevel;
+        for tail in ["", "\n", "\n\n\n", "\n  \n\t"] {
+            let s = format!("A\n\nB{tail}");
+            let mut doc = crate::Document::from_bytes(s.as_bytes()).unwrap();
+            assert!(!drop_at(&mut doc, 0, TopLevel { before: 0 }));
+            assert!(!drop_at(&mut doc, 0, TopLevel { before: 1 }));
+            assert!(!doc.undo());
+            assert!(drop_at(&mut doc, 0, TopLevel { before: 2 }));
+            assert_eq!(doc.text(), format!("B\n\nA{tail}"));
+        }
+    }
+
+    #[test]
+    fn return_drag_survives_save_and_is_a_separate_undo_step() {
+        use DropTarget::TopLevel;
+        let raw = "\u{feff}# A\r\n\r\n\r\n# B\r\n\r\n# C";
+        let mut doc = crate::Document::from_bytes(raw.as_bytes()).unwrap();
+        assert!(!drop_at(&mut doc, 1, TopLevel { before: 2 }));
+        assert!(!doc.undo());
+        assert!(drop_at(&mut doc, 1, TopLevel { before: 3 }));
+        let moved = doc.to_bytes();
+        doc.mark_saved(doc.text().to_owned(), &moved, crate::content_hash(&moved));
+        assert!(drop_at(&mut doc, 2, TopLevel { before: 1 }));
+        assert_eq!(doc.to_bytes(), raw.as_bytes());
+        assert!(doc.undo());
+        assert_eq!(doc.to_bytes(), moved);
+        assert!(doc.redo());
+        assert_eq!(doc.to_bytes(), raw.as_bytes());
+        assert!(drop_at(&mut doc, 1, TopLevel { before: 3 }));
+        doc.move_doc_end(false);
+        doc.insert(" extra", std::time::Instant::now());
+        assert!(drop_at(&mut doc, 2, TopLevel { before: 1 }));
+        assert!(doc.text().contains("# B extra"));
+    }
+
+    #[test]
+    fn drag_preserves_quote_and_end_of_file() {
+        let s = "# A\n\n> Bravo\n> 第二行\n\nEcho";
+        let out = apply(s, move_block(s, &parse(s), 1, 3)).0;
+        assert_eq!(out, "# A\n\nEcho\n> Bravo\n> 第二行");
+        let first = apply(s, move_block(s, &parse(s), 1, 0)).0;
+        assert!(first.starts_with("> Bravo\n> 第二行\n"));
+        let s = "> first\n\n> second\n";
+        assert_eq!(
+            apply(s, move_block(s, &parse(s), 1, 0)).0,
+            "> second\n\n> first\n"
+        );
+    }
+
+    #[test]
+    fn drag_does_not_transfer_a_paragraph_gap_to_a_heading() {
+        let s = "# A\nB\n\nC\n\nD\n";
+        let moved = apply(s, move_block(s, &parse(s), 2, 1)).0;
+        assert_eq!(apply(&moved, move_block(&moved, &parse(&moved), 1, 3)).0, s);
+    }
+
+    #[test]
+    fn drag_list_paragraph_alone_or_with_parent() {
+        let s = "- B\n  continuation\n\n  A\n- C\n\n# D\n";
+        assert_eq!(split(s)[1], (BlockKind::Paragraph, "  A\n"));
+        let out = apply(
+            s,
+            move_block_to(s, &parse(s), 1, DropTarget::TopLevel { before: 4 }),
+        )
+        .0;
+        assert_eq!(out, "- B\n  continuation\n- C\n\n# D\nA\n");
+        let all = apply(
+            s,
+            move_block_to(s, &parse(s), 0, DropTarget::TopLevel { before: 4 }),
+        )
+        .0;
+        assert!(all.ends_with("- B\n  continuation\n\n  A\n"));
     }
 
     #[test]
@@ -1310,11 +1773,11 @@ void main()
         // [Header(0), para(1), code(2), Next(3)]
         assert_eq!(blocks(text, &spans).len(), 4);
 
-        // Drag code block (2) out above the callout (slot 0)
+        // Drag code block (2) out above the callout (slot 0): no extra blank line below the fence.
         let (out, _) = apply(text, move_block_into_callout(text, &spans, 2, 0, false));
         assert_eq!(
             out,
-            "```rust\nfn main() {}\n```\n\n> [!tip]\n> para\n\n## Next\n"
+            "```rust\nfn main() {}\n```\n> [!tip]\n> para\n\n## Next\n"
         );
 
         // Drag code block (now 0) back into the END of the callout (slot 3, into_callout = true):
@@ -1337,11 +1800,12 @@ void main()
             "> [!tip]\n> ```rust\n> fn main() {}\n> ```\n> para\n\n## Next\n"
         );
 
-        // Eject last child `code` (2) right below the callout (slot 3, into_callout = false)
+        // Eject last child `code` (2) right below the callout (slot 3, into_callout = false):
+        // no extra blank lines invented above or below the dropped block.
         let (ejected, _) = apply(text, move_block_into_callout(text, &spans, 2, 3, false));
         assert_eq!(
             ejected,
-            "> [!tip]\n> para\n\n```rust\nfn main() {}\n```\n\n## Next\n"
+            "> [!tip]\n> para\n```rust\nfn main() {}\n```\n## Next\n"
         );
 
         // Drag into an empty (header-only) callout
@@ -1408,5 +1872,421 @@ void main()
             ),
         );
         assert_eq!(tight_back, tight);
+    }
+
+    #[test]
+    fn unindented_line_after_list_is_its_own_paragraph_block() {
+        let text = "属性:\n- Schedules\n命令:\n";
+        let spans = parse(text);
+        let bs = blocks(text, &spans);
+        assert_eq!(
+            bs.iter()
+                .map(|b| (b.kind, &text[b.range.clone()]))
+                .collect::<Vec<_>>(),
+            vec![
+                (BlockKind::Paragraph, "属性:\n"),
+                (BlockKind::List, "- Schedules\n"),
+                (BlockKind::Paragraph, "命令:\n"),
+            ]
+        );
+    }
+
+    #[test]
+    fn dragging_card_block_does_not_insert_blank_lines_above_or_below() {
+        let text = concat!(
+            "Para 1\n",
+            "\n",
+            "Para 2\n",
+            "```card\n",
+            "url: https://example.com\n",
+            "```\n",
+            "- item 1\n",
+            "- item 2\n",
+        );
+        let spans = parse(text);
+        // [Para 1(0), Para 2(1), card(2), item 1(3), item 2(4)]
+        // Move card between Para 1 and Para 2 (slot 1): no extra blank lines above or below.
+        let (between_paras, _) = apply(text, move_block(text, &spans, 2, 1));
+        assert_eq!(
+            between_paras,
+            concat!(
+                "Para 1\n",
+                "```card\n",
+                "url: https://example.com\n",
+                "```\n",
+                "Para 2\n",
+                "- item 1\n",
+                "- item 2\n",
+            )
+        );
+        // Move card between tight list items (slot 4): no extra blank lines above or below.
+        let (between_items, _) = apply(text, move_block(text, &spans, 2, 4));
+        assert_eq!(
+            between_items,
+            concat!(
+                "Para 1\n",
+                "\n",
+                "Para 2\n",
+                "- item 1\n",
+                "```card\n",
+                "url: https://example.com\n",
+                "```\n",
+                "- item 2\n",
+            )
+        );
+        // Move card to top (slot 0): no blank line below card, untouched gap stays intact.
+        let (at_top, _) = apply(text, move_block(text, &spans, 2, 0));
+        assert_eq!(
+            at_top,
+            concat!(
+                "```card\n",
+                "url: https://example.com\n",
+                "```\n",
+                "Para 1\n",
+                "\n",
+                "Para 2\n",
+                "- item 1\n",
+                "- item 2\n",
+            )
+        );
+        // Move card out from between two paragraphs: paragraphs stay separated, no blank line
+        // added above/below the card at its new location.
+        let between_spans = parse(&between_paras);
+        let (moved_below, _) = apply(
+            &between_paras,
+            move_block(&between_paras, &between_spans, 1, 5),
+        );
+        assert_eq!(
+            moved_below,
+            concat!(
+                "Para 1\n",
+                "\n",
+                "Para 2\n",
+                "- item 1\n",
+                "- item 2\n",
+                "```card\n",
+                "url: https://example.com\n",
+                "```\n",
+            )
+        );
+    }
+
+    #[test]
+    fn dragging_blocks_into_list_items_indents_them_as_children() {
+        let text = concat!(
+            "- Item 1\n",
+            "- Item 2\n",
+            "```rust\n",
+            "fn main() {}\n",
+            "```\n",
+            "Note paragraph\n",
+        );
+        let spans = parse(text);
+        // [Item 1(0), Item 2(1), rust(2), para(3)]
+        // Drag fenced code block (2) into `- Item 1` (slot 1): indented by 2 spaces, no blank lines.
+        let (code_in, _) = apply(
+            text,
+            move_block_to(
+                text,
+                &spans,
+                2,
+                DropTarget::InsideList {
+                    list_item: 0,
+                    before: 1,
+                },
+            ),
+        );
+        assert_eq!(
+            code_in,
+            concat!(
+                "- Item 1\n",
+                "  ```rust\n",
+                "  fn main() {}\n",
+                "  ```\n",
+                "- Item 2\n",
+                "\n",
+                "Note paragraph\n",
+            )
+        );
+
+        // Drag `- Item 2` (1) into `- Item 1` (0) as a nested sub-item.
+        let (nested_list, _) = apply(
+            text,
+            move_block_to(
+                text,
+                &spans,
+                1,
+                DropTarget::InsideList {
+                    list_item: 0,
+                    before: 1,
+                },
+            ),
+        );
+        assert_eq!(
+            nested_list,
+            concat!(
+                "- Item 1\n",
+                "    - Item 2\n",
+                "```rust\n",
+                "fn main() {}\n",
+                "```\n",
+                "Note paragraph\n",
+            )
+        );
+
+        // Drag paragraph (3) into `1. First` (ordered list requires 3-space child indent).
+        let ordered = "1. First\n2. Second\n\nBody\n";
+        let o_spans = parse(ordered);
+        let (para_in, _) = apply(
+            ordered,
+            move_block_to(
+                ordered,
+                &o_spans,
+                2,
+                DropTarget::InsideList {
+                    list_item: 0,
+                    before: 1,
+                },
+            ),
+        );
+        assert_eq!(para_in, "1. First\n\n   Body\n2. Second\n");
+        assert_eq!(
+            split(&para_in),
+            [
+                (BlockKind::List, "1. First\n"),
+                (BlockKind::Paragraph, "   Body\n"),
+                (BlockKind::List, "2. Second\n"),
+            ]
+        );
+
+        // Dragging an already-nested code block back to TopLevel strips its indentation in place.
+        let code_in_spans = parse(&code_in);
+        let (pulled_out, _) = apply(
+            &code_in,
+            move_block_to(
+                &code_in,
+                &code_in_spans,
+                1,
+                DropTarget::TopLevel { before: 1 },
+            ),
+        );
+        assert_eq!(
+            pulled_out,
+            concat!(
+                "- Item 1\n",
+                "```rust\n",
+                "fn main() {}\n",
+                "```\n",
+                "- Item 2\n",
+                "\n",
+                "Note paragraph\n",
+            )
+        );
+    }
+
+    #[test]
+    fn adjacent_callouts_split_into_independent_blocks_and_stay_separate_on_move() {
+        let text = "> [!tip] First\n> body 1\n> [!note] Second\n> body 2\n";
+        let spans = parse(text);
+        let bs = blocks(text, &spans);
+        assert_eq!(
+            bs.iter()
+                .map(|b| (b.kind, &text[b.range.clone()]))
+                .collect::<Vec<_>>(),
+            vec![
+                (BlockKind::Quote, "> [!tip] First\n"),
+                (BlockKind::Paragraph, "> body 1\n"),
+                (BlockKind::Quote, "> [!note] Second\n"),
+                (BlockKind::Paragraph, "> body 2\n"),
+            ]
+        );
+        // Dragging Second callout above First inserts a blank separator between them.
+        let (swapped, _) = apply(text, move_block(text, &spans, 2, 0));
+        assert_eq!(
+            swapped,
+            "> [!note] Second\n> body 2\n\n> [!tip] First\n> body 1\n"
+        );
+    }
+
+    #[test]
+    fn dragging_any_block_does_not_insert_extra_blank_lines() {
+        // Document contains a blank line between Para 1 and Para 2; moving any block elsewhere
+        // must not invent blank lines above or below the dropped block unless CommonMark requires
+        // a separator to avoid merging blocks.
+        let text = concat!(
+            "Para 1\n",
+            "\n",
+            "Para 2\n",
+            "## Heading\n",
+            "- item 1\n",
+            "- item 2\n",
+            "| A | B |\n",
+            "|---|---|\n",
+            "| 1 | 2 |\n",
+            "![pic](a.png)\n",
+            "> [!note] Tip\n",
+            "> body\n",
+            "---\n",
+        );
+        let spans = parse(text);
+        // [Para 1(0), Para 2(1), Heading(2), item 1(3), item 2(4), Table(5), Image(6),
+        //  CalloutHeader(7), body(8), Rule(9)]
+
+        // Drag Heading (2) between Para 1 and Para 2 (slot 1): zero blank lines above or below.
+        let (moved_heading, _) = apply(text, move_block(text, &spans, 2, 1));
+        assert_eq!(
+            moved_heading,
+            concat!(
+                "Para 1\n",
+                "## Heading\n",
+                "Para 2\n",
+                "- item 1\n",
+                "- item 2\n",
+                "| A | B |\n",
+                "|---|---|\n",
+                "| 1 | 2 |\n",
+                "![pic](a.png)\n",
+                "> [!note] Tip\n",
+                "> body\n",
+                "---\n",
+            )
+        );
+
+        // Drag Table (5) between Heading (2) and item 1 (3): zero blank lines above or below.
+        let (moved_table, _) = apply(text, move_block(text, &spans, 5, 3));
+        assert_eq!(
+            moved_table,
+            concat!(
+                "Para 1\n",
+                "\n",
+                "Para 2\n",
+                "## Heading\n",
+                "| A | B |\n",
+                "|---|---|\n",
+                "| 1 | 2 |\n",
+                "- item 1\n",
+                "- item 2\n",
+                "![pic](a.png)\n",
+                "> [!note] Tip\n",
+                "> body\n",
+                "---\n",
+            )
+        );
+
+        // Drag Image (6) between Para 1 and Para 2 (slot 1): zero blank lines above or below.
+        let (moved_image, _) = apply(text, move_block(text, &spans, 6, 1));
+        assert_eq!(
+            moved_image,
+            concat!(
+                "Para 1\n",
+                "![pic](a.png)\n",
+                "Para 2\n",
+                "## Heading\n",
+                "- item 1\n",
+                "- item 2\n",
+                "| A | B |\n",
+                "|---|---|\n",
+                "| 1 | 2 |\n",
+                "> [!note] Tip\n",
+                "> body\n",
+                "---\n",
+            )
+        );
+
+        // Drag Callout (7..=8) between Heading (2) and item 1 (3): zero blank lines above or
+        // below the callout, while the vacated gap between Image and Rule gets a blank line so
+        // `![pic](a.png)\n---` does not become a Setext heading.
+        let (moved_callout, _) = apply(text, move_block(text, &spans, 7, 3));
+        assert_eq!(
+            moved_callout,
+            concat!(
+                "Para 1\n",
+                "\n",
+                "Para 2\n",
+                "## Heading\n",
+                "> [!note] Tip\n",
+                "> body\n",
+                "- item 1\n",
+                "- item 2\n",
+                "| A | B |\n",
+                "|---|---|\n",
+                "| 1 | 2 |\n",
+                "![pic](a.png)\n",
+                "\n",
+                "---\n",
+            )
+        );
+
+        // Drag Para 1 (0) between Heading (2) and item 1 (3): zero blank lines above or below.
+        let (moved_para, _) = apply(text, move_block(text, &spans, 0, 3));
+        assert_eq!(
+            moved_para,
+            concat!(
+                "Para 2\n",
+                "## Heading\n",
+                "Para 1\n",
+                "- item 1\n",
+                "- item 2\n",
+                "| A | B |\n",
+                "|---|---|\n",
+                "| 1 | 2 |\n",
+                "![pic](a.png)\n",
+                "> [!note] Tip\n",
+                "> body\n",
+                "---\n",
+            )
+        );
+
+        // Drag Rule (9) between Heading (2) and item 1 (3): zero blank lines above or below.
+        let (moved_rule, _) = apply(text, move_block(text, &spans, 9, 3));
+        assert_eq!(
+            moved_rule,
+            concat!(
+                "Para 1\n",
+                "\n",
+                "Para 2\n",
+                "## Heading\n",
+                "---\n",
+                "- item 1\n",
+                "- item 2\n",
+                "| A | B |\n",
+                "|---|---|\n",
+                "| 1 | 2 |\n",
+                "![pic](a.png)\n",
+                "> [!note] Tip\n",
+                "> body\n",
+            )
+        );
+
+        // Drag Rule (9) directly below Para 1 (slot 1): requires blank line above so `Para 1\n---`
+        // does not become a Setext heading, and zero blank lines below.
+        let (rule_after_para, _) = apply(text, move_block(text, &spans, 9, 1));
+        assert_eq!(
+            rule_after_para,
+            concat!(
+                "Para 1\n",
+                "\n",
+                "---\n",
+                "Para 2\n",
+                "## Heading\n",
+                "- item 1\n",
+                "- item 2\n",
+                "| A | B |\n",
+                "|---|---|\n",
+                "| 1 | 2 |\n",
+                "![pic](a.png)\n",
+                "> [!note] Tip\n",
+                "> body\n",
+            )
+        );
+
+        // Two adjacent tables stay separated by a blank line so GFM does not fuse them.
+        let tables = "| A |\n|---|\n| 1 |\n## Mid\n| B |\n|---|\n| 2 |\n";
+        let t_spans = parse(tables);
+        let (adjacent_tables, _) = apply(tables, move_block(tables, &t_spans, 2, 1));
+        assert_eq!(
+            adjacent_tables,
+            "| A |\n|---|\n| 1 |\n\n| B |\n|---|\n| 2 |\n## Mid\n"
+        );
     }
 }

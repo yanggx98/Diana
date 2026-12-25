@@ -7,6 +7,63 @@ may change behaviour).
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-25
+
+### Added
+
+- Add dedicated Folder View overview pages for any folder (including the vault root via the sidebar header), with clickable breadcrumbs, clickable folder Emoji icon, aggregate counts, quick create actions (New Note / New Board / New Folder), in-folder search, recursive subfolder toggle, Name/Modified sorting, Grid (default) and List views, automatic `README.md` / `<FolderName>.md` introduction cards, folder tag filter pills, drag-and-drop moves, and decoupled sidebar chevron expand/collapse vs. folder-name navigation.
+- Add Quick Insert (`{date}`, `{time}`, `{datetime}`, `{yesterday}`, `{tomorrow}`, `{weekday}`, `{week}`, `{timestamp}`, `{title}`, `{filename}`, and date offsets like `{date+1d}` / `{date-7d}`) with closing-brace auto-expansion (including full-width `｛...｝`), single-`Ctrl+Z` undo back to the literal token, a `{` live completion popover with real-time value previews, Source-mode and YAML front matter support, `/date` `/time` `/datetime` slash commands, and date/time format settings.
+- Add smooth expand/collapse transition animations (accordion reveal and rotating chevron) to sidebar file tree folders.
+- Support Shift range and Ctrl/Cmd toggle multi-selection for notes in the sidebar file tree, including multi-note drag-and-drop (to folders or whiteboards) and batch move to trash.
+- Automatically convert pasted tab-separated tabular text (TSV) into standard GFM Markdown tables on `Ctrl+V` in both Live and Source modes (with `Ctrl+Shift+V` remaining plain-text paste, and code blocks / front matter / existing tables left untouched).
+- Support dragging blocks directly into list items by moving horizontally into the list item's content column (`DropTarget::InsideList`), with an indented drop indicator.
+- Add progressive multi-level editor selection (`Alt+Shift+Right` to expand, `Alt+Shift+Left` to shrink) across words, paired ASCII/CJK brackets and quotes, two-step inline Markdown spans (inner content then full syntax), sentences, lines and table cells, code block bodies and blocks, nested list and callout/quote hierarchies, heading sections, and the document body in both Live and Source modes.
+
+### Changed
+
+- Refine the `[[` note-link completion popover layout with roomier two-line rows, clearer title/path typography hierarchy, aligned icon slots, wider width, and smooth keyboard-tracked scrolling.
+- Redesign typing sounds with two 44.1 kHz CC0-1.0 real snow-crunch profiles (**Soft Snow** / 深闷软雪 as default and **Crisp Snow** / 真实踩雪), each with 6 key variants, 2 Space/Enter/Backspace variants, and 4 layered damped key-up tails.
+- Upgrade the typing sound engine (`diana-app/src/sound.rs`) with pre-baked near-field stereo desk reflections, equal-power stereo panning, cadence-aware velocity dynamics, rapid Backspace attenuation, soft limiting, and a rhythmic multi-keystroke Preview phrase in Settings.
+- Replace the sidebar file tree header shortcut icons with one-click Expand All and Collapse All folder buttons (root-level New Note / New Board / New Folder remain available via right-clicking empty space in the file tree).
+- Start the sidebar file tree with only the active note's ancestor folder chain expanded instead of expanding all top-level folders by default.
+
+### Fixed
+
+- Preserve ordinary blockquotes and the final newline state when dragging blocks. Keep a tight heading gap when moving a paragraph away and restore original spacing on a direct return drag.
+- Give separate paragraphs inside list items their own drag handles and move descendants with their parent item.
+- Count words and tags across the entire note in Folder View, including content beyond the first 64 KiB.
+- Stop unindented lines immediately following a list item (CommonMark lazy continuations) from inheriting list indentation in Live mode.
+- Stop block drag-and-drop and block reordering from inserting extra blank lines above and below dropped blocks unless CommonMark/GFM syntax strictly requires a separator.
+- Prevent two adjacent callouts placed back-to-back without a blank line from merging into a single callout card.
+- Fix a panic on multi-byte UTF-8 characters when dragging a mouse selection immediately after an edit (such as CJK auto-spacing on leaving a line) before the next layout paint.
+- Render GFM tables that immediately follow a paragraph without an intervening blank line (including after deleting the blank line above a table).
+- Stop blockquotes and callouts from absorbing unquoted lazy continuation lines (such as a table or paragraph immediately following a quote without a blank line), preserving independent block handles and table spacing.
+
+### Removed
+
+- Remove the typing sound mute toggle button from the note header bar (typing sound remains configurable in Settings > Editor).
+- Remove the insert drawing button from the note header bar (still accessible via `/draw`, `/canvas`, or `/画板`).
+
+## [0.13.1] - 2026-12-23
+
+### Changed
+
+- Upgrade the outline panel to viewport scroll-spy tracking based on heading visual coordinates with an upper reading line, bottom-of-document fallback, subtle highlights for headings currently in view, click-jump locking until manual scroll, and automatic scrolling for long outlines.
+
+### Fixed
+
+- Parse CJK-friendly `**strong**`, `*emphasis*`, and `***both***` delimiters adjacent to CJK characters and smart/fullwidth punctuation (e.g. `说**“重点”**，`) in Live mode.
+
+## [0.13.0] - 2026-12-22
+
+### Added
+
+- Add **Open in File Explorer** to the file tree right-click menus for notes, whiteboards, and folders.
+
+### Fixed
+
+- Prevent sidebar note and whiteboard icons from misaligning when long titles overflow the tree row width.
+
 ## [0.12.0] - 2026-12-20
 
 ### Added
@@ -321,7 +378,10 @@ built on gpui and gpui-kit.
 - Two fenced code blocks with nothing between them are drawn as two boxes.
 - The border and shadow of a picture as wide as the editor are no longer clipped at its edges.
 
-[Unreleased]: https://github.com/yanggx98/Diana/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/yanggx98/Diana/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/yanggx98/Diana/compare/v0.13.1...v0.14.0
+[0.13.1]: https://github.com/yanggx98/Diana/compare/v0.13.0...v0.13.1
+[0.13.0]: https://github.com/yanggx98/Diana/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/yanggx98/Diana/compare/v0.11.1...v0.12.0
 [0.11.1]: https://github.com/yanggx98/Diana/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/yanggx98/Diana/compare/v0.10.0...v0.11.0

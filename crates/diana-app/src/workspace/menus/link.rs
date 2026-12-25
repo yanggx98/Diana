@@ -124,12 +124,19 @@ impl Workspace {
             self.overlays.link_menu = None;
             editor.update(cx, |e, _| e.set_link_suggest_active(false));
         } else {
-            let selected = self
-                .overlays
-                .link_menu
-                .as_ref()
-                .map_or(0, |m| m.selected.min(matches.len() - 1));
-            self.overlays.link_menu = Some(OpenLinkMenu { matches, selected });
+            let (selected, scroll) = match self.overlays.link_menu.take() {
+                Some(prev) => {
+                    let selected = prev.selected.min(matches.len() - 1);
+                    prev.scroll.scroll_to_item(selected);
+                    (selected, prev.scroll)
+                }
+                None => (0, ScrollHandle::new()),
+            };
+            self.overlays.link_menu = Some(OpenLinkMenu {
+                matches,
+                selected,
+                scroll,
+            });
             editor.update(cx, |e, _| e.set_link_suggest_active(true));
         }
         cx.notify();
@@ -154,10 +161,12 @@ impl Workspace {
                 } else {
                     menu.selected - 1
                 };
+                menu.scroll.scroll_to_item(menu.selected);
                 cx.notify();
             }
             SlashKey::Down => {
                 menu.selected = (menu.selected + 1) % len;
+                menu.scroll.scroll_to_item(menu.selected);
                 cx.notify();
             }
             SlashKey::Accept => {
@@ -247,8 +256,12 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
-        const WIDTH: f32 = 280.0;
-        const ROW_H: f32 = 34.0;
+        const WIDTH: f32 = 336.0;
+        const ROW_SINGLE_H: f32 = 34.0;
+        const ROW_TWO_LINE_H: f32 = 48.0;
+        const ROW_GAP: f32 = 2.0;
+        const PAD: f32 = 6.0;
+        const MAX_LIST_H: f32 = 320.0;
         const GAP: f32 = 4.0;
         const MARGIN: f32 = 8.0;
 
@@ -261,7 +274,125 @@ impl Workspace {
             return None;
         }
         let anchor = editor.read(cx).link_anchor()?;
-        let height = (menu.matches.len() as f32 * ROW_H + 12.0).min(280.0);
+        let root = self.vault.as_ref().map(|v| v.root().to_path_buf());
+        let selected = menu.selected;
+
+        let t = cx.theme();
+        let (hover, active, radius, fg, muted, primary) = (
+            t.list_hover,
+            t.sidebar_accent,
+            px(crate::popover::ITEM_RADIUS),
+            t.foreground,
+            t.muted_foreground,
+            t.primary,
+        );
+        let sub_color = muted.opacity(0.82);
+
+        let mut content_h = 0.0f32;
+        let mut rows = Vec::with_capacity(menu.matches.len());
+        for (ix, candidate) in menu.matches.iter().enumerate() {
+            let is_sel = ix == selected;
+            let (row_icon, primary_text, subtitle): (gpui::AnyElement, String, Option<String>) =
+                match candidate {
+                    LinkCandidate::Note(note) => {
+                        let folder_hint = root
+                            .as_ref()
+                            .and_then(|r| note.path.parent()?.strip_prefix(r).ok())
+                            .map(|p| p.to_string_lossy().replace('\\', "/"))
+                            .filter(|s| !s.is_empty());
+                        let row_icon = match self.note_icons.get(&note.path).cloned() {
+                            Some(emoji) => emoji_icon_sized(emoji, 16.0, window.scale_factor(), cx),
+                            None => Icon::new(IconName::FileText)
+                                .size_4()
+                                .text_color(muted)
+                                .into_any_element(),
+                        };
+                        (row_icon, note.title.clone(), folder_hint)
+                    }
+                    LinkCandidate::Heading { note, heading, .. } => {
+                        let sub = note.as_ref().map(|n| n.title.clone());
+                        let row_icon = Icon::new(IconName::Heading)
+                            .size_4()
+                            .text_color(muted)
+                            .into_any_element();
+                        (row_icon, heading.clone(), sub)
+                    }
+                    LinkCandidate::CreateNote { title } => {
+                        let row_icon = Icon::new(IconName::Plus)
+                            .size_4()
+                            .text_color(primary)
+                            .into_any_element();
+                        (
+                            row_icon,
+                            message("link_create_note", &[("title", title)]),
+                            None,
+                        )
+                    }
+                };
+            if ix > 0 {
+                content_h += ROW_GAP;
+            }
+            content_h += if subtitle.is_some() {
+                ROW_TWO_LINE_H
+            } else {
+                ROW_SINGLE_H
+            };
+
+            rows.push(
+                h_flex()
+                    .id(("link-suggest-row", ix))
+                    .flex_none()
+                    .px(px(10.0))
+                    .py(px(6.5))
+                    .gap(px(10.0))
+                    .items_center()
+                    .rounded(radius)
+                    .cursor_pointer()
+                    .when(is_sel, |d| d.bg(active))
+                    .hover(move |d| d.bg(hover))
+                    .child(
+                        div()
+                            .w(px(20.0))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .child(row_icon),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(13.5))
+                                    .line_height(px(18.0))
+                                    .font_medium()
+                                    .text_color(fg)
+                                    .child(primary_text),
+                            )
+                            .when_some(subtitle, |d, sub| {
+                                d.child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(11.5))
+                                        .line_height(px(15.0))
+                                        .text_color(sub_color)
+                                        .child(sub),
+                                )
+                            }),
+                    )
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.accept_link_completion(ix, cx);
+                    })),
+            );
+        }
+
+        let list_h = content_h.min(MAX_LIST_H);
+        let height = list_h + PAD * 2.0 + 2.0;
         let view = window.viewport_size();
         let (view_w, view_h) = (f32::from(view.width), f32::from(view.height));
         let below = f32::from(anchor.bottom()) + GAP;
@@ -275,90 +406,29 @@ impl Workspace {
             .min(view_w - WIDTH - MARGIN)
             .max(MARGIN);
 
-        let t = cx.theme();
-        let (hover, radius, fg, muted) = (t.list_hover, t.radius, t.foreground, t.muted_foreground);
-        let root = self.vault.as_ref().map(|v| v.root().to_path_buf());
-        let selected = menu.selected;
-
-        let rows = menu.matches.iter().enumerate().map(|(ix, candidate)| {
-            let is_sel = ix == selected;
-            let (row_icon, primary_text, subtitle): (gpui::AnyElement, String, Option<String>) =
-                match candidate {
-                    LinkCandidate::Note(note) => {
-                        let folder_hint = root
-                            .as_ref()
-                            .and_then(|r| note.path.parent()?.strip_prefix(r).ok())
-                            .map(|p| p.to_string_lossy().replace('\\', "/"))
-                            .filter(|s| !s.is_empty());
-                        let row_icon = match self.note_icons.get(&note.path).cloned() {
-                            Some(emoji) => emoji_icon_sized(emoji, 14.0, window.scale_factor(), cx),
-                            None => Icon::new(IconName::FileText)
-                                .size_3p5()
-                                .text_color(muted)
-                                .into_any_element(),
-                        };
-                        (row_icon, note.title.clone(), folder_hint)
-                    }
-                    LinkCandidate::Heading { note, heading, .. } => {
-                        let sub = note.as_ref().map(|n| n.title.clone());
-                        let row_icon = Icon::new(IconName::Heading)
-                            .size_3p5()
-                            .text_color(muted)
-                            .into_any_element();
-                        (row_icon, heading.clone(), sub)
-                    }
-                    LinkCandidate::CreateNote { title } => {
-                        let row_icon = Icon::new(IconName::Plus)
-                            .size_3p5()
-                            .text_color(t.primary)
-                            .into_any_element();
-                        (
-                            row_icon,
-                            message("link_create_note", &[("title", title)]),
-                            None,
-                        )
-                    }
-                };
-            h_flex()
-                .id(("link-suggest-row", ix))
-                .h(px(ROW_H))
-                .px_2()
-                .gap_2()
-                .items_center()
-                .rounded(radius)
-                .cursor_pointer()
-                .when(is_sel, |d| d.bg(hover))
-                .hover(move |d| d.bg(hover))
-                .child(row_icon)
+        Some(crate::popover::pop_in_at(
+            div().absolute().left(px(x)).top(px(y)).w(px(WIDTH)).child(
+                crate::popover::surface(
+                    v_flex()
+                        .id("link-menu")
+                        .w_full()
+                        .h(px(height))
+                        .p(px(PAD))
+                        .occlude(),
+                    cx,
+                )
                 .child(
                     v_flex()
+                        .id("link-suggest-rows")
                         .flex_1()
-                        .min_w(px(0.0))
-                        .child(
-                            div()
-                                .truncate()
-                                .text_sm()
-                                .text_color(fg)
-                                .child(primary_text),
-                        )
-                        .when_some(subtitle, |d, sub| {
-                            d.child(div().truncate().text_xs().text_color(muted).child(sub))
-                        }),
-                )
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.accept_link_completion(ix, cx);
-                }))
-        });
-
-        Some(crate::popover::pop_in_at(
-            div()
-                .absolute()
-                .left(px(x))
-                .top(px(y))
-                .w(px(WIDTH))
-                .max_h(px(280.0))
-                .child(crate::popover::surface(v_flex().p_1p5().children(rows), cx)),
+                        .min_h(px(0.0))
+                        .w_full()
+                        .gap(px(ROW_GAP))
+                        .overflow_y_scroll()
+                        .track_scroll(&menu.scroll)
+                        .children(rows),
+                ),
+            ),
             "link-menu-pop",
             px(x),
             px(y),

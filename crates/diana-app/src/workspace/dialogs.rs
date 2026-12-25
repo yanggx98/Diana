@@ -91,9 +91,10 @@ impl Workspace {
                 .text_sm()
                 .hover(move |d| d.bg(hover))
                 .child(icon(name))
-                .child(label)
+                .child(div().flex_1().min_w(px(0.0)).truncate().child(label))
         };
-        let (rename_note, icon_note, delete_note) = (note.clone(), note.clone(), note);
+        let (rename_note, icon_note, reveal_note, delete_note) =
+            (note.clone(), note.clone(), note.clone(), note);
         let close =
             |this: &mut Self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
                 this.overlays.menu = None;
@@ -108,7 +109,7 @@ impl Workspace {
                 .on_mouse_down(MouseButton::Right, cx.listener(close))
                 .child(crate::popover::pop_in_at(
                     crate::popover::surface(
-                        v_flex().absolute().left(at.x).top(at.y).w(px(160.0)).p_1(),
+                        v_flex().absolute().left(at.x).top(at.y).w(px(216.0)).p_1(),
                         cx,
                     )
                     // a click inside the menu must not reach the backdrop
@@ -132,6 +133,18 @@ impl Workspace {
                         ),
                     )
                     .child(
+                        item(
+                            "menu-reveal",
+                            IconName::FolderOpen,
+                            tr("open_in_file_explorer"),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.overlays.menu = None;
+                            cx.reveal_path(&reveal_note.path);
+                            cx.notify();
+                        })),
+                    )
+                    .child(
                         item("menu-delete", IconName::Trash, tr("move_to_trash")).on_click(
                             cx.listener(move |this, _, _, cx| {
                                 this.overlays.menu = None;
@@ -141,6 +154,67 @@ impl Workspace {
                         ),
                     ),
                     "note-menu-pop",
+                    at.x,
+                    at.y,
+                    px(0.0),
+                    px(-5.0),
+                )),
+        )
+    }
+
+    /// The right-click menu when multiple notes are selected in the sidebar.
+    pub(super) fn render_multi_menu(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let (notes, at) = self.overlays.multi_menu.clone()?;
+        let count = notes.len();
+        let t = cx.theme();
+        let hover = t.list_hover;
+        let close =
+            |this: &mut Self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
+                this.overlays.multi_menu = None;
+                cx.notify();
+            };
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, cx.listener(close))
+                .on_mouse_down(MouseButton::Right, cx.listener(close))
+                .child(crate::popover::pop_in_at(
+                    crate::popover::surface(
+                        v_flex().absolute().left(at.x).top(at.y).w(px(216.0)).p_1(),
+                        cx,
+                    )
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .id("multi-menu-delete")
+                            .h(px(28.0))
+                            .px_2()
+                            .gap_2()
+                            .items_center()
+                            .rounded(t.radius)
+                            .cursor_pointer()
+                            .text_sm()
+                            .hover(move |d| d.bg(hover))
+                            .child(icon(IconName::Trash))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .child(message("trash_notes_action", &[("count", &count)])),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.overlays.multi_menu = None;
+                                this.overlays.delete_notes = Some(notes.clone());
+                                cx.notify();
+                            })),
+                    ),
+                    "multi-note-menu-pop",
                     at.x,
                     at.y,
                     px(0.0),
@@ -176,6 +250,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let (folder, at) = self.overlays.folder_menu.clone()?;
+        let is_root = self
+            .vault
+            .as_ref()
+            .is_some_and(|v| v.root() == folder.as_path());
         let t = cx.theme();
         let hover = t.list_hover;
         let item = |id: &'static str, name: IconName, label: &'static str| {
@@ -190,9 +268,20 @@ impl Workspace {
                 .text_sm()
                 .hover(move |d| d.bg(hover))
                 .child(icon(name))
-                .child(label)
+                .child(div().flex_1().min_w(px(0.0)).truncate().child(label))
         };
-        let (note_in, board_in, folder_in, rename_folder, icon_folder, delete_folder) = (
+        let (
+            open_page,
+            note_in,
+            board_in,
+            folder_in,
+            rename_folder,
+            icon_folder,
+            reveal_folder,
+            delete_folder,
+        ) = (
+            folder.clone(),
+            folder.clone(),
             folder.clone(),
             folder.clone(),
             folder.clone(),
@@ -214,21 +303,36 @@ impl Workspace {
                 .on_mouse_down(MouseButton::Right, cx.listener(close))
                 .child(crate::popover::pop_in_at(
                     crate::popover::surface(
-                        v_flex().absolute().left(at.x).top(at.y).w(px(160.0)).p_1(),
+                        v_flex().absolute().left(at.x).top(at.y).w(px(216.0)).p_1(),
                         cx,
                     )
                     // a click inside the menu must not reach the backdrop
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        item(
+                            "fmenu-open-page",
+                            IconName::LayoutGrid,
+                            tr("open_folder_page"),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.overlays.folder_menu = None;
+                            this.select_folder(open_page.clone(), cx);
+                        })),
+                    )
                     .child(item("fmenu-note", IconName::Plus, tr("new_note")).on_click(
                         cx.listener(move |this, _, _, cx| {
-                            this.sidebar.expanded.insert(note_in.clone());
+                            if !is_root {
+                                this.sidebar.expanded.insert(note_in.clone());
+                            }
                             this.create_note_in(note_in.clone(), cx)
                         }),
                     ))
                     .child(
                         item("fmenu-board", IconName::LayoutDashboard, tr("new_board")).on_click(
                             cx.listener(move |this, _, _, cx| {
-                                this.sidebar.expanded.insert(board_in.clone());
+                                if !is_root {
+                                    this.sidebar.expanded.insert(board_in.clone());
+                                }
                                 this.create_board_in(board_in.clone(), cx)
                             }),
                         ),
@@ -236,38 +340,55 @@ impl Workspace {
                     .child(
                         item("fmenu-folder", IconName::Folder, tr("new_folder")).on_click(
                             cx.listener(move |this, _, window, cx| {
-                                this.sidebar.expanded.insert(folder_in.clone());
+                                if !is_root {
+                                    this.sidebar.expanded.insert(folder_in.clone());
+                                }
                                 this.start_new_folder(folder_in.clone(), window, cx)
                             }),
                         ),
                     )
+                    .when(!is_root, |d| {
+                        d.child(
+                            item("fmenu-rename", IconName::Pencil, tr("rename")).on_click(
+                                cx.listener(move |this, _, window, cx| {
+                                    this.start_rename_folder(rename_folder.clone(), window, cx)
+                                }),
+                            ),
+                        )
+                        .child(
+                            item("fmenu-icon", IconName::Sticker, tr("set_icon_ellipsis"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_emoji_picker(
+                                        PickerTarget::FolderIcon(icon_folder.clone()),
+                                        window,
+                                        cx,
+                                    )
+                                })),
+                        )
+                    })
                     .child(
-                        item("fmenu-rename", IconName::Pencil, tr("rename")).on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.start_rename_folder(rename_folder.clone(), window, cx)
-                            },
-                        )),
+                        item(
+                            "fmenu-reveal",
+                            IconName::FolderOpen,
+                            tr("open_in_file_explorer"),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.overlays.folder_menu = None;
+                            cx.reveal_path(&reveal_folder);
+                            cx.notify();
+                        })),
                     )
-                    .child(
-                        item("fmenu-icon", IconName::Sticker, tr("set_icon_ellipsis")).on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                this.open_emoji_picker(
-                                    PickerTarget::FolderIcon(icon_folder.clone()),
-                                    window,
-                                    cx,
-                                )
-                            }),
-                        ),
-                    )
-                    .child(
-                        item("fmenu-delete", IconName::Trash, tr("move_to_trash")).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.overlays.folder_menu = None;
-                                this.overlays.delete_folder = Some(delete_folder.clone());
-                                cx.notify();
-                            }),
-                        ),
-                    ),
+                    .when(!is_root, |d| {
+                        d.child(
+                            item("fmenu-delete", IconName::Trash, tr("move_to_trash")).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.overlays.folder_menu = None;
+                                    this.overlays.delete_folder = Some(delete_folder.clone());
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                    }),
                     "folder-menu-pop",
                     at.x,
                     at.y,
@@ -362,6 +483,49 @@ impl Workspace {
                             .danger()
                             .label(tr("move_to_trash"))
                             .on_click(cx.listener(|this, _, _, cx| this.commit_delete(cx))),
+                    ),
+            );
+        Some(self.modal(cx, content))
+    }
+
+    pub(super) fn render_delete_notes(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let notes = self.overlays.delete_notes.as_ref()?;
+        let count = notes.len();
+        let muted = cx.theme().muted_foreground;
+        let content = v_flex()
+            .gap_3()
+            .child(
+                div()
+                    .font_medium()
+                    .child(message("trash_notes_question", &[("count", &count)])),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(tr("trash_notes_hint")),
+            )
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("delete-notes-cancel")
+                            .ghost()
+                            .label(tr("cancel"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.overlays.delete_notes = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("delete-notes-ok")
+                            .danger()
+                            .label(tr("move_to_trash"))
+                            .on_click(cx.listener(|this, _, _, cx| this.commit_delete_notes(cx))),
                     ),
             );
         Some(self.modal(cx, content))

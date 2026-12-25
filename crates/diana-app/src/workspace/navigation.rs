@@ -6,10 +6,25 @@ impl Workspace {
     pub fn remember_in_config(&mut self, note: Option<PathBuf>) {
         self.config_path = config::default_path();
         self.restore = note;
-        if let Some(path) = &self.config_path
-            && Config::load_from(path).minimal_mode.unwrap_or(false)
-        {
-            self.animation.minimal.snap(true);
+        if let Some(path) = &self.config_path {
+            let cfg = Config::load_from(path);
+            if cfg.minimal_mode.unwrap_or(false) {
+                self.animation.minimal.snap(true);
+            }
+            if let Some(layout) = cfg
+                .folder_view_layout
+                .as_deref()
+                .and_then(diana_core::folder_view::FolderLayout::from_id)
+            {
+                self.folder_layout = layout;
+            }
+            if let Some(sort) = cfg
+                .folder_view_sort
+                .as_deref()
+                .and_then(diana_core::folder_view::FolderSort::from_id)
+            {
+                self.folder_sort = sort;
+            }
         }
     }
 
@@ -111,9 +126,7 @@ impl Workspace {
         else {
             return;
         };
-        for dir in path.ancestors().skip(1) {
-            self.sidebar.expanded.insert(dir.to_path_buf());
-        }
+        self.expand_ancestors(path);
         self.select_note(note, cx);
     }
 
@@ -148,9 +161,7 @@ impl Workspace {
                 }
                 match result {
                     Ok((tree, db, icons)) => {
-                        if this.tree.is_none() {
-                            this.sidebar.expanded = top_level_folders(&tree);
-                        }
+                        this.sidebar.prune_selected_notes(&tree);
                         this.tree = Some(tree);
                         this.db = Some(db);
                         match icons {
@@ -164,6 +175,7 @@ impl Workspace {
                         this.refresh_tag_index(cx);
                         this.refresh_board_available_notes(cx);
                         this.refresh_board_note_previews(cx);
+                        this.refresh_open_folder(cx);
                         if let Some(path) = this.restore.take() {
                             this.restore_note(&path, cx);
                         }
@@ -178,8 +190,10 @@ impl Workspace {
     }
 
     pub(super) fn select_note(&mut self, note: Note, cx: &mut Context<Self>) {
+        self.sidebar.selected_notes.clear();
+        self.sidebar.selection_anchor = Some(note.path.clone());
         if let Some(change) = &mut self.file_change {
-            change.next = Some(note);
+            change.next = Some(PendingTarget::Note(note));
             return;
         }
         if self.session.note() == Some(&note) {
@@ -187,7 +201,7 @@ impl Workspace {
             return;
         }
         if self.session.save == SaveState::Saving {
-            self.session.pending_select = Some(note);
+            self.session.pending_select = Some(PendingTarget::Note(note));
             return;
         }
         if self.session.is_modified(cx) {
@@ -197,7 +211,7 @@ impl Workspace {
                 return;
             }
             // save first; the switch happens when the write has finished
-            self.session.pending_select = Some(note);
+            self.session.pending_select = Some(PendingTarget::Note(note));
             self.flush_save(cx);
             return;
         }
@@ -229,9 +243,7 @@ impl Workspace {
     /// Opens `note` and selects `range` in it.
     pub(super) fn jump_to(&mut self, note: Note, range: Range<usize>, cx: &mut Context<Self>) {
         // folders above the note are opened so it shows in the sidebar
-        for dir in note.path.ancestors().skip(1) {
-            self.sidebar.expanded.insert(dir.to_path_buf());
-        }
+        self.expand_ancestors(&note.path);
         if self.session.note().is_some_and(|n| n.path == note.path)
             && let Some(editor) = self.session.editor().cloned()
         {
@@ -339,6 +351,7 @@ impl Workspace {
         match Vault::open(&root) {
             Ok(vault) => {
                 self.overlays.menu = None;
+                self.overlays.multi_menu = None;
                 self.overlays.emoji_picker = None;
                 self.overlays.search_panel = None;
                 self.overlays.canvas = None;
@@ -351,6 +364,7 @@ impl Workspace {
                 self.pending_anchor = None;
                 self.rename = None;
                 self.overlays.delete = None;
+                self.overlays.delete_notes = None;
                 self.overlays.folder_menu = None;
                 self.overlays.delete_folder = None;
                 self.vault = Some(vault);

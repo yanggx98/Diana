@@ -140,11 +140,19 @@ impl Editor {
         (up, index + 1 < blocks.len())
     }
 
-    /// Moves a block before the given destination as one undo step.
-    pub fn move_block(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
-        self.edit_block(cx, |text, spans| {
-            block_edit::move_block(text, spans, from, to)
-        });
+    /// Menu commands use the same group boundaries as keyboard moves.
+    pub fn move_block(&mut self, index: usize, down: bool, cx: &mut Context<Self>) {
+        if let Some(start) = self
+            .blocks()
+            .and_then(|bs| bs.get(index).map(|b| b.range.start))
+        {
+            let operation = if down {
+                block_edit::move_block_down
+            } else {
+                block_edit::move_block_up
+            };
+            self.edit_block(cx, |text, spans| operation(text, spans, start));
+        }
     }
 
     /// Moves a block to an explicit [`block_edit::DropTarget`] as one undo step.
@@ -154,9 +162,14 @@ impl Editor {
         target: block_edit::DropTarget,
         cx: &mut Context<Self>,
     ) {
-        self.edit_block(cx, |text, spans| {
-            block_edit::move_block_to(text, spans, from, target)
-        });
+        if self.marked_range.is_none()
+            && let Some(spans) = self.spans()
+            && self
+                .doc
+                .drop_block(&spans, from, target, std::time::Instant::now())
+        {
+            self.changed(cx);
+        }
     }
 
     /// Puts a block's Markdown on the clipboard (without its trailing line break).
@@ -537,7 +550,7 @@ impl Editor {
                             .first()
                             .is_some_and(|block| block.kind == BlockKind::FrontMatter)
                     });
-                    drag.target = layout.hit_drop_target(local.y, from, protect_front);
+                    drag.target = layout.hit_drop_target_at(local, from, protect_front);
                 }
                 Handle::Table(start, handle) => {
                     let Some(table) = layout.table_starting_at(start) else {

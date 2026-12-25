@@ -319,6 +319,13 @@ pub struct BlockBox {
     pub bottom: Pixels,
     pub first: usize,
     pub last: usize,
+    /// True when this block is a list item (`BlockKind::List`).
+    pub is_list_item: bool,
+    /// 1-based list nesting depth from parsed `ListItem` spans (0 outside lists), independent of
+    /// whether the caret is currently revealing the line as source.
+    pub list_indent: u8,
+    /// Visual left edge of this list level's content column (`0` when `list_indent == 0`).
+    pub list_text_x: Pixels,
 }
 
 /// Source identity and geometry of the handles of one rendered top-level table.

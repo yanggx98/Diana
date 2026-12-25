@@ -1,5 +1,22 @@
 use super::*;
 use crate::canvas::CanvasView;
+use crate::folder_view::FolderView;
+
+/// A navigation target deferred while an in-flight save or file operation completes.
+#[derive(Clone, Debug)]
+pub(super) enum PendingTarget {
+    Note(Note),
+    Folder(PathBuf),
+}
+
+impl PendingTarget {
+    pub(super) fn path(&self) -> &Path {
+        match self {
+            Self::Note(note) => &note.path,
+            Self::Folder(path) => path,
+        }
+    }
+}
 
 enum NotePhase {
     Closed,
@@ -19,6 +36,11 @@ enum NotePhase {
         disk_hash: u64,
         _subscription: Subscription,
     },
+    OpenFolder {
+        path: PathBuf,
+        view: Entity<FolderView>,
+        _subscription: Subscription,
+    },
 }
 
 pub(super) struct NoteSession {
@@ -26,7 +48,7 @@ pub(super) struct NoteSession {
     pub(super) scroll: ScrollHandle,
     pub(super) save: SaveState,
     pub(super) save_timer: Option<Task<()>>,
-    pub(super) pending_select: Option<Note>,
+    pub(super) pending_select: Option<PendingTarget>,
     pub(super) close_warned: bool,
 }
 
@@ -50,7 +72,7 @@ impl NoteSession {
 
     pub(super) fn selected(&self) -> Option<&Note> {
         match &self.phase {
-            NotePhase::Closed => None,
+            NotePhase::Closed | NotePhase::OpenFolder { .. } => None,
             NotePhase::Loading { target, .. } => Some(target),
             NotePhase::Failed(note)
             | NotePhase::Open { note, .. }
@@ -60,6 +82,30 @@ impl NoteSession {
 
     pub(super) fn is_board(&self) -> bool {
         self.selected().is_some_and(Note::is_board)
+    }
+
+    pub(super) fn is_folder(&self) -> bool {
+        matches!(self.phase, NotePhase::OpenFolder { .. })
+    }
+
+    pub(super) fn folder_path(&self) -> Option<&Path> {
+        match &self.phase {
+            NotePhase::OpenFolder { path, .. } => Some(path.as_path()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn folder_view(&self) -> Option<&Entity<FolderView>> {
+        match &self.phase {
+            NotePhase::OpenFolder { view, .. } => Some(view),
+            _ => None,
+        }
+    }
+
+    pub(super) fn relocate_folder(&mut self, new_path: PathBuf) {
+        if let NotePhase::OpenFolder { path, .. } = &mut self.phase {
+            *path = new_path;
+        }
     }
 
     pub(super) fn loaded(&self) -> Option<(&Note, &Entity<Editor>)> {
@@ -136,7 +182,11 @@ impl NoteSession {
             NotePhase::Open { note, editor, .. } => {
                 *note = target;
                 let dir = note.path.parent().map(Path::to_path_buf);
-                editor.update(cx, |editor, cx| editor.set_base_dir(dir, cx));
+                let (title, filename) = note_meta(note);
+                editor.update(cx, |editor, cx| {
+                    editor.set_note_meta(title, filename);
+                    editor.set_base_dir(dir, cx);
+                });
             }
             NotePhase::OpenBoard { note, canvas, .. } => {
                 *note = target.clone();
@@ -257,6 +307,19 @@ impl NoteSession {
             note,
             canvas,
             disk_hash,
+            _subscription: subscription,
+        };
+    }
+
+    pub(super) fn attach_folder(
+        &mut self,
+        path: PathBuf,
+        view: Entity<FolderView>,
+        subscription: Subscription,
+    ) {
+        self.phase = NotePhase::OpenFolder {
+            path,
+            view,
             _subscription: subscription,
         };
     }

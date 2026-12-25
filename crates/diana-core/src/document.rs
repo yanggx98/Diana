@@ -132,10 +132,10 @@ impl Document {
 
     /// Sets the selection and ends the current undo group.
     pub fn set_selection(&mut self, selection: Selection) {
-        let len = self.buffer.len();
+        let text = self.buffer.as_str();
         self.selection = Selection {
-            anchor: selection.anchor.min(len),
-            head: selection.head.min(len),
+            anchor: text.floor_char_boundary(selection.anchor),
+            head: text.floor_char_boundary(selection.head),
         };
         self.history.break_group();
     }

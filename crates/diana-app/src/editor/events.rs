@@ -28,6 +28,11 @@ pub enum EditorEvent {
     LinkSuggest,
     /// A key the open note-link completion menu takes over.
     LinkSuggestKey(SlashKey),
+    /// The quick-insert completion trigger (`{query` or `｛query`) changed; read it with
+    /// [`Editor::quick_insert_trigger`].
+    QuickInsert,
+    /// A key the open quick-insert completion menu takes over.
+    QuickInsertKey(SlashKey),
     /// A link to a note was Ctrl/Cmd-clicked; read its address with [`Editor::take_note_link`].
     NoteLink,
     /// A `#tag` was Ctrl/Cmd-clicked; read its name with [`Editor::take_tag`].

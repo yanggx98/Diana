@@ -64,7 +64,9 @@ impl Editor {
         if let Some(text) = item.text() {
             let mut range = self.doc.selection().range();
             if smart {
-                let spans = self.spans().unwrap_or_default();
+                let spans = self
+                    .spans()
+                    .unwrap_or_else(|| Rc::new(markdown::parse(self.doc.text())));
                 if let Some(edit) =
                     diana_core::typing::smart_paste(self.doc.text(), &spans, range.clone(), &text)
                 {

@@ -499,7 +499,10 @@ impl Editor {
     /// Tab: next cell in a table, indents list lines (or selected lines in Source mode), anywhere
     /// else inserts spaces.
     pub(super) fn tab(&mut self, cx: &mut Context<Self>) {
-        if self.slash_key(SlashKey::Accept, cx) || self.link_suggest_key(SlashKey::Accept, cx) {
+        if self.slash_key(SlashKey::Accept, cx)
+            || self.link_suggest_key(SlashKey::Accept, cx)
+            || self.quick_insert_key(SlashKey::Accept, cx)
+        {
             return;
         }
         if self.table_tab(false, cx) {

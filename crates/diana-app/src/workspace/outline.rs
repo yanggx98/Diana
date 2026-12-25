@@ -1,5 +1,14 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) struct OutlineView {
+    pub(super) active: usize,
+    pub(super) visible: Option<(usize, usize)>,
+    pub(super) indicator_y: f32,
+    pub(super) expand: f32,
+    pub(super) top: f32,
+}
+
 impl Workspace {
     /// The headings and the word count of the open note. They are rebuilt only when its text
     /// changed: scrolling and hovering redraw this view many times a second.
@@ -60,14 +69,18 @@ impl Workspace {
     pub(super) fn render_outline(
         &self,
         heads: &[Heading],
-        active_heading: usize,
-        indicator_y: f32,
-        expand: f32,
-        top: f32,
+        view: OutlineView,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let OutlineView {
+            active: active_heading,
+            visible: visible_headings,
+            indicator_y,
+            expand,
+            top,
+        } = view;
         let t = cx.theme();
-        let (primary, line, muted) = (t.primary, t.border, t.muted_foreground);
+        let (primary, fg, line, muted) = (t.primary, t.foreground, t.border, t.muted_foreground);
         let width = OUTLINE_COLLAPSED + (OUTLINE_EXPANDED - OUTLINE_COLLAPSED) * expand;
         let show_expanded = expand > 0.01;
         let show_ticks = expand < 0.99;
@@ -82,6 +95,8 @@ impl Workspace {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.scroll_velocity = 0.0;
                     this.scroll_animating = false;
+                    this.animation
+                        .lock_outline_heading(i, this.session.scroll.offset().y);
                     if let Some(editor) = this.session.editor() {
                         editor.update(cx, |e, cx| e.go_to_line_smooth(heading_line, cx));
                         editor.read(cx).focus_handle(cx).focus(window, cx);
@@ -101,25 +116,49 @@ impl Workspace {
             let headings_section = (!heads.is_empty()).then(|| {
                 let rows = heads.iter().enumerate().map(|(i, h)| {
                     let active = i == active_heading;
+                    let in_view = visible_headings.is_some_and(|(a, b)| i >= a && i <= b);
                     let level = usize::from(h.level);
                     make_row("outline", i, h.line)
                         .pl(px(8.0 + (level - 1) as f32 * 10.0))
                         .border_l(px(1.5))
                         .border_color(line)
                         .text_xs()
-                        .text_color(if active { primary } else { muted })
+                        .when(active, |d| d.font_weight(gpui::FontWeight::MEDIUM))
+                        .text_color(if active {
+                            primary
+                        } else if in_view {
+                            muted.blend(fg.opacity(0.45))
+                        } else {
+                            muted
+                        })
                         .child(div().min_w(px(0.0)).truncate().child(h.text.clone()))
                 });
-                v_flex().relative().children(rows).child(
+                let range_bar = visible_headings.map(|(first, last)| {
+                    let top_y = first as f32 * OUTLINE_ROW_HEIGHT + 2.0;
+                    let height = (last - first + 1) as f32 * OUTLINE_ROW_HEIGHT - 4.0;
                     div()
                         .absolute()
                         .left_0()
-                        .top(px(indicator_y + 4.0))
+                        .top(px(top_y))
                         .w(px(2.0))
-                        .h(px(OUTLINE_ROW_HEIGHT - 8.0))
+                        .h(px(height.max(4.0)))
                         .rounded_full()
-                        .bg(primary),
-                )
+                        .bg(primary.opacity(0.22))
+                });
+                v_flex()
+                    .relative()
+                    .children(rows)
+                    .children(range_bar)
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top(px(indicator_y + 4.0))
+                            .w(px(2.0))
+                            .h(px(OUTLINE_ROW_HEIGHT - 8.0))
+                            .rounded_full()
+                            .bg(primary),
+                    )
             });
             let backlinks_section = (|| {
                 if backlink_entries.is_empty() {
@@ -285,6 +324,7 @@ impl Workspace {
         let ticks_view = show_ticks.then(|| {
             let rows = heads.iter().enumerate().map(|(i, h)| {
                 let active = i == active_heading;
+                let in_view = visible_headings.is_some_and(|(a, b)| i >= a && i <= b);
                 let level = usize::from(h.level);
                 let tick = match level {
                     1 => 18.0,
@@ -294,6 +334,8 @@ impl Workspace {
                 make_row("outline-tick", i, h.line).justify_end().child(
                     div().w(px(tick)).h(px(2.5)).rounded_full().bg(if active {
                         primary
+                    } else if in_view {
+                        muted.opacity(0.6)
                     } else {
                         line
                     }),
@@ -326,6 +368,7 @@ impl Workspace {
 
         div()
             .id("outline")
+            .track_scroll(&self.animation.outline_scroll)
             .flex_none()
             .w(px(width))
             .mr_3()

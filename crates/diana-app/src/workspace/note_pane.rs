@@ -1,3 +1,4 @@
+use super::outline::OutlineView;
 use super::*;
 
 impl Workspace {
@@ -39,11 +40,30 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let (heads, words) = self.outline_and_words(cx);
-        // the heading the top of the view is under (or the first one before any)
-        let active_heading = active_heading(
-            &heads,
-            self.session.editor().and_then(|e| e.read(cx).top_line()),
-        );
+        let heading_lines: Vec<usize> = heads.iter().map(|h| h.line).collect();
+        let spy = self
+            .session
+            .editor()
+            .map(|e| e.read(cx).outline_scroll_state(&heading_lines))
+            .unwrap_or_default();
+        let caret_scrolling = self
+            .session
+            .editor()
+            .is_some_and(|e| e.read(cx).is_caret_scrolling());
+        let active_heading = if heads.is_empty() {
+            0
+        } else {
+            self.animation
+                .resolve_outline_heading(
+                    spy.active,
+                    self.session.scroll.offset().y,
+                    caret_scrolling,
+                )
+                .min(heads.len() - 1)
+        };
+        if !heads.is_empty() {
+            self.animation.auto_scroll_outline(active_heading);
+        }
         let indicator_y = if heads.is_empty() {
             0.0
         } else {
@@ -62,10 +82,13 @@ impl Workspace {
         let outline_col = (!heads.is_empty() || has_links).then(|| {
             self.render_outline(
                 &heads,
-                active_heading,
-                indicator_y,
-                self.animation.outline.eased(),
-                top_pad,
+                OutlineView {
+                    active: active_heading,
+                    visible: spy.visible,
+                    indicator_y,
+                    expand: self.animation.outline.eased(),
+                    top: top_pad,
+                },
                 cx,
             )
         });
@@ -257,22 +280,21 @@ impl Workspace {
                         .min_w(px(0.0))
                         .min_h(px(0.0))
                         .can_drop(|dragged, _, _| {
-                            dragged.downcast_ref::<DraggedTreeItem>().is_some_and(
-                                |item| matches!(item, DraggedTreeItem::Note(n) if !n.is_board()),
-                            )
+                            dragged
+                                .downcast_ref::<DraggedTreeItem>()
+                                .is_some_and(DraggedTreeItem::has_droppable_board_notes)
                         })
                         .drag_over::<DraggedTreeItem>(move |style, item, _, _| {
-                            if matches!(item, DraggedTreeItem::Note(n) if !n.is_board()) {
+                            if item.has_droppable_board_notes() {
                                 style.border_2().border_color(drop_accent)
                             } else {
                                 style
                             }
                         })
                         .on_drop(cx.listener(|this, item: &DraggedTreeItem, window, cx| {
-                            if let DraggedTreeItem::Note(note) = item
-                                && !note.is_board()
-                            {
-                                this.drop_note_on_board(note.clone(), window.mouse_position(), cx);
+                            let notes = item.droppable_board_notes();
+                            if !notes.is_empty() {
+                                this.drop_notes_on_board(notes, window.mouse_position(), cx);
                             }
                         }))
                         .child(board)
@@ -290,6 +312,66 @@ impl Workspace {
                                     .border_color(t.danger)
                                     .text_xs()
                                     .text_color(t.danger)
+                                    .child(status),
+                            )
+                        }),
+                )
+                .children(peek)
+                .child(
+                    canvas(
+                        |bounds, _, _| bounds,
+                        move |_, _, window, _| {
+                            window.on_mouse_event(
+                                move |event: &MouseMoveEvent, phase, window, cx| {
+                                    if phase == DispatchPhase::Bubble {
+                                        pointer.update(cx, |this, cx| {
+                                            this.on_pointer_move(event.position.y, window, cx)
+                                        });
+                                    }
+                                },
+                            );
+                        },
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+                .into_any_element();
+        }
+
+        if let Some(folder_view) = self.session.folder_view().cloned() {
+            let (popover_bg, danger_fg) = (t.popover, t.danger);
+            folder_view.update(cx, |v, _| v.set_top_pad(top_pad));
+            return v_flex()
+                .relative()
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .bg(bg)
+                .children(chrome)
+                .child(
+                    div()
+                        .id("folder-pane")
+                        .relative()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .min_h(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .child(folder_view)
+                        .when_some(self.status.clone(), |d, status| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .bottom(px(14.0))
+                                    .right(px(14.0))
+                                    .px_3()
+                                    .py_1()
+                                    .rounded(px(8.0))
+                                    .bg(popover_bg)
+                                    .border_1()
+                                    .border_color(danger_fg)
+                                    .text_xs()
+                                    .text_color(danger_fg)
                                     .child(status),
                             )
                         }),
@@ -430,11 +512,13 @@ impl Workspace {
                                             }
                                         {
                                             if event.delta.precise() {
-                                                if let Some(editor) =
-                                                    wheel.read(cx).session.editor()
-                                                {
-                                                    editor.read(cx).on_manual_scroll();
-                                                }
+                                                wheel.update(cx, |this, cx| {
+                                                    this.animation.clear_outline_lock();
+                                                    if let Some(editor) = this.session.editor() {
+                                                        editor.read(cx).on_manual_scroll();
+                                                    }
+                                                    cx.notify();
+                                                });
                                             } else {
                                                 let dy =
                                                     event.delta.pixel_delta(window.line_height()).y;

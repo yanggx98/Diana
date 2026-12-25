@@ -67,7 +67,9 @@ use diana_core::{
     link::LinkTrigger,
     markdown,
     markdown::Span,
-    motion, slash,
+    motion,
+    quick_insert::{self, QuickInsertConfig, QuickInsertTrigger},
+    slash,
     slash::{SlashAction, SlashTrigger},
     table_edit,
     table_edit::TableOp,
@@ -92,6 +94,11 @@ impl Global for AutoSpace {}
 #[derive(Clone, Copy)]
 pub struct SmartDelete(pub bool);
 impl Global for SmartDelete {}
+
+/// Quick-insert auto-expansion and `{` completion settings.
+#[derive(Clone, Copy, Default)]
+pub struct QuickInsert(pub QuickInsertConfig);
+impl Global for QuickInsert {}
 
 /// Whether the active line stays gently centered in the viewport while editing (typewriter mode).
 /// The app sets it (see [`init`] for the default, off).
@@ -148,8 +155,10 @@ pub struct Editor {
     /// The note's spans for the text `version` they were parsed from.
     blocks_cache: RefCell<Option<(u64, Rc<Vec<Block>>)>>,
     spans_cache: RefCell<Option<(u64, Rc<Vec<Span>>)>>,
-    /// The layout and bounds from the last paint, for hit testing.
+    /// The layout and bounds from the last paint, for hit testing, plus the document `version`
+    /// that `layout` was built from.
     layout: Option<Rc<EditorLayout>>,
+    layout_version: u64,
     last_bounds: Option<gpui::Bounds<Pixels>>,
     block_controls: Vec<BlockButton>,
     hovered_control: Option<BlockAction>,
@@ -177,6 +186,9 @@ pub struct Editor {
     pub(crate) anim: Rc<RefCell<EditorAnim>>,
     /// Column kept across consecutive Up / Down presses.
     goal_x: Option<Pixels>,
+    /// Selection history pushed by [`Self::expand_selection`] and popped by
+    /// [`Self::shrink_selection`]; cleared on any other caret movement or edit.
+    expand_stack: Vec<Selection>,
     drag: Option<Drag>,
     last_mouse: Point<Pixels>,
     hovered_block: Option<(usize, bool)>,
@@ -227,6 +239,16 @@ pub struct Editor {
     link_dismissed: Option<usize>,
     /// Whether the host currently has a visible link-completion popup for `link_suggest`.
     link_suggest_active: bool,
+    /// Active quick-insert completion trigger at the caret (`{query` or `｛query`).
+    quick_insert: Option<QuickInsertTrigger>,
+    /// Start offset of a quick-insert trigger dismissed with Escape.
+    quick_insert_dismissed: Option<usize>,
+    /// Whether the host currently has a visible quick-insert popup for `quick_insert`.
+    quick_insert_active: bool,
+    /// Display title of the open note (leading emoji stripped), for `{title}`.
+    note_title: Option<String>,
+    /// File stem of the open note (without `.md`), for `{filename}`.
+    note_filename: Option<String>,
     /// Last non-empty selection range for which the selection menu was eligible.
     selection_menu_sig: Option<Range<usize>>,
     /// The address of a clicked note link, until the owner has taken it.
@@ -280,6 +302,7 @@ impl Editor {
             blocks_cache: RefCell::new(None),
             spans_cache: RefCell::new(None),
             layout: None,
+            layout_version: 0,
             last_bounds: None,
             block_controls: Vec::new(),
             hovered_control: None,
@@ -296,6 +319,7 @@ impl Editor {
             blink_pending: Rc::default(),
             anim: Rc::default(),
             goal_x: None,
+            expand_stack: Vec::new(),
             drag: None,
             last_mouse: point(Pixels::ZERO, Pixels::ZERO),
             hovered_block: None,
@@ -329,6 +353,11 @@ impl Editor {
             link_suggest: None,
             link_dismissed: None,
             link_suggest_active: false,
+            quick_insert: None,
+            quick_insert_dismissed: None,
+            quick_insert_active: false,
+            note_title: None,
+            note_filename: None,
             selection_menu_sig: None,
             note_link: None,
             tag_click: None,
@@ -457,21 +486,48 @@ impl Editor {
         out
     }
 
+    /// The note's Markdown spans (parsed once per text version), available in both Live and
+    /// Source modes for context-aware helpers such as quick insert.
+    pub(crate) fn markdown_spans(&self) -> Rc<Vec<Span>> {
+        let mut cache = self.spans_cache.borrow_mut();
+        match cache.as_ref() {
+            Some((version, spans)) if *version == self.version => spans.clone(),
+            _ => {
+                let spans = Rc::new(markdown::parse(self.doc.text()));
+                *cache = Some((self.version, spans.clone()));
+                spans
+            }
+        }
+    }
+
     /// The note's Markdown spans in Live mode (parsed once per text version), `None` in
     /// Source mode.
     pub(crate) fn spans(&self) -> Option<Rc<Vec<Span>>> {
         if !self.live {
             return None;
         }
-        let mut cache = self.spans_cache.borrow_mut();
-        match cache.as_ref() {
-            Some((version, spans)) if *version == self.version => Some(spans.clone()),
-            _ => {
-                let spans = Rc::new(markdown::parse(self.doc.text()));
-                *cache = Some((self.version, spans.clone()));
-                Some(spans)
-            }
-        }
+        Some(self.markdown_spans())
+    }
+
+    /// Sets the open note's display title and file stem so quick-insert tokens such as `{title}`
+    /// and `{filename}` reflect the current note.
+    pub fn set_note_meta(&mut self, title: Option<String>, filename: Option<String>) {
+        self.note_title = title;
+        self.note_filename = filename;
+    }
+
+    /// Builds a quick-insert evaluation context using the current local clock, settings, locale,
+    /// and note metadata.
+    pub(crate) fn quick_insert_context(&self, cx: &App) -> quick_insert::ExpandContext<'_> {
+        let config = cx
+            .try_global::<QuickInsert>()
+            .map_or_else(QuickInsertConfig::default, |q| q.0);
+        quick_insert::ExpandContext::now(
+            config,
+            crate::i18n::is_chinese(),
+            self.note_title.as_deref(),
+            self.note_filename.as_deref(),
+        )
     }
 
     /// Sets the folder relative image addresses are resolved against (the note's folder).
@@ -517,6 +573,7 @@ impl Editor {
     pub fn set_live(&mut self, live: bool, cx: &mut Context<Self>) {
         if self.live != live {
             self.cancel_block_drag(cx);
+            self.expand_stack.clear();
             self.anim.borrow_mut().block_spawn = None;
             self.live = live;
             self.clamp_selection_to_visible();
@@ -594,6 +651,7 @@ impl Editor {
         }
         self.doc.set_selection(Selection::caret(at));
         self.clamp_selection_to_visible();
+        self.expand_stack.clear();
         self.marked_range = None;
         self.auto_space_line = None;
         self.images.borrow_mut().clear();
@@ -635,6 +693,7 @@ impl Editor {
         self.reveal_caret = true;
         self.blink_epoch = Instant::now();
         self.goal_x = None;
+        self.expand_stack.clear();
         self.sync_card_editing();
         cx.emit(EditorEvent::Changed { callout_settings });
         self.refresh_slash(cx);
@@ -643,6 +702,13 @@ impl Editor {
     }
 
     fn moved(&mut self, cx: &mut Context<Self>) {
+        self.moved_inner(false, cx);
+    }
+
+    pub(super) fn moved_inner(&mut self, keep_expand_stack: bool, cx: &mut Context<Self>) {
+        if !keep_expand_stack {
+            self.expand_stack.clear();
+        }
         if self.flush_auto_space_if_left(cx) {
             return;
         }

@@ -156,3 +156,51 @@ fn drag_after_triple_click_extends_by_lines() {
         Selection { anchor: 6, head: 0 }
     );
 }
+
+#[test]
+fn outline_scroll_spy_tracks_reading_line_visible_range_and_bottom() {
+    use super::selection::{OutlineScrollState, compute_outline_scroll};
+    // Empty or invalid viewport
+    assert_eq!(
+        compute_outline_scroll(&[], px(0.0), px(600.0), false),
+        OutlineScrollState::default()
+    );
+    assert_eq!(
+        compute_outline_scroll(&[Some((px(0.0), px(30.0)))], px(100.0), px(100.0), false),
+        OutlineScrollState::default()
+    );
+
+    // 5 headings like the screenshot: heading 3 is right at the top (~28px below vis_top=1000)
+    // and heading 4 is lower in the viewport (~320px below vis_top=1000).
+    let spans = [
+        Some((px(0.0), px(32.0))),
+        Some((px(200.0), px(230.0))),
+        Some((px(500.0), px(530.0))),
+        Some((px(1028.0), px(1058.0))),
+        Some((px(1320.0), px(1350.0))),
+    ];
+    let state = compute_outline_scroll(&spans, px(1000.0), px(1600.0), false);
+    assert_eq!(state.active, 3, "heading near top must be active");
+    assert_eq!(state.visible, Some((3, 4)));
+
+    // Scrolled all the way to the bottom with the last heading visible: snaps active to last.
+    let bottom = compute_outline_scroll(&spans, px(1000.0), px(1600.0), true);
+    assert_eq!(bottom.active, 4);
+    assert_eq!(bottom.visible, Some((3, 4)));
+
+    // Short non-scrolling note: stays on the first heading while reporting all visible headings.
+    let short = [
+        Some((px(20.0), px(50.0))),
+        Some((px(180.0), px(210.0))),
+        Some((px(320.0), px(350.0))),
+    ];
+    let short_state = compute_outline_scroll(&short, px(0.0), px(800.0), false);
+    assert_eq!(short_state.active, 0);
+    assert_eq!(short_state.visible, Some((0, 2)));
+
+    // Out-of-range (None) heading entries are skipped without shifting indices.
+    let gapped = [Some((px(0.0), px(30.0))), None, Some((px(50.0), px(80.0)))];
+    let gapped_state = compute_outline_scroll(&gapped, px(0.0), px(600.0), false);
+    assert_eq!(gapped_state.active, 2);
+    assert_eq!(gapped_state.visible, Some((0, 2)));
+}

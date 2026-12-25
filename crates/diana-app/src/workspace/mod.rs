@@ -4,6 +4,7 @@ mod canvas;
 mod dialogs;
 mod emoji;
 mod file_ops;
+mod folder;
 mod header;
 mod indexes;
 mod lightbox;
@@ -27,8 +28,9 @@ use lightbox::Lightbox;
 #[cfg(test)]
 use menus::{BlockMenuY, place_block_menu};
 use overlays::OverlayState;
-use session::NoteSession;
-use sidebar::{DraggedTreeItem, SidebarState, SidebarTab};
+use session::{NoteSession, PendingTarget};
+pub(crate) use sidebar::DraggedTreeItem;
+use sidebar::{SidebarState, SidebarTab};
 pub(crate) use theme::editor_palette;
 
 use crate::i18n::{self, message, tr};
@@ -51,7 +53,7 @@ use diana_core::{
     headings,
     table_edit::{ColumnAlign, TableOp},
     tags::TagCount,
-    top_level_folders, visible_rows,
+    visible_rows,
     watch::{Changes, VaultWatcher},
 };
 use gpui::{
@@ -227,6 +229,21 @@ enum LinkCandidate {
 struct OpenLinkMenu {
     matches: Vec<LinkCandidate>,
     selected: usize,
+    scroll: ScrollHandle,
+}
+
+/// State of the floating quick-insert completion popup (`{query` or `｛query`).
+struct OpenQuickInsertMenu {
+    matches: Vec<diana_core::quick_insert::QuickInsertCandidate>,
+    selected: usize,
+}
+
+/// Derives `(display_title, file_stem)` from a note for quick-insert `{title}` and `{filename}`.
+fn note_meta(note: &Note) -> (Option<String>, Option<String>) {
+    let (_, title) = diana_core::emoji::split_icon(&note.title);
+    let title = (!title.is_empty()).then(|| title.to_owned());
+    let filename = (!note.title.is_empty()).then(|| note.title.clone());
+    (title, filename)
 }
 
 /// One row of the Tags tab.
@@ -299,6 +316,7 @@ fn icon_with_label(name: IconName, label: &'static str) -> impl IntoElement {
 
 /// The outline entry to highlight: the last heading at or above `top_line` (the line at the top
 /// of the view), or the first one while the view is above all of them.
+#[cfg(test)]
 fn active_heading(headings: &[Heading], top_line: Option<usize>) -> usize {
     top_line.map_or(0, |line| {
         headings.iter().rposition(|h| h.line <= line).unwrap_or(0)
@@ -306,6 +324,7 @@ fn active_heading(headings: &[Heading], top_line: Option<usize>) -> usize {
 }
 
 /// The folder a new note goes in: the selected note's folder, else the vault root.
+#[cfg(test)]
 fn target_folder(selected: Option<&Note>, root: &Path) -> PathBuf {
     selected
         .and_then(|n| n.path.parent())
@@ -561,6 +580,15 @@ pub struct Workspace {
     pending_focus: bool,
     /// Start an inline rename for this newly created note on the next frame (needs the window).
     pending_rename: Option<Note>,
+    /// Start an inline new-folder creation inside this parent on the next frame (needs the window).
+    pending_new_folder: Option<PathBuf>,
+    /// Open the folder emoji picker at this position on the next frame (needs the window).
+    pending_folder_icon: Option<(PathBuf, Point<Pixels>)>,
+    /// Default layout and sort order for folder overview pages (persisted in `config.toml`).
+    folder_layout: diana_core::folder_view::FolderLayout,
+    folder_sort: diana_core::folder_view::FolderSort,
+    /// Monotonic token to drop stale background folder-metadata scans.
+    folder_scan_seq: u64,
     _activation: Option<Subscription>,
     /// Keeps the window's shortcuts working when nothing else has the focus: actions only reach
     /// a view from the element that is focused (or one inside it).
@@ -626,6 +654,11 @@ impl Workspace {
             scroll_animating: false,
             pending_focus: false,
             pending_rename: None,
+            pending_new_folder: None,
+            pending_folder_icon: None,
+            folder_layout: diana_core::folder_view::FolderLayout::default(),
+            folder_sort: diana_core::folder_view::FolderSort::default(),
+            folder_scan_seq: 0,
             _activation: None,
             root_focus: cx.focus_handle(),
             status: None,
@@ -663,6 +696,7 @@ impl Workspace {
                     editor.update(cx, |e, cx| {
                         e.close_slash(cx);
                         e.close_link_suggest(cx);
+                        e.close_quick_insert(cx);
                         e.cancel_block_drag(cx);
                     });
                 }
@@ -758,12 +792,18 @@ impl Workspace {
         let vault_root = self.vault.as_ref().map(|v| v.root().to_path_buf());
         let vault_db = self.db.clone();
         let card_fetch = crate::settings::card_fetch_enabled(cx);
+        let (note_title, note_filename) = note_meta(&note);
         let editor = cx.new(|cx| {
             let mut editor = Editor::new(doc, cx);
             editor.set_conflict_operation(op, cx);
             editor.set_slash_matcher(crate::slash_menu::has_matches, cx);
+            editor.set_note_meta(note_title, note_filename);
             cx.observe_global::<i18n::Language>(|editor, cx| editor.refresh_slash(cx))
                 .detach();
+            cx.observe_global::<crate::editor::QuickInsert>(|editor, cx| {
+                editor.refresh_quick_insert(cx)
+            })
+            .detach();
             editor.set_base_dir(base_dir, cx);
             editor.set_scroll_handle(handle);
             editor.set_live(live, cx);
@@ -776,6 +816,7 @@ impl Workspace {
         });
         self.overlays.slash_menu = None;
         self.overlays.link_menu = None;
+        self.overlays.quick_insert_menu = None;
         let subscription = cx.subscribe(&editor, |this, _, event: &EditorEvent, cx| match *event {
             EditorEvent::Changed { callout_settings } => {
                 this.on_editor_changed(callout_settings, cx)
@@ -784,6 +825,8 @@ impl Workspace {
             EditorEvent::SlashKey(key) => this.on_slash_key(key, cx),
             EditorEvent::LinkSuggest => this.on_link_suggest_changed(cx),
             EditorEvent::LinkSuggestKey(key) => this.on_link_suggest_key(key, cx),
+            EditorEvent::QuickInsert => this.on_quick_insert_changed(cx),
+            EditorEvent::QuickInsertKey(key) => this.on_quick_insert_key(key, cx),
             EditorEvent::NoteLink => this.open_note_link(cx),
             EditorEvent::TagClick => this.on_tag_click(cx),
             EditorEvent::Images => this.on_images(cx),
@@ -941,17 +984,29 @@ impl Render for Workspace {
             }
         }
         self.display_scale = window.scale_factor();
-        // the window (and its taskbar entry) is named after the note, whatever is on screen
+        // the window (and its taskbar entry) is named after the open note or folder
         let window_title = self
             .session
             .selected()
-            .map_or_else(|| "Diana".to_owned(), |n| format!("{} — Diana", n.title));
+            .map(|n| format!("{} — Diana", n.title))
+            .or_else(|| {
+                self.session
+                    .folder_view()
+                    .map(|f| format!("{} — Diana", f.read(cx).name()))
+            })
+            .unwrap_or_else(|| "Diana".to_owned());
         if window_title != self.window_title {
             window.set_window_title(&window_title);
             self.window_title = window_title;
         }
         if let Some(note) = self.pending_rename.take() {
             self.start_rename_new_note(note, window, cx);
+        }
+        if let Some(dir) = self.pending_new_folder.take() {
+            self.start_new_folder(dir, window, cx);
+        }
+        if let Some((dir, at)) = self.pending_folder_icon.take() {
+            self.open_emoji_picker_at(PickerTarget::FolderIcon(dir), Some(at), window, cx);
         }
         if self.pending_focus {
             if let Some(editor) = self.session.editor() {
@@ -1035,7 +1090,14 @@ impl Render for Workspace {
                         cx.notify();
                     } else if this.overlays.block_menu.take().is_some()
                         || this.overlays.table_handle_menu.take().is_some()
+                        || this.overlays.multi_menu.take().is_some()
                     {
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else if !this.sidebar.selected_notes.is_empty()
+                        && !this.overlays.is_covering()
+                    {
+                        this.sidebar.selected_notes.clear();
                         cx.stop_propagation();
                         cx.notify();
                     }
@@ -1141,6 +1203,7 @@ impl Render for Workspace {
             .children(self.render_dialog(cx))
             .children(self.render_lightbox(window, cx))
             .children(self.render_menu(cx))
+            .children(self.render_multi_menu(cx))
             .children(self.render_folder_menu(cx))
             .children(self.render_table_menu(cx))
             .children(self.render_block_menu(window, cx))
@@ -1150,8 +1213,10 @@ impl Render for Workspace {
             .children(self.render_search_panel(cx))
             .children(self.render_graph())
             .children(self.render_delete(cx))
+            .children(self.render_delete_notes(cx))
             .children(self.render_slash_menu(window, cx))
             .children(self.render_link_menu(window, cx))
+            .children(self.render_quick_insert_menu(window, cx))
             .children(self.render_selection_menu(window, cx))
             .children(self.render_canvas(cx))
             .into_any_element()

@@ -11,17 +11,34 @@ impl Workspace {
         words: Option<usize>,
         cx: &Context<Self>,
     ) -> gpui::AnyElement {
+        let is_board = self.session.is_board();
+        let is_folder = self.session.is_folder();
+        let is_note = !is_board && !is_folder;
         let title = self
             .session
             .selected()
-            .map_or_else(|| "Diana".to_owned(), |n| n.title.clone());
+            .map(|n| n.title.clone())
+            .or_else(|| {
+                self.session
+                    .folder_view()
+                    .map(|f| f.read(cx).name().to_owned())
+            })
+            .unwrap_or_else(|| "Diana".to_owned());
         let title_icon = self
             .session
             .selected()
             .and_then(|n| self.note_icons.get(&n.path))
+            .or_else(|| {
+                self.session
+                    .folder_path()
+                    .and_then(|p| self.note_icons.get(p))
+            })
             .cloned();
-        let subtitle = self.subtitle();
-        let is_board = self.session.is_board();
+        let subtitle = if is_folder {
+            self.folder_page_subtitle()
+        } else {
+            self.subtitle()
+        };
         let view = self.view;
         let t = cx.theme();
 
@@ -125,7 +142,7 @@ impl Workspace {
                                 .child(subtitle),
                         ),
                 )
-                .when(!is_board, |d| {
+                .when(is_note, |d| {
                     d.child(
                         h_flex()
                             .relative()
@@ -150,41 +167,8 @@ impl Workspace {
                             )),
                     )
                 })
-                .when(!is_board && crate::sound::settings(cx).enabled, |d| {
-                    let muted = crate::sound::settings(cx).muted;
-                    let sound_icon = if muted {
-                        IconName::VolumeX
-                    } else {
-                        IconName::Volume2
-                    };
-                    let tip = if muted {
-                        tr("typing_sound_unmute")
-                    } else {
-                        tr("typing_sound_mute")
-                    };
+                .when(is_note, |d| {
                     d.child(
-                        div().occlude().child(
-                            icon_button("toggle-typing-sound-mute", sound_icon)
-                                .tooltip(tip)
-                                .selected(!muted)
-                                .on_click(|_, _, cx| {
-                                    crate::sound::toggle_muted(cx);
-                                }),
-                        ),
-                    )
-                })
-                .when(!is_board, |d| {
-                    d.child(
-                        div().occlude().child(
-                            icon_button("insert-drawing", IconName::PenTool)
-                                .tooltip(tr("canvas_insert_drawing"))
-                                .selected(self.overlays.canvas.is_some())
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_new_canvas(window, cx);
-                                })),
-                        ),
-                    )
-                    .child(
                         div().occlude().child(
                             icon_button("find-in-note", IconName::Search)
                                 .tooltip(tr("find_in_note"))

@@ -319,10 +319,184 @@ fn looks_like_list_item(line: &str) -> bool {
             .is_some_and(|r| r.starts_with(". ") || r.starts_with(") "))
 }
 
+/// Returns whether `offset` lies inside a table row or delimiter row.
+fn in_table_span(spans: &[Span], offset: usize) -> bool {
+    spans.iter().any(|s| {
+        matches!(s.kind, SpanKind::TableRow { .. } | SpanKind::TableDelimiter)
+            && s.range.start <= offset
+            && offset <= s.range.end
+    })
+}
+
+/// Parses RFC-4180 style tab-separated rows (supporting quoted multi-line fields and `""` escapes).
+/// Returns `None` if an opening quote is never closed so callers can fall back to plain splitting.
+fn parse_tsv_quoted(input: &str) -> Option<Vec<Vec<String>>> {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut cell = String::new();
+    let mut in_quotes = false;
+    let mut chars = input.chars().peekable();
+    let mut at_field_start = true;
+
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cell.push('"');
+                } else if matches!(chars.peek(), None | Some('\t' | '\n')) {
+                    in_quotes = false;
+                } else {
+                    cell.push('"');
+                }
+            } else {
+                cell.push(ch);
+            }
+        } else if ch == '"' && at_field_start {
+            in_quotes = true;
+            at_field_start = false;
+        } else if ch == '\t' {
+            row.push(std::mem::take(&mut cell));
+            at_field_start = true;
+        } else if ch == '\n' {
+            row.push(std::mem::take(&mut cell));
+            rows.push(std::mem::take(&mut row));
+            at_field_start = true;
+        } else {
+            cell.push(ch);
+            at_field_start = false;
+        }
+    }
+    if in_quotes {
+        return None;
+    }
+    row.push(cell);
+    rows.push(row);
+    Some(rows)
+}
+
+/// Whether `line` looks like a GFM table delimiter row (e.g. `| --- | :---: |`).
+fn looks_like_gfm_delimiter(line: &str) -> bool {
+    let trimmed = line.trim().trim_matches('|').trim();
+    if !trimmed.contains('-') {
+        return false;
+    }
+    trimmed.split('|').all(|seg| {
+        let s = seg.trim();
+        !s.is_empty() && s.contains('-') && s.chars().all(|c| matches!(c, '-' | ':'))
+    })
+}
+
+/// Detects tab-separated tabular text (TSV from spreadsheets, Notion, Feishu, Word, web tables,
+/// etc.) and returns its cleaned rows when it is unambiguously a table.
+pub fn parse_tsv_table(pasted: &str) -> Option<Vec<Vec<String>>> {
+    if !pasted.contains('\t') || !pasted.contains(['\n', '\r']) {
+        return None;
+    }
+    let normalized = normalize_lf(pasted);
+    let raw_lines: Vec<&str> = normalized.lines().collect();
+    if raw_lines.len() >= 2 && looks_like_gfm_delimiter(raw_lines[1]) {
+        return None;
+    }
+
+    let mut rows = parse_tsv_quoted(&normalized).unwrap_or_else(|| {
+        normalized
+            .split('\n')
+            .map(|line| line.split('\t').map(str::to_owned).collect())
+            .collect()
+    });
+
+    let is_blank_row = |r: &Vec<String>| r.iter().all(|c| c.trim().is_empty());
+    while rows.first().is_some_and(is_blank_row) {
+        rows.remove(0);
+    }
+    while rows.last().is_some_and(is_blank_row) {
+        rows.pop();
+    }
+    if rows.len() < 2 {
+        return None;
+    }
+
+    let non_empty: Vec<&Vec<String>> = rows.iter().filter(|r| !is_blank_row(r)).collect();
+    if non_empty.len() < 2 {
+        return None;
+    }
+    let max_cols = non_empty.iter().map(|r| r.len()).max().unwrap_or(0);
+    if max_cols < 2 {
+        return None;
+    }
+    // Reject tab-indented code snippets where every row starts with an empty first column
+    // (e.g. `\tlet x = 1;\n\tlet y = 2;`).
+    if non_empty
+        .iter()
+        .all(|r| r.first().is_some_and(|c| c.trim().is_empty()))
+    {
+        return None;
+    }
+    let tab_rows = non_empty.iter().filter(|r| r.len() >= 2).count();
+    if tab_rows < 2 || tab_rows * 5 < non_empty.len() * 4 {
+        return None;
+    }
+    Some(rows)
+}
+
+/// Cleans one pasted TSV cell for GFM table output: turns embedded newlines into `<br>`, escapes
+/// unescaped `|`, and trims outer whitespace.
+fn clean_table_cell(raw: &str) -> String {
+    let joined = if raw.contains('\n') {
+        raw.split('\n')
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join("<br>")
+    } else {
+        raw.trim().to_owned()
+    };
+    let mut out = String::with_capacity(joined.len());
+    let mut backslashes = 0usize;
+    for ch in joined.chars() {
+        if ch == '|' && backslashes.is_multiple_of(2) {
+            out.push('\\');
+        }
+        out.push(ch);
+        backslashes = if ch == '\\' { backslashes + 1 } else { 0 };
+    }
+    out
+}
+
+/// Formats parsed tabular `rows` as a canonical GFM Markdown table (`| a | b |`).
+fn format_gfm_table(rows: &[Vec<String>]) -> Vec<String> {
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let format_row = |row: &[String]| {
+        let mut line = String::from("|");
+        for col in 0..cols {
+            let cell = row
+                .get(col)
+                .map_or_else(String::new, |s| clean_table_cell(s));
+            line.push(' ');
+            line.push_str(&cell);
+            line.push_str(" |");
+        }
+        line
+    };
+    let mut out = Vec::with_capacity(rows.len() + 1);
+    out.push(format_row(&rows[0]));
+    let mut delim = String::from("|");
+    for _ in 0..cols {
+        delim.push_str(" --- |");
+    }
+    out.push(delim);
+    for row in &rows[1..] {
+        out.push(format_row(row));
+    }
+    out
+}
+
 /// Transforms pasted text based on selection and surrounding block context:
 ///
 /// 1. Pasting an HTTP(S) URL onto a single-line non-URL selection creates `[selection](url)`.
-/// 2. Pasting multi-line text inside a blockquote or list item inherits the quote prefix or list
+/// 2. Pasting tab-separated tabular text (TSV) outside code/frontmatter/tables converts it to a
+///    standard GFM Markdown table.
+/// 3. Pasting multi-line text inside a blockquote or list item inherits the quote prefix or list
 ///    continuation indentation on subsequent lines.
 ///
 /// Returns `None` when the paste should proceed verbatim.
@@ -354,7 +528,66 @@ pub fn smart_paste(
         });
     }
 
-    // 2. Multi-line paste inside blockquote or list item inherits prefix/indent.
+    // 2. Tab-separated tabular text (TSV) -> GFM Markdown table.
+    if !in_literal_span(spans, range.start)
+        && !in_table_span(spans, range.start)
+        && let Some(rows) = parse_tsv_table(pasted)
+    {
+        let line_range = motion::line_range(text, range.start);
+        let end_line_range = motion::line_range(text, range.end);
+        let line_before = text.get(line_range.start..range.start)?;
+        let line_after = text.get(range.end..end_line_range.end)?;
+        let table_lines = format_gfm_table(&rows);
+        let mut out = String::new();
+        if let Some(prefix) = quote_prefix(line_before) {
+            let has_text_before = !line_before[prefix.len()..].trim().is_empty();
+            if has_text_before {
+                out.push('\n');
+                out.push_str(prefix);
+            }
+            for (idx, row) in table_lines.iter().enumerate() {
+                if idx > 0 {
+                    out.push('\n');
+                    out.push_str(prefix);
+                }
+                out.push_str(row);
+            }
+            let caret = range.start + out.len();
+            if !line_after.trim().is_empty() {
+                out.push('\n');
+                out.push_str(prefix);
+            }
+            return Some(FormatEdit {
+                range,
+                replacement: out,
+                selection: Selection::caret(caret),
+            });
+        }
+        let indent = if line_before.trim().is_empty() {
+            line_before
+        } else {
+            out.push('\n');
+            ""
+        };
+        for (idx, row) in table_lines.iter().enumerate() {
+            if idx > 0 {
+                out.push('\n');
+                out.push_str(indent);
+            }
+            out.push_str(row);
+        }
+        let caret = range.start + out.len();
+        if !line_after.trim().is_empty() {
+            out.push('\n');
+        }
+        return Some(FormatEdit {
+            range,
+            replacement: out,
+            selection: Selection::caret(caret),
+        });
+    }
+
+    // 3. Multi-line paste inside blockquote or list item inherits prefix/indent.
     if !pasted.contains(['\n', '\r']) || in_code_block_or_front_matter(spans, range.start) {
         return None;
     }
@@ -677,6 +910,76 @@ mod tests {
         )
         .expect("quote paste");
         assert_eq!(edit.replacement, " line\n> second\n>\n> third");
+    }
+
+    #[test]
+    fn smart_paste_converts_tsv_to_gfm_table_and_guards_edge_cases() {
+        let sample = concat!(
+            "ID\t字段\t类型\t必选\t含义\n",
+            "0\tScheduleHandle\toctstr\tM\t计划唯一标识\n",
+            "1\tSystemMode\tenum8\tM\t计划默认运行模式\n",
+            "2\tName\tstring\tO\t计划名称\n",
+            "3\tPresetHandle\toctstr\tO\t默认预设\n",
+            "4\tTransitions\tlist\tM\t定时切换列表\n",
+            "5\tBuiltIn\tbool\tM\t是否为内置计划\n",
+        );
+        let edit = smart_paste("", &[], 0..0, sample).expect("tsv paste");
+        assert_eq!(
+            edit.replacement,
+            concat!(
+                "| ID | 字段 | 类型 | 必选 | 含义 |\n",
+                "| --- | --- | --- | --- | --- |\n",
+                "| 0 | ScheduleHandle | octstr | M | 计划唯一标识 |\n",
+                "| 1 | SystemMode | enum8 | M | 计划默认运行模式 |\n",
+                "| 2 | Name | string | O | 计划名称 |\n",
+                "| 3 | PresetHandle | octstr | O | 默认预设 |\n",
+                "| 4 | Transitions | list | M | 定时切换列表 |\n",
+                "| 5 | BuiltIn | bool | M | 是否为内置计划 |",
+            )
+        );
+
+        // Quoted multi-line cell, pipe escaping, CRLF, and ragged trailing cells.
+        let messy = "A\tB\tC\r\n\"line1\nline2\"\ta|b\r\n\"say \"\"hi\"\"\"\tx\\|y\tz\r\n";
+        let edit = smart_paste("", &[], 0..0, messy).expect("messy tsv");
+        assert_eq!(
+            edit.replacement,
+            "| A | B | C |\n| --- | --- | --- |\n| line1<br>line2 | a\\|b |  |\n| say \"hi\" | x\\|y | z |"
+        );
+
+        // Pasting mid-line starts the table on a new line and pushes trailing text below.
+        let mid = "prefix suffix";
+        let edit = smart_paste(mid, &[], 7..7, "H1\tH2\n1\t2").expect("mid-line tsv");
+        assert_eq!(
+            edit.replacement,
+            "\n| H1 | H2 |\n| --- | --- |\n| 1 | 2 |\n"
+        );
+        assert_eq!(
+            edit.selection,
+            Selection::caret(7 + edit.replacement.len() - 1)
+        );
+
+        // Inside a blockquote/callout, every row inherits the quote prefix.
+        let quote = "> [!note] Title\n> ";
+        let q_spans = markdown::parse(quote);
+        let edit = smart_paste(quote, &q_spans, quote.len()..quote.len(), "A\tB\n1\t2")
+            .expect("quoted tsv");
+        assert_eq!(edit.replacement, "| A | B |\n> | --- | --- |\n> | 1 | 2 |");
+
+        // Guardrails: tab-indented code, code blocks, frontmatter, existing tables, and GFM tables.
+        assert_eq!(
+            smart_paste("", &[], 0..0, "\tlet a = 1;\n\tlet b = 2;"),
+            None
+        );
+        let code = "```\n\n```";
+        let code_spans = markdown::parse(code);
+        assert_eq!(smart_paste(code, &code_spans, 4..4, "A\tB\n1\t2"), None);
+        let table = "| x | y |\n|---|---|\n| 1 | 2 |";
+        let t_spans = markdown::parse(table);
+        assert_eq!(smart_paste(table, &t_spans, 22..22, "A\tB\n1\t2"), None);
+        assert_eq!(
+            smart_paste("", &[], 0..0, "| a\tb | c |\n|---|---|\n| 1 | 2 |"),
+            None
+        );
     }
 
     #[test]

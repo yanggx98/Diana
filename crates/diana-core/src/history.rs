@@ -35,6 +35,7 @@ struct Entry {
 #[derive(Debug, Default)]
 pub struct History {
     undo: Vec<Entry>,
+    pub(crate) return_drop: Option<crate::block_edit::ReturnDrop>,
     redo: Vec<Entry>,
     /// Set by `break_group`, undo and redo: the next record starts a new entry.
     closed: bool,
@@ -43,6 +44,13 @@ pub struct History {
 impl History {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn last_single_edit(&self) -> Option<&Edit> {
+        match self.undo.last()?.edits.as_slice() {
+            [edit] => Some(edit),
+            _ => None,
+        }
     }
 
     /// Records an edit that has already been applied to the buffer.
@@ -54,6 +62,7 @@ impl History {
         kind: EditKind,
         now: Instant,
     ) {
+        self.return_drop = None;
         self.redo.clear();
         let joins = kind != EditKind::Other
             && !self.closed
@@ -83,6 +92,7 @@ impl History {
 
     /// Adds an edit to the last entry (one input-method composition is one step).
     pub fn extend_last(&mut self, edit: Edit, after: Selection) {
+        self.return_drop = None;
         if let Some(last) = self.undo.last_mut() {
             last.edits.push(edit);
             last.after = after;
@@ -104,6 +114,7 @@ impl History {
 
     pub fn clear(&mut self) {
         self.undo.clear();
+        self.return_drop = None;
         self.redo.clear();
         self.closed = false;
     }
@@ -117,6 +128,7 @@ impl History {
     /// resulting buffer.
     pub fn undo_with_range(&mut self, buffer: &mut Buffer) -> Option<(Selection, Range<usize>)> {
         let entry = self.undo.pop()?;
+        self.return_drop = None;
         let mut span: Option<(usize, usize)> = None;
         for edit in entry.edits.iter().rev() {
             let inv = edit.inverse();
@@ -141,6 +153,7 @@ impl History {
     /// in the resulting buffer.
     pub fn redo_with_range(&mut self, buffer: &mut Buffer) -> Option<(Selection, Range<usize>)> {
         let entry = self.redo.pop()?;
+        self.return_drop = None;
         let mut span: Option<(usize, usize)> = None;
         for edit in &entry.edits {
             buffer.apply(edit);

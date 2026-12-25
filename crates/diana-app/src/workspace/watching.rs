@@ -73,6 +73,9 @@ impl Workspace {
         if !edited.is_empty() && self.session.board().is_some() {
             self.refresh_board_note_previews(cx);
         }
+        if !edited.is_empty() && self.session.is_folder() {
+            self.refresh_open_folder(cx);
+        }
         self.refresh_tags_of(edited, cx);
     }
 

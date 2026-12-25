@@ -8,6 +8,12 @@ pub(super) struct WorkspaceAnimation {
     /// Smoothed vertical offset (in px) of the active-heading indicator bar in the outline.
     outline_indicator_y: Option<f32>,
     outline_indicator_target: f32,
+    /// Scroll handle for the outline panel so long outlines keep the active heading in view.
+    pub(super) outline_scroll: ScrollHandle,
+    /// Heading temporarily locked after clicking an outline item, cleared on manual scroll.
+    outline_lock: Option<usize>,
+    outline_lock_scroll_y: Option<Pixels>,
+    last_auto_scrolled_heading: Option<usize>,
     /// Minimal mode: 1 is on. The title bar, toolbar, status bar, sidebar and Git panel fold away
     /// with it (see `set_minimal`).
     pub(super) minimal: Anim,
@@ -27,6 +33,10 @@ impl WorkspaceAnimation {
             outline,
             outline_indicator_y: None,
             outline_indicator_target: 0.0,
+            outline_scroll: ScrollHandle::new(),
+            outline_lock: None,
+            outline_lock_scroll_y: None,
+            last_auto_scrolled_heading: None,
             minimal: Anim::new(MINIMAL_SECONDS),
             peek: Anim::new(PEEK_SECONDS),
             peek_close: None,
@@ -36,6 +46,69 @@ impl WorkspaceAnimation {
 
     pub(super) fn reset_indicator(&mut self) {
         self.outline_indicator_y = None;
+        self.outline_lock = None;
+        self.outline_lock_scroll_y = None;
+        self.last_auto_scrolled_heading = None;
+    }
+
+    pub(super) fn lock_outline_heading(&mut self, index: usize, scroll_y: Pixels) {
+        self.outline_lock = Some(index);
+        self.outline_lock_scroll_y = Some(scroll_y);
+    }
+
+    pub(super) fn clear_outline_lock(&mut self) {
+        self.outline_lock = None;
+        self.outline_lock_scroll_y = None;
+    }
+
+    pub(super) fn resolve_outline_heading(
+        &mut self,
+        spy_active: usize,
+        scroll_y: Pixels,
+        caret_scrolling: bool,
+    ) -> usize {
+        let Some(locked) = self.outline_lock else {
+            return spy_active;
+        };
+        if caret_scrolling {
+            self.outline_lock_scroll_y = Some(scroll_y);
+            return locked;
+        }
+        if self
+            .outline_lock_scroll_y
+            .is_some_and(|y| (scroll_y - y).abs() > px(2.0))
+        {
+            self.clear_outline_lock();
+            spy_active
+        } else {
+            locked
+        }
+    }
+
+    pub(super) fn auto_scroll_outline(&mut self, active: usize) {
+        if self.last_auto_scrolled_heading == Some(active) {
+            return;
+        }
+        let view_h = self.outline_scroll.bounds().size.height;
+        if view_h <= Pixels::ZERO {
+            return;
+        }
+        let max_scroll = self.outline_scroll.max_offset().y.max(Pixels::ZERO);
+        if max_scroll > Pixels::ZERO {
+            let row_top = px(active as f32 * OUTLINE_ROW_HEIGHT);
+            let row_bottom = row_top + px(OUTLINE_ROW_HEIGHT);
+            let margin = px(OUTLINE_ROW_HEIGHT);
+            let cur = self.outline_scroll.offset();
+            let cur_top = -cur.y;
+            if row_top < cur_top + margin {
+                let new_top = (row_top - margin).max(Pixels::ZERO);
+                self.outline_scroll.set_offset(gpui::point(cur.x, -new_top));
+            } else if row_bottom > cur_top + view_h - margin {
+                let new_top = (row_bottom + margin - view_h).min(max_scroll);
+                self.outline_scroll.set_offset(gpui::point(cur.x, -new_top));
+            }
+        }
+        self.last_auto_scrolled_heading = Some(active);
     }
 
     pub(super) fn target_indicator(&mut self, target: f32) -> f32 {
@@ -73,6 +146,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.animation.clear_outline_lock();
         if let Some(editor) = self.session.editor() {
             editor.read(cx).on_manual_scroll();
         }

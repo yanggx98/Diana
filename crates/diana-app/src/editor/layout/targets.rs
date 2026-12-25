@@ -53,18 +53,76 @@ impl EditorLayout {
     }
 
     /// Resolves the explicit [`diana_core::block_edit::DropTarget`] for a block drag at content
-    /// coordinate `y`. The document stays stationary during block drags, so hit-testing and the
-    /// painted drop indicator share exact 1:1 coordinates.
+    /// coordinate `y` (top-level / callout hit test with `x = 0`).
+    #[cfg(test)]
     pub fn hit_drop_target(
         &self,
         y: Pixels,
         from: usize,
         protect_front: bool,
     ) -> Option<diana_core::block_edit::DropTarget> {
+        self.hit_drop_target_at(point(Pixels::ZERO, y), from, protect_front)
+    }
+
+    /// Resolves the explicit [`diana_core::block_edit::DropTarget`] for a block drag at content
+    /// coordinate `local`. Dragging horizontally into a list item's content column (`local.x >=
+    /// list_line.x`) nests the block inside that list item.
+    pub fn hit_drop_target_at(
+        &self,
+        local: Point<Pixels>,
+        from: usize,
+        protect_front: bool,
+    ) -> Option<diana_core::block_edit::DropTarget> {
         use diana_core::block_edit::DropTarget;
+        let y = local.y;
         let moving = self.block_boxes.get(from)?;
         let moving_callout = self.callout_boxes.iter().any(|c| c.first == moving.first);
         let min_top_level = usize::from(protect_front);
+
+        // Helper: find the deepest enclosing list item above `before` (inside the same callout
+        // scope, if any) whose content column `list_text_x <= local.x`.
+        let nested_list_target = |before: usize, min_idx: usize| -> Option<DropTarget> {
+            if moving_callout || local.x <= Pixels::ZERO {
+                return None;
+            }
+            let above = (min_idx..before).rev().find(|&idx| idx != from)?;
+            let above_box = self.block_boxes.get(above)?;
+            if above_box.list_indent == 0 && !above_box.is_list_item {
+                return None;
+            }
+            // Collect the chain of ancestor list items from deepest to shallowest.
+            let mut max_depth = u8::MAX;
+            let mut candidates: Vec<(usize, Pixels)> = Vec::new();
+            let mut idx = above;
+            loop {
+                if idx != from
+                    && let Some(b) = self.block_boxes.get(idx)
+                {
+                    let is_callout = self.callout_boxes.iter().any(|c| c.first == b.first);
+                    if is_callout {
+                        break;
+                    }
+                    if b.list_indent == 0 && !b.is_list_item {
+                        break;
+                    }
+                    if b.is_list_item && b.list_indent < max_depth {
+                        candidates.push((idx, b.list_text_x));
+                        max_depth = b.list_indent;
+                        if b.list_indent <= 1 {
+                            break;
+                        }
+                    }
+                }
+                if idx == min_idx {
+                    break;
+                }
+                idx -= 1;
+            }
+            candidates
+                .into_iter()
+                .find(|&(_, text_x)| text_x > Pixels::ZERO && local.x >= text_x)
+                .map(|(list_item, _)| DropTarget::InsideList { list_item, before })
+        };
 
         // 1. Inside an unfolded callout card (unless dragging another callout).
         if !moving_callout
@@ -86,9 +144,13 @@ impl EditorLayout {
             }
             let children = &self.block_boxes[callout_idx + 1..group_end];
             let offset = children.partition_point(|b| (b.top + b.bottom) * 0.5 < y);
+            let before = callout_idx + 1 + offset;
+            if let Some(target) = nested_list_target(before, callout_idx + 1) {
+                return Some(target);
+            }
             return Some(DropTarget::InsideCallout {
                 callout: callout_idx,
-                before: callout_idx + 1 + offset,
+                before,
             });
         }
 
@@ -104,23 +166,26 @@ impl EditorLayout {
                     group_end += 1;
                 }
                 if (c.top + c.bottom) * 0.5 >= y {
-                    return Some(DropTarget::TopLevel {
-                        before: i.max(min_top_level),
-                    });
+                    let before = i.max(min_top_level);
+                    return Some(
+                        nested_list_target(before, min_top_level)
+                            .unwrap_or(DropTarget::TopLevel { before }),
+                    );
                 }
                 i = group_end;
             } else {
                 if (b.top + b.bottom) * 0.5 >= y {
-                    return Some(DropTarget::TopLevel {
-                        before: i.max(min_top_level),
-                    });
+                    let before = i.max(min_top_level);
+                    return Some(
+                        nested_list_target(before, min_top_level)
+                            .unwrap_or(DropTarget::TopLevel { before }),
+                    );
                 }
                 i += 1;
             }
         }
-        Some(DropTarget::TopLevel {
-            before: self.block_boxes.len().max(min_top_level),
-        })
+        let before = self.block_boxes.len().max(min_top_level);
+        Some(nested_list_target(before, min_top_level).unwrap_or(DropTarget::TopLevel { before }))
     }
 
     /// Returns `(callout_start_byte, first_line_to_shift)` when `target` drops inside a callout,
@@ -192,6 +257,42 @@ impl EditorLayout {
                     left,
                     right,
                     highlight_callout: Some(c.start),
+                })
+            }
+            DropTarget::InsideList { list_item, before } => {
+                let prev_bottom = before.checked_sub(1).and_then(|idx| {
+                    let prev = self.block_boxes.get(idx)?;
+                    let callout_bottom = self
+                        .callout_boxes
+                        .iter()
+                        .find(|c| c.first <= prev.first && prev.last <= c.last)
+                        .map(|c| c.bottom);
+                    Some(callout_bottom.unwrap_or(prev.bottom))
+                });
+                let next_top = self.block_boxes.get(before).map(|next| {
+                    self.callout_boxes
+                        .iter()
+                        .find(|c| c.first == next.first)
+                        .map_or(next.top, |c| c.top)
+                });
+                let y = match (prev_bottom, next_top) {
+                    (Some(pb), Some(nt)) => (pb + nt) * 0.5,
+                    (None, Some(nt)) => (nt - px(4.0)).max(px(1.0)),
+                    (Some(pb), None) => pb + px(4.0),
+                    (None, None) => px(2.0),
+                };
+                let parent_block = self.block_boxes.get(list_item)?;
+                let enclosing = self.enclosing_callout(parent_block);
+                let left = parent_block.list_text_x;
+                let right = match enclosing {
+                    Some(_) => (width - metrics.callout_padding_x).max(left + px(20.0)),
+                    None => width,
+                };
+                Some(DropIndicator {
+                    y,
+                    left,
+                    right,
+                    highlight_callout: enclosing.map(|c| c.start),
                 })
             }
             DropTarget::TopLevel { before } => {

@@ -1602,23 +1602,29 @@ fn switching_vault_replaces_the_tree_and_closes_the_note(cx: &mut TestAppContext
 }
 
 #[gpui::test]
-fn the_remembered_note_is_reopened_and_its_folders_unfolded(cx: &mut TestAppContext) {
-    let (f, cx) = open_vault(&[("Work/Deep/x.md", b"x"), ("y.md", b"y")], cx);
+fn the_remembered_note_is_reopened_and_only_its_folders_unfolded(cx: &mut TestAppContext) {
+    let (f, cx) = open_vault(
+        &[
+            ("Work/Deep/x.md", b"x"),
+            ("Other/z.md", b"z"),
+            ("y.md", b"y"),
+        ],
+        cx,
+    );
     let path = f.dir.path().join("Work").join("Deep").join("x.md");
+    let work = f.dir.path().join("Work");
+    let deep = work.join("Deep");
+    let other = f.dir.path().join("Other");
     f.ws.update(cx, |w, cx| {
-        w.sidebar.expanded.clear();
+        assert!(w.sidebar.expanded.is_empty());
         w.restore = Some(path.clone());
         w.reload(cx);
     });
     cx.run_until_parked();
     f.ws.read_with(cx, |w, _| {
         assert_eq!(w.session.selected().map(|n| n.title.as_str()), Some("x"));
-        assert!(w.sidebar.expanded.contains(&f.dir.path().join("Work")));
-        assert!(
-            w.sidebar
-                .expanded
-                .contains(&f.dir.path().join("Work").join("Deep"))
-        );
+        assert_eq!(w.sidebar.expanded, HashSet::from([work, deep]));
+        assert!(!w.sidebar.expanded.contains(&other));
         assert!(w.restore.is_none());
     });
 }
@@ -2107,11 +2113,47 @@ fn down_moves_the_selection_and_tab_accepts(cx: &mut TestAppContext) {
 #[gpui::test]
 fn up_wraps_to_the_last_command(cx: &mut TestAppContext) {
     let (_f, editor, cx) = open_and_type("x ", "/", cx);
-    // inline-only after text: image, link, emoji; Up from the first is the last (Emoji)
+    let expected = format!(
+        "x {}",
+        editor.read_with(cx, |e, cx| e.quick_insert_context(cx).format_datetime())
+    );
+    // inline-only after text ends with Date & time; Up from the first wraps to the last
     cx.simulate_keystrokes("up");
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
-    assert_eq!(editor_text(&editor, cx), "x ");
+    assert_eq!(editor_text(&editor, cx), expected);
+}
+
+#[gpui::test]
+fn quick_insert_popover_opens_filters_and_inserts(cx: &mut TestAppContext) {
+    let (f, editor, cx) = open_and_type("Plan ", "{date+1d", cx);
+    let expected_date = editor.read_with(cx, |e, cx| {
+        let qctx = e.quick_insert_context(cx);
+        diana_core::quick_insert::resolve_token("date+1d", &qctx).unwrap()
+    });
+    assert!(f.ws.read_with(cx, |w, _| {
+        w.overlays
+            .quick_insert_menu
+            .as_ref()
+            .is_some_and(|m| m.matches.len() == 1 && m.matches[0].value == expected_date)
+    }));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(editor_text(&editor, cx), format!("Plan {expected_date}"));
+    assert!(f.ws.read_with(cx, |w, _| w.overlays.quick_insert_menu.is_none()));
+
+    // Unknown query auto-hides the popover without intercepting Enter.
+    for ch in " {unknown".chars() {
+        let mut buf = [0u8; 4];
+        let part = ch.encode_utf8(&mut buf);
+        cx.update(|window, cx| {
+            editor.update(cx, |e, cx| {
+                gpui::EntityInputHandler::replace_text_in_range(e, None, part, window, cx)
+            });
+        });
+    }
+    cx.run_until_parked();
+    assert!(f.ws.read_with(cx, |w, _| w.overlays.quick_insert_menu.is_none()));
 }
 
 #[gpui::test]
@@ -2418,4 +2460,309 @@ fn top_bar_left_pad_clears_macos_traffic_lights() {
     assert_eq!(top_bar_left_pad(true, true, 0.0), HEADER_PAD_X);
     // Windows and Linux put window buttons on the right.
     assert_eq!(top_bar_left_pad(false, false, 0.0), HEADER_PAD_X);
+}
+
+#[gpui::test]
+fn folder_toggle_animates_smoothly_and_reverses_mid_flight(cx: &mut TestAppContext) {
+    let (f, cx) = open_vault(&[("Work/a.md", b"a"), ("Work/b.md", b"b")], cx);
+    let work = f.dir.path().join("Work");
+    f.ws.update(cx, |w, cx| {
+        assert!(!w.sidebar.expanded.contains(&work));
+        assert!(w.sidebar.folder_anims.is_empty());
+
+        // Expand starts an animation from 0 -> 1.
+        w.toggle_folder(&work, cx);
+        assert!(w.sidebar.expanded.contains(&work));
+        assert!(w.sidebar.folder_anims.contains_key(&work));
+        assert!(w.sidebar.advance_animations(0.09));
+        let mid = w.sidebar.folder_anims[&work].eased();
+        assert!(mid > 0.0 && mid < 1.0, "mid={mid}");
+
+        // Collapsing mid-flight reverses smoothly from current progress.
+        w.toggle_folder(&work, cx);
+        assert!(!w.sidebar.expanded.contains(&work));
+        assert!(w.sidebar.advance_animations(0.05));
+        let reversed = w.sidebar.folder_anims[&work].eased();
+        assert!(
+            reversed < mid,
+            "reversed={reversed} should be less than mid={mid}"
+        );
+
+        // Settling removes the completed animation entry.
+        assert!(!w.sidebar.advance_animations(0.5));
+        assert!(w.sidebar.folder_anims.is_empty());
+    });
+}
+
+#[gpui::test]
+fn sidebar_notes_support_ctrl_and_shift_multiselect_and_multi_drag_move(cx: &mut TestAppContext) {
+    let (f, cx) = open_vault(
+        &[
+            ("a.md", b"[C](c.md)"),
+            ("b.md", b"B"),
+            ("c.md", b"C"),
+            ("d.md", b"D"),
+            ("dest/existing.md", b"E"),
+        ],
+        cx,
+    );
+    open_note(&f, "a.md", cx);
+
+    let ctrl_mod = gpui::Modifiers {
+        control: true,
+        ..Default::default()
+    };
+    let shift_mod = gpui::Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+    let ctrl_shift = gpui::Modifiers {
+        control: true,
+        shift: true,
+        ..Default::default()
+    };
+
+    // Ctrl+click on c.md selects both currently open a.md and c.md without navigating away.
+    f.ws.update(cx, |w, cx| {
+        w.click_tree_note(note(&f, "c.md"), ctrl_mod, cx);
+        assert_eq!(w.session.selected(), Some(&note(&f, "a.md")));
+        assert_eq!(
+            w.sidebar.selected_notes,
+            HashSet::from([note(&f, "a.md").path, note(&f, "c.md").path])
+        );
+
+        // Ctrl+click again on c.md toggles it back off.
+        w.click_tree_note(note(&f, "c.md"), ctrl_mod, cx);
+        assert_eq!(
+            w.sidebar.selected_notes,
+            HashSet::from([note(&f, "a.md").path])
+        );
+
+        // Plain click selects b.md as anchor and clears multi-select.
+        w.click_tree_note(note(&f, "b.md"), gpui::Modifiers::default(), cx);
+        assert!(w.sidebar.selected_notes.is_empty());
+    });
+    cx.run_until_parked();
+
+    // Shift+click on d.md selects b.md, c.md, d.md (in visible display order).
+    f.ws.update(cx, |w, cx| {
+        w.click_tree_note(note(&f, "d.md"), shift_mod, cx);
+        let selected: Vec<String> = w
+            .selected_tree_notes()
+            .into_iter()
+            .map(|n| n.title)
+            .collect();
+        assert_eq!(selected, vec!["b", "c", "d"]);
+
+        // Ctrl+Shift+click on a.md keeps the range and adds a.md..=b.md.
+        w.click_tree_note(note(&f, "a.md"), ctrl_shift, cx);
+        assert_eq!(w.sidebar.selected_notes.len(), 4);
+    });
+
+    // Drag-move selected notes [a.md, c.md] into dest/ in one batch.
+    let dest = f.dir.path().join("dest");
+    let dragged = DraggedTreeItem::Notes(vec![note(&f, "a.md"), note(&f, "c.md")]);
+    assert!(dragged.can_move_to(&dest));
+    f.ws.update(cx, |w, cx| {
+        w.sidebar.selected_notes = HashSet::from([note(&f, "a.md").path, note(&f, "c.md").path]);
+        w.perform_move_tree_item(dragged, dest.clone(), cx);
+    });
+    cx.run_until_parked();
+
+    assert!(dest.join("a.md").exists());
+    assert!(dest.join("c.md").exists());
+    assert!(!f.dir.path().join("a.md").exists());
+    assert!(!f.dir.path().join("c.md").exists());
+    // Link `[C](c.md)` stays valid because both moved into dest/.
+    assert_eq!(fs::read_to_string(dest.join("a.md")).unwrap(), "[C](c.md)");
+    // Multi-selection follows the moved paths.
+    f.ws.read_with(cx, |w, _| {
+        assert_eq!(
+            w.sidebar.selected_notes,
+            HashSet::from([dest.join("a.md"), dest.join("c.md")])
+        );
+    });
+
+    // Batch-trashing multiple selected notes removes them all cleanly.
+    f.ws.update(cx, |w, cx| {
+        let notes = w.selected_tree_notes();
+        assert_eq!(notes.len(), 2);
+        w.overlays.delete_notes = Some(notes);
+        w.commit_delete_notes(cx);
+    });
+    cx.run_until_parked();
+    assert!(!dest.join("a.md").exists());
+    assert!(!dest.join("c.md").exists());
+    f.ws.read_with(cx, |w, _| {
+        assert!(w.sidebar.selected_notes.is_empty());
+    });
+}
+
+#[gpui::test]
+fn expand_all_and_collapse_all_folders_animate_and_respect_search_mode(cx: &mut TestAppContext) {
+    let (f, cx) = open_vault(&[("Work/Deep/a.md", b"a"), ("Personal/b.md", b"b")], cx);
+    let work = f.dir.path().join("Work");
+    let deep = work.join("Deep");
+    let personal = f.dir.path().join("Personal");
+
+    f.ws.update(cx, |w, cx| {
+        // Initial state keeps all folders collapsed until a note is restored or expanded.
+        assert!(w.sidebar.expanded.is_empty());
+
+        // Expand all opens every folder (including nested ones) and schedules animations.
+        w.expand_all_folders(cx);
+        assert_eq!(
+            w.sidebar.expanded,
+            HashSet::from([work.clone(), deep.clone(), personal.clone()])
+        );
+        assert_eq!(w.sidebar.folder_anims.len(), 3);
+        assert!(!w.sidebar.advance_animations(0.5));
+        assert!(w.sidebar.folder_anims.is_empty());
+
+        // Collapse all closes every folder and animates them smoothly.
+        w.collapse_all_folders(cx);
+        assert!(w.sidebar.expanded.is_empty());
+        assert_eq!(w.sidebar.folder_anims.len(), 3);
+        assert!(w.sidebar.advance_animations(0.09));
+        assert!(!w.sidebar.advance_animations(0.5));
+        assert!(w.sidebar.folder_anims.is_empty());
+
+        // In search mode, collapse-all and expand-all only touch `search_collapsed`.
+        w.sidebar.query = "a".into();
+        w.collapse_all_folders(cx);
+        assert!(w.sidebar.expanded.is_empty());
+        assert!(w.sidebar.search_collapsed.contains(&work));
+        assert!(w.sidebar.search_collapsed.contains(&deep));
+        w.expand_all_folders(cx);
+        assert!(w.sidebar.search_collapsed.is_empty());
+    });
+}
+
+#[gpui::test]
+fn folder_view_opens_scans_toggles_scope_and_persists_preferences(cx: &mut TestAppContext) {
+    let (f, cx) = open_vault(
+        &[
+            ("Work/README.md", b"# Work Hub\nOverview summary line.\n"),
+            ("Work/Deep/Spec.md", b"Design notes #rust #work/spec\n"),
+            ("Root.md", b"Top level note"),
+        ],
+        cx,
+    );
+    let root = f.dir.path().to_path_buf();
+    let work = root.join("Work");
+
+    // Open Work folder overview page.
+    f.ws.update(cx, |w, cx| w.select_folder(work.clone(), cx));
+    cx.run_until_parked();
+
+    let view = f.ws.read_with(cx, |w, _| {
+        assert!(w.session.is_folder());
+        assert_eq!(w.session.folder_path(), Some(work.as_path()));
+        w.session.folder_view().cloned().unwrap()
+    });
+
+    view.read_with(cx, |v, _| {
+        let snap = v.snapshot();
+        assert!(snap.loaded_meta);
+        assert_eq!(snap.breadcrumbs.len(), 2);
+        assert_eq!(snap.subfolders.len(), 1);
+        assert_eq!(snap.notes.len(), 1);
+        assert_eq!(snap.readme.as_ref().unwrap().note.title, "README");
+        assert!(snap.readme.as_ref().unwrap().preview.contains("Overview"));
+        assert_eq!(v.layout(), diana_core::folder_view::FolderLayout::Grid);
+        assert_eq!(v.sort(), diana_core::folder_view::FolderSort::NameAsc);
+    });
+
+    // Toggle recursive scope -> includes Deep/Spec.md and aggregates its tags.
+    view.update(cx, |v, cx| v.toggle_scope(cx));
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        let snap = v.snapshot();
+        assert_eq!(snap.scope, diana_core::folder_view::FolderScope::Recursive);
+        assert_eq!(snap.notes.len(), 2);
+        assert!(snap.tags.iter().any(|t| t.tag == "rust"));
+    });
+
+    // Changing layout and sort updates workspace preferences.
+    view.update(cx, |v, cx| {
+        v.set_layout(diana_core::folder_view::FolderLayout::List, cx);
+        v.set_sort(diana_core::folder_view::FolderSort::ModifiedDesc, cx);
+    });
+    cx.run_until_parked();
+    f.ws.read_with(cx, |w, _| {
+        assert_eq!(w.folder_layout, diana_core::folder_view::FolderLayout::List);
+        assert_eq!(
+            w.folder_sort,
+            diana_core::folder_view::FolderSort::ModifiedDesc
+        );
+    });
+
+    // Opening the vault root reuses the same FolderView with persisted layout & sort.
+    f.ws.update(cx, |w, cx| w.select_folder(root.clone(), cx));
+    cx.run_until_parked();
+    f.ws.read_with(cx, |w, cx| {
+        let root_view = w.session.folder_view().unwrap().read(cx);
+        assert!(root_view.is_root());
+        assert_eq!(
+            root_view.layout(),
+            diana_core::folder_view::FolderLayout::List
+        );
+        assert_eq!(
+            root_view.sort(),
+            diana_core::folder_view::FolderSort::ModifiedDesc
+        );
+    });
+}
+
+#[gpui::test]
+fn folder_view_flushes_dirty_note_and_follows_rename_and_delete(cx: &mut TestAppContext) {
+    let (f, cx) = open_vault(&[("Work/a.md", b"initial")], cx);
+    let root = f.dir.path().to_path_buf();
+    let work = root.join("Work");
+    let note = Note {
+        path: work.join("a.md"),
+        title: "a".into(),
+    };
+
+    // Open note and edit without saving yet.
+    f.ws.update(cx, |w, cx| w.select_note(note.clone(), cx));
+    cx.run_until_parked();
+    let editor =
+        f.ws.read_with(cx, |w, _| w.session.editor().cloned().unwrap());
+    editor.update(cx, |e, cx| e.insert_text(" edited", cx));
+    assert!(editor.read_with(cx, |e, _| e.doc().is_modified()));
+
+    // Switching to Folder View flushes the dirty note first, then opens the folder page.
+    f.ws.update(cx, |w, cx| w.select_folder(work.clone(), cx));
+    cx.run_until_parked();
+    assert_eq!(
+        fs::read_to_string(work.join("a.md")).unwrap(),
+        " editedinitial"
+    );
+    assert_eq!(
+        f.ws.read_with(cx, |w, _| w.session.folder_path().map(Path::to_path_buf)),
+        Some(work.clone())
+    );
+
+    // Renaming the open folder relocates Folder View in place.
+    f.ws.update(cx, |w, cx| {
+        w.perform_rename_folder(work.clone(), "Projects".into(), cx)
+    });
+    cx.run_until_parked();
+    let projects = root.join("Projects");
+    assert_eq!(
+        f.ws.read_with(cx, |w, _| w.session.folder_path().map(Path::to_path_buf)),
+        Some(projects.clone())
+    );
+
+    // Trashing the open folder falls back safely to the surviving vault root.
+    f.ws.update(cx, |w, cx| {
+        w.overlays.delete_folder = Some(projects.clone());
+        w.commit_delete_folder(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        f.ws.read_with(cx, |w, _| w.session.folder_path().map(Path::to_path_buf)),
+        Some(root)
+    );
 }

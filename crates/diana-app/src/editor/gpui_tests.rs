@@ -36,13 +36,13 @@ fn redraw(cx: &mut VisualTestContext) {
 fn live_block_actions_and_handle_click(cx: &mut TestAppContext) {
     let (editor, cx) = setup_live("# First\n\n# Second\n", cx);
     cx.simulate_keystrokes("alt-down");
-    assert_eq!(text(&editor, cx), "# Second\n\n# First\n");
+    assert_eq!(text(&editor, cx), "# Second\n# First\n");
     cx.simulate_keystrokes("alt-up");
-    assert_eq!(text(&editor, cx), "# First\n\n# Second\n");
+    assert_eq!(text(&editor, cx), "# First\n# Second\n");
     editor.update(cx, |e, cx| e.delete_block(1, cx));
     assert_eq!(text(&editor, cx), "# First\n");
     editor.update(cx, |e, _| assert!(e.doc.undo()));
-    assert_eq!(text(&editor, cx), "# First\n\n# Second\n");
+    assert_eq!(text(&editor, cx), "# First\n# Second\n");
     redraw(cx);
     let position = editor.read_with(cx, |e, _| {
         e.last_bounds.unwrap().origin + point(px(-10.0), px(5.0))
@@ -194,7 +194,27 @@ fn block_drag_commits_once_and_escape_and_reload_cancel(cx: &mut TestAppContext)
         assert!(e.block_drag.is_none());
         assert_eq!(e.drag_motion.offset(1, settled()), Pixels::ZERO);
     });
-    assert_eq!(text(&editor, cx), "# Second\n\n# Third\n\n# First\n");
+    assert_eq!(text(&editor, cx), "# Second\n\n# Third\n# First\n");
+    cx.dispatch_action(Undo);
+    assert_eq!(text(&editor, cx), original);
+}
+
+#[gpui::test]
+fn list_paragraph_has_its_own_handle_and_can_be_dragged_out(cx: &mut TestAppContext) {
+    let original = "- B\n\n  A\n- C\n\n# D\n";
+    let (editor, cx) = setup_live(original, cx);
+    settle(cx);
+    editor.update(cx, |e, cx| {
+        let layout = e.layout.as_ref().unwrap();
+        let (top, bottom) = layout.handle_band(&layout.block_boxes[1]);
+        let pos = e.last_bounds.unwrap().origin + point(px(-10.), (top + bottom) * 0.5);
+        assert!(matches!(
+            e.handle_under_pointer(pos),
+            Some(Handle::Block(1))
+        ));
+        e.move_block_to(1, block_edit::DropTarget::TopLevel { before: 4 }, cx);
+    });
+    assert_eq!(text(&editor, cx), "- B\n- C\n\n# D\nA\n");
     cx.dispatch_action(Undo);
     assert_eq!(text(&editor, cx), original);
 }
@@ -3288,4 +3308,438 @@ fn editable_canvas_svg_shows_hover_edit_button_while_plain_svg_does_not(cx: &mut
         editor.update(cx, |e, _| e.take_enlarged()).is_some(),
         "double-click on a canvas picture must still open the lightbox"
     );
+}
+
+#[gpui::test]
+fn pasting_tsv_converts_to_gfm_table_in_live_and_source_and_paste_plain_stays_raw(
+    cx: &mut TestAppContext,
+) {
+    let tsv = "ID\t字段\t类型\n0\tScheduleHandle\toctstr\n1\tBuiltIn\tbool\n";
+    let expected = "| ID | 字段 | 类型 |\n| --- | --- | --- |\n| 0 | ScheduleHandle | octstr |\n| 1 | BuiltIn | bool |";
+
+    // Live mode: Ctrl+V converts TSV into a rendered GFM table in one undo step.
+    let (editor, cx) = setup_live("", cx);
+    cx.write_to_clipboard(ClipboardItem::new_string(tsv.to_owned()));
+    cx.dispatch_action(Paste);
+    settle(cx);
+    assert_eq!(text_of(&editor, cx), expected);
+    assert_eq!(
+        editor.read_with(cx, |e, _| e.layout.as_ref().unwrap().table_boxes.len()),
+        1
+    );
+    cx.dispatch_action(Undo);
+    assert_eq!(text_of(&editor, cx), "");
+
+    // Ctrl+Shift+V (PastePlain) keeps the raw TSV verbatim.
+    cx.dispatch_action(PastePlain);
+    assert_eq!(text_of(&editor, cx), tsv);
+
+    // Source mode: Ctrl+V also converts TSV outside code blocks, but keeps code blocks verbatim.
+    let (src_editor, src_cx) = setup("", cx);
+    src_cx.write_to_clipboard(ClipboardItem::new_string(tsv.to_owned()));
+    src_cx.dispatch_action(Paste);
+    assert_eq!(text_of(&src_editor, src_cx), expected);
+
+    let (code_editor, code_cx) = setup("```\n\n```", cx);
+    code_editor.update(code_cx, |e, _| {
+        e.doc_mut().set_selection(diana_core::Selection::caret(4));
+    });
+    code_cx.write_to_clipboard(ClipboardItem::new_string(tsv.to_owned()));
+    code_cx.dispatch_action(Paste);
+    assert_eq!(text_of(&code_editor, code_cx), format!("```\n{tsv}\n```"));
+}
+
+#[gpui::test]
+fn adjacent_callouts_render_as_two_separate_cards_and_blocks_drag_into_list_items(
+    cx: &mut TestAppContext,
+) {
+    // Adjacent callouts without a blank line must render as two distinct callout boxes.
+    let callouts = "> [!tip] First\n> body 1\n> [!note] Second\n> body 2\n";
+    let (editor, cx) = setup_live(callouts, cx);
+    let end = editor.read_with(cx, |e, _| e.doc().text().len());
+    caret_to(&editor, end, cx);
+    settle(cx);
+    editor.read_with(cx, |e, _| {
+        let layout = e.layout.as_ref().unwrap();
+        assert_eq!(layout.callout_boxes.len(), 2);
+        assert_eq!(layout.callout_boxes[0].title, "First");
+        assert_eq!(layout.callout_boxes[1].title, "Second");
+        assert!(layout.callout_boxes[1].top > layout.callout_boxes[0].bottom);
+    });
+
+    // Dragging a block horizontally into a list item's text column targets InsideList with an
+    // indented drop indicator and nests the block inside the list item on drop.
+    let list_doc = "- Item 1\n- Item 2\n```rust\nfn main() {}\n```\n";
+    let (editor, cx) = setup_live(list_doc, cx);
+    settle(cx);
+    let (target_nested, target_top) = editor.read_with(cx, |e, _| {
+        let layout = e.layout.as_ref().unwrap();
+        let metrics = BlockMetrics::new(px(15.0));
+        let editor_w = e.last_bounds.unwrap().size.width;
+        let item1 = &layout.block_boxes[0];
+        let item2 = &layout.block_boxes[1];
+        let mid_y = (item1.bottom + item2.top) * 0.5;
+        let item1_x = item1.list_text_x;
+        assert!(item1_x > Pixels::ZERO);
+
+        let nested = layout
+            .hit_drop_target_at(gpui::point(item1_x + px(12.0), mid_y), 2, false)
+            .unwrap();
+        assert_eq!(
+            nested,
+            block_edit::DropTarget::InsideList {
+                list_item: 0,
+                before: 1,
+            }
+        );
+        let ind = layout
+            .drop_indicator(nested, editor_w, &metrics, Pixels::ZERO)
+            .unwrap();
+        assert_eq!(ind.left, item1_x);
+
+        let top = layout
+            .hit_drop_target_at(gpui::point(px(2.0), mid_y), 2, false)
+            .unwrap();
+        assert_eq!(top, block_edit::DropTarget::TopLevel { before: 1 });
+        (nested, top)
+    });
+    let _ = target_top;
+    editor.update(cx, |e, cx| e.move_block_to(2, target_nested, cx));
+    assert_eq!(
+        text_of(&editor, cx),
+        "- Item 1\n  ```rust\n  fn main() {}\n  ```\n- Item 2\n"
+    );
+}
+
+#[gpui::test]
+fn mouse_drag_after_stale_layout_edit_never_panics_on_cjk_char_boundary(cx: &mut TestAppContext) {
+    // Reproduce the crash where auto-spacing inserts a space on line 0 during `on_mouse_down`
+    // (leaving `self.layout` one version behind while shifting `'。'` by +1 byte) and a mouse
+    // move fires before the next paint frame.
+    let (editor, cx) = setup_live("第1\n测试中文句号。", cx);
+    caret_to(&editor, "第1".len(), cx);
+    cx.simulate_input("章");
+    redraw(cx);
+
+    let (line1_mid, line1_end) = editor.read_with(cx, |e, _| {
+        let bounds = e.last_bounds.unwrap();
+        let layout = e.layout.as_ref().unwrap();
+        let line1 = &layout.lines[1];
+        let y = bounds.origin.y + line1.y + line1.line_height * 0.5;
+        (
+            point(bounds.origin.x + px(12.0), y),
+            point(bounds.origin.x + px(400.0), y),
+        )
+    });
+
+    // Trigger `on_mouse_down` on line 1 (which runs auto-space on line 0 -> `"第 1 章\n测试中文句号。"`,
+    // bumping `version` ahead of `layout_version`) and immediately drag to the end of line 1
+    // before GPUI has repainted the layout.
+    editor.update_in(cx, |e, window, cx| {
+        let down = gpui::MouseDownEvent {
+            button: MouseButton::Left,
+            position: line1_mid,
+            modifiers: Modifiers::none(),
+            click_count: 1,
+            first_mouse: false,
+        };
+        e.on_mouse_down(&down, window, cx);
+        assert_ne!(e.layout_version, e.version);
+        // Verify the stale layout's raw offset actually falls inside the multi-byte `'。'`.
+        let raw_stale = e
+            .layout
+            .as_ref()
+            .unwrap()
+            .index_for_position(line1_end - e.last_bounds.unwrap().origin);
+        assert!(
+            !e.doc.text().is_char_boundary(raw_stale),
+            "expected stale raw offset {raw_stale} to land inside a multi-byte char in {:?}",
+            e.doc.text()
+        );
+        let drag = e.drag.expect("drag started");
+        e.last_mouse = line1_end;
+        e.extend_drag(drag, cx);
+        // Even direct hit-testing against a stale layout always returns a valid char boundary.
+        let idx = e.index_for_mouse(line1_end);
+        assert!(e.doc.text().is_char_boundary(idx));
+        let sel = e.doc.selection();
+        assert!(e.doc.text().is_char_boundary(sel.anchor));
+        assert!(e.doc.text().is_char_boundary(sel.head));
+    });
+    assert_eq!(text_of(&editor, cx), "第 1 章\n测试中文句号。");
+}
+
+#[gpui::test]
+fn deleting_blank_line_above_table_keeps_table_rendered(cx: &mut TestAppContext) {
+    let original = concat!(
+        "ScheduleTypeFeatures 定义了 Schedule 支持哪些配置方式。\n",
+        "\n",
+        "| Bit | Mask | 名称 | 含义 |\n",
+        "| --- | --- | --- | --- |\n",
+        "| 0 | 0x01 | SupportsPresets | 支持切换到指定预设 |\n",
+    );
+    let (editor, cx) = setup_live(original, cx);
+    let blank_pos = "ScheduleTypeFeatures 定义了 Schedule 支持哪些配置方式。\n".len();
+    caret_to(&editor, blank_pos, cx);
+    cx.dispatch_action(Backspace);
+    redraw(cx);
+    editor.read_with(cx, |e, _| {
+        let layout = e.layout.as_ref().unwrap();
+        assert!(layout.lines[0].table.is_none());
+        assert!(layout.lines[1].table.is_some());
+        assert_eq!(layout.lines[1].cells.len(), 4);
+        assert!(layout.lines[2].table.as_ref().is_some_and(|t| t.delimiter));
+        assert!(layout.lines[3].table.is_some());
+        assert_eq!(layout.lines[3].cells.len(), 4);
+        assert_eq!(layout.table_boxes.len(), 1);
+    });
+
+    // A table immediately following a blockquote without a blank line must stay outside the
+    // blockquote, keep its own top handle band spacing, and get its own table box and block box.
+    let quote_then_table = concat!(
+        "引子：\n",
+        "> 《刻度》\n",
+        "> 七岁和八岁之间，刚好放得下三本漫画。\n",
+        "| 观察项 | 结果 |\n",
+        "| --- | --- |\n",
+        "| 是否获得新的用户输入 | 否 |\n",
+    );
+    let (editor, cx) = setup_live(quote_then_table, cx);
+    editor.read_with(cx, |e, _| {
+        let layout = e.layout.as_ref().unwrap();
+        assert_eq!(layout.lines[1].quote, 1);
+        assert_eq!(layout.lines[2].quote, 1);
+        assert_eq!(layout.lines[3].quote, 0);
+        assert!(layout.lines[3].table.is_some());
+        assert!(layout.lines[3].table_handle_band > Pixels::ZERO);
+        assert_eq!(layout.table_boxes.len(), 1);
+        assert_eq!(layout.block_boxes.len(), 3);
+    });
+}
+
+#[gpui::test]
+fn smart_expand_and_shrink_selection_round_trip_and_reset(cx: &mut TestAppContext) {
+    let body = concat!(
+        "---\n",
+        "title: Spec\n",
+        "---\n",
+        "# Guide\n\n",
+        "今天看了**[Diana 设计文档](https://example.com)**，感觉很不错。明天继续写代码。\n\n",
+        "Outro\n",
+    );
+    let (editor, cx) = setup_live(body, cx);
+    let caret = body.find("Diana").unwrap() + 2;
+    caret_to(&editor, caret, cx);
+
+    let selected = |editor: &gpui::Entity<Editor>, cx: &VisualTestContext| {
+        editor.read_with(cx, |e, _| e.selected_text().map(str::to_owned))
+    };
+
+    // Expand step-by-step via keyboard shortcut all the way to the visible document body.
+    let expected = [
+        "Diana",
+        "Diana 设计文档",
+        "[Diana 设计文档](https://example.com)",
+        "**[Diana 设计文档](https://example.com)**",
+        "今天看了**[Diana 设计文档](https://example.com)**，感觉很不错。",
+        "今天看了**[Diana 设计文档](https://example.com)**，感觉很不错。明天继续写代码。",
+        "# Guide\n\n今天看了**[Diana 设计文档](https://example.com)**，感觉很不错。明天继续写代码。\n\nOutro",
+        "# Guide\n\n今天看了**[Diana 设计文档](https://example.com)**，感觉很不错。明天继续写代码。\n\nOutro\n",
+    ];
+    for want in expected {
+        cx.simulate_keystrokes("alt-shift-right");
+        assert_eq!(selected(&editor, cx).as_deref(), Some(want));
+    }
+
+    // Expanding past the visible document body is a no-op (hidden front matter stays untouched).
+    cx.simulate_keystrokes("alt-shift-right");
+    assert_eq!(
+        selected(&editor, cx).as_deref(),
+        Some(expected[expected.len() - 1])
+    );
+
+    // Shrink step-by-step back down to the exact original caret.
+    for want in expected[..expected.len() - 1].iter().rev() {
+        cx.simulate_keystrokes("alt-shift-left");
+        assert_eq!(selected(&editor, cx).as_deref(), Some(*want));
+    }
+    cx.simulate_keystrokes("alt-shift-left");
+    assert_eq!(
+        editor.read_with(cx, |e, _| e.doc().selection()),
+        Selection::caret(caret)
+    );
+
+    // Manual caret movement clears the shrink history stack.
+    cx.simulate_keystrokes("alt-shift-right");
+    assert_eq!(selected(&editor, cx).as_deref(), Some("Diana"));
+    cx.simulate_keystrokes("right");
+    let after_right = editor.read_with(cx, |e, _| e.doc().selection());
+    cx.simulate_keystrokes("alt-shift-left");
+    assert_eq!(
+        editor.read_with(cx, |e, _| e.doc().selection()),
+        after_right
+    );
+
+    // Source mode also expands structurally and reaches byte 0 (including front matter).
+    editor.update(cx, |e, cx| e.set_live(false, cx));
+    caret_to(&editor, caret, cx);
+    for _ in 0..16 {
+        cx.simulate_keystrokes("alt-shift-right");
+    }
+    assert_eq!(selected(&editor, cx).as_deref(), Some(body));
+}
+
+#[gpui::test]
+fn smart_expand_selection_in_callout_does_not_stall(cx: &mut TestAppContext) {
+    let body = "> [!tip] Custom Title\n> First line\n> Second line\n\nAfter\n";
+    let (editor, cx) = setup_live(body, cx);
+    let caret = body.find("Title").unwrap() + 1;
+    caret_to(&editor, caret, cx);
+
+    let selected = |editor: &gpui::Entity<Editor>, cx: &VisualTestContext| {
+        editor.read_with(cx, |e, _| e.selected_text().map(str::to_owned))
+    };
+
+    cx.simulate_keystrokes("alt-shift-right");
+    assert_eq!(selected(&editor, cx).as_deref(), Some("Title"));
+    cx.simulate_keystrokes("alt-shift-right");
+    assert_eq!(selected(&editor, cx).as_deref(), Some("Custom Title"));
+    cx.simulate_keystrokes("alt-shift-right");
+    assert_eq!(
+        selected(&editor, cx).as_deref(),
+        Some("> [!tip] Custom Title\n> First line\n> Second line")
+    );
+    cx.simulate_keystrokes("alt-shift-right");
+    assert_eq!(selected(&editor, cx).as_deref(), Some(body));
+}
+
+#[gpui::test]
+fn quick_insert_auto_expands_with_two_step_undo_and_source_mode(cx: &mut TestAppContext) {
+    let (editor, cx) = setup_live("", cx);
+    editor.update(cx, |e, _| {
+        e.set_note_meta(Some("Weekly Plan".into()), Some("📅 Weekly Plan".into()));
+    });
+
+    let type_chars = |editor: &gpui::Entity<Editor>, s: &str, cx: &mut VisualTestContext| {
+        for ch in s.chars() {
+            let mut buf = [0u8; 4];
+            let part = ch.encode_utf8(&mut buf);
+            cx.update(|window, cx| {
+                editor.update(cx, |e, cx| e.replace_text_in_range(None, part, window, cx));
+            });
+        }
+    };
+
+    // Typing `{title}` expands immediately on `}`, and one Undo restores `{title}`.
+    type_chars(&editor, "{title}", cx);
+    assert_eq!(text(&editor, cx), "Weekly Plan");
+    cx.dispatch_action(Undo);
+    assert_eq!(text(&editor, cx), "{title}");
+    cx.dispatch_action(Undo);
+    assert_eq!(text(&editor, cx), "");
+
+    // Full-width CJK braces expand identically.
+    type_chars(&editor, "｛filename｝", cx);
+    assert_eq!(text(&editor, cx), "📅 Weekly Plan");
+
+    // Date and date-offset tokens expand using the active format settings.
+    let expected_date = editor.read_with(cx, |e, cx| {
+        let qctx = e.quick_insert_context(cx);
+        diana_core::quick_insert::resolve_token("date+1d", &qctx).unwrap()
+    });
+    editor.update(cx, |e, cx| {
+        e.set_document(Document::from_bytes(b"").unwrap(), cx);
+    });
+    type_chars(&editor, "{date+1d}", cx);
+    assert_eq!(text(&editor, cx), expected_date);
+
+    // Source mode allows expanding tokens inside YAML front matter.
+    let fm = "---\ntitle: \n---\nBody\n";
+    editor.update(cx, |e, cx| {
+        e.set_document(Document::from_bytes(fm.as_bytes()).unwrap(), cx);
+        e.set_live(false, cx);
+    });
+    let caret = fm.find("title: ").unwrap() + "title: ".len();
+    caret_to(&editor, caret, cx);
+    type_chars(&editor, "{title}", cx);
+    assert_eq!(text(&editor, cx), "---\ntitle: Weekly Plan\n---\nBody\n");
+
+    // Code blocks never auto-expand.
+    let code = "```\n\n```\n";
+    editor.update(cx, |e, cx| {
+        e.set_document(Document::from_bytes(code.as_bytes()).unwrap(), cx);
+        e.set_live(true, cx);
+    });
+    caret_to(&editor, 4, cx);
+    type_chars(&editor, "{title}", cx);
+    assert_eq!(text(&editor, cx), "```\n{title}\n```\n");
+
+    // Disabling QuickInsert suppresses both auto-expansion and `{` triggers.
+    cx.update(|_, cx| {
+        cx.set_global(QuickInsert(diana_core::quick_insert::QuickInsertConfig {
+            enabled: false,
+            ..Default::default()
+        }));
+    });
+    editor.update(cx, |e, cx| {
+        e.set_document(Document::from_bytes(b"").unwrap(), cx);
+    });
+    type_chars(&editor, "{title", cx);
+    assert!(editor.read_with(cx, |e, _| e.quick_insert_trigger().is_none()));
+    type_chars(&editor, "}", cx);
+    assert_eq!(text(&editor, cx), "{title}");
+}
+
+#[gpui::test]
+fn quick_insert_live_trigger_escape_and_slash_date(cx: &mut TestAppContext) {
+    let (editor, cx) = setup_live("", cx);
+    editor.update(cx, |e, _| {
+        e.set_note_meta(Some("Daily Note".into()), Some("Daily Note".into()));
+    });
+
+    let type_chars = |editor: &gpui::Entity<Editor>, s: &str, cx: &mut VisualTestContext| {
+        for ch in s.chars() {
+            let mut buf = [0u8; 4];
+            let part = ch.encode_utf8(&mut buf);
+            cx.update(|window, cx| {
+                editor.update(cx, |e, cx| e.replace_text_in_range(None, part, window, cx));
+            });
+        }
+    };
+
+    // Typing `{da` activates the quick-insert trigger.
+    type_chars(&editor, "{da", cx);
+    assert_eq!(
+        editor
+            .read_with(cx, |e, _| e.quick_insert_trigger().map(|t| t.query.clone()))
+            .as_deref(),
+        Some("da")
+    );
+
+    // Escape dismisses the popup for that `{` while leaving the text intact.
+    editor.update(cx, |e, _| e.set_quick_insert_active(true));
+    cx.simulate_keystrokes("escape");
+    assert!(editor.read_with(cx, |e, _| e.quick_insert_trigger().is_none()));
+    assert_eq!(text(&editor, cx), "{da");
+
+    // Applying a candidate replaces `{ti` in one undo step.
+    type_chars(&editor, " {ti", cx);
+    assert_eq!(
+        editor
+            .read_with(cx, |e, _| e.quick_insert_trigger().map(|t| t.query.clone()))
+            .as_deref(),
+        Some("ti")
+    );
+    editor.update(cx, |e, cx| assert!(e.apply_quick_insert("Daily Note", cx)));
+    assert_eq!(text(&editor, cx), "{da Daily Note");
+
+    // `/date` slash command inserts the formatted current date in one undo step.
+    let expected_date = editor.read_with(cx, |e, cx| e.quick_insert_context(cx).format_date());
+    editor.update(cx, |e, cx| {
+        e.set_document(Document::from_bytes(b"").unwrap(), cx);
+    });
+    type_chars(&editor, "/date", cx);
+    assert!(editor.read_with(cx, |e, _| e.slash().is_some()));
+    editor.update(cx, |e, cx| assert!(e.run_slash(SlashAction::Date, cx)));
+    assert_eq!(text(&editor, cx), expected_date);
 }
