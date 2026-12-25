@@ -3592,3 +3592,134 @@ fn smart_expand_selection_in_callout_does_not_stall(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("alt-shift-right");
     assert_eq!(selected(&editor, cx).as_deref(), Some(body));
 }
+
+#[gpui::test]
+fn quick_insert_auto_expands_with_two_step_undo_and_source_mode(cx: &mut TestAppContext) {
+    let (editor, cx) = setup_live("", cx);
+    editor.update(cx, |e, _| {
+        e.set_note_meta(Some("Weekly Plan".into()), Some("📅 Weekly Plan".into()));
+    });
+
+    let type_chars = |editor: &gpui::Entity<Editor>, s: &str, cx: &mut VisualTestContext| {
+        for ch in s.chars() {
+            let mut buf = [0u8; 4];
+            let part = ch.encode_utf8(&mut buf);
+            cx.update(|window, cx| {
+                editor.update(cx, |e, cx| e.replace_text_in_range(None, part, window, cx));
+            });
+        }
+    };
+
+    // Typing `{title}` expands immediately on `}`, and one Undo restores `{title}`.
+    type_chars(&editor, "{title}", cx);
+    assert_eq!(text(&editor, cx), "Weekly Plan");
+    cx.dispatch_action(Undo);
+    assert_eq!(text(&editor, cx), "{title}");
+    cx.dispatch_action(Undo);
+    assert_eq!(text(&editor, cx), "");
+
+    // Full-width CJK braces expand identically.
+    type_chars(&editor, "｛filename｝", cx);
+    assert_eq!(text(&editor, cx), "📅 Weekly Plan");
+
+    // Date and date-offset tokens expand using the active format settings.
+    let expected_date = editor.read_with(cx, |e, cx| {
+        let qctx = e.quick_insert_context(cx);
+        diana_core::quick_insert::resolve_token("date+1d", &qctx).unwrap()
+    });
+    editor.update(cx, |e, cx| {
+        e.set_document(Document::from_bytes(b"").unwrap(), cx);
+    });
+    type_chars(&editor, "{date+1d}", cx);
+    assert_eq!(text(&editor, cx), expected_date);
+
+    // Source mode allows expanding tokens inside YAML front matter.
+    let fm = "---\ntitle: \n---\nBody\n";
+    editor.update(cx, |e, cx| {
+        e.set_document(Document::from_bytes(fm.as_bytes()).unwrap(), cx);
+        e.set_live(false, cx);
+    });
+    let caret = fm.find("title: ").unwrap() + "title: ".len();
+    caret_to(&editor, caret, cx);
+    type_chars(&editor, "{title}", cx);
+    assert_eq!(text(&editor, cx), "---\ntitle: Weekly Plan\n---\nBody\n");
+
+    // Code blocks never auto-expand.
+    let code = "```\n\n```\n";
+    editor.update(cx, |e, cx| {
+        e.set_document(Document::from_bytes(code.as_bytes()).unwrap(), cx);
+        e.set_live(true, cx);
+    });
+    caret_to(&editor, 4, cx);
+    type_chars(&editor, "{title}", cx);
+    assert_eq!(text(&editor, cx), "```\n{title}\n```\n");
+
+    // Disabling QuickInsert suppresses both auto-expansion and `{` triggers.
+    cx.update(|_, cx| {
+        cx.set_global(QuickInsert(diana_core::quick_insert::QuickInsertConfig {
+            enabled: false,
+            ..Default::default()
+        }));
+    });
+    editor.update(cx, |e, cx| {
+        e.set_document(Document::from_bytes(b"").unwrap(), cx);
+    });
+    type_chars(&editor, "{title", cx);
+    assert!(editor.read_with(cx, |e, _| e.quick_insert_trigger().is_none()));
+    type_chars(&editor, "}", cx);
+    assert_eq!(text(&editor, cx), "{title}");
+}
+
+#[gpui::test]
+fn quick_insert_live_trigger_escape_and_slash_date(cx: &mut TestAppContext) {
+    let (editor, cx) = setup_live("", cx);
+    editor.update(cx, |e, _| {
+        e.set_note_meta(Some("Daily Note".into()), Some("Daily Note".into()));
+    });
+
+    let type_chars = |editor: &gpui::Entity<Editor>, s: &str, cx: &mut VisualTestContext| {
+        for ch in s.chars() {
+            let mut buf = [0u8; 4];
+            let part = ch.encode_utf8(&mut buf);
+            cx.update(|window, cx| {
+                editor.update(cx, |e, cx| e.replace_text_in_range(None, part, window, cx));
+            });
+        }
+    };
+
+    // Typing `{da` activates the quick-insert trigger.
+    type_chars(&editor, "{da", cx);
+    assert_eq!(
+        editor
+            .read_with(cx, |e, _| e.quick_insert_trigger().map(|t| t.query.clone()))
+            .as_deref(),
+        Some("da")
+    );
+
+    // Escape dismisses the popup for that `{` while leaving the text intact.
+    editor.update(cx, |e, _| e.set_quick_insert_active(true));
+    cx.simulate_keystrokes("escape");
+    assert!(editor.read_with(cx, |e, _| e.quick_insert_trigger().is_none()));
+    assert_eq!(text(&editor, cx), "{da");
+
+    // Applying a candidate replaces `{ti` in one undo step.
+    type_chars(&editor, " {ti", cx);
+    assert_eq!(
+        editor
+            .read_with(cx, |e, _| e.quick_insert_trigger().map(|t| t.query.clone()))
+            .as_deref(),
+        Some("ti")
+    );
+    editor.update(cx, |e, cx| assert!(e.apply_quick_insert("Daily Note", cx)));
+    assert_eq!(text(&editor, cx), "{da Daily Note");
+
+    // `/date` slash command inserts the formatted current date in one undo step.
+    let expected_date = editor.read_with(cx, |e, cx| e.quick_insert_context(cx).format_date());
+    editor.update(cx, |e, cx| {
+        e.set_document(Document::from_bytes(b"").unwrap(), cx);
+    });
+    type_chars(&editor, "/date", cx);
+    assert!(editor.read_with(cx, |e, _| e.slash().is_some()));
+    editor.update(cx, |e, cx| assert!(e.run_slash(SlashAction::Date, cx)));
+    assert_eq!(text(&editor, cx), expected_date);
+}

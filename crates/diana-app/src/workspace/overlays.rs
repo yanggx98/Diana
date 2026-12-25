@@ -10,6 +10,7 @@ pub(super) struct OverlayState {
     pub(super) search_panel: Option<OpenSearch>,
     pub(super) slash_menu: Option<OpenSlash>,
     pub(super) link_menu: Option<OpenLinkMenu>,
+    pub(super) quick_insert_menu: Option<OpenQuickInsertMenu>,
     /// The slash menu's Emoji command ran: open the picker at the next frame (it needs the
     /// window, which the editor's events do not carry).
     pub(super) pending_emoji: bool,

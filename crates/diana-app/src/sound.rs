@@ -159,8 +159,6 @@ impl SoundProfile {
 pub struct TypingSoundSettings {
     /// Persisted master switch from Settings.
     pub enabled: bool,
-    /// Ephemeral session mute toggled from the status bar (not persisted).
-    pub muted: bool,
     /// Active sound profile.
     pub profile: SoundProfile,
     /// Linear UI volume in `VOLUME_MIN..=VOLUME_MAX`.
@@ -171,7 +169,6 @@ impl Default for TypingSoundSettings {
     fn default() -> Self {
         Self {
             enabled: false,
-            muted: false,
             profile: SoundProfile::default(),
             volume: VOLUME_DEFAULT,
         }
@@ -201,24 +198,10 @@ pub fn settings(cx: &App) -> TypingSoundSettings {
         .unwrap_or_default()
 }
 
-/// Toggles the session mute flag (used by the status bar quick button).
-/// Returns the new `muted` state.
-pub fn toggle_muted(cx: &mut App) -> bool {
-    let mut current = settings(cx);
-    current.muted = !current.muted;
-    let muted = current.muted;
-    cx.set_global(current);
-    if !muted && current.enabled {
-        play_preview(current.profile, current.volume, TypeSoundKind::Key);
-    }
-    cx.refresh_windows();
-    muted
-}
-
-/// Plays a typing sound if enabled and not muted. Never blocks the UI thread.
+/// Plays a typing sound if enabled. Never blocks the UI thread.
 pub fn play(cx: &App, kind: TypeSoundKind) {
     let cfg = settings(cx);
-    if !cfg.enabled || cfg.muted {
+    if !cfg.enabled {
         return;
     }
     send_cmd(SoundCmd::Play {

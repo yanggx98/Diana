@@ -227,6 +227,21 @@ enum LinkCandidate {
 struct OpenLinkMenu {
     matches: Vec<LinkCandidate>,
     selected: usize,
+    scroll: ScrollHandle,
+}
+
+/// State of the floating quick-insert completion popup (`{query` or `｛query`).
+struct OpenQuickInsertMenu {
+    matches: Vec<diana_core::quick_insert::QuickInsertCandidate>,
+    selected: usize,
+}
+
+/// Derives `(display_title, file_stem)` from a note for quick-insert `{title}` and `{filename}`.
+fn note_meta(note: &Note) -> (Option<String>, Option<String>) {
+    let (_, title) = diana_core::emoji::split_icon(&note.title);
+    let title = (!title.is_empty()).then(|| title.to_owned());
+    let filename = (!note.title.is_empty()).then(|| note.title.clone());
+    (title, filename)
 }
 
 /// One row of the Tags tab.
@@ -665,6 +680,7 @@ impl Workspace {
                     editor.update(cx, |e, cx| {
                         e.close_slash(cx);
                         e.close_link_suggest(cx);
+                        e.close_quick_insert(cx);
                         e.cancel_block_drag(cx);
                     });
                 }
@@ -760,12 +776,18 @@ impl Workspace {
         let vault_root = self.vault.as_ref().map(|v| v.root().to_path_buf());
         let vault_db = self.db.clone();
         let card_fetch = crate::settings::card_fetch_enabled(cx);
+        let (note_title, note_filename) = note_meta(&note);
         let editor = cx.new(|cx| {
             let mut editor = Editor::new(doc, cx);
             editor.set_conflict_operation(op, cx);
             editor.set_slash_matcher(crate::slash_menu::has_matches, cx);
+            editor.set_note_meta(note_title, note_filename);
             cx.observe_global::<i18n::Language>(|editor, cx| editor.refresh_slash(cx))
                 .detach();
+            cx.observe_global::<crate::editor::QuickInsert>(|editor, cx| {
+                editor.refresh_quick_insert(cx)
+            })
+            .detach();
             editor.set_base_dir(base_dir, cx);
             editor.set_scroll_handle(handle);
             editor.set_live(live, cx);
@@ -778,6 +800,7 @@ impl Workspace {
         });
         self.overlays.slash_menu = None;
         self.overlays.link_menu = None;
+        self.overlays.quick_insert_menu = None;
         let subscription = cx.subscribe(&editor, |this, _, event: &EditorEvent, cx| match *event {
             EditorEvent::Changed { callout_settings } => {
                 this.on_editor_changed(callout_settings, cx)
@@ -786,6 +809,8 @@ impl Workspace {
             EditorEvent::SlashKey(key) => this.on_slash_key(key, cx),
             EditorEvent::LinkSuggest => this.on_link_suggest_changed(cx),
             EditorEvent::LinkSuggestKey(key) => this.on_link_suggest_key(key, cx),
+            EditorEvent::QuickInsert => this.on_quick_insert_changed(cx),
+            EditorEvent::QuickInsertKey(key) => this.on_quick_insert_key(key, cx),
             EditorEvent::NoteLink => this.open_note_link(cx),
             EditorEvent::TagClick => this.on_tag_click(cx),
             EditorEvent::Images => this.on_images(cx),
@@ -1163,6 +1188,7 @@ impl Render for Workspace {
             .children(self.render_delete_notes(cx))
             .children(self.render_slash_menu(window, cx))
             .children(self.render_link_menu(window, cx))
+            .children(self.render_quick_insert_menu(window, cx))
             .children(self.render_selection_menu(window, cx))
             .children(self.render_canvas(cx))
             .into_any_element()

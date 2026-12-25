@@ -74,6 +74,12 @@ pub struct Config {
     pub auto_space: Option<bool>,
     /// Paired deletion and coral hints in Live mode. Defaults to on.
     pub smart_delete: Option<bool>,
+    /// Whether quick insert (`{date}`, `{time}`, etc.) is enabled. Defaults to on.
+    pub quick_insert: Option<bool>,
+    /// Date format preset for quick insert (`"iso"`, `"slash"`, `"dot"`, `"cjk"`); `None` means `"iso"`.
+    pub quick_insert_date_format: Option<String>,
+    /// Time format preset for quick insert (`"hm"`, `"hms"`); `None` means `"hm"`.
+    pub quick_insert_time_format: Option<String>,
     /// Whether the active line stays centered in the viewport while editing; `None` means off.
     pub typewriter_mode: Option<bool>,
     /// Whether unfocused blocks are gently dimmed while typewriter mode is active; `None` means on.
@@ -250,6 +256,9 @@ mod tests {
             smooth_caret: Some(false),
             auto_space: Some(false),
             smart_delete: Some(false),
+            quick_insert: Some(false),
+            quick_insert_date_format: Some("slash".into()),
+            quick_insert_time_format: Some("hms".into()),
             typewriter_mode: Some(true),
             typewriter_dim: Some(false),
             typewriter_dim_opacity: Some(0.4),

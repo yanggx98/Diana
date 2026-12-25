@@ -115,6 +115,7 @@ impl EntityInputHandler for Editor {
                 }
             }
         }
+        let was_caret = range.is_empty();
         let now = Instant::now();
         if composing {
             // committing a composition belongs to the undo step it opened
@@ -126,6 +127,24 @@ impl EntityInputHandler for Editor {
                 .replace(range, &new_text, diana_core::EditKind::Other, now);
         }
         self.marked_range = None;
+        if (was_caret || composing)
+            && diana_core::quick_insert::is_closing_brace_str(&new_text)
+            && cx
+                .try_global::<super::QuickInsert>()
+                .is_none_or(|q| q.0.enabled)
+        {
+            let spans = diana_core::markdown::parse(self.doc.text());
+            let qctx = self.quick_insert_context(cx);
+            if let Some(edit) = diana_core::quick_insert::try_expand_at(
+                self.doc.text(),
+                &spans,
+                self.doc.selection().head,
+                &qctx,
+            ) {
+                // Separate undo step (EditKind::Other): one Ctrl+Z restores the literal `{token}`.
+                self.doc.apply_edit(edit, now);
+            }
+        }
         if !new_text.is_empty() {
             self.record_auto_space_line();
         }

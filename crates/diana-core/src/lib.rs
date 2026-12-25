@@ -26,6 +26,7 @@ pub mod markdown;
 pub mod motion;
 pub mod outline;
 pub mod pet;
+pub mod quick_insert;
 pub mod search;
 pub mod slash;
 pub mod smart_select;

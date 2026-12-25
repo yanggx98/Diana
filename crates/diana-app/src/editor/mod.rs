@@ -67,7 +67,9 @@ use diana_core::{
     link::LinkTrigger,
     markdown,
     markdown::Span,
-    motion, slash,
+    motion,
+    quick_insert::{self, QuickInsertConfig, QuickInsertTrigger},
+    slash,
     slash::{SlashAction, SlashTrigger},
     table_edit,
     table_edit::TableOp,
@@ -92,6 +94,11 @@ impl Global for AutoSpace {}
 #[derive(Clone, Copy)]
 pub struct SmartDelete(pub bool);
 impl Global for SmartDelete {}
+
+/// Quick-insert auto-expansion and `{` completion settings.
+#[derive(Clone, Copy, Default)]
+pub struct QuickInsert(pub QuickInsertConfig);
+impl Global for QuickInsert {}
 
 /// Whether the active line stays gently centered in the viewport while editing (typewriter mode).
 /// The app sets it (see [`init`] for the default, off).
@@ -232,6 +239,16 @@ pub struct Editor {
     link_dismissed: Option<usize>,
     /// Whether the host currently has a visible link-completion popup for `link_suggest`.
     link_suggest_active: bool,
+    /// Active quick-insert completion trigger at the caret (`{query` or `｛query`).
+    quick_insert: Option<QuickInsertTrigger>,
+    /// Start offset of a quick-insert trigger dismissed with Escape.
+    quick_insert_dismissed: Option<usize>,
+    /// Whether the host currently has a visible quick-insert popup for `quick_insert`.
+    quick_insert_active: bool,
+    /// Display title of the open note (leading emoji stripped), for `{title}`.
+    note_title: Option<String>,
+    /// File stem of the open note (without `.md`), for `{filename}`.
+    note_filename: Option<String>,
     /// Last non-empty selection range for which the selection menu was eligible.
     selection_menu_sig: Option<Range<usize>>,
     /// The address of a clicked note link, until the owner has taken it.
@@ -336,6 +353,11 @@ impl Editor {
             link_suggest: None,
             link_dismissed: None,
             link_suggest_active: false,
+            quick_insert: None,
+            quick_insert_dismissed: None,
+            quick_insert_active: false,
+            note_title: None,
+            note_filename: None,
             selection_menu_sig: None,
             note_link: None,
             tag_click: None,
@@ -464,21 +486,48 @@ impl Editor {
         out
     }
 
+    /// The note's Markdown spans (parsed once per text version), available in both Live and
+    /// Source modes for context-aware helpers such as quick insert.
+    pub(crate) fn markdown_spans(&self) -> Rc<Vec<Span>> {
+        let mut cache = self.spans_cache.borrow_mut();
+        match cache.as_ref() {
+            Some((version, spans)) if *version == self.version => spans.clone(),
+            _ => {
+                let spans = Rc::new(markdown::parse(self.doc.text()));
+                *cache = Some((self.version, spans.clone()));
+                spans
+            }
+        }
+    }
+
     /// The note's Markdown spans in Live mode (parsed once per text version), `None` in
     /// Source mode.
     pub(crate) fn spans(&self) -> Option<Rc<Vec<Span>>> {
         if !self.live {
             return None;
         }
-        let mut cache = self.spans_cache.borrow_mut();
-        match cache.as_ref() {
-            Some((version, spans)) if *version == self.version => Some(spans.clone()),
-            _ => {
-                let spans = Rc::new(markdown::parse(self.doc.text()));
-                *cache = Some((self.version, spans.clone()));
-                Some(spans)
-            }
-        }
+        Some(self.markdown_spans())
+    }
+
+    /// Sets the open note's display title and file stem so quick-insert tokens such as `{title}`
+    /// and `{filename}` reflect the current note.
+    pub fn set_note_meta(&mut self, title: Option<String>, filename: Option<String>) {
+        self.note_title = title;
+        self.note_filename = filename;
+    }
+
+    /// Builds a quick-insert evaluation context using the current local clock, settings, locale,
+    /// and note metadata.
+    pub(crate) fn quick_insert_context(&self, cx: &App) -> quick_insert::ExpandContext<'_> {
+        let config = cx
+            .try_global::<QuickInsert>()
+            .map_or_else(QuickInsertConfig::default, |q| q.0);
+        quick_insert::ExpandContext::now(
+            config,
+            crate::i18n::is_chinese(),
+            self.note_title.as_deref(),
+            self.note_filename.as_deref(),
+        )
     }
 
     /// Sets the folder relative image addresses are resolved against (the note's folder).

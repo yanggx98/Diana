@@ -136,7 +136,11 @@ impl NoteSession {
             NotePhase::Open { note, editor, .. } => {
                 *note = target;
                 let dir = note.path.parent().map(Path::to_path_buf);
-                editor.update(cx, |editor, cx| editor.set_base_dir(dir, cx));
+                let (title, filename) = note_meta(note);
+                editor.update(cx, |editor, cx| {
+                    editor.set_note_meta(title, filename);
+                    editor.set_base_dir(dir, cx);
+                });
             }
             NotePhase::OpenBoard { note, canvas, .. } => {
                 *note = target.clone();

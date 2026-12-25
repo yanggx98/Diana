@@ -98,6 +98,9 @@ pub fn init(cx: &mut App) {
     if !cx.has_global::<BlockAnim>() {
         cx.set_global(BlockAnim(BlockAnimStyle::default()));
     }
+    if !cx.has_global::<QuickInsert>() {
+        cx.set_global(QuickInsert::default());
+    }
     let c = Some(CONTEXT);
     cx.bind_keys([
         KeyBinding::new("backspace", Backspace, c),
@@ -333,6 +336,7 @@ impl Render for Editor {
                 if t.block_menu_key(BlockMenuKey::Accept, cx)
                     || t.slash_key(SlashKey::Accept, cx)
                     || t.link_suggest_key(SlashKey::Accept, cx)
+                    || t.quick_insert_key(SlashKey::Accept, cx)
                 {
                     return;
                 }
@@ -358,6 +362,7 @@ impl Render for Editor {
                     && !t.block_menu_key(BlockMenuKey::Close, cx)
                     && !t.slash_key(SlashKey::Close, cx)
                     && !t.link_suggest_key(SlashKey::Close, cx)
+                    && !t.quick_insert_key(SlashKey::Close, cx)
                 {
                     cx.propagate();
                 }
@@ -409,6 +414,7 @@ impl Render for Editor {
                 if !t.block_menu_key(BlockMenuKey::Up, cx)
                     && !t.slash_key(SlashKey::Up, cx)
                     && !t.link_suggest_key(SlashKey::Up, cx)
+                    && !t.quick_insert_key(SlashKey::Up, cx)
                 {
                     t.vertical(false, false, false, cx);
                 }
@@ -417,6 +423,7 @@ impl Render for Editor {
                 if !t.block_menu_key(BlockMenuKey::Down, cx)
                     && !t.slash_key(SlashKey::Down, cx)
                     && !t.link_suggest_key(SlashKey::Down, cx)
+                    && !t.quick_insert_key(SlashKey::Down, cx)
                 {
                     t.vertical(true, false, false, cx);
                 }

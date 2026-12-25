@@ -3,6 +3,7 @@ use super::*;
 mod block;
 mod callout;
 mod link;
+mod quick_insert;
 mod selection;
 mod slash;
 mod table;

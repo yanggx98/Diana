@@ -150,29 +150,6 @@ impl Workspace {
                             )),
                     )
                 })
-                .when(!is_board && crate::sound::settings(cx).enabled, |d| {
-                    let muted = crate::sound::settings(cx).muted;
-                    let sound_icon = if muted {
-                        IconName::VolumeX
-                    } else {
-                        IconName::Volume2
-                    };
-                    let tip = if muted {
-                        tr("typing_sound_unmute")
-                    } else {
-                        tr("typing_sound_mute")
-                    };
-                    d.child(
-                        div().occlude().child(
-                            icon_button("toggle-typing-sound-mute", sound_icon)
-                                .tooltip(tip)
-                                .selected(!muted)
-                                .on_click(|_, _, cx| {
-                                    crate::sound::toggle_muted(cx);
-                                }),
-                        ),
-                    )
-                })
                 .when(!is_board, |d| {
                     d.child(
                         div().occlude().child(

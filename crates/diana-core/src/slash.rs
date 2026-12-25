@@ -71,6 +71,12 @@ pub enum SlashAction {
     Properties,
     /// Not a text edit: the app opens the emoji picker.
     Emoji,
+    /// Inserts the current local date using the configured quick-insert format.
+    Date,
+    /// Inserts the current local time using the configured quick-insert format.
+    Time,
+    /// Inserts the current local date and time using the configured quick-insert formats.
+    DateTime,
     /// Not a slash-insertion edit: formats CJK ↔ ASCII letter/digit spacing in the selection or
     /// the whole document (shown only in the right-click context menu).
     FormatSpacing,
@@ -87,6 +93,9 @@ impl SlashAction {
                 | Self::Link
                 | Self::Properties
                 | Self::Emoji
+                | Self::Date
+                | Self::Time
+                | Self::DateTime
                 | Self::FormatSpacing
         )
     }
@@ -285,6 +294,27 @@ static COMMANDS: &[SlashCommand] = &[
         hint: "😀",
         keywords: &["emoji", "emoticon", "smile", "表情"],
         action: SlashAction::Emoji,
+    },
+    SlashCommand {
+        id: "date",
+        title: "Current date",
+        hint: "{date}",
+        keywords: &["date", "today", "日期", "今天", "当前日期"],
+        action: SlashAction::Date,
+    },
+    SlashCommand {
+        id: "time",
+        title: "Current time",
+        hint: "{time}",
+        keywords: &["time", "clock", "时间", "当前时间"],
+        action: SlashAction::Time,
+    },
+    SlashCommand {
+        id: "datetime",
+        title: "Date & time",
+        hint: "{datetime}",
+        keywords: &["datetime", "now", "timestamp", "日期时间", "现在"],
+        action: SlashAction::DateTime,
     },
     SlashCommand {
         id: "format_spacing",
@@ -531,6 +561,9 @@ pub fn apply(
         action,
         SlashAction::Drawing
             | SlashAction::Emoji
+            | SlashAction::Date
+            | SlashAction::Time
+            | SlashAction::DateTime
             | SlashAction::Attachment
             | SlashAction::Properties
             | SlashAction::FormatSpacing
@@ -604,6 +637,9 @@ pub fn apply(
         SlashAction::Link => ("[]()".into(), 1..1),
         SlashAction::Drawing
         | SlashAction::Emoji
+        | SlashAction::Date
+        | SlashAction::Time
+        | SlashAction::DateTime
         | SlashAction::Attachment
         | SlashAction::Properties
         | SlashAction::FormatSpacing => return None,
@@ -880,7 +916,10 @@ mod tests {
                 "attachment",
                 "link",
                 "properties",
-                "emoji"
+                "emoji",
+                "date",
+                "time",
+                "datetime",
             ]
         );
     }

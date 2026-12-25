@@ -2113,11 +2113,47 @@ fn down_moves_the_selection_and_tab_accepts(cx: &mut TestAppContext) {
 #[gpui::test]
 fn up_wraps_to_the_last_command(cx: &mut TestAppContext) {
     let (_f, editor, cx) = open_and_type("x ", "/", cx);
-    // inline-only after text: image, link, emoji; Up from the first is the last (Emoji)
+    let expected = format!(
+        "x {}",
+        editor.read_with(cx, |e, cx| e.quick_insert_context(cx).format_datetime())
+    );
+    // inline-only after text ends with Date & time; Up from the first wraps to the last
     cx.simulate_keystrokes("up");
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
-    assert_eq!(editor_text(&editor, cx), "x ");
+    assert_eq!(editor_text(&editor, cx), expected);
+}
+
+#[gpui::test]
+fn quick_insert_popover_opens_filters_and_inserts(cx: &mut TestAppContext) {
+    let (f, editor, cx) = open_and_type("Plan ", "{date+1d", cx);
+    let expected_date = editor.read_with(cx, |e, cx| {
+        let qctx = e.quick_insert_context(cx);
+        diana_core::quick_insert::resolve_token("date+1d", &qctx).unwrap()
+    });
+    assert!(f.ws.read_with(cx, |w, _| {
+        w.overlays
+            .quick_insert_menu
+            .as_ref()
+            .is_some_and(|m| m.matches.len() == 1 && m.matches[0].value == expected_date)
+    }));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(editor_text(&editor, cx), format!("Plan {expected_date}"));
+    assert!(f.ws.read_with(cx, |w, _| w.overlays.quick_insert_menu.is_none()));
+
+    // Unknown query auto-hides the popover without intercepting Enter.
+    for ch in " {unknown".chars() {
+        let mut buf = [0u8; 4];
+        let part = ch.encode_utf8(&mut buf);
+        cx.update(|window, cx| {
+            editor.update(cx, |e, cx| {
+                gpui::EntityInputHandler::replace_text_in_range(e, None, part, window, cx)
+            });
+        });
+    }
+    cx.run_until_parked();
+    assert!(f.ws.read_with(cx, |w, _| w.overlays.quick_insert_menu.is_none()));
 }
 
 #[gpui::test]
