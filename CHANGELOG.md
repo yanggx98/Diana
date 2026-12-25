@@ -7,6 +7,11 @@ may change behaviour).
 
 ## [Unreleased]
 
+### Changed
+
+- Redesign typing sounds with two 44.1 kHz CC0-1.0 real snow-crunch profiles (**Soft Snow** / 深闷软雪 as default and **Crisp Snow** / 真实踩雪), each with 6 key variants, 2 Space/Enter/Backspace variants, and 4 layered damped key-up tails.
+- Upgrade the typing sound engine (`diana-app/src/sound.rs`) with pre-baked near-field stereo desk reflections, equal-power stereo panning, cadence-aware velocity dynamics, rapid Backspace attenuation, soft limiting, and a rhythmic multi-keystroke Preview phrase in Settings.
+
 ## [0.14.0] - 2026-12-24
 
 ### Added

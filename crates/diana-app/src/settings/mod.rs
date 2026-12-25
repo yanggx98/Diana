@@ -1143,11 +1143,7 @@ fn set_typing_sound_profile(profile: SoundProfile, cx: &mut App) {
         |c, s| c.typing_sound_profile = Some(s.profile.id().to_owned()),
     );
     sound::preload(current.profile);
-    sound::play_preview(
-        current.profile,
-        current.volume,
-        crate::editor::TypeSoundKind::Key,
-    );
+    sound::play_preview_phrase(current.profile, current.volume);
 }
 
 fn set_typing_sound_volume(volume: f32, cx: &mut App) {

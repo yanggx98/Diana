@@ -96,7 +96,8 @@ impl SettingsView {
         let typing_sound_profile_control =
             Self::segmented_box(cx).children(SoundProfile::ALL.iter().copied().map(|profile| {
                 let label = tr(match profile {
-                    SoundProfile::Mechanical => "typing_sound_mechanical",
+                    SoundProfile::SnowThock => "typing_sound_snow_thock",
+                    SoundProfile::SnowCrisp => "typing_sound_snow_crisp",
                 });
                 Button::new(format!("typing-sound-profile-{}", profile.id()))
                     .ghost()
@@ -224,11 +225,7 @@ impl SettingsView {
                     .label(tr("typing_sound_preview"))
                     .on_click(|_, _, cx| {
                         let s = sound::settings(cx);
-                        sound::play_preview(
-                            s.profile,
-                            s.volume,
-                            crate::editor::TypeSoundKind::Enter,
-                        );
+                        sound::play_preview_phrase(s.profile, s.volume);
                     }),
             );
         let font_size_control = Self::stepper(

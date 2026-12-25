@@ -90,7 +90,7 @@ pub struct Config {
     pub block_anim: Option<String>,
     /// Whether typing sound effects are enabled; `None` means off (`false`).
     pub typing_sound: Option<bool>,
-    /// Selected typing sound profile ID (e.g. `"mechanical"`); `None` means `"mechanical"`.
+    /// Selected typing sound profile ID (`"snow_thock"` or `"snow_crisp"`); `None` means `"snow_thock"`.
     pub typing_sound_profile: Option<String>,
     /// Typing sound volume in `0.1..=1.0`; `None` means default (`0.5`).
     pub typing_sound_volume: Option<f32>,
@@ -258,7 +258,7 @@ mod tests {
             outline_scroll: Some("full".into()),
             block_anim: Some("spring".into()),
             typing_sound: Some(true),
-            typing_sound_profile: Some("mechanical".into()),
+            typing_sound_profile: Some("snow_thock".into()),
             typing_sound_volume: Some(0.7),
             show_pet: Some(false),
             enabled_pets: Some(vec!["gemini".into(), "claude".into()]),
