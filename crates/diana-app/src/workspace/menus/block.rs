@@ -330,7 +330,7 @@ impl Workspace {
                 self.overlays.block_menu = None;
                 closed = true;
                 if let Some(editor) = self.session.editor().cloned() {
-                    editor.update(cx, |e, cx| e.move_block(index, index.saturating_sub(1), cx));
+                    editor.update(cx, |e, cx| e.move_block(index, false, cx));
                 }
                 if let Some(window) = window {
                     self.focus_editor_or_root(window, cx);
@@ -340,7 +340,7 @@ impl Workspace {
                 self.overlays.block_menu = None;
                 closed = true;
                 if let Some(editor) = self.session.editor().cloned() {
-                    editor.update(cx, |e, cx| e.move_block(index, index + 2, cx));
+                    editor.update(cx, |e, cx| e.move_block(index, true, cx));
                 }
                 if let Some(window) = window {
                     self.focus_editor_or_root(window, cx);
@@ -502,8 +502,8 @@ impl Workspace {
                             "block-clip" => {
                                 editor.copy_block(index, cx);
                             }
-                            "block-up" => editor.move_block(index, index.saturating_sub(1), cx),
-                            "block-down" => editor.move_block(index, index + 2, cx),
+                            "block-up" => editor.move_block(index, false, cx),
+                            "block-down" => editor.move_block(index, true, cx),
                             _ => editor.delete_block(index, cx),
                         });
                     }

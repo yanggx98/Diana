@@ -5,7 +5,6 @@
 use std::{
     collections::HashMap,
     fs,
-    io::Read as _,
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
@@ -14,8 +13,8 @@ use chrono::{DateTime, Local, TimeZone as _};
 
 use crate::{Folder, Note, canvas::extract_note_preview, emoji, tags, word_count};
 
-/// Maximum bytes read from a single Markdown file when scanning previews/tags in a folder view.
-const MAX_SCAN_BYTES: usize = 64 * 1024;
+/// Only the preview is truncated. Counts and filters must agree with the editor.
+const MAX_PREVIEW_BYTES: usize = 64 * 1024;
 
 /// Display layout for notes inside a folder page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -280,26 +279,6 @@ fn file_modified_secs(path: &Path) -> Option<i64> {
     i64::try_from(dur.as_secs()).ok()
 }
 
-fn read_utf8_prefix(path: &Path, max_bytes: usize) -> Option<String> {
-    let file = fs::File::open(path).ok()?;
-    let mut buf = Vec::new();
-    file.take(max_bytes as u64).read_to_end(&mut buf).ok()?;
-    // Strip UTF-8 BOM if present.
-    let slice = buf.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&buf);
-    // Trim incomplete trailing UTF-8 sequence if truncated at `max_bytes`.
-    let text = match std::str::from_utf8(slice) {
-        Ok(s) => s.to_owned(),
-        Err(e) => {
-            let valid = e.valid_up_to();
-            if valid == 0 {
-                return None;
-            }
-            std::str::from_utf8(&slice[..valid]).ok()?.to_owned()
-        }
-    };
-    Some(text.replace("\r\n", "\n"))
-}
-
 fn aggregate_tags(notes: &[FolderNoteItem]) -> Vec<FolderTagCount> {
     let mut map: HashMap<String, (String, usize)> = HashMap::new();
     for item in notes {
@@ -337,14 +316,16 @@ pub fn scan(vault_root: &Path, folder: &Folder, scope: FolderScope) -> FolderSna
             let is_index = index_path.as_deref() == Some(note.path.as_path());
             let rel_dir = relative_subdir(&folder.path, &note.path);
             let modified_secs = file_modified_secs(&note.path);
-            let text = read_utf8_prefix(&note.path, MAX_SCAN_BYTES).unwrap_or_default();
-            let preview = extract_note_preview(&text, 3);
+            let raw = fs::read_to_string(&note.path).unwrap_or_default();
+            let text = raw.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+            let preview_source = &text[..text.floor_char_boundary(MAX_PREVIEW_BYTES)];
+            let preview = extract_note_preview(preview_source, 3);
             let words = word_count(&text);
             let note_tags = tags::note_tags(&text);
             if is_index {
                 readme = Some(FolderReadme {
                     note: note.clone(),
-                    preview: extract_note_preview(&text, 6),
+                    preview: extract_note_preview(preview_source, 6),
                     words,
                 });
             }
@@ -592,6 +573,24 @@ mod tests {
         fs::write(root.join("README.md"), "# Vault Home").unwrap();
         let tree = vault.tree().unwrap();
         assert_eq!(find_index_note(&tree, true).unwrap().title, "README");
+    }
+
+    #[test]
+    fn scan_counts_words_and_tags_beyond_preview_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let text = format!("{}\n\n#尾部 end\n", "中文🌱 abc\n".repeat(6200));
+        fs::write(
+            root.join("README.md"),
+            format!("\u{feff}{}", text.replace('\n', "\r\n")),
+        )
+        .unwrap();
+        let tree = Vault::open(root).unwrap().tree().unwrap();
+        let view = scan(root, &tree, FolderScope::Direct);
+        assert_eq!(view.notes[0].words, word_count(&text));
+        assert_eq!(view.readme.unwrap().words, word_count(&text));
+        assert_eq!(view.notes[0].tags, ["尾部"]);
+        assert_eq!(view.tags[0].count, 1);
     }
 
     #[test]

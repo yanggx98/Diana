@@ -200,6 +200,26 @@ fn block_drag_commits_once_and_escape_and_reload_cancel(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn list_paragraph_has_its_own_handle_and_can_be_dragged_out(cx: &mut TestAppContext) {
+    let original = "- B\n\n  A\n- C\n\n# D\n";
+    let (editor, cx) = setup_live(original, cx);
+    settle(cx);
+    editor.update(cx, |e, cx| {
+        let layout = e.layout.as_ref().unwrap();
+        let (top, bottom) = layout.handle_band(&layout.block_boxes[1]);
+        let pos = e.last_bounds.unwrap().origin + point(px(-10.), (top + bottom) * 0.5);
+        assert!(matches!(
+            e.handle_under_pointer(pos),
+            Some(Handle::Block(1))
+        ));
+        e.move_block_to(1, block_edit::DropTarget::TopLevel { before: 4 }, cx);
+    });
+    assert_eq!(text(&editor, cx), "- B\n- C\n\n# D\nA\n");
+    cx.dispatch_action(Undo);
+    assert_eq!(text(&editor, cx), original);
+}
+
+#[gpui::test]
 fn copy_block_puts_the_blocks_markdown_on_the_clipboard(cx: &mut TestAppContext) {
     let (editor, cx) = setup_live("# Title\n\nfirst line\nsecond line\n\n- a\n- b\n", cx);
     settle(cx);

@@ -39,6 +39,9 @@ may change behaviour).
 
 ### Fixed
 
+- Preserve ordinary blockquotes and the final newline state when dragging blocks. Keep a tight heading gap when moving a paragraph away and restore original spacing on a direct return drag.
+- Give separate paragraphs inside list items their own drag handles and move descendants with their parent item.
+- Count words and tags across the entire note in Folder View, including content beyond the first 64 KiB.
 - Stop unindented lines immediately following a list item (CommonMark lazy continuations) from inheriting list indentation in Live mode.
 - Stop block drag-and-drop and block reordering from inserting extra blank lines above and below dropped blocks unless CommonMark/GFM syntax strictly requires a separator.
 - Prevent two adjacent callouts placed back-to-back without a blank line from merging into a single callout card.
