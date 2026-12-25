@@ -7,25 +7,12 @@ may change behaviour).
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-25
+
 ### Added
 
 - Add dedicated Folder View overview pages for any folder (including the vault root via the sidebar header), with clickable breadcrumbs, clickable folder Emoji icon, aggregate counts, quick create actions (New Note / New Board / New Folder), in-folder search, recursive subfolder toggle, Name/Modified sorting, Grid (default) and List views, automatic `README.md` / `<FolderName>.md` introduction cards, folder tag filter pills, drag-and-drop moves, and decoupled sidebar chevron expand/collapse vs. folder-name navigation.
 - Add Quick Insert (`{date}`, `{time}`, `{datetime}`, `{yesterday}`, `{tomorrow}`, `{weekday}`, `{week}`, `{timestamp}`, `{title}`, `{filename}`, and date offsets like `{date+1d}` / `{date-7d}`) with closing-brace auto-expansion (including full-width `｛...｝`), single-`Ctrl+Z` undo back to the literal token, a `{` live completion popover with real-time value previews, Source-mode and YAML front matter support, `/date` `/time` `/datetime` slash commands, and date/time format settings.
-
-### Changed
-
-- Refine the `[[` note-link completion popover layout with roomier two-line rows, clearer title/path typography hierarchy, aligned icon slots, wider width, and smooth keyboard-tracked scrolling.
-- Redesign typing sounds with two 44.1 kHz CC0-1.0 real snow-crunch profiles (**Soft Snow** / 深闷软雪 as default and **Crisp Snow** / 真实踩雪), each with 6 key variants, 2 Space/Enter/Backspace variants, and 4 layered damped key-up tails.
-- Upgrade the typing sound engine (`diana-app/src/sound.rs`) with pre-baked near-field stereo desk reflections, equal-power stereo panning, cadence-aware velocity dynamics, rapid Backspace attenuation, soft limiting, and a rhythmic multi-keystroke Preview phrase in Settings.
-
-### Removed
-
-- Remove the typing sound mute toggle button from the note header bar (typing sound remains configurable in Settings > Editor).
-
-## [0.14.0] - 2026-12-24
-
-### Added
-
 - Add smooth expand/collapse transition animations (accordion reveal and rotating chevron) to sidebar file tree folders.
 - Support Shift range and Ctrl/Cmd toggle multi-selection for notes in the sidebar file tree, including multi-note drag-and-drop (to folders or whiteboards) and batch move to trash.
 - Automatically convert pasted tab-separated tabular text (TSV) into standard GFM Markdown tables on `Ctrl+V` in both Live and Source modes (with `Ctrl+Shift+V` remaining plain-text paste, and code blocks / front matter / existing tables left untouched).
@@ -34,6 +21,9 @@ may change behaviour).
 
 ### Changed
 
+- Refine the `[[` note-link completion popover layout with roomier two-line rows, clearer title/path typography hierarchy, aligned icon slots, wider width, and smooth keyboard-tracked scrolling.
+- Redesign typing sounds with two 44.1 kHz CC0-1.0 real snow-crunch profiles (**Soft Snow** / 深闷软雪 as default and **Crisp Snow** / 真实踩雪), each with 6 key variants, 2 Space/Enter/Backspace variants, and 4 layered damped key-up tails.
+- Upgrade the typing sound engine (`diana-app/src/sound.rs`) with pre-baked near-field stereo desk reflections, equal-power stereo panning, cadence-aware velocity dynamics, rapid Backspace attenuation, soft limiting, and a rhythmic multi-keystroke Preview phrase in Settings.
 - Replace the sidebar file tree header shortcut icons with one-click Expand All and Collapse All folder buttons (root-level New Note / New Board / New Folder remain available via right-clicking empty space in the file tree).
 - Start the sidebar file tree with only the active note's ancestor folder chain expanded instead of expanding all top-level folders by default.
 
@@ -51,6 +41,7 @@ may change behaviour).
 
 ### Removed
 
+- Remove the typing sound mute toggle button from the note header bar (typing sound remains configurable in Settings > Editor).
 - Remove the insert drawing button from the note header bar (still accessible via `/draw`, `/canvas`, or `/画板`).
 
 ## [0.13.1] - 2026-12-23
