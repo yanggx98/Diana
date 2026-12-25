@@ -12,6 +12,7 @@ pub mod display;
 mod document;
 pub mod emoji;
 pub mod emoji_pack;
+pub mod folder_view;
 mod format;
 pub mod frontmatter;
 pub mod git;

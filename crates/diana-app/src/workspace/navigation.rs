@@ -6,10 +6,25 @@ impl Workspace {
     pub fn remember_in_config(&mut self, note: Option<PathBuf>) {
         self.config_path = config::default_path();
         self.restore = note;
-        if let Some(path) = &self.config_path
-            && Config::load_from(path).minimal_mode.unwrap_or(false)
-        {
-            self.animation.minimal.snap(true);
+        if let Some(path) = &self.config_path {
+            let cfg = Config::load_from(path);
+            if cfg.minimal_mode.unwrap_or(false) {
+                self.animation.minimal.snap(true);
+            }
+            if let Some(layout) = cfg
+                .folder_view_layout
+                .as_deref()
+                .and_then(diana_core::folder_view::FolderLayout::from_id)
+            {
+                self.folder_layout = layout;
+            }
+            if let Some(sort) = cfg
+                .folder_view_sort
+                .as_deref()
+                .and_then(diana_core::folder_view::FolderSort::from_id)
+            {
+                self.folder_sort = sort;
+            }
         }
     }
 
@@ -160,6 +175,7 @@ impl Workspace {
                         this.refresh_tag_index(cx);
                         this.refresh_board_available_notes(cx);
                         this.refresh_board_note_previews(cx);
+                        this.refresh_open_folder(cx);
                         if let Some(path) = this.restore.take() {
                             this.restore_note(&path, cx);
                         }
@@ -177,7 +193,7 @@ impl Workspace {
         self.sidebar.selected_notes.clear();
         self.sidebar.selection_anchor = Some(note.path.clone());
         if let Some(change) = &mut self.file_change {
-            change.next = Some(note);
+            change.next = Some(PendingTarget::Note(note));
             return;
         }
         if self.session.note() == Some(&note) {
@@ -185,7 +201,7 @@ impl Workspace {
             return;
         }
         if self.session.save == SaveState::Saving {
-            self.session.pending_select = Some(note);
+            self.session.pending_select = Some(PendingTarget::Note(note));
             return;
         }
         if self.session.is_modified(cx) {
@@ -195,7 +211,7 @@ impl Workspace {
                 return;
             }
             // save first; the switch happens when the write has finished
-            self.session.pending_select = Some(note);
+            self.session.pending_select = Some(PendingTarget::Note(note));
             self.flush_save(cx);
             return;
         }

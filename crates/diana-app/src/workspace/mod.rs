@@ -4,6 +4,7 @@ mod canvas;
 mod dialogs;
 mod emoji;
 mod file_ops;
+mod folder;
 mod header;
 mod indexes;
 mod lightbox;
@@ -27,8 +28,9 @@ use lightbox::Lightbox;
 #[cfg(test)]
 use menus::{BlockMenuY, place_block_menu};
 use overlays::OverlayState;
-use session::NoteSession;
-use sidebar::{DraggedTreeItem, SidebarState, SidebarTab};
+use session::{NoteSession, PendingTarget};
+pub(crate) use sidebar::DraggedTreeItem;
+use sidebar::{SidebarState, SidebarTab};
 pub(crate) use theme::editor_palette;
 
 use crate::i18n::{self, message, tr};
@@ -578,6 +580,15 @@ pub struct Workspace {
     pending_focus: bool,
     /// Start an inline rename for this newly created note on the next frame (needs the window).
     pending_rename: Option<Note>,
+    /// Start an inline new-folder creation inside this parent on the next frame (needs the window).
+    pending_new_folder: Option<PathBuf>,
+    /// Open the folder emoji picker at this position on the next frame (needs the window).
+    pending_folder_icon: Option<(PathBuf, Point<Pixels>)>,
+    /// Default layout and sort order for folder overview pages (persisted in `config.toml`).
+    folder_layout: diana_core::folder_view::FolderLayout,
+    folder_sort: diana_core::folder_view::FolderSort,
+    /// Monotonic token to drop stale background folder-metadata scans.
+    folder_scan_seq: u64,
     _activation: Option<Subscription>,
     /// Keeps the window's shortcuts working when nothing else has the focus: actions only reach
     /// a view from the element that is focused (or one inside it).
@@ -643,6 +654,11 @@ impl Workspace {
             scroll_animating: false,
             pending_focus: false,
             pending_rename: None,
+            pending_new_folder: None,
+            pending_folder_icon: None,
+            folder_layout: diana_core::folder_view::FolderLayout::default(),
+            folder_sort: diana_core::folder_view::FolderSort::default(),
+            folder_scan_seq: 0,
             _activation: None,
             root_focus: cx.focus_handle(),
             status: None,
@@ -968,17 +984,29 @@ impl Render for Workspace {
             }
         }
         self.display_scale = window.scale_factor();
-        // the window (and its taskbar entry) is named after the note, whatever is on screen
+        // the window (and its taskbar entry) is named after the open note or folder
         let window_title = self
             .session
             .selected()
-            .map_or_else(|| "Diana".to_owned(), |n| format!("{} — Diana", n.title));
+            .map(|n| format!("{} — Diana", n.title))
+            .or_else(|| {
+                self.session
+                    .folder_view()
+                    .map(|f| format!("{} — Diana", f.read(cx).name()))
+            })
+            .unwrap_or_else(|| "Diana".to_owned());
         if window_title != self.window_title {
             window.set_window_title(&window_title);
             self.window_title = window_title;
         }
         if let Some(note) = self.pending_rename.take() {
             self.start_rename_new_note(note, window, cx);
+        }
+        if let Some(dir) = self.pending_new_folder.take() {
+            self.start_new_folder(dir, window, cx);
+        }
+        if let Some((dir, at)) = self.pending_folder_icon.take() {
+            self.open_emoji_picker_at(PickerTarget::FolderIcon(dir), Some(at), window, cx);
         }
         if self.pending_focus {
             if let Some(editor) = self.session.editor() {

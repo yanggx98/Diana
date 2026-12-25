@@ -11,17 +11,34 @@ impl Workspace {
         words: Option<usize>,
         cx: &Context<Self>,
     ) -> gpui::AnyElement {
+        let is_board = self.session.is_board();
+        let is_folder = self.session.is_folder();
+        let is_note = !is_board && !is_folder;
         let title = self
             .session
             .selected()
-            .map_or_else(|| "Diana".to_owned(), |n| n.title.clone());
+            .map(|n| n.title.clone())
+            .or_else(|| {
+                self.session
+                    .folder_view()
+                    .map(|f| f.read(cx).name().to_owned())
+            })
+            .unwrap_or_else(|| "Diana".to_owned());
         let title_icon = self
             .session
             .selected()
             .and_then(|n| self.note_icons.get(&n.path))
+            .or_else(|| {
+                self.session
+                    .folder_path()
+                    .and_then(|p| self.note_icons.get(p))
+            })
             .cloned();
-        let subtitle = self.subtitle();
-        let is_board = self.session.is_board();
+        let subtitle = if is_folder {
+            self.folder_page_subtitle()
+        } else {
+            self.subtitle()
+        };
         let view = self.view;
         let t = cx.theme();
 
@@ -125,7 +142,7 @@ impl Workspace {
                                 .child(subtitle),
                         ),
                 )
-                .when(!is_board, |d| {
+                .when(is_note, |d| {
                     d.child(
                         h_flex()
                             .relative()
@@ -150,7 +167,7 @@ impl Workspace {
                             )),
                     )
                 })
-                .when(!is_board, |d| {
+                .when(is_note, |d| {
                     d.child(
                         div().occlude().child(
                             icon_button("find-in-note", IconName::Search)

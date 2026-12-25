@@ -124,6 +124,10 @@ pub struct Config {
     pub canvas_stroke_brush: Option<String>,
     /// Embedded canvas frame style in Live mode (`"card"`, `"dotted_card"`, `"dotted_flat"`, `"tint"`); `None` means `"dotted_card"`.
     pub canvas_frame_style: Option<String>,
+    /// Default layout for folder overview pages (`"grid"` or `"list"`); `None` means `"grid"`.
+    pub folder_view_layout: Option<String>,
+    /// Default sort order for folder overview pages (`"name_asc"`, `"name_desc"`, `"modified_desc"`, `"modified_asc"`); `None` means `"name_asc"`.
+    pub folder_view_sort: Option<String>,
 }
 
 /// How many recent emojis are kept.
@@ -281,6 +285,8 @@ mod tests {
             canvas_stroke_feel: Some("sketch".into()),
             canvas_stroke_brush: Some("crayon".into()),
             canvas_frame_style: Some("dotted_card".into()),
+            folder_view_layout: Some("list".into()),
+            folder_view_sort: Some("modified_desc".into()),
         };
         config.save_to(&path).unwrap();
         assert_eq!(Config::load_from(&path), config);

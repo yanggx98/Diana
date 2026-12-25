@@ -4,7 +4,7 @@ mod drag;
 mod tags;
 mod tree;
 
-pub(super) use drag::DraggedTreeItem;
+pub(crate) use drag::DraggedTreeItem;
 use drag::TreeDragPreview;
 
 const SIDEBAR_TAB_SECONDS: f32 = 0.20;
@@ -496,6 +496,28 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Subtitle for an open folder page: relative path from the vault root (empty at root).
+    pub(super) fn folder_page_subtitle(&self) -> String {
+        let (Some(folder), Some(vault)) = (self.session.folder_path(), &self.vault) else {
+            return String::new();
+        };
+        if folder == vault.root() {
+            return tr("folder_vault_root").to_owned();
+        }
+        folder
+            .parent()
+            .and_then(|p| p.strip_prefix(vault.root()).ok())
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                vault
+                    .root()
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            })
+    }
+
     /// The line under the note's title: its folder and whether it is saved.
     pub(super) fn subtitle(&self) -> String {
         let folder = self.folder_label();
@@ -673,15 +695,27 @@ impl Workspace {
             .flatten();
         let selected_idx = show_notes
             .then(|| {
-                let sel = self.session.selected()?;
-                rows.iter().position(|r| {
-                    matches!(
-                        r,
-                        SidebarRow::Tree(tr)
-                            if matches!(tr.kind, TreeRowKind::Note | TreeRowKind::Board)
-                                && tr.path == sel.path
-                    )
-                })
+                if let Some(sel) = self.session.selected() {
+                    rows.iter().position(|r| {
+                        matches!(
+                            r,
+                            SidebarRow::Tree(tr)
+                                if matches!(tr.kind, TreeRowKind::Note | TreeRowKind::Board)
+                                    && tr.path == sel.path
+                        )
+                    })
+                } else if let Some(folder_path) = self.session.folder_path() {
+                    rows.iter().position(|r| {
+                        matches!(
+                            r,
+                            SidebarRow::Tree(tr)
+                                if matches!(tr.kind, TreeRowKind::Folder { .. })
+                                    && tr.path == folder_path
+                        )
+                    })
+                } else {
+                    None
+                }
             })
             .flatten();
         let tree_sel_idx = match selected_idx {
@@ -786,24 +820,36 @@ impl Workspace {
             .child(
                 h_flex()
                     .items_center()
+                    .justify_between()
                     .h(px(34.0))
                     .flex_none()
                     .pl(px(header_pl))
                     .pr(px(HEADER_PAD_X))
-                    .gap_2()
+                    .gap_1()
                     .window_control_area(WindowControlArea::Drag)
-                    .child(
-                        div().occlude().min_w(px(0.0)).child(
-                            Button::new("open-folder")
+                    .child({
+                        let vault_root = self.vault.as_ref().map(|v| v.root().to_path_buf());
+                        let is_root_open = vault_root
+                            .as_ref()
+                            .is_some_and(|r| self.session.folder_path() == Some(r.as_path()));
+                        div().occlude().flex_1().min_w(px(0.0)).child(
+                            Button::new("open-vault-root")
                                 .ghost()
                                 .small()
                                 .max_w_full()
-                                .tooltip(tr("open_folder"))
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        this.choose_folder(window, cx)
-                                    }),
-                                )
+                                .selected(is_root_open)
+                                .tooltip(if vault_root.is_some() {
+                                    tr("open_vault_home")
+                                } else {
+                                    tr("open_folder")
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(root) = vault_root.clone() {
+                                        this.select_folder(root, cx);
+                                    } else {
+                                        this.choose_folder(window, cx);
+                                    }
+                                }))
                                 .child(
                                     h_flex()
                                         .min_w(px(0.0))
@@ -819,8 +865,19 @@ impl Workspace {
                                                 .child(vault_name),
                                         ),
                                 ),
-                        ),
-                    ),
+                        )
+                    })
+                    .when(self.vault.is_some(), |d| {
+                        d.child(
+                            div().occlude().flex_none().child(
+                                icon_button("open-folder", IconName::FolderOpen)
+                                    .tooltip(tr("open_folder"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.choose_folder(window, cx)
+                                    })),
+                            ),
+                        )
+                    }),
             )
             // the same height as the format toolbar beside it
             .child(

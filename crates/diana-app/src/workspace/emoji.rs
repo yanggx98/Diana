@@ -161,6 +161,7 @@ impl Workspace {
                                 this.note_icons.remove(&path);
                             }
                         }
+                        this.sync_open_folder_icons(cx);
                     }
                     Err(e) => {
                         this.status = Some(message("save_icon_failed", &[("error", &e)]).into());

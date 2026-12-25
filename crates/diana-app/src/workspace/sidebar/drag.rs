@@ -2,14 +2,14 @@ use super::*;
 
 /// An item (or selection of notes) being dragged in the sidebar file tree.
 #[derive(Clone, Debug)]
-pub(in crate::workspace) enum DraggedTreeItem {
+pub(crate) enum DraggedTreeItem {
     Note(Note),
     Notes(Vec<Note>),
     Folder { path: PathBuf, name: String },
 }
 
 impl DraggedTreeItem {
-    pub(in crate::workspace) fn can_move_to(&self, dest_folder: &Path) -> bool {
+    pub(crate) fn can_move_to(&self, dest_folder: &Path) -> bool {
         match self {
             Self::Note(note) => note.path.parent() != Some(dest_folder),
             Self::Notes(notes) => notes

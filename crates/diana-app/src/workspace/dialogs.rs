@@ -271,6 +271,7 @@ impl Workspace {
                 .child(div().flex_1().min_w(px(0.0)).truncate().child(label))
         };
         let (
+            open_page,
             note_in,
             board_in,
             folder_in,
@@ -279,6 +280,7 @@ impl Workspace {
             reveal_folder,
             delete_folder,
         ) = (
+            folder.clone(),
             folder.clone(),
             folder.clone(),
             folder.clone(),
@@ -306,6 +308,17 @@ impl Workspace {
                     )
                     // a click inside the menu must not reach the backdrop
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        item(
+                            "fmenu-open-page",
+                            IconName::LayoutGrid,
+                            tr("open_folder_page"),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.overlays.folder_menu = None;
+                            this.select_folder(open_page.clone(), cx);
+                        })),
+                    )
                     .child(item("fmenu-note", IconName::Plus, tr("new_note")).on_click(
                         cx.listener(move |this, _, _, cx| {
                             if !is_root {

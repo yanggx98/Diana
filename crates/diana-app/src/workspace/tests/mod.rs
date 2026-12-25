@@ -2637,3 +2637,132 @@ fn expand_all_and_collapse_all_folders_animate_and_respect_search_mode(cx: &mut 
         assert!(w.sidebar.search_collapsed.is_empty());
     });
 }
+
+#[gpui::test]
+fn folder_view_opens_scans_toggles_scope_and_persists_preferences(cx: &mut TestAppContext) {
+    let (f, cx) = open_vault(
+        &[
+            ("Work/README.md", b"# Work Hub\nOverview summary line.\n"),
+            ("Work/Deep/Spec.md", b"Design notes #rust #work/spec\n"),
+            ("Root.md", b"Top level note"),
+        ],
+        cx,
+    );
+    let root = f.dir.path().to_path_buf();
+    let work = root.join("Work");
+
+    // Open Work folder overview page.
+    f.ws.update(cx, |w, cx| w.select_folder(work.clone(), cx));
+    cx.run_until_parked();
+
+    let view = f.ws.read_with(cx, |w, _| {
+        assert!(w.session.is_folder());
+        assert_eq!(w.session.folder_path(), Some(work.as_path()));
+        w.session.folder_view().cloned().unwrap()
+    });
+
+    view.read_with(cx, |v, _| {
+        let snap = v.snapshot();
+        assert!(snap.loaded_meta);
+        assert_eq!(snap.breadcrumbs.len(), 2);
+        assert_eq!(snap.subfolders.len(), 1);
+        assert_eq!(snap.notes.len(), 1);
+        assert_eq!(snap.readme.as_ref().unwrap().note.title, "README");
+        assert!(snap.readme.as_ref().unwrap().preview.contains("Overview"));
+        assert_eq!(v.layout(), diana_core::folder_view::FolderLayout::Grid);
+        assert_eq!(v.sort(), diana_core::folder_view::FolderSort::NameAsc);
+    });
+
+    // Toggle recursive scope -> includes Deep/Spec.md and aggregates its tags.
+    view.update(cx, |v, cx| v.toggle_scope(cx));
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        let snap = v.snapshot();
+        assert_eq!(snap.scope, diana_core::folder_view::FolderScope::Recursive);
+        assert_eq!(snap.notes.len(), 2);
+        assert!(snap.tags.iter().any(|t| t.tag == "rust"));
+    });
+
+    // Changing layout and sort updates workspace preferences.
+    view.update(cx, |v, cx| {
+        v.set_layout(diana_core::folder_view::FolderLayout::List, cx);
+        v.set_sort(diana_core::folder_view::FolderSort::ModifiedDesc, cx);
+    });
+    cx.run_until_parked();
+    f.ws.read_with(cx, |w, _| {
+        assert_eq!(w.folder_layout, diana_core::folder_view::FolderLayout::List);
+        assert_eq!(
+            w.folder_sort,
+            diana_core::folder_view::FolderSort::ModifiedDesc
+        );
+    });
+
+    // Opening the vault root reuses the same FolderView with persisted layout & sort.
+    f.ws.update(cx, |w, cx| w.select_folder(root.clone(), cx));
+    cx.run_until_parked();
+    f.ws.read_with(cx, |w, cx| {
+        let root_view = w.session.folder_view().unwrap().read(cx);
+        assert!(root_view.is_root());
+        assert_eq!(
+            root_view.layout(),
+            diana_core::folder_view::FolderLayout::List
+        );
+        assert_eq!(
+            root_view.sort(),
+            diana_core::folder_view::FolderSort::ModifiedDesc
+        );
+    });
+}
+
+#[gpui::test]
+fn folder_view_flushes_dirty_note_and_follows_rename_and_delete(cx: &mut TestAppContext) {
+    let (f, cx) = open_vault(&[("Work/a.md", b"initial")], cx);
+    let root = f.dir.path().to_path_buf();
+    let work = root.join("Work");
+    let note = Note {
+        path: work.join("a.md"),
+        title: "a".into(),
+    };
+
+    // Open note and edit without saving yet.
+    f.ws.update(cx, |w, cx| w.select_note(note.clone(), cx));
+    cx.run_until_parked();
+    let editor =
+        f.ws.read_with(cx, |w, _| w.session.editor().cloned().unwrap());
+    editor.update(cx, |e, cx| e.insert_text(" edited", cx));
+    assert!(editor.read_with(cx, |e, _| e.doc().is_modified()));
+
+    // Switching to Folder View flushes the dirty note first, then opens the folder page.
+    f.ws.update(cx, |w, cx| w.select_folder(work.clone(), cx));
+    cx.run_until_parked();
+    assert_eq!(
+        fs::read_to_string(work.join("a.md")).unwrap(),
+        " editedinitial"
+    );
+    assert_eq!(
+        f.ws.read_with(cx, |w, _| w.session.folder_path().map(Path::to_path_buf)),
+        Some(work.clone())
+    );
+
+    // Renaming the open folder relocates Folder View in place.
+    f.ws.update(cx, |w, cx| {
+        w.perform_rename_folder(work.clone(), "Projects".into(), cx)
+    });
+    cx.run_until_parked();
+    let projects = root.join("Projects");
+    assert_eq!(
+        f.ws.read_with(cx, |w, _| w.session.folder_path().map(Path::to_path_buf)),
+        Some(projects.clone())
+    );
+
+    // Trashing the open folder falls back safely to the surviving vault root.
+    f.ws.update(cx, |w, cx| {
+        w.overlays.delete_folder = Some(projects.clone());
+        w.commit_delete_folder(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        f.ws.read_with(cx, |w, _| w.session.folder_path().map(Path::to_path_buf)),
+        Some(root)
+    );
+}

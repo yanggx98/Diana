@@ -104,7 +104,11 @@ impl Workspace {
                     .folder_anims
                     .get(&row.path)
                     .map_or(if expanded { 1.0 } else { 0.0 }, Anim::eased);
-                let (path, menu_path) = (row.path.clone(), row.path.clone());
+                let is_open_folder = self.session.folder_path() == Some(row.path.as_path());
+                let (toggle_path, open_path, menu_path) =
+                    (row.path.clone(), row.path.clone(), row.path.clone());
+                let chevron_id =
+                    SharedString::from(format!("folder-chevron-{}", row.path.to_string_lossy()));
                 let drag_item = DraggedTreeItem::Folder {
                     path: row.path.clone(),
                     name: row.label.clone(),
@@ -112,58 +116,76 @@ impl Workspace {
                 let can_drop_path = row.path.clone();
                 let highlight_path = row.path.clone();
                 let drop_path = row.path;
-                let row_el = base
-                    .hover(move |d| d.bg(hover))
-                    .when(editing.is_none(), |d| {
-                        d.on_click(cx.listener(move |this, _, window, cx| {
-                            this.toggle_folder(&path, cx);
-                            this.kick_animation(window, cx);
-                        }))
-                        .on_drag(drag_item, |item, _, _, cx| {
-                            cx.new(|_| TreeDragPreview {
-                                label: item.label().to_owned(),
-                                is_folder: item.is_folder(),
-                                count: item.count(),
+                let row_el =
+                    base.when(is_open_folder, |d| d.font_medium())
+                        .when(!is_open_folder, |d| d.hover(move |d| d.bg(hover)))
+                        .when(editing.is_none(), |d| {
+                            d.on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_folder(open_path.clone(), cx);
+                            }))
+                            .on_drag(drag_item, |item, _, _, cx| {
+                                cx.new(|_| TreeDragPreview {
+                                    label: item.label().to_owned(),
+                                    is_folder: item.is_folder(),
+                                    count: item.count(),
+                                })
                             })
                         })
-                    })
-                    .can_drop(move |dragged, _, _| {
-                        dragged
-                            .downcast_ref::<DraggedTreeItem>()
-                            .is_some_and(|item| item.can_move_to(&can_drop_path))
-                    })
-                    .drag_over::<DraggedTreeItem>(move |style, item, _, _| {
-                        if item.can_move_to(&highlight_path) {
-                            style.bg(drop_bg).border_1().border_color(drop_border)
-                        } else {
-                            style
-                        }
-                    })
-                    .on_drop(cx.listener(move |this, item: &DraggedTreeItem, _, cx| {
-                        this.perform_move_tree_item(item.clone(), drop_path.clone(), cx);
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            this.overlays.multi_menu = None;
-                            this.overlays.folder_menu = Some((menu_path.clone(), e.position));
-                            cx.notify();
-                        }),
-                    )
-                    .child(
-                        icon(IconName::ChevronRight)
-                            .rotate(gpui::radians(chevron_t * std::f32::consts::FRAC_PI_2)),
-                    )
-                    .child(match folder_icon {
-                        Some(emoji) => emoji_icon(emoji, self.display_scale, cx),
-                        None => icon(if expanded {
-                            IconName::FolderOpen
-                        } else {
-                            IconName::Folder
+                        .can_drop(move |dragged, _, _| {
+                            dragged
+                                .downcast_ref::<DraggedTreeItem>()
+                                .is_some_and(|item| item.can_move_to(&can_drop_path))
                         })
-                        .into_any_element(),
-                    });
+                        .drag_over::<DraggedTreeItem>(move |style, item, _, _| {
+                            if item.can_move_to(&highlight_path) {
+                                style.bg(drop_bg).border_1().border_color(drop_border)
+                            } else {
+                                style
+                            }
+                        })
+                        .on_drop(cx.listener(move |this, item: &DraggedTreeItem, _, cx| {
+                            this.perform_move_tree_item(item.clone(), drop_path.clone(), cx);
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.overlays.multi_menu = None;
+                                this.overlays.folder_menu = Some((menu_path.clone(), e.position));
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .id(chevron_id)
+                                .w(px(20.0))
+                                .h(px(24.0))
+                                .ml(px(-4.0))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.0))
+                                .hover(move |d| d.bg(hover))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_folder(&toggle_path, cx);
+                                    this.kick_animation(window, cx);
+                                }))
+                                .child(icon(IconName::ChevronRight).rotate(gpui::radians(
+                                    chevron_t * std::f32::consts::FRAC_PI_2,
+                                ))),
+                        )
+                        .child(match folder_icon {
+                            Some(emoji) => emoji_icon(emoji, self.display_scale, cx),
+                            None => icon(if expanded {
+                                IconName::FolderOpen
+                            } else {
+                                IconName::Folder
+                            })
+                            .into_any_element(),
+                        });
                 match editing {
                     Some(input) => row_el.child(
                         div()

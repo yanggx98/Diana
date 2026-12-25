@@ -9,6 +9,7 @@ may change behaviour).
 
 ### Added
 
+- Add dedicated Folder View overview pages for any folder (including the vault root via the sidebar header), with clickable breadcrumbs, clickable folder Emoji icon, aggregate counts, quick create actions (New Note / New Board / New Folder), in-folder search, recursive subfolder toggle, Name/Modified sorting, Grid (default) and List views, automatic `README.md` / `<FolderName>.md` introduction cards, folder tag filter pills, drag-and-drop moves, and decoupled sidebar chevron expand/collapse vs. folder-name navigation.
 - Add Quick Insert (`{date}`, `{time}`, `{datetime}`, `{yesterday}`, `{tomorrow}`, `{weekday}`, `{week}`, `{timestamp}`, `{title}`, `{filename}`, and date offsets like `{date+1d}` / `{date-7d}`) with closing-brace auto-expansion (including full-width `｛...｝`), single-`Ctrl+Z` undo back to the literal token, a `{` live completion popover with real-time value previews, Source-mode and YAML front matter support, `/date` `/time` `/datetime` slash commands, and date/time format settings.
 
 ### Changed

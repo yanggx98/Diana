@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) struct FileChange {
     affects_current: bool,
-    pub(super) next: Option<Note>,
+    pub(super) next: Option<PendingTarget>,
 }
 
 impl Workspace {
@@ -48,7 +48,7 @@ impl Workspace {
             }
         }
         if let Some(next) = change.next {
-            self.select_note(next, cx);
+            self.navigate_pending(next, cx);
         }
         cx.notify();
     }
@@ -60,7 +60,8 @@ impl Workspace {
         (mut files, mut links): (usize, usize),
         cx: &mut Context<Self>,
     ) {
-        if let Some(next) = self.file_change.as_mut().and_then(|c| c.next.as_mut())
+        if let Some(PendingTarget::Note(next)) =
+            self.file_change.as_mut().and_then(|c| c.next.as_mut())
             && let Some((_, new)) = renames.iter().find(|(old, _)| old == &next.path)
         {
             next.path = new.clone();
@@ -103,7 +104,7 @@ impl Workspace {
             && let Some(change) = &mut self.file_change
         {
             // A previously failed load has no editor to relocate. Retry at its new path.
-            change.next.get_or_insert(target);
+            change.next.get_or_insert(PendingTarget::Note(target));
         }
         if links > 0 {
             self.status = Some(
@@ -119,7 +120,10 @@ impl Workspace {
 
     fn finish_trash(&mut self, path: &Path, cx: &mut Context<Self>) {
         if let Some(change) = &mut self.file_change {
-            change.next = change.next.take().filter(|n| !n.path.starts_with(path));
+            change.next = change.next.take().filter(|target| match target {
+                PendingTarget::Note(n) => !n.path.starts_with(path),
+                PendingTarget::Folder(p) => !p.starts_with(path),
+            });
         }
         if self.changing_current_path() {
             if self.session.is_modified(cx) {
@@ -421,6 +425,15 @@ impl Workspace {
                             .drain()
                             .map(|(p, icon)| (moved(&p).unwrap_or(p), icon))
                             .collect();
+                        if let Some(open_dir) = this.session.folder_path().and_then(moved) {
+                            this.session.relocate_folder(open_dir);
+                        }
+                        if let Some(PendingTarget::Folder(next_dir)) =
+                            this.file_change.as_mut().and_then(|c| c.next.as_mut())
+                            && let Some(remapped) = moved(next_dir)
+                        {
+                            *next_dir = remapped;
+                        }
                         this.sidebar.search_collapsed.clear();
                         this.finish_relocation(
                             open.and_then(|n| moved(&n.path).map(|path| Note { path, ..n })),
@@ -786,6 +799,15 @@ impl Workspace {
                             .drain()
                             .map(|(p, icon)| (remap(&p).unwrap_or(p), icon))
                             .collect();
+                        if let Some(open_dir) = this.session.folder_path().and_then(remap) {
+                            this.session.relocate_folder(open_dir);
+                        }
+                        if let Some(PendingTarget::Folder(next_dir)) =
+                            this.file_change.as_mut().and_then(|c| c.next.as_mut())
+                            && let Some(remapped) = remap(next_dir)
+                        {
+                            *next_dir = remapped;
+                        }
                         this.sidebar.search_collapsed.clear();
                         this.finish_relocation(
                             open.and_then(|n| remap(&n.path).map(|path| Note { path, ..n })),
@@ -911,7 +933,7 @@ impl Workspace {
                         this.sidebar.selection_anchor = None;
                     }
                     if let Some(change) = &mut this.file_change {
-                        change.next = change.next.take().filter(|n| !n.path.starts_with(path));
+                        change.next = change.next.take().filter(|t| !t.path().starts_with(path));
                     }
                 }
                 if trashed_open {

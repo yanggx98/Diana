@@ -338,6 +338,66 @@ impl Workspace {
                 .into_any_element();
         }
 
+        if let Some(folder_view) = self.session.folder_view().cloned() {
+            let (popover_bg, danger_fg) = (t.popover, t.danger);
+            folder_view.update(cx, |v, _| v.set_top_pad(top_pad));
+            return v_flex()
+                .relative()
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .bg(bg)
+                .children(chrome)
+                .child(
+                    div()
+                        .id("folder-pane")
+                        .relative()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .min_h(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .child(folder_view)
+                        .when_some(self.status.clone(), |d, status| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .bottom(px(14.0))
+                                    .right(px(14.0))
+                                    .px_3()
+                                    .py_1()
+                                    .rounded(px(8.0))
+                                    .bg(popover_bg)
+                                    .border_1()
+                                    .border_color(danger_fg)
+                                    .text_xs()
+                                    .text_color(danger_fg)
+                                    .child(status),
+                            )
+                        }),
+                )
+                .children(peek)
+                .child(
+                    canvas(
+                        |bounds, _, _| bounds,
+                        move |_, _, window, _| {
+                            window.on_mouse_event(
+                                move |event: &MouseMoveEvent, phase, window, cx| {
+                                    if phase == DispatchPhase::Bubble {
+                                        pointer.update(cx, |this, cx| {
+                                            this.on_pointer_move(event.position.y, window, cx)
+                                        });
+                                    }
+                                },
+                            );
+                        },
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+                .into_any_element();
+        }
+
         let pet_cfg = crate::pet::settings(cx);
         let show_pet = pet_cfg.enabled && !pet_cfg.species.is_empty();
         let (perches, scroll_y) = if show_pet && pet_cfg.roam_blocks {
