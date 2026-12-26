@@ -269,8 +269,17 @@ impl EditorLayout {
             if diagram_start && line.diagram_start.is_some() {
                 // Keep the switcher above a rendered image, where it would cover the diagram.
                 line.pad_top += px(DIAGRAM_SWITCHER_HEIGHT + DIAGRAM_SWITCHER_INSET);
-            } else if code_start && line.code == CodeLine::HiddenFence {
-                // The hidden opening fence carries the language label and copy control.
+            } else if code_start
+                && line.code == CodeLine::HiddenFence
+                && (diagram_start
+                    || line
+                        .display
+                        .as_ref()
+                        .is_some_and(|d| d.block.code_label.is_some()))
+            {
+                // The hidden opening fence carries the language label or diagram switcher
+                // alongside the copy control. Unlabeled plain code blocks keep symmetric
+                // top/bottom padding and float the copy button on hover.
                 line.pad_top = line
                     .pad_top
                     .max(line.outer_top + px(BLOCK_CONTROL_INSET + BLOCK_CONTROL_SIZE));

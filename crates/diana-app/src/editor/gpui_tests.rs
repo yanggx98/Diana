@@ -1540,6 +1540,39 @@ fn code_boxes_follow_the_blocks_and_their_margins(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn unlabeled_code_blocks_have_symmetric_top_and_bottom_padding(cx: &mut TestAppContext) {
+    let (editor, cx) = setup_live(
+        "a\n\n```\nline 1\nline 2\n```\n\n```rust\nlet x = 1;\n```\n\nb",
+        cx,
+    );
+    caret_to(&editor, 0, cx);
+    editor.read_with(cx, |e, _| {
+        let layout = e.layout.as_ref().unwrap();
+        assert_eq!(layout.code_boxes.len(), 2);
+
+        let plain = &layout.code_boxes[0];
+        assert_eq!(plain.label, None);
+        let first_content = &layout.lines[plain.first + 1];
+        let last_content = &layout.lines[plain.last - 1];
+        let top_inset = first_content.y + first_content.pad_top - plain.top;
+        let bottom_inset = plain.bottom - (last_content.y + last_content.height);
+        assert!(
+            (top_inset - bottom_inset).abs() < px(0.5),
+            "expected symmetric top/bottom padding for unlabeled code block, got top={top_inset:?} bottom={bottom_inset:?}"
+        );
+
+        let labeled = &layout.code_boxes[1];
+        assert_eq!(labeled.label.as_deref(), Some("rust"));
+        let labeled_first = &layout.lines[labeled.first + 1];
+        let labeled_top_inset = labeled_first.y + labeled_first.pad_top - labeled.top;
+        assert!(
+            labeled_top_inset > top_inset + px(4.0),
+            "expected labeled code block to keep header room for its language tag"
+        );
+    });
+}
+
+#[gpui::test]
 fn code_block_text_is_never_hidden_or_restyled(cx: &mut TestAppContext) {
     let (editor, cx) = setup_live("```\n**x**\n```", cx);
     assert_eq!(shown(&editor, cx), ["```", "**x**", "```"]);

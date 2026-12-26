@@ -7,6 +7,10 @@ may change behaviour).
 
 ## [Unreleased]
 
+### Changed
+
+- Remove the extra top header space from unlabeled fenced code blocks so top and bottom inner padding stay symmetric, while the copy button continues to float on hover and labeled code blocks keep their language header.
+
 ## [0.14.0] - 2026-12-25
 
 ### Added
